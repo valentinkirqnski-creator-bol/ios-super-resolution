@@ -3572,6 +3572,14 @@ Image merge_external_to_dng(const Image& ref, std::vector<ExternalMergeFrame>& c
     work.affine_flow_enabled = false;
     work.dense_flow_enabled = true;
     work.ref_demosaic_fallback = false;
+    work.merge_chroma_sigma_floor = std::max(0.f, cfg.rawlens_mfsr_chroma_floor);
+    work.merge_sigma_floor = std::max(0.f, cfg.rawlens_mfsr_sigma_floor);
+    // The minimum kernel width applies to the REFERENCE frame only (as RawLens widens only the base kernel where
+    // few frames contribute): where comparison frames merge they bring the detail with the narrow k_detail
+    // kernels; where they are rejected, the reference's wider kernel keeps edges straight.
+    work.merge_colour_diff = cfg.rawlens_mfsr_colour_diff && work.bayer_mode;
+    Config work_comp = work;   // after every merge setting above: only the floor differs
+    work_comp.merge_sigma_floor = 0.f;
     const int nch = work.bayer_mode ? 3 : 1;
     const int n = (int)comps.size();
     const int merge_ts = 16;   // only indexes the 1x1 tile field; the dense field is what is sampled
@@ -3641,9 +3649,22 @@ Image merge_external_to_dng(const Image& ref, std::vector<ExternalMergeFrame>& c
         for (int k = 0; k < n; ++k) {
             const ExternalMergeFrame& f = comps[(size_t)k];
             merge_comp_band(f.raw.h > 0 ? f.raw : empty, f.flow, covs[(size_t)k], f.rob, merge_ts, num_band,
-                            den_band, y0, work, k);
+                            den_band, y0, work_comp, k);
         }
         merge_ref_band(ref, ref_covs, num_band, den_band, y0, work, nullptr);
+        if (work.merge_colour_diff && nch == 3) {
+            // Colour-difference merge: num holds the R - G and B - G sums -> R = G + (R - G) (blue alike).
+            parallel_rows(bh, work.num_threads, [&](int r) {
+                f32* np = &num_band.data[(size_t)r * Ws * 3];
+                const f32* dp = &den_band.data[(size_t)r * Ws * 3];
+                for (int x = 0; x < Ws; ++x, np += 3, dp += 3) {
+                    if (!(dp[1] > 0.f)) continue;
+                    const f32 g = np[1] / dp[1];
+                    if (dp[0] > 0.f) np[0] += g * dp[0];
+                    if (dp[2] > 0.f) np[2] += g * dp[2];
+                }
+            });
+        }
         encode_band_rows(num_band, den_band, y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16);
         writer.write_rows(row16.data(), bh);
         report("Merge: Wronski kernels", 0.82f + 0.16f * (float)(y0 + bh) / Hs);

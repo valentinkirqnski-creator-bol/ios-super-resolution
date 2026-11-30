@@ -1450,6 +1450,33 @@ struct Config {
     bool  rawlens_mfsr_fuze_merge = true;
     float rawlens_mfsr_k_detail = 0.17f;
     float rawlens_mfsr_k_denoise = 1.0f;
+    // MFSR alignment tile size: 0 = RawLens's SNR rule (64 / 32 / 16), else 16 / 32 / 64. Bigger tiles average
+    // more pixels per motion vector: steadier flow in noise, so fewer frames are rejected (less noise in the
+    // merge), but one translation per bigger area (worse on rotation / parallax / small moving things).
+    int   rawlens_mfsr_tile_size = 0;
+    // Merge-time minimum kernel width for the sparse RED and BLUE samples (std, raw px; 0 = off). With narrow
+    // kernels (k_detail 0.17 -> ~0.17 px across an edge) each of R and B snaps to its own nearest Bayer site
+    // (2 px apart, offset from each other), so edges get a blue fringe on one side and an orange one on the
+    // other and look bent. Adding this floor to the R/B kernels (C + f^2 I) makes them interpolate their
+    // sparse sites; green keeps the narrow kernel and the detail. Set by the MFSR hybrid
+    // (rawlens_mfsr_chroma_floor); the standard pipeline leaves it 0.
+    float merge_chroma_sigma_floor = 0.f;
+    // Merge-time minimum kernel width for ALL channels (std, raw px; 0 = off): C + f^2 I. A kernel much narrower
+    // than the Bayer sample spacing reproduces the sampling pattern instead of the scene -- a maze / zig-zag on
+    // edges and texture wherever few frames contribute (RawLens: kMin 0.64, "too small gives a checker
+    // pattern"). Set by the MFSR hybrid (rawlens_mfsr_sigma_floor).
+    float merge_sigma_floor = 0.f;
+    float rawlens_mfsr_sigma_floor = 0.6f;
+    float rawlens_mfsr_chroma_floor = 0.8f;
+    // Colour-difference merge (Bayer): every red / blue sample is accumulated as (sample - mean of its four
+    // green neighbours) and, once the band is complete, red = merged green + merged (R - G) (blue alike).
+    // Kernel merging of the sparse R / B sites on their own puts their edges where their nearest sites are
+    // -- a pixel off green's and off each other (BGGR) -- so edges get a blue fringe on one side, an orange
+    // one on the other, and look bent; the colour differences are smooth across edges, so R and B inherit
+    // green's edge position. Only merge_external_to_dng applies the final step; set by the MFSR hybrid
+    // (rawlens_mfsr_colour_diff).
+    bool  merge_colour_diff = false;
+    bool  rawlens_mfsr_colour_diff = true;
     std::string rawlens_spv_dir;      // MFSR SPIR-V modules (app bundle folder "spv" = core/rawlens/srp/spv)
     std::string rawlens_cache_dir;    // LK-R Vulkan pipeline cache (app Caches); empty = none
     bool robustness_raw_resolution_active() const {

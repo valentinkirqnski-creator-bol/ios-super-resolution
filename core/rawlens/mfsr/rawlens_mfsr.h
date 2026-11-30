@@ -108,6 +108,10 @@ struct Params {
   // (the CLI's behaviour on the same machine); set a fixed value (e.g. 12 = the 12-thread
   // desktop the parity runs used) for device-independent output. Runs on min(lut_threads, cores).
   int lut_threads = 0;
+  // Alignment tile size override (FuzeFrame addition): 16 / 32 / 64 replaces the SNR choice (64 at SNR <= 14 dB,
+  // 32 at <= 22, else 16); 0 = RawLens's SNR rule. The pyramid keeps RawLens's [T, T, T, T/2] plan; the kernel
+  // shaping still follows the SNR.
+  int tile_size = 0;
   int lut_trials = 2000000;      // NoiseLutGen.DEFAULT_TRIALS (the CLI's SRP_LUT_TRIALS)
 };
 

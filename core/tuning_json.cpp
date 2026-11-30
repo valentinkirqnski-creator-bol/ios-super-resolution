@@ -142,6 +142,9 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("rawlens_mfsr_fuze_merge")) cfg.rawlens_mfsr_fuze_merge = bv("rawlens_mfsr_fuze_merge");
     if (has("rawlens_mfsr_k_detail")) cfg.rawlens_mfsr_k_detail = fv("rawlens_mfsr_k_detail");
     if (has("rawlens_mfsr_k_denoise")) cfg.rawlens_mfsr_k_denoise = fv("rawlens_mfsr_k_denoise");
+    if (has("rawlens_mfsr_tile_size")) cfg.rawlens_mfsr_tile_size = iv("rawlens_mfsr_tile_size");
+    if (has("rawlens_mfsr_sigma_floor")) cfg.rawlens_mfsr_sigma_floor = fv("rawlens_mfsr_sigma_floor");
+    if (has("rawlens_mfsr_colour_diff")) cfg.rawlens_mfsr_colour_diff = bv("rawlens_mfsr_colour_diff");
     if (has("srsr_denoise")) cfg.srsr_denoise = bv("srsr_denoise");
     if (has("srsr_unblocker")) cfg.srsr_unblocker = bv("srsr_unblocker");
     if (has("srsr_align_overlap16")) cfg.srsr_align_overlap16 = bv("srsr_align_overlap16");

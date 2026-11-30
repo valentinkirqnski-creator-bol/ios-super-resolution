@@ -123,6 +123,28 @@ static inline void interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
     soften_inv_cov(ixx, ixy, iyy);
 }
 
+// Config::merge_colour_diff: green at a red / blue Bayer site, edge-directed (Hamilton-Adams style): the mean of
+// the two green neighbours along the direction with the smaller green gradient, all four when equal. A plain
+// 4-neighbour mean is wrong across thin lines (1-2 px wires, hoses), which then show as beads in R - G.
+static inline f32 green_at(const Image& img, int i, int j) {
+    const int il = std::max(i - 1, 0), ih = std::min(i + 1, img.h - 1);
+    const int jl = std::max(j - 1, 0), jh = std::min(j + 1, img.w - 1);
+    const f32 l = img.at(i, jl), r = img.at(i, jh), u = img.at(il, j), d = img.at(ih, j);
+    const f32 gh = std::fabs(l - r), gv = std::fabs(u - d);
+    if (gh < gv) return 0.5f * (l + r);
+    if (gv < gh) return 0.5f * (u + d);
+    return 0.25f * (l + r + u + d);
+}
+
+// Config::merge_chroma_sigma_floor: precision of the kernel C + f^2 I from the precision of C (ixx, ixy, iyy).
+static inline void chroma_floor_inv_cov(f32 ixx, f32 ixy, f32 iyy, f32 f2, f32& cxx, f32& cxy, f32& cyy) {
+    const f32 di = ixx * iyy - ixy * ixy;
+    if (!(di > 1e-20f)) { cxx = ixx; cxy = ixy; cyy = iyy; return; }
+    const f32 a = iyy / di + f2, b = -ixy / di, d = ixx / di + f2;   // covariance + floor
+    const f32 dc = a * d - b * b;
+    cxx = d / dc; cxy = -b / dc; cyy = a / dc;
+}
+
 // Alg. 4 — matches handheld_super_resolution/merge.py accumulate().
 // On Apple, merge_comp_band_metal runs the same math on GPU.
 static void accumulate_comp(const Image& img, const FlowField& flow, const CovField& covs,
@@ -299,6 +321,13 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
                                /*no_invert=*/cfg.gcam_sabre_kernel);
             }
 
+            // Config::merge_chroma_sigma_floor: R/B kernels widened to C + f^2 I (green keeps C).
+            f32 cxx = ixx, cxy = ixy, cyy = iyy;
+            const f32 g_f = std::max(0.f, cfg.merge_sigma_floor);
+            const f32 chroma_f2 = std::max(cfg.merge_chroma_sigma_floor, g_f) * std::max(cfg.merge_chroma_sigma_floor, g_f);
+            if (chroma_f2 > 0.f && !iso) chroma_floor_inv_cov(ixx, ixy, iyy, chroma_f2, cxx, cxy, cyy);
+            if (g_f > 0.f && !iso) chroma_floor_inv_cov(ixx, ixy, iyy, g_f * g_f, ixx, ixy, iyy);
+
             // GCam SampleNeighborhoodRBF anchors at floor(coord) and measures the kernel
             // offset from each neighbour's pixel CENTRE (pos+0.5): offset = (j+0.5) - coord.
             // Our default path anchors at round() and uses offset = j - coord (a benign
@@ -316,12 +345,15 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
                     if (!(j >= 0 && j < lr_w && i >= 0 && i < lr_h)) continue;
 
                     const int channel = cfg.bayer_mode ? cfg.cfa.p[i & 1][j & 1] : 0;
-                    const f32 c = img.at(i, j);
+                    f32 c = img.at(i, j);
+                    if (cfg.merge_colour_diff && cfg.bayer_mode && channel != 1) c -= green_at(img, i, j);
 
                     const f32 dist_x = ((f32)j + ctr) - lr_mov_x;
                     const f32 dist_y = ((f32)i + ctr) - lr_mov_y;
                     f32 z;
                     if (iso) z = 2.f * (dist_x * dist_x + dist_y * dist_y);
+                    else if (chroma_f2 > 0.f && channel != 1)
+                        z = cxx * dist_x * dist_x + 2.f * cxy * dist_x * dist_y + cyy * dist_y * dist_y;
                     else     z = ixx * dist_x * dist_x + 2.f * ixy * dist_x * dist_y + iyy * dist_y * dist_y;
                     z = std::max(0.f, z);
                     // GCam GetKernelWeight = exp2(-0.5*kd) + 5e-5. On the gcam-kernel path
@@ -382,6 +414,13 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
                                /*no_invert=*/cfg.gcam_sabre_kernel);
             }
 
+            // Config::merge_chroma_sigma_floor: R/B kernels widened to C + f^2 I (green keeps C).
+            f32 cxx = ixx, cxy = ixy, cyy = iyy;
+            const f32 g_f = std::max(0.f, cfg.merge_sigma_floor);
+            const f32 chroma_f2 = std::max(cfg.merge_chroma_sigma_floor, g_f) * std::max(cfg.merge_chroma_sigma_floor, g_f);
+            if (chroma_f2 > 0.f && !iso) chroma_floor_inv_cov(ixx, ixy, iyy, chroma_f2, cxx, cxy, cyy);
+            if (g_f > 0.f && !iso) chroma_floor_inv_cov(ixx, ixy, iyy, g_f * g_f, ixx, ixy, iyy);
+
             // Python: center = round(coarse). GCam merge kernel: floor anchor + (j+0.5)
             // pixel-centre offset (matches SampleNeighborhoodRBF for the base frame too).
             const bool gk = cfg.gcam_sabre_kernel;
@@ -398,12 +437,15 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
                     if (!(j >= 0 && j < lr_w && i >= 0 && i < lr_h)) continue;
 
                     const int channel = cfg.bayer_mode ? cfg.cfa.p[i & 1][j & 1] : 0;
-                    const f32 c = img.at(i, j);
+                    f32 c = img.at(i, j);
+                    if (cfg.merge_colour_diff && cfg.bayer_mode && channel != 1) c -= green_at(img, i, j);
 
                     const f32 dist_x = ((f32)j + ctr) - coarse_x;
                     const f32 dist_y = ((f32)i + ctr) - coarse_y;
                     f32 y;
                     if (iso) y = std::max(0.f, 2.f * (dist_x * dist_x + dist_y * dist_y));
+                    else if (chroma_f2 > 0.f && channel != 1)
+                        y = std::max(0.f, cxx * dist_x * dist_x + 2.f * cxy * dist_x * dist_y + cyy * dist_y * dist_y);
                     else     y = std::max(0.f, ixx * dist_x * dist_x + 2.f * ixy * dist_x * dist_y +
                                                  iyy * dist_y * dist_y);
                     y /= additional_denoise_power;

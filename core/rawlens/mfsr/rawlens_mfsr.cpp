@@ -938,7 +938,12 @@ static bool RunBurst(int frame_count, const BurstMeta& meta, const FrameFn& fram
     }
     // SNR-based tile size + kernel shaping, then sanitize with the 4-level pyramid.
     const double snr = EstimateSnr(ref_img.data(), h, w, alpha, beta);
-    const BurstFinal fin = BurstFinalize(snr);
+    BurstFinal fin = BurstFinalize(snr);
+    if (params.tile_size == 16 || params.tile_size == 32 || params.tile_size == 64) {   // FuzeFrame override
+      fin.tile_size = params.tile_size;
+      fin.tile_sizes[0] = fin.tile_sizes[1] = fin.tile_sizes[2] = fin.tile_size;
+      fin.tile_sizes[3] = fin.tile_size / 2;
+    }
     Config config;
     config.scale = params.scale;
     config.tile_sizes.assign(fin.tile_sizes, fin.tile_sizes + 4);

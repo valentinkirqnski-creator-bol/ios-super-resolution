@@ -919,6 +919,11 @@ struct MergeCompParams {
     // 1 = GCam merge kernel (Config::gcam_sabre_kernel): add the +5e-5 kernel epsilon
     // and MirrorUVs the warped sample at the border instead of skipping it.
     uint gcam_kernel;
+    // Config::merge_colour_diff: R / B samples accumulated as (sample - mean of the 4 green neighbours).
+    uint colour_diff;
+    // Config::merge_chroma_sigma_floor / merge_sigma_floor: kernel C + f^2 I (squared floors, raw px^2).
+    float chroma_f2;
+    float g_f2;
 };
 
 struct MergeRefParams {
@@ -958,8 +963,12 @@ struct MergeRefParams {
     float fb_lo;        // was _pad3
     float fb_hi;
     uint _pad4;
-    uint _pad5;
-    uint _pad6;         // 128 bytes, a multiple of 16 for setBytes
+    uint colour_diff;   // see MergeCompParams::colour_diff
+    float chroma_f2;
+    float g_f2;
+    uint _pad7;
+    uint _pad8;
+    uint _pad9;         // 144 bytes, a multiple of 16 for setBytes
 };
 
 // smoothstep(lo, hi, share) -- twin of ref_fallback_t in core/ref_demosaic.h.
@@ -1185,6 +1194,28 @@ inline float sample_robustness_bilinear(device const float* robustness,
 // totals once, at the end. That ordering is what makes fusion exact: the
 // caller sees the same per-frame val/acc it would have added had this frame
 // been its own dispatch.
+// Config::merge_sigma_floor / merge_chroma_sigma_floor: precision of C + f2 I from the precision of C
+// (twin of chroma_floor_inv_cov in merge.cpp).
+static inline void floor_inv_cov(float ixx, float ixy, float iyy, float f2,
+                                 thread float& oxx, thread float& oxy, thread float& oyy) {
+    float di = ixx * iyy - ixy * ixy;
+    if (!(di > 1e-20f)) { oxx = ixx; oxy = ixy; oyy = iyy; return; }
+    float a = iyy / di + f2, b = -ixy / di, d = ixx / di + f2;
+    float dc = a * d - b * b;
+    oxx = d / dc; oxy = -b / dc; oyy = a / dc;
+}
+// Config::merge_colour_diff: edge-directed green at a red / blue site (twin of green_at in merge.cpp).
+static inline float green_at_img(device const float* img, uint lr_w, uint lr_h, int i, int j) {
+    int il = max(i - 1, 0), ih = min(i + 1, int(lr_h) - 1);
+    int jl = max(j - 1, 0), jh = min(j + 1, int(lr_w) - 1);
+    float l = img[uint(i) * lr_w + uint(jl)], r = img[uint(i) * lr_w + uint(jh)];
+    float u = img[uint(il) * lr_w + uint(j)], d = img[uint(ih) * lr_w + uint(j)];
+    float gh = fabs(l - r), gv = fabs(u - d);
+    if (gh < gv) return 0.5f * (l + r);
+    if (gv < gh) return 0.5f * (u + d);
+    return 0.25f * (l + r + u + d);
+}
+
 static inline void merge_comp_contrib(device const float* img,
                                       device const float* flow,
                                       device const float* affine_jac,
@@ -1333,6 +1364,9 @@ static inline void merge_comp_contrib(device const float* img,
                        kmap_i, kmap_j, ixx, ixy, iyy, true,
                        /*no_invert=*/p.gcam_kernel != 0u);
     }
+    float cxx = ixx, cxy = ixy, cyy = iyy;
+    if (!p.iso && p.chroma_f2 > 0.f) floor_inv_cov(ixx, ixy, iyy, p.chroma_f2, cxx, cxy, cyy);
+    if (!p.iso && p.g_f2 > 0.f) floor_inv_cov(ixx, ixy, iyy, p.g_f2, ixx, ixy, iyy);
 
     // GCam merge: floor anchor + (j+0.5) pixel-centre offset (SampleNeighborhoodRBF).
     bool gk = (p.gcam_kernel != 0u);
@@ -1350,10 +1384,13 @@ static inline void merge_comp_contrib(device const float* img,
 
             int channel = cfa_channel(p, i, j);
             float c = img[uint(i) * p.lr_w + uint(j)];
+            if (p.colour_diff != 0u && channel != 1) c -= green_at_img(img, p.lr_w, p.lr_h, i, j);
             float dist_x = (float(j) + ctr) - lr_mov_x;
             float dist_y = (float(i) + ctr) - lr_mov_y;
             float z;
             if (p.iso) z = 2.f * (dist_x * dist_x + dist_y * dist_y);
+            else if (p.chroma_f2 > 0.f && channel != 1)
+                z = cxx * dist_x * dist_x + 2.f * cxy * dist_x * dist_y + cyy * dist_y * dist_y;
             else       z = ixx * dist_x * dist_x + 2.f * ixy * dist_x * dist_y + iyy * dist_y * dist_y;
             z = max(0.f, z);
             // fast::exp maps to the hardware exp2 unit (a few ULP) instead of
@@ -1553,6 +1590,9 @@ static inline void merge_ref_contrib(device const float* img,
                        kmap_i, kmap_j, ixx, ixy, iyy, false,
                        /*no_invert=*/p.gcam_kernel != 0u);
     }
+    float cxx = ixx, cxy = ixy, cyy = iyy;
+    if (!p.iso && p.chroma_f2 > 0.f) floor_inv_cov(ixx, ixy, iyy, p.chroma_f2, cxx, cxy, cyy);
+    if (!p.iso && p.g_f2 > 0.f) floor_inv_cov(ixx, ixy, iyy, p.g_f2, ixx, ixy, iyy);
 
     // GCam merge: floor anchor + (j+0.5) pixel-centre offset for the base frame too.
     bool gk = (p.gcam_kernel != 0u);
@@ -1572,10 +1612,13 @@ static inline void merge_ref_contrib(device const float* img,
 
             int channel = cfa_channel_ref(p, i, j);
             float c = img[uint(i) * p.lr_w + uint(j)];
+            if (p.colour_diff != 0u && channel != 1) c -= green_at_img(img, p.lr_w, p.lr_h, i, j);
             float dist_x = (float(j) + ctr) - coarse_x;
             float dist_y = (float(i) + ctr) - coarse_y;
             float y;
             if (p.iso) y = max(0.f, 2.f * (dist_x * dist_x + dist_y * dist_y));
+            else if (p.chroma_f2 > 0.f && channel != 1)
+                y = max(0.f, cxx * dist_x * dist_x + 2.f * cxy * dist_x * dist_y + cyy * dist_y * dist_y);
             else       y = max(0.f, ixx * dist_x * dist_x + 2.f * ixy * dist_x * dist_y +
                                     iyy * dist_y * dist_y);
             y /= additional_denoise_power;

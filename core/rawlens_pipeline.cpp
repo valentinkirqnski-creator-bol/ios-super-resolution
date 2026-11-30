@@ -251,6 +251,7 @@ bool run_mfsr(const RawBurst& b, const Config& work, const ProgressFn& report, s
     // Noise LUT Monte Carlo split as on the 12-thread desktop RawLens's parity runs used, so the
     // output does not depend on the phone's core count.
     p.lut_threads = 12;
+    p.tile_size = work.rawlens_mfsr_tile_size;
     // RawLens's Android pool cap: freed GPU buffers kept for reuse (values do not depend on it).
 #ifdef _WIN32
     if (!std::getenv("SRP_POOL_CAP_MB")) _putenv("SRP_POOL_CAP_MB=64");
@@ -350,6 +351,7 @@ Image run_mfsr_fuze_merge(const RawBurst& b, const Config& work, const std::stri
     rawlens::mfsr::Params p;
     p.scale = work.scale;
     p.lut_threads = 12;
+    p.tile_size = work.rawlens_mfsr_tile_size;
 #ifdef _WIN32
     if (!std::getenv("SRP_POOL_CAP_MB")) _putenv("SRP_POOL_CAP_MB=64");
 #else

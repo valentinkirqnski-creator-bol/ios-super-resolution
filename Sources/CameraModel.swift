@@ -118,6 +118,11 @@ struct TuningParams: Equatable, Codable {
     var rawlens_mfsr_fuze_merge: Bool = true
     var rawlens_mfsr_k_detail: Float = 0.17
     var rawlens_mfsr_k_denoise: Float = 1.0
+    /// MFSR alignment tile size: 0 = RawLens's SNR rule, else 16 / 32 / 64.
+    var rawlens_mfsr_tile_size: Int = 0
+    /// MFSR Wronski merge: minimum kernel width (std, sensor px) and colour-difference merge.
+    var rawlens_mfsr_sigma_floor: Float = 0.6
+    var rawlens_mfsr_colour_diff: Bool = true
     /// Coarse gradient-overlay frame gate (drop rotated / parallax frames).
     var frame_drop_enabled: Bool = false
     var frame_drop_radius: Int = 9
@@ -633,7 +638,8 @@ struct TuningParams: Equatable, Codable {
         case flow_reject_1d_ambiguity_ratio
         case k_detail, k_denoise, k_stretch, k_shrink, kernel_tensor16, wronski_raw_res_min, wronski_motion_boost, wronski_alg6_moving_stats,
              srsr_enabled, srsr_denoise, srsr_unblocker, srsr_align_overlap16,
-             rawlens_mfsr_enabled, rawlens_lkr_enabled, rawlens_mfsr_fuze_merge, rawlens_mfsr_k_detail, rawlens_mfsr_k_denoise
+             rawlens_mfsr_enabled, rawlens_lkr_enabled, rawlens_mfsr_fuze_merge, rawlens_mfsr_k_detail, rawlens_mfsr_k_denoise,
+             rawlens_mfsr_tile_size, rawlens_mfsr_sigma_floor, rawlens_mfsr_colour_diff
         case frame_drop_enabled, frame_drop_radius, frame_drop_tile_score, frame_drop_max_bad_pct, frame_drop_min_frames
         case snr_auto_tune, alignment_tile_size, coarsest_search_radius_delta, coarsest_search_radius_fixed4
         case global_prealignment_enabled, global_prealignment_choose_reference
@@ -735,6 +741,9 @@ struct TuningParams: Equatable, Codable {
         rawlens_mfsr_fuze_merge = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr_fuze_merge) ?? rawlens_mfsr_fuze_merge
         rawlens_mfsr_k_detail = try c.decodeIfPresent(Float.self, forKey: .rawlens_mfsr_k_detail) ?? rawlens_mfsr_k_detail
         rawlens_mfsr_k_denoise = try c.decodeIfPresent(Float.self, forKey: .rawlens_mfsr_k_denoise) ?? rawlens_mfsr_k_denoise
+        rawlens_mfsr_tile_size = try c.decodeIfPresent(Int.self, forKey: .rawlens_mfsr_tile_size) ?? rawlens_mfsr_tile_size
+        rawlens_mfsr_sigma_floor = try c.decodeIfPresent(Float.self, forKey: .rawlens_mfsr_sigma_floor) ?? rawlens_mfsr_sigma_floor
+        rawlens_mfsr_colour_diff = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr_colour_diff) ?? rawlens_mfsr_colour_diff
         frame_drop_enabled = try c.decodeIfPresent(Bool.self, forKey: .frame_drop_enabled) ?? frame_drop_enabled
         frame_drop_radius = try c.decodeIfPresent(Int.self, forKey: .frame_drop_radius) ?? frame_drop_radius
         frame_drop_tile_score = try c.decodeIfPresent(Float.self, forKey: .frame_drop_tile_score) ?? frame_drop_tile_score
@@ -2710,6 +2719,9 @@ final class CameraModel: NSObject, ObservableObject {
             "rawlens_mfsr_fuze_merge": NSNumber(value: tuningParams.rawlens_mfsr_fuze_merge),
             "rawlens_mfsr_k_detail": NSNumber(value: tuningParams.rawlens_mfsr_k_detail),
             "rawlens_mfsr_k_denoise": NSNumber(value: tuningParams.rawlens_mfsr_k_denoise),
+            "rawlens_mfsr_tile_size": NSNumber(value: tuningParams.rawlens_mfsr_tile_size),
+            "rawlens_mfsr_sigma_floor": NSNumber(value: tuningParams.rawlens_mfsr_sigma_floor),
+            "rawlens_mfsr_colour_diff": NSNumber(value: tuningParams.rawlens_mfsr_colour_diff),
             "frame_drop_enabled": NSNumber(value: tuningParams.frame_drop_enabled),
             "frame_drop_radius": NSNumber(value: tuningParams.frame_drop_radius),
             "frame_drop_tile_score": NSNumber(value: tuningParams.frame_drop_tile_score),

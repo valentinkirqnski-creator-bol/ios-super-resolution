@@ -491,6 +491,9 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rawlens_mfsr_fuze_merge"]) cfg.rawlens_mfsr_fuze_merge = tuning[@"rawlens_mfsr_fuze_merge"].boolValue;
     if (tuning[@"rawlens_mfsr_k_detail"]) cfg.rawlens_mfsr_k_detail = tuning[@"rawlens_mfsr_k_detail"].floatValue;
     if (tuning[@"rawlens_mfsr_k_denoise"]) cfg.rawlens_mfsr_k_denoise = tuning[@"rawlens_mfsr_k_denoise"].floatValue;
+    if (tuning[@"rawlens_mfsr_tile_size"]) cfg.rawlens_mfsr_tile_size = tuning[@"rawlens_mfsr_tile_size"].intValue;
+    if (tuning[@"rawlens_mfsr_sigma_floor"]) cfg.rawlens_mfsr_sigma_floor = tuning[@"rawlens_mfsr_sigma_floor"].floatValue;
+    if (tuning[@"rawlens_mfsr_colour_diff"]) cfg.rawlens_mfsr_colour_diff = tuning[@"rawlens_mfsr_colour_diff"].boolValue;
     if (cfg.rawlens_mfsr_enabled || cfg.rawlens_lkr_enabled) {
         // RawLens engines: MFSR's SPIR-V modules ship in the bundle; LK-R keeps its Vulkan
         // pipeline cache in Caches so later merges skip the MoltenVK shader compiles.

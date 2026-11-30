@@ -1450,7 +1450,20 @@ struct CameraView: View {
                             ispRow("MFSR merge k_denoise", $cam.tuningParams.rawlens_mfsr_k_denoise, 0.0...5.0, "%.2f")
                             Text("Wronski kernel width in detailed areas (k_detail, 0.17) and how much flat areas widen it (k_denoise, 1.0). Lower k_detail = sharper and noisier; higher k_denoise = smoother flat areas.")
                                 .font(.footnote).foregroundColor(.secondary)
+                            ispRow("MFSR merge minimum kernel width", $cam.tuningParams.rawlens_mfsr_sigma_floor, 0.0...1.2, "%.2f")
+                            Toggle("MFSR merge: Colour-Difference Reconstruction", isOn: $cam.tuningParams.rawlens_mfsr_colour_diff)
+                            Text("Keeps edges straight and free of colour fringes. Minimum kernel width (sensor pixels, 0.6): a kernel much narrower than the Bayer sample spacing reproduces the sampling pattern instead of the scene, so edges and texture break into a zig-zag maze wherever few frames merged (where frames are rejected, or the reference alone); 0 = off. Colour-difference reconstruction: red and blue are merged as differences from the local green, so they take green's edge position instead of snapping to their own sparse sites a pixel away (the blue fringe on one side of an edge and orange on the other).")
+                                .font(.footnote).foregroundColor(.secondary)
                         }
+                        Picker("MFSR Alignment Tile Size", selection: $cam.tuningParams.rawlens_mfsr_tile_size) {
+                            Text("Auto").tag(0)
+                            Text("16").tag(16)
+                            Text("32").tag(32)
+                            Text("64").tag(64)
+                        }
+                        .pickerStyle(.segmented)
+                        Text("Size of the tiles RawLens MFSR aligns (sensor pixels per motion vector). Bigger tiles average more pixels per vector, so the motion is steadier in noise and fewer frames are rejected -- less noise in the merge -- but each vector covers a bigger area, which is worse on rotation, parallax and small moving things. Auto = RawLens's SNR rule (64 at SNR <= 14 dB, 32 at <= 22 dB, else 16).")
+                            .font(.footnote).foregroundColor(.secondary)
                     }
                     Toggle("Use RawLens LK-R", isOn: Binding(
                         get: { cam.tuningParams.rawlens_lkr_enabled },
