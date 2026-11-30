@@ -1438,6 +1438,11 @@ struct CameraView: View {
                         }))
                     Text("Replaces the ENTIRE processing pipeline with RawLens's MFSR (its \"SABRE 2.0\"): Wronski et al. 2019 / IPOL handheld multi-frame super-resolution as RawLens ships it, running RawLens's own C++ and GPU shaders through MoltenVK. Adds to the paper: flow regularisation (weak tiles borrow motion from their neighbours), supplement S.3 rejection of fine repeating patterns, colour-difference reconstruction against zipper fringes, ghost grow, frame sharpness weights, lateral chromatic aberration correction and noise evening. Noise is estimated from the reference frame, not the DNG profile. 12MP or 48MP (the 12/48 pill). Save Robustness Mask writes the mean keep over the comparison frames. If it cannot run, the standard pipeline is used. Off by default.")
                         .font(.footnote).foregroundColor(.secondary)
+                    if cam.tuningParams.rawlens_mfsr_enabled {
+                        Toggle("MFSR: Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
+                        Text("Saves MFSR's robustness mask to Photos beside the DNG: the mean over the comparison frames of how much of each frame was merged (white = fully merged, black = rejected), after RawLens's ghost grow and S.3, at sensor resolution. Same setting as Save Robustness Mask above.")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                     Toggle("Use RawLens LK-R", isOn: Binding(
                         get: { cam.tuningParams.rawlens_lkr_enabled },
                         set: { on in
