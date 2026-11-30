@@ -36,3 +36,18 @@ target_link_libraries(rl_lkrl PUBLIC rl_srp)
 
 add_executable(lkrl_full_run ${RL}/host/lkrl_full_run.cpp)
 target_link_libraries(lkrl_full_run PRIVATE rl_lkrl -static)
+
+# ---- MFSR (RawLens Wronski/IPOL multi-frame SR, C++ port of the sr-pipeline CLI) ------------
+# core/rawlens/mfsr: plain C++ orchestration over the vendored srp layer; SPIR-V from
+# tools/rawlens_pc/gen_mfsr_spv.sh in core/rawlens/srp/spv.
+#   mfsr_run IN_DNG_DIR OUT.dng [--scale 2] [--masks DIR]
+add_library(rl_mfsr STATIC ${RL}/mfsr/rawlens_mfsr.cpp ${RL}/mfsr/mfsr_cpu.cpp ${RL}/mfsr/mfsr_gpu.cpp)
+target_include_directories(rl_mfsr PUBLIC ${RL}/mfsr)
+target_compile_options(rl_mfsr PRIVATE -O3 -ffp-contract=off -fno-fast-math)
+target_link_libraries(rl_mfsr PUBLIC rl_srp)
+add_executable(mfsr_run mfsr_run.cpp)
+target_compile_definitions(mfsr_run PRIVATE MFSR_SPV_DIR="${RL}/srp/spv")
+target_link_libraries(mfsr_run PRIVATE rl_mfsr -static)
+if(WIN32)
+  target_link_libraries(mfsr_run PRIVATE psapi)
+endif()

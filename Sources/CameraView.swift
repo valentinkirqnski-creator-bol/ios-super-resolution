@@ -1429,7 +1429,15 @@ struct CameraView: View {
                     }
                 }
 
-                Section(header: Text("RawLens LK-R (Vulkan via MoltenVK)")) {
+                Section(header: Text("RawLens Engines (Vulkan via MoltenVK)")) {
+                    Toggle("Use RawLens MFSR", isOn: Binding(
+                        get: { cam.tuningParams.rawlens_mfsr_enabled },
+                        set: { on in
+                            cam.tuningParams.rawlens_mfsr_enabled = on
+                            if on { cam.tuningParams.rawlens_lkr_enabled = false }
+                        }))
+                    Text("Replaces the ENTIRE processing pipeline with RawLens's MFSR (its \"SABRE 2.0\"): Wronski et al. 2019 / IPOL handheld multi-frame super-resolution as RawLens ships it, running RawLens's own C++ and GPU shaders through MoltenVK. Adds to the paper: flow regularisation (weak tiles borrow motion from their neighbours), supplement S.3 rejection of fine repeating patterns, colour-difference reconstruction against zipper fringes, ghost grow, frame sharpness weights, lateral chromatic aberration correction and noise evening. Noise is estimated from the reference frame, not the DNG profile. 12MP or 48MP (the 12/48 pill). Save Robustness Mask writes the mean keep over the comparison frames. If it cannot run, the standard pipeline is used. Off by default.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Use RawLens LK-R", isOn: Binding(
                         get: { cam.tuningParams.rawlens_lkr_enabled },
                         set: { on in

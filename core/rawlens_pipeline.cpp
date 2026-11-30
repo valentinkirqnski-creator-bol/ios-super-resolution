@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <vector>
 
@@ -247,6 +248,15 @@ bool run_mfsr(const RawBurst& b, const Config& work, const ProgressFn& report, s
     rawlens::mfsr::Params p;
     p.scale = work.scale;
     p.keep_masks = masks != nullptr;
+    // Noise LUT Monte Carlo split as on the 12-thread desktop RawLens's parity runs used, so the
+    // output does not depend on the phone's core count.
+    p.lut_threads = 12;
+    // RawLens's Android pool cap: freed GPU buffers kept for reuse (values do not depend on it).
+#ifdef _WIN32
+    if (!std::getenv("SRP_POOL_CAP_MB")) _putenv("SRP_POOL_CAP_MB=64");
+#else
+    setenv("SRP_POOL_CAP_MB", "64", 0);
+#endif
     rawlens::mfsr::Result r;
     auto prog = [&](const std::string& s, float f) { report("MFSR: " + s, 0.12f + 0.75f * f); };
     if (!rawlens::mfsr::Merge((int)b.frames.size(), meta, frames, spirv, p, &r, &err, prog)) return false;
