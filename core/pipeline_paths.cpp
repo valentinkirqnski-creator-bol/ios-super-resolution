@@ -3548,4 +3548,112 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         cfg, dng_path, progress, maxPreviewDim);
 }
 
+Image merge_external_to_dng(const Image& ref, std::vector<ExternalMergeFrame>& comps, const Config& cfg,
+                            const std::string& dng_path, const ProgressFn& progress, int maxPreviewDim,
+                            std::string* why) {
+    auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
+    auto fail = [&](const std::string& m) -> Image {
+        if (why) *why = m;
+        return Image();
+    };
+    if (ref.h <= 0 || ref.w <= 0 || ref.c != 1) return fail("no reference frame");
+    // Kernel parameters: the SNR-dependent ones exactly as the standard pipeline sets them,
+    // then the hybrid's own k_detail / k_denoise. The rest is the plain Wronski kernel merge:
+    // no GCam kernel / merge-res mask, no affine or tile flow (the dense field from outside is
+    // the motion), no demosaiced-reference fallback.
+    Config work = cfg;
+    f32 brightness = 0.f;
+    tune_config_snr(ref, work, &brightness);
+    work.k_detail = cfg.rawlens_mfsr_k_detail;
+    work.k_denoise = cfg.rawlens_mfsr_k_denoise;
+    work.gcam_sabre_kernel = false;
+    work.robustness_gcam_enabled = false;
+    work.gcam_sabre_merge_res = false;
+    work.affine_flow_enabled = false;
+    work.dense_flow_enabled = true;
+    work.ref_demosaic_fallback = false;
+    const int nch = work.bayer_mode ? 3 : 1;
+    const int n = (int)comps.size();
+    const int merge_ts = 16;   // only indexes the 1x1 tile field; the dense field is what is sampled
+    for (int k = 0; k < n; ++k) {
+        ExternalMergeFrame& f = comps[(size_t)k];
+        if (f.raw.h != ref.h || f.raw.w != ref.w || !f.flow.has_dense() || f.rob.h <= 0)
+            return fail("external frame " + std::to_string(k + 1) + " incomplete");
+        if (f.flow.ny <= 0 || f.flow.nx <= 0) {
+            f.flow.ny = f.flow.nx = 1;
+            f.flow.flow.assign(2, 0.f);
+        }
+    }
+
+    report("Merge: kernels", 0.80f);
+    const double t_k = prof_now_ms();
+    CovField ref_covs = estimate_kernels(ref, work);
+    std::vector<CovField> covs((size_t)n);
+    for (int k = 0; k < n; ++k) covs[(size_t)k] = estimate_kernels(comps[(size_t)k].raw, work);
+    prof_add_cpu("ext:kernels", prof_now_ms() - t_k);
+
+#if defined(__APPLE__)
+    // Same GPU merge as the standard banded path: every frame uploaded once, then merged
+    // band by band from the GPU cache (the host Bayer is released after the upload).
+    metal_merge_set_single_acc_slot(false);
+    metal_merge_begin_burst(/*trim_analyze_scratch*/ true);
+    for (int k = 0; k < n; ++k) {
+        ExternalMergeFrame& f = comps[(size_t)k];
+        if (metal_merge_prefetch_frame(f.raw, f.flow, covs[(size_t)k], f.rob, k)) f.raw = Image();
+    }
+#endif
+
+    const int Hs = (int)std::lround(work.scale * ref.h);
+    const int Ws = (int)std::lround(work.scale * ref.w);
+    DngStreamWriter writer;
+    const std::string& model = work.camera_model.empty() ? std::string("HandheldSR-x2") : work.camera_model;
+    const std::string& make = work.camera_make.empty() ? std::string("HandheldSR") : work.camera_make;
+    const CaptureExif dng_exif = DngStreamWriter::exif_from_config(work);
+    if (!writer.open(dng_path, Ws, Hs, model, work.orientation,
+                     work.has_color_matrix ? work.color_matrix : nullptr, work.white_balance, work.bake_srgb, make,
+                     work.has_cam_to_srgb ? work.cam_to_srgb : nullptr,
+                     work.raw_prewhitened && !dng_unwhiten_active(work, nch), work.dng_codec, &dng_exif,
+                     work.num_threads)) {
+#if defined(__APPLE__)
+        for (int k = 0; k < n; ++k) metal_merge_release_frame(k);
+#endif
+        return fail("cannot open output DNG");
+    }
+    const float pscale = std::min(1.f, (float)maxPreviewDim / (float)std::max(Hs, Ws));
+    const int ph = std::max(1, (int)(Hs * pscale)), pw = std::max(1, (int)(Ws * pscale));
+    Image preview(ph, pw, 3);
+    const size_t bytes_per_row = (size_t)Ws * nch * 4 * 2;
+    int band_rows = (int)std::max<size_t>(4, (64u * 1024u * 1024u) / std::max<size_t>(1, bytes_per_row));
+    band_rows = std::min(band_rows, Hs);
+    std::vector<uint16_t> row16;
+    Image num_band, den_band;
+    const Image empty;
+    const double t_m = prof_now_ms();
+    for (int y0 = 0; y0 < Hs; y0 += band_rows) {
+        const int bh = std::min(band_rows, Hs - y0);
+        if (num_band.h != bh || num_band.w != Ws || num_band.c != nch) {
+            num_band = Image(bh, Ws, nch);
+            den_band = Image(bh, Ws, nch);
+        } else {
+            std::fill(num_band.data.begin(), num_band.data.end(), 0.f);
+            std::fill(den_band.data.begin(), den_band.data.end(), 0.f);
+        }
+        for (int k = 0; k < n; ++k) {
+            const ExternalMergeFrame& f = comps[(size_t)k];
+            merge_comp_band(f.raw.h > 0 ? f.raw : empty, f.flow, covs[(size_t)k], f.rob, merge_ts, num_band,
+                            den_band, y0, work, k);
+        }
+        merge_ref_band(ref, ref_covs, num_band, den_band, y0, work, nullptr);
+        encode_band_rows(num_band, den_band, y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16);
+        writer.write_rows(row16.data(), bh);
+        report("Merge: Wronski kernels", 0.82f + 0.16f * (float)(y0 + bh) / Hs);
+    }
+    prof_add_cpu("ext:merge", prof_now_ms() - t_m);
+    writer.close();
+#if defined(__APPLE__)
+    for (int k = 0; k < n; ++k) metal_merge_release_frame(k);
+#endif
+    return preview;
+}
+
 } // namespace hhsr

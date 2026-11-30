@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // PC harness for the RawLens MFSR C++ port (core/rawlens/mfsr):
-//   mfsr_run IN_DNG_DIR OUT.dng [--scale 2] [--masks DIR] [--limit N] [--spv DIR] [--lut-threads N] [--repeat N]
+//   mfsr_run IN_DNG_DIR OUT.dng [--scale 2] [--masks DIR] [--limit N] [--spv DIR] [--lut-threads N] [--repeat N] [--analyze]
 // Reads the burst like the RawLens CLI (sorted *.dng, frame 0 reference, TinyDNG through
 // srp_dng), loads core/rawlens/srp/spv/<name>.spv, calls rawlens::mfsr::Merge and writes the
 // DNG exactly like the CLI tail (cli/Main.kt -> SrpBridge.writeDng -> nativeWriteDngColor ->
 // srp::DngWriteLinearRgb16 with Make/Model/Orientation tags and the reference colour profile),
 // plus OUT.dng.f32 (the raw float rgb, width*height*3, top row first).
+// --analyze: calls rawlens::mfsr::Analyze instead; OUT is then a directory receiving the sensor-
+// orientation flow_XX_TXxTY.f32 / weight_XX_WxH.f32 / coverage_WxH.f32 and analysis.txt.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -57,13 +59,14 @@ static void WriteFile(const std::string& path, const void* data, size_t bytes) {
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::fprintf(stderr, "usage: mfsr_run IN_DNG_DIR OUT.dng [--scale 2] [--masks DIR] [--limit N] [--spv DIR] [--lut-threads N] [--repeat N]\n");
+    std::fprintf(stderr, "usage: mfsr_run IN_DNG_DIR OUT.dng [--scale 2] [--masks DIR] [--limit N] [--spv DIR] [--lut-threads N] [--repeat N] [--analyze]\n");
     return 2;
   }
   const std::string in_dir = argv[1], out_path = argv[2];
   std::string spv_dir = MFSR_SPV_DIR, masks_dir;
   rawlens::mfsr::Params params;
   int limit = 0, repeat = 1;
+  bool analyze = false;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
@@ -73,6 +76,7 @@ int main(int argc, char** argv) {
     else if (a == "--spv") spv_dir = next();
     else if (a == "--lut-threads") params.lut_threads = std::atoi(next().c_str());
     else if (a == "--repeat") repeat = std::max(1, std::atoi(next().c_str()));
+    else if (a == "--analyze") analyze = true;
     else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
   }
   const auto t0 = std::chrono::steady_clock::now();
@@ -143,6 +147,46 @@ int main(int argc, char** argv) {
     std::lock_guard<std::mutex> lock(stage_mu);
     stage = s == "merge" ? "frame loop" : s;
   };
+  if (analyze) {
+    // --analyze: OUT is a directory; sensor-orientation flows / weights / coverage + analysis.txt.
+    rawlens::mfsr::Analysis an;
+    const bool aok = rawlens::mfsr::Analyze(static_cast<int>(files.size()), meta, frames, spirv, params, &an, &err, progress);
+    sampling = false;
+    sampler.join();
+    for (const auto& kv : stage_peak) std::printf("mfsr_run: stage %-10s peak working set %.0f MB\n", kv.first.c_str(), kv.second);
+    std::fputs(an.log.c_str(), stdout);
+    if (!aok) { std::fprintf(stderr, "mfsr_run: Analyze failed: %s\n", err.c_str()); return 1; }
+    const double analyze_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fs::create_directories(out_path);
+    FILE* txt = std::fopen((out_path + "/analysis.txt").c_str(), "wb");
+    if (txt) std::fprintf(txt, "width %d\nheight %d\ntile_size %d\ntiles %d %d\ngrid_offset %d %d\nr_size %d %d\nsnr %.4f\n"
+                          "reference_green_weight %.9g\nwb %.9g %.9g\n", an.width, an.height, an.tile_size, an.tiles_x,
+                          an.tiles_y, an.grid_offset_x, an.grid_offset_y, an.r_width, an.r_height, an.snr,
+                          an.reference_green_weight, an.wb[0], an.wb[1]);
+    for (size_t i = 0; i < an.frames.size(); ++i) {
+      const auto& fa = an.frames[i];
+      char name[96];
+      std::snprintf(name, sizeof(name), "/flow_%02zu_%dx%d.f32", i, fa.tiles_x, fa.tiles_y);
+      WriteFile(out_path + name, fa.flow.data(), fa.flow.size() * 4);
+      std::snprintf(name, sizeof(name), "/weight_%02zu_%dx%d.f32", i, fa.r_width, fa.r_height);
+      WriteFile(out_path + name, fa.weight.data(), fa.weight.size() * 4);
+      if (txt) std::fprintf(txt, "frame %zu blur_weight %.9g green_weight %.9g\n", i, fa.blur_weight, fa.green_weight);
+    }
+    if (!an.coverage.empty()) {
+      char name[64];
+      std::snprintf(name, sizeof(name), "/coverage_%dx%d.f32", an.r_width, an.r_height);
+      WriteFile(out_path + name, an.coverage.data(), an.coverage.size() * 4);
+    }
+    if (txt) std::fclose(txt);
+    std::printf("mfsr_run: analysed %zu comparison frames in %.2fs (wrote %s)\n", an.frames.size(), analyze_s, out_path.c_str());
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+      std::printf("mfsr_run: peak working set %.0f MB, peak private commit %.0f MB\n",
+                  pmc.PeakWorkingSetSize / 1048576.0, pmc.PeakPagefileUsage / 1048576.0);
+#endif
+    return 0;
+  }
   bool ok = true;
   std::vector<float> first_rgb;
   for (int r = 0; r < repeat && ok; ++r) {  // --repeat: Merge called again in the same process

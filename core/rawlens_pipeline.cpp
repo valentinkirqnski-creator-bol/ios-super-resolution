@@ -277,6 +277,142 @@ bool run_mfsr(const RawBurst& b, const Config& work, const ProgressFn& report, s
 #endif
 }
 
+#ifdef HHSR_HAVE_RAWLENS_MFSR
+// ---------------------------------------------------------------- MFSR hybrid
+// RawLens MFSR's alignment and robustness (rawlens::mfsr::Analyze: bitwise the flow and weight
+// RawLens's merge would use), merged by the standard Wronski kernel merge (merge_external_to_dng).
+//
+// Conventions (rawlens_mfsr.h): RawLens coordinates are continuous, sample x covers [x, x+1);
+// FuzeFrame's merge puts pixel centres on integers (lr = output / scale), so FuzeFrame lr x is
+// RawLens x + 0.5. FuzeFrame's dense field cell g (grey px, sx = 2) is sampled at lr 2g + 0.5 =
+// RawLens 2g + 1, the centre of 2x2 cell g -- exactly where RawLens's weight cell g sits. The flow
+// F is RawLens's uniform cubic B-spline over its tile grid, evaluated there; a displacement is the
+// same in both conventions (m = p + F(p)).
+static void rawlens_flow_at(const rawlens::mfsr::Analysis& a, const rawlens::mfsr::FrameAnalysis& f, double px,
+                            double py, float& dx, float& dy) {
+    const double T = a.tile_size;
+    const double gx = (px + a.grid_offset_x) / T - 0.5, gy = (py + a.grid_offset_y) / T - 0.5;
+    const int bx = (int)std::floor(gx), by = (int)std::floor(gy);
+    const double tx = gx - bx, ty = gy - by;
+    auto bs = [](double t, double w[4]) {
+        w[0] = (1 - t) * (1 - t) * (1 - t) / 6;
+        w[1] = (4 - 6 * t * t + 3 * t * t * t) / 6;
+        w[2] = (1 + 3 * t + 3 * t * t - 3 * t * t * t) / 6;
+        w[3] = t * t * t / 6;
+    };
+    double wx[4], wy[4];
+    bs(tx, wx);
+    bs(ty, wy);
+    double sx = 0, sy = 0;
+    for (int j = 0; j < 4; ++j) {
+        const int iy = std::min(f.tiles_y - 1, std::max(0, by - 1 + j));
+        for (int i = 0; i < 4; ++i) {
+            const int ix = std::min(f.tiles_x - 1, std::max(0, bx - 1 + i));
+            const float* v = &f.flow[((size_t)iy * f.tiles_x + ix) * 2];
+            sx += wx[i] * wy[j] * v[0];
+            sy += wx[i] * wy[j] * v[1];
+        }
+    }
+    dx = (float)sx;
+    dy = (float)sy;
+}
+
+Image run_mfsr_fuze_merge(const RawBurst& b, const Config& work, const std::string& dng_path,
+                          const ProgressFn& report, int maxPreviewDim, std::string& err) {
+    rawlens::mfsr::BurstMeta meta;
+    meta.width = b.w;
+    meta.height = b.h;
+    for (int s = 0; s < 4; ++s) {
+        meta.cfa[s] = b.cfa[s];
+        meta.black[s] = 0.f;
+    }
+    meta.white = 65535.f;
+    for (int c = 0; c < 3; ++c) meta.as_shot_neutral[c] = 1.0 / b.wb[c];
+    meta.has_as_shot_neutral = true;
+    const std::string dir = work.rawlens_spv_dir;
+    auto spirv = [&](const std::string& name) {
+        std::vector<uint32_t> words;
+        std::ifstream f(dir + "/" + name + ".spv", std::ios::binary | std::ios::ate);
+        if (!f) return words;
+        const std::streamsize n = f.tellg();
+        if (n <= 0 || n % 4) return words;
+        words.resize((size_t)n / 4);
+        f.seekg(0);
+        f.read(reinterpret_cast<char*>(words.data()), n);
+        if (!f) words.clear();
+        return words;
+    };
+    auto frames = [&](int index, std::vector<uint16_t>& raw) {
+        if (index < 0 || index >= (int)b.frames.size()) return false;
+        raw = b.frames[(size_t)index];
+        return true;
+    };
+    rawlens::mfsr::Params p;
+    p.scale = work.scale;
+    p.lut_threads = 12;
+#ifdef _WIN32
+    if (!std::getenv("SRP_POOL_CAP_MB")) _putenv("SRP_POOL_CAP_MB=64");
+#else
+    setenv("SRP_POOL_CAP_MB", "64", 0);
+#endif
+    rawlens::mfsr::Analysis a;
+    auto prog = [&](const std::string& s, float f) { report("MFSR: " + s, 0.12f + 0.6f * f); };
+    if (!rawlens::mfsr::Analyze((int)b.frames.size(), meta, frames, spirv, p, &a, &err, prog)) return Image();
+    if (a.width != b.w || a.height != b.h || a.r_width != b.w / 2 || a.r_height != b.h / 2 ||
+        a.frames.size() + 1 != b.frames.size()) {
+        err = "MFSR analysis geometry mismatch";
+        return Image();
+    }
+
+    // Frames back to the loader's float form (16-bit round trip: < 1.6e-5 of full scale).
+    auto to_float = [&](const std::vector<uint16_t>& raw) {
+        Image im(b.h, b.w, 1);
+        for (int y = 0; y < b.h; ++y)
+            for (int x = 0; x < b.w; ++x)
+                im.at(y, x) = raw[(size_t)y * b.w + x] * (1.f / 65535.f) * b.site_gain[(y & 1) * 2 + (x & 1)];
+        return im;
+    };
+    const int gw = b.w / 2, gh = b.h / 2;
+    std::vector<ExternalMergeFrame> comps(a.frames.size());
+    Image mask_sum;
+    if (work.robustness_save_mask) mask_sum = Image(gh, gw, 1);
+    for (size_t k = 0; k < a.frames.size(); ++k) {
+        const rawlens::mfsr::FrameAnalysis& fa = a.frames[k];
+        ExternalMergeFrame& e = comps[k];
+        e.raw = to_float(b.frames[k + 1]);
+        e.flow.dense_w = gw;
+        e.flow.dense_h = gh;
+        e.flow.dense_sx = e.flow.dense_sy = 2.f;
+        e.flow.dense.resize((size_t)gw * gh * 2);
+        for (int gy = 0; gy < gh; ++gy)
+            for (int gx = 0; gx < gw; ++gx) {
+                float dx, dy;
+                rawlens_flow_at(a, fa, 2.0 * gx + 1.0, 2.0 * gy + 1.0, dx, dy);
+                float* d = &e.flow.dense[((size_t)gy * gw + gx) * 2];
+                d[0] = 0.5f * dx;   // grey px
+                d[1] = 0.5f * dy;
+            }
+        e.rob = Image(gh, gw, 1);
+        std::copy(fa.weight.begin(), fa.weight.end(), e.rob.data.begin());
+        if (mask_sum.h > 0)
+            for (size_t i = 0; i < mask_sum.data.size(); ++i) mask_sum.data[i] += fa.weight[i];
+    }
+    Image ref = to_float(b.frames[0]);
+    std::string why;
+    report("MFSR: FuzeFrame Wronski merge", 0.78f);
+    Image preview = merge_external_to_dng(ref, comps, work, dng_path, report, maxPreviewDim, &why);
+    if (preview.h <= 0) {
+        err = why;
+        return Image();
+    }
+    if (mask_sum.h > 0) {
+        for (float& v : mask_sum.data) v /= (float)a.frames.size();
+        if (write_robustness_mask_pgm(mask_sum, 1, dng_path, "", b.h, b.w)) report("Wrote robustness mask", 0.99f);
+    }
+    return preview;
+}
+#endif
+
 }  // namespace
 
 Image process_burst_rawlens_to_dng(RawLensEngine engine, int frame_count, const RawFrameLoaderFn& loader,
@@ -297,6 +433,19 @@ Image process_burst_rawlens_to_dng(RawLensEngine engine, int frame_count, const 
     if (!load_burst(frame_count, loader, work, b, report, err)) return fail(err);
     const double t_load = now_ms() - t0;
 
+#ifdef HHSR_HAVE_RAWLENS_MFSR
+    if (engine == RawLensEngine::MFSR && work.rawlens_mfsr_fuze_merge) {
+        Image p = run_mfsr_fuze_merge(b, work, dng_path, report, maxPreviewDim, err);
+        if (p.h <= 0) return fail(err);
+        char line[200];
+        std::snprintf(line, sizeof line, "MFSR (RawLens alignment + robustness, FuzeFrame Wronski merge) | load %.1f s, total %.1f s",
+                      t_load / 1000.0, (now_ms() - t0) / 1000.0);
+        std::printf("%s\n", line);
+        report(line, 0.995f);
+        report("Done", 1.f);
+        return p;
+    }
+#endif
     std::vector<float> rgb;
     int W = 0, H = 0;
     std::string log;

@@ -1442,6 +1442,15 @@ struct CameraView: View {
                         Toggle("MFSR: Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
                         Text("Saves MFSR's robustness mask to Photos beside the DNG: the mean over the comparison frames of how much of each frame was merged (white = fully merged, black = rejected), after RawLens's ghost grow and S.3, at sensor resolution. Same setting as Save Robustness Mask above.")
                             .font(.footnote).foregroundColor(.secondary)
+                        Toggle("MFSR: FuzeFrame Wronski Merge", isOn: $cam.tuningParams.rawlens_mfsr_fuze_merge)
+                        Text("On (default): RawLens MFSR aligns the burst (block matching + Lucas-Kanade, flow regularisation) and decides how much of every frame to keep (robustness, S.3, ghost grow, frame sharpness), then FuzeFrame's own Wronski et al. kernel merge builds the image from those frames with the kernel settings below -- clearer detail and less smoothing than RawLens's merge. Off: RawLens's own merge and finishing (colour differences, noise evening, lateral CA correction), as in the RawLens app.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        if cam.tuningParams.rawlens_mfsr_fuze_merge {
+                            ispRow("MFSR merge k_detail", $cam.tuningParams.rawlens_mfsr_k_detail, 0.05...0.5, "%.2f")
+                            ispRow("MFSR merge k_denoise", $cam.tuningParams.rawlens_mfsr_k_denoise, 0.0...5.0, "%.2f")
+                            Text("Wronski kernel width in detailed areas (k_detail, 0.17) and how much flat areas widen it (k_denoise, 1.0). Lower k_detail = sharper and noisier; higher k_denoise = smoother flat areas.")
+                                .font(.footnote).foregroundColor(.secondary)
+                        }
                     }
                     Toggle("Use RawLens LK-R", isOn: Binding(
                         get: { cam.tuningParams.rawlens_lkr_enabled },

@@ -126,4 +126,98 @@ struct Result {
 bool Merge(int frame_count, const BurstMeta& meta, const FrameFn& frames, const SpirvFn& spirv,
            const Params& params, Result* out, std::string* err, const ProgressFn& progress = {});
 
+// ======================================================================================
+// Analysis-only entry point: RawLens's registration + rejection without its merge.
+//
+// Analyze runs exactly Merge's front end (ingest, hot pixels, SceneNoise, noise LUT, SNR / tile
+// size, reference stats, GPU alignment, MotionField regularisation, rob_means / rob_test (S.3,
+// unblocker, ghost seed), ghost grow, 5x5 min with ghost cap, blurry-frame weight) in the same
+// order with the same shaders, and skips everything that only builds the image (colour diff,
+// kernel covariances, merge_app accumulation, green fit, rexturation, noise evening, the final
+// reference gather, divide/finish, lateral CA, download). The flows and weights it returns
+// are bit-identical to what Merge feeds merge_app.comp for the same burst (verified against
+// the CLI's SRP_R_DUMP flow_XX / r_XX and against Merge). They do not depend on Params::scale.
+//
+// GEOMETRY, all in SENSOR orientation (the raster FrameFn delivers; RawLens works on an
+// RGGB-flipped copy and this API undoes that flip, see "flip" below). Continuous raw
+// coordinates: sample (x, y) covers [x, x+1) x [y, y+1), its centre is (x + 0.5, y + 0.5).
+//
+// Flow (FrameAnalysis::flow), one vector per tile, in RAW sensor pixels (full resolution, not
+// guide/half-res units):
+//   * tile size T = Analysis::tile_size (16 / 32 / 64 from the SNR), stride T (no overlap),
+//     grid tiles_x = ceil(W / T), tiles_y = ceil(H / T) (RawLens pads the frame to a multiple of T).
+//   * tile (i, j) (column i, row j; flow[(j * tiles_x + i) * 2 + {0, 1}]) has its centre at sensor
+//       x = (i + 0.5) * T - grid_offset_x,   y = (j + 0.5) * T - grid_offset_y
+//     grid_offset_* = Analysis::grid_offset_x/y = (tiles * T - size) on an axis RawLens flips for
+//     this CFA, else 0 (the padding lies past the far edge of RawLens's flipped frame, i.e. before
+//     sensor 0 on a flipped axis). iPhone BGGR flips both axes; 4032x3024 has grid_offset_y = 16
+//     at T = 32 and 48 at T = 64 (3024 is not a multiple of either), none at T = 16; x is 0.
+//   * sign: the reference position p maps to the comparison-frame position  m = p + F(p).
+//   * interpolation (merge_app.comp and rob_test.comp): F(p) is the uniform cubic B-spline
+//     (weights ((1-t)^3, 4-6t^2+3t^3, 1+3t+3t^2-3t^3, t^3)/6) of the 4x4 tiles around
+//       g = (p.x + grid_offset_x) / T - 0.5,  (p.y + grid_offset_y) / T - 0.5,
+//     base = floor(g), taps base-1..base+2 with indices CLAMPED to [0, tiles-1] (edge repeat),
+//     t = g - base. Not point sampling, not bilinear: it is an approximating spline, so F at a
+//     tile centre is not the tile's vector. The vectors are already regularised (MotionField:
+//     5x5 median start + 160 Jacobi iterations of the Charbonnier-weighted smoothness against
+//     the Hessian-confidence data term), exactly what RawLens merges with.
+//   * flip: on a flipped axis RawLens's internal flow is the negative and its tile order reversed;
+//     both are undone here (internal tile k -> sensor tile tiles-1-k, component -> -component).
+//
+// Weight (FrameAnalysis::weight), the robustness map the merge multiplies the frame's samples
+// by, one value per guide pixel = per sensor 2x2 CFA cell: r_width = W/2, r_height = H/2,
+// weight[gy * r_width + gx] belongs to sensor samples (2gx..2gx+1, 2gy..2gy+1), centre
+// (2gx + 1, 2gy + 1) in continuous raw coordinates. Value = blur_weight * min(min5x5(R),
+// 1 - ghost) where R = rob_test (Wronski Eq. 6-8 with the noise LUT correction, s1/s2 by
+// motion strength, S.3, unblocker cap) and ghost = the grown ghost mask (open + dilate by
+// T/2 + 3 guide px); it is stored as fp16 on the GPU (values are fp16-representable) and is
+// in [0, blur_weight]. blur_weight (FrameSharpness, gamma 1) is included in `weight` and
+// also reported alone.
+//   How merge_app.comp applies it, per output pixel (hx, hy) at scale s (sensor terms):
+//     p = ((hx + 0.5) / s, (hy + 0.5) / s)                       raw position in the REFERENCE
+//     q = clamp(p / 2 - 0.5, 0, (r_width-1, r_height-1)); lo = floor(q); hi = min(lo + 1, size - 1);
+//     r = bilinear(weight at lo/hi, fract(q))                       (sampled at p, not at m)
+//     if r <= 0 the frame adds nothing at this output pixel; m = p + F(p); if m is outside
+//     [0, W) x [0, H) it adds nothing either.
+//     R and B: every kernel tap weight is multiplied by r (numerator and denominator).
+//     G: weight = pi * sqrt(det(frame kernel covariance)) * r * green_weight, value = that
+//     weight * the frame's interpolated green at m. So green carries one extra PER-FRAME SCALAR,
+//     green_weight (LumaFrameWeights, grain retention 0.5: 0.5 + 0.5 * n / min(n, 6) for the
+//     <= 6 evenly spaced "kept" frames, 0.5 for the others); R/B do not.
+//   The reference frame is merged with r = 1 everywhere (green x reference_green_weight); where
+//   the bilinear `coverage` (sum over comparisons of the weight BEFORE blur_weight, kept in fp32,
+//   Analysis::coverage, same grid) is < 4, the reference's kernel covariance is halved
+//   (inv = 0.5 / det, i.e. a wider kernel). Other per-frame consumers of `weight` in Merge (not
+//   needed by an independent merge): noise evening (weight x green_weight), the 1x green fit and
+//   rexturation statistics.
+struct FrameAnalysis {
+  int tiles_x = 0, tiles_y = 0;
+  std::vector<float> flow;       // tiles_y * tiles_x * 2 (dx, dy), raw sensor px, see above
+  int r_width = 0, r_height = 0;
+  std::vector<float> weight;     // r_height * r_width, robustness x blur_weight, see above
+  float blur_weight = 1.f;       // FrameSharpness weight min(1, E / E_ref) (already inside `weight`)
+  float green_weight = 1.f;      // per-frame factor on the green channel only (LumaFrameWeights)
+};
+
+struct Analysis {
+  int width = 0, height = 0;     // sensor
+  int tile_size = 0;             // T
+  int tiles_x = 0, tiles_y = 0;  // flow grid (same for every frame)
+  int grid_offset_x = 0, grid_offset_y = 0;
+  int r_width = 0, r_height = 0; // weight grid (W/2 x H/2)
+  std::vector<FrameAnalysis> frames;  // comparison frames 1..n-1 in order
+  std::vector<float> coverage;   // r_height * r_width, sum of the pre-blur weights (reference fallback)
+  float reference_green_weight = 1.f;
+  float snr = 0.f;               // estimated reference SNR in dB (before the [6, 30] clip)
+  // Also read by RawLens's merge (listed for completeness, not needed by another merge):
+  float wb[2] = {1.f, 1.f};      // colour-difference gains G/R, G/B (AsShotNeutral)
+  double noise_alpha[4] = {}, noise_beta[4] = {};  // SceneNoise var = a x + b, order R, G1, B, G2
+  float k_detail = 0, k_denoise = 0, d_th = 0, d_tr = 0;  // RawLens kernel shaping (app tuning)
+  std::string log;
+};
+
+// Params::scale and keep_masks are ignored (the analysis is scale independent).
+bool Analyze(int frame_count, const BurstMeta& meta, const FrameFn& frames, const SpirvFn& spirv,
+             const Params& params, Analysis* out, std::string* err, const ProgressFn& progress = {});
+
 }  // namespace rawlens::mfsr

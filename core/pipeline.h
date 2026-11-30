@@ -50,6 +50,22 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
                                   const Config& cfg, const std::string& dng_path,
                                   const ProgressFn& progress, int maxPreviewDim = 512);
 
+// The standard Wronski kernel merge with the alignment and robustness supplied from outside
+// (RawLens MFSR hybrid, Config::rawlens_mfsr_fuze_merge): per-frame kernels (estimate_kernels,
+// k_detail / k_denoise from Config::rawlens_mfsr_k_detail / _k_denoise), the Alg. 4 / 11 band
+// accumulation (Metal on the iPhone), the standard num/den -> DNG rows and preview. ref and each
+// frame's raw are as the loader delivers them; flow = dense per-grey-pixel field (FlowField::dense,
+// grey px, sx = sy = 2); rob = per-guide-pixel weight (raw h/2 x w/2, 1 channel). Frames' raw may be
+// released by the call. Returns the preview, or an empty Image with the reason in *why.
+struct ExternalMergeFrame {
+    Image raw;
+    FlowField flow;
+    Image rob;
+};
+Image merge_external_to_dng(const Image& ref, std::vector<ExternalMergeFrame>& comps, const Config& cfg,
+                            const std::string& dng_path, const ProgressFn& progress, int maxPreviewDim,
+                            std::string* why);
+
 // Write accumulated robustness as 8-bit PGM (mean R over comps → gray).
 // Path: replace ".dng" with "_robustness<name_suffix>.pgm", or append that.
 // name_suffix is "" for the combined mask, "_s1"/"_s2" for the split ones.

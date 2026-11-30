@@ -1445,6 +1445,11 @@ struct Config {
     // pipeline is used.
     bool  rawlens_mfsr_enabled = false;
     bool  rawlens_lkr_enabled = false;
+    // MFSR hybrid: RawLens's alignment + robustness, then the standard Wronski kernel merge
+    // (merge_external_to_dng) with these kernel parameters instead of RawLens's own merge.
+    bool  rawlens_mfsr_fuze_merge = true;
+    float rawlens_mfsr_k_detail = 0.17f;
+    float rawlens_mfsr_k_denoise = 1.0f;
     std::string rawlens_spv_dir;      // MFSR SPIR-V modules (app bundle folder "spv" = core/rawlens/srp/spv)
     std::string rawlens_cache_dir;    // LK-R Vulkan pipeline cache (app Caches); empty = none
     bool robustness_raw_resolution_active() const {

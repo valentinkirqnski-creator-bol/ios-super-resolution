@@ -202,8 +202,10 @@ class MobileMerge {
   // fills the w*h normalised floats at `dst` (the frame's mapped upload buffer).
   using Decode = std::function<void(int f, float* dst)>;
 
-  MobileMerge(Gpu* gpu, const Config& config, GreenNormalTile* green_fit, int w, int h, int frames, Log* log)
-      : gpu_(gpu), config_(config), green_fit_(green_fit), w_(w), h_(h), frames_(frames), log_(log) {
+  // analysis = Analyze(): registration + rejection only (no accumulators, no merge-only buffers).
+  MobileMerge(Gpu* gpu, const Config& config, GreenNormalTile* green_fit, int w, int h, int frames, Log* log,
+              bool analysis = false)
+      : gpu_(gpu), config_(config), green_fit_(green_fit), w_(w), h_(h), frames_(frames), log_(log), analysis_(analysis) {
     scale_ = config.scale;
     out_w_ = static_cast<int>(w * scale_);
     out_h_ = static_cast<int>(h * scale_);
@@ -262,12 +264,12 @@ class MobileMerge {
     bool has_acc = true;
     for (const char* n : kAccNames) has_acc = has_acc && gpu_->Has(std::string(n) + "_a");
     packed_acc_ = half_ && has_acc;  // VulkanPipeline.halfAcc default on
-    acc_res_ = packed_acc_ ? Host(total_) : 0;
-    num_res_ = packed_acc_ ? 0 : Host(total_);
-    den_res_ = packed_acc_ ? 0 : Host(total_);
-    evening_ = config.noise_evening && gpu_->Has("noise_even");
+    acc_res_ = packed_acc_ && !analysis_ ? Host(total_) : 0;
+    num_res_ = packed_acc_ || analysis_ ? 0 : Host(total_);
+    den_res_ = packed_acc_ || analysis_ ? 0 : Host(total_);
+    evening_ = !analysis_ && config.noise_evening && gpu_->Has("noise_even");
     even_acc_ = evening_ ? Res(4 * n_) : 0;
-    rexture_ = config.rexture && scale_ == 1.f && gpu_->Has("rexture_fit");
+    rexture_ = !analysis_ && config.rexture && scale_ == 1.f && gpu_->Has("rexture_fit");
     fit_plane_size_ = rexture_ ? 2 * px_ : 2;
     fit_weight_size_ = rexture_ ? n_ : 1;
     fit_bg_ = Res(fit_plane_size_);
@@ -295,15 +297,21 @@ class MobileMerge {
   // MobileMerge.run: `reference` = the reference's normalised rows (resident until the final
   // gather). `release_inputs` is called once the reference and the decoders are no longer
   // needed (before the finish stage, the memory peak), so the caller can free them.
+  // Analysis mode output per comparison frame (pipeline orientation): the regularised flow
+  // uploaded to the merge, the rob_ map merge_app samples (robustness x blur) and the blur weight.
+  struct FrameOut { std::vector<float> flow, weight; float blur = 1.f, green = 1.f; };
+  struct AnalysisOut { std::vector<FrameOut> frames; std::vector<float> coverage; int ftx = 0, fty = 0, gw = 0, gh = 0; };
+
   void Run(const std::vector<float>& reference, int comparisons, const Decode& decode, std::vector<float>* output,
            bool keep_masks, std::vector<std::vector<float>>* masks, const ProgressFn& progress,
-           const std::function<void()>& release_inputs) {
+           const std::function<void()>& release_inputs, AnalysisOut* analysis = nullptr) {
     const float sharp_a = (config_.alpha[1] + config_.alpha[3]) / 2.f;
     const float sharp_b = (config_.beta[1] + config_.beta[3]) / 2.f;
     const float* ref = reference.data();
     // Reference CPU stats on worker threads (pedestal, sharpness), like the Kotlin pool.
     std::shared_future<PedestalEstimate> ped_future = std::async(std::launch::async, [&] {
-      return config_.black_pedestal ? BlackPedestalEstimate(ref, h_, w_, config_.alpha, config_.beta) : PedestalEstimate{};
+      return config_.black_pedestal && !analysis_ ? BlackPedestalEstimate(ref, h_, w_, config_.alpha, config_.beta)
+                                                  : PedestalEstimate{};
     }).share();
     std::shared_future<double> energy_future = std::async(std::launch::async, [&] {
       return config_.blur_gamma > 0.f ? FrameSharpnessEnergy(ref, h_, w_, sharp_a, sharp_b) : 0.0;
@@ -351,8 +359,8 @@ class MobileMerge {
       Run2d("unblocker", {raw_img_[0], scores_}, {kSampled, static_cast<int64_t>(score_w_) * score_h_},
             Push().I(0, w_).I(1, h_).F(7, sharp_a).F(8, sharp_b), score_w_, score_h_);
     }
-    if (green_fit_ != nullptr || rexture_ || evening_) MergeFrame(0, true);
-    if (last == 0) MergeFrame(0, false);
+    if (!analysis_ && (green_fit_ != nullptr || rexture_ || evening_)) MergeFrame(0, true);
+    if (!analysis_ && last == 0) MergeFrame(0, false);
     Submit();
     auto align_async = [&](int f) {
       Begin(2 + (f & 1));
@@ -394,26 +402,43 @@ class MobileMerge {
       Begin(slot);
       MotionFieldDispatch(slot);
       Robustness(slot, blur, f == 1);
-      MergeFrame(f, false);
+      if (!analysis_) MergeFrame(f, false);
       Submit();
+      if (dump) WriteFloats(Fmt("%s/flow_%02d_%dx%d.f32", dump, f - 1, ftx_, fty_), flow.data(), flow.size());
+      if (analysis_) {
+        // The rob_ map merge_app would sample (blur weight included): img_dump x 1 is a copy.
+        FrameOut fo;
+        fo.weight = DumpR(slot, 1.f);
+        fo.blur = blur;
+        fo.green = green_weights_[f];
+        fo.flow = flow;
+        if (dump) WriteFloats(Fmt("%s/w_%02d_%dx%d.f32", dump, f - 1, gw_, gh_), fo.weight.data(), fo.weight.size());
+        analysis->frames.push_back(std::move(fo));
+      } else if (dump) {
+        // Debug: the exact rob_ map merge_app samples (blur weight included), to check Analyze.
+        const std::vector<float> m = DumpR(slot, 1.f);
+        WriteFloats(Fmt("%s/w_%02d_%dx%d.f32", dump, f - 1, gw_, gh_), m.data(), m.size());
+      }
       if (dump || keep_masks) {
         // Same as the CLI's SRP_R_DUMP: the robustness map before the blur weight.
-        if (dump) WriteFloats(Fmt("%s/flow_%02d_%dx%d.f32", dump, f - 1, ftx_, fty_), flow.data(), flow.size());
-        WaitFor(slot);
-        const int64_t r = gpu_->CreateResident(n_);
-        if (r == 0) throw Failure("MobileMerge: buffer allocation failed");
-        Begin(slot);
-        Run2d("img_dump", {r_img_, r}, {kSampled, n_}, Push().I(0, gw_).I(1, gh_).F(7, 1.f / blur), gw_, gh_);
-        Submit();
-        WaitFor(slot);
-        std::vector<float> m(n_);
-        Ok("dump", gpu_->DownloadResident(r, m.data(), n_));
-        gpu_->FreeResident(r);
+        std::vector<float> m = DumpR(slot, 1.f / blur);
         if (dump) WriteFloats(Fmt("%s/r_%02d_%dx%d.f32", dump, f - 1, gw_, gh_), m.data(), m.size());
         if (keep_masks) (*masks)[f - 1] = std::move(m);
       }
     }
     for (int s = 0; s <= 3; ++s) WaitFor(s);
+    if (analysis_) {
+      analysis->ftx = ftx_; analysis->fty = fty_; analysis->gw = gw_; analysis->gh = gh_;
+      if (last > 0) {
+        analysis->coverage.resize(n_);
+        Ok("coverage", gpu_->DownloadResident(coverage_, analysis->coverage.data(), n_));
+        if (dump) WriteFloats(Fmt("%s/accumulated_rejection_%dx%d.f32", dump, gw_, gh_), analysis->coverage.data(), n_);
+      }
+      energy_future.wait();
+      ped_future.wait();
+      if (release_inputs) release_inputs();
+      return;  // no reference gather, no finish
+    }
     if (last > 0) {
       if (dump) {
         std::vector<float> values(n_);
@@ -445,6 +470,21 @@ class MobileMerge {
   }
 
  private:
+  // Copies rImg (x factor) to the host after the frame's batch (the CLI's SRP_R_DUMP path).
+  std::vector<float> DumpR(int slot, float factor) {
+    WaitFor(slot);
+    const int64_t r = gpu_->CreateResident(n_);
+    if (r == 0) throw Failure("MobileMerge: buffer allocation failed");
+    Begin(slot);
+    Run2d("img_dump", {r_img_, r}, {kSampled, n_}, Push().I(0, gw_).I(1, gh_).F(7, factor), gw_, gh_);
+    Submit();
+    WaitFor(slot);
+    std::vector<float> m(n_);
+    Ok("dump", gpu_->DownloadResident(r, m.data(), n_));
+    gpu_->FreeResident(r);
+    return m;
+  }
+
   static constexpr const char* kHalfNames[8] = {"raw_image", "rob_means", "kern_cov", "ref_stats", "ref_hf",
                                                 "rob_test", "rob_window", "kern_pre"};
   static constexpr const char* kAccNames[3] = {"merge_app", "merge_app_ref", "mfsr_divide"};
@@ -767,6 +807,7 @@ class MobileMerge {
   std::vector<int64_t> owned_, mapped_, images_;
   int64_t frame_res_[2] = {};
   float* frame_map_[2] = {};
+  bool analysis_ = false;
   bool half_ = false, raw_half_ = false, packed_acc_ = false, evening_ = false, rexture_ = false;
   std::vector<std::pair<int, int>> shapes_;
   int64_t raw_img_[2] = {};
@@ -820,12 +861,10 @@ std::string ArrayString(const double v[4]) {
 }  // namespace detail
 
 // ---------------------------------------------------------------- Main.kt merge()
-bool Merge(int frame_count, const BurstMeta& meta, const FrameFn& frames, const SpirvFn& spirv, const Params& params,
-           Result* out, std::string* err, const ProgressFn& progress) {
+// Shared body of Merge (an == nullptr) and Analyze (an != nullptr: registration + rejection only).
+static bool RunBurst(int frame_count, const BurstMeta& meta, const FrameFn& frames, const SpirvFn& spirv,
+                     const Params& params, Result* out, Analysis* an, std::string* err, const ProgressFn& progress) {
   using namespace detail;
-  std::string local_err;
-  if (err == nullptr) err = &local_err;
-  if (out == nullptr) { *err = "null result"; return false; }
   *out = Result{};
   Log log;
   const auto t0 = Clock::now();
@@ -929,7 +968,8 @@ bool Merge(int frame_count, const BurstMeta& meta, const FrameFn& frames, const 
     config.d_sq = d_sq;
     for (int i = 0; i < 4; ++i) { config.alpha[i] = static_cast<float>(alpha[i]); config.beta[i] = static_cast<float>(beta[i]); }
     config.chroma_scale = params.scale > 1.f ? 1.5f : 1.f;
-    const bool app_green_fit = params.scale == 1.f;
+    const bool analysis = an != nullptr;
+    const bool app_green_fit = params.scale == 1.f && !analysis;
     config.rexture = params.scale == 1.f;
     log.Line("sr-pipeline: colour-difference reconstruction [" + ShortFloat(config.wb[0]) + ", " + ShortFloat(config.wb[1]) + "]");
     log.Line(Fmt("sr-pipeline: %dx%d snr=%.2f tile=%d backend=vulkan noiseCorrection=%s kernel=wronski", w, h, snr,
@@ -941,12 +981,14 @@ bool Merge(int frame_count, const BurstMeta& meta, const FrameFn& frames, const 
       Gpu gpu(spirv);
       if (!gpu.Create(err)) throw Failure("sr-pipeline: nativeCreate failed: " + *err);
       // Required modules up front (the CLI loads its module set before the run).
-      std::vector<std::string> need = {"raw_image", "colour_diff", "kern_pre", "kern_cov", "ref_stats", "ref_hf",
-          "motion_field", "rob_means", "rob_test", "rob_window", "unblocker", "noise_acc_img", "grey_fir_img",
-          "merge_app", "merge_app_ref", "mfsr_finish", "mfsr_divide", "pyr_img", "hess_img", "flow_up",
-          "align_l2_img", "align_l2_tie", "align_l2_tie64", "align_l1_img", "align_l1_tie", "ica_img",
-          "noise_even", "ca_warp"};
-      if (params.keep_masks || DumpDir()) need.push_back("img_dump");
+      std::vector<std::string> need = {"raw_image", "ref_stats", "ref_hf", "motion_field", "rob_means", "rob_test",
+          "rob_window", "unblocker", "grey_fir_img", "pyr_img", "hess_img", "flow_up",
+          "align_l2_img", "align_l2_tie", "align_l2_tie64", "align_l1_img", "align_l1_tie", "ica_img"};
+      if (!analysis) {
+        for (const char* n : {"colour_diff", "kern_pre", "kern_cov", "noise_acc_img", "merge_app", "merge_app_ref",
+                              "mfsr_finish", "mfsr_divide", "noise_even", "ca_warp"}) need.push_back(n);
+      }
+      if (params.keep_masks || DumpDir() || analysis) need.push_back("img_dump");
       if (app_green_fit) { need.push_back("green_gather"); need.push_back("green_normal_resident"); }
       for (const std::string& n : need)
         if (!gpu.Has(n)) throw Failure("sr-pipeline: missing stage module: " + n);
@@ -960,8 +1002,9 @@ bool Merge(int frame_count, const BurstMeta& meta, const FrameFn& frames, const 
           green.reset();
         }
       }
+      MobileMerge::AnalysisOut aout;
       {
-        MobileMerge mm(&gpu, config, green.get(), w, h, frame_count, &log);
+        MobileMerge mm(&gpu, config, green.get(), w, h, frame_count, &log, analysis);
         std::vector<uint16_t> craw;  // worker-owned decode buffer (one comparison live)
         auto decode = [&](int f, float* dst) {
           craw.clear();
@@ -974,10 +1017,53 @@ bool Merge(int frame_count, const BurstMeta& meta, const FrameFn& frames, const 
           std::vector<float>().swap(ref_img);
           std::vector<uint16_t>().swap(craw);
         };
-        mm.Run(ref_img, frame_count - 1, decode, &out->rgb, params.keep_masks, &out->masks, progress, release_inputs);
+        mm.Run(ref_img, frame_count - 1, decode, &out->rgb, params.keep_masks && !analysis, &out->masks, progress,
+               release_inputs, analysis ? &aout : nullptr);
       }
       green.reset();
       gpu.Destroy();
+      if (analysis) {
+        // Pipeline (RGGB-flipped) -> sensor orientation. On a flipped axis the tile / guide index
+        // reverses and the flow component changes sign (pipeline u <-> sensor size - u).
+        an->width = w; an->height = h;
+        an->tile_size = fin.tile_size;
+        an->tiles_x = aout.ftx; an->tiles_y = aout.fty;
+        an->grid_offset_x = undo_x ? aout.ftx * fin.tile_size - w : 0;
+        an->grid_offset_y = undo_y ? aout.fty * fin.tile_size - h : 0;
+        an->r_width = aout.gw; an->r_height = aout.gh;
+        an->snr = static_cast<float>(snr);
+        an->wb[0] = config.wb[0]; an->wb[1] = config.wb[1];
+        for (int i = 0; i < 4; ++i) { an->noise_alpha[i] = alpha[i]; an->noise_beta[i] = beta[i]; }
+        an->k_detail = config.k_detail; an->k_denoise = config.k_denoise; an->d_th = config.d_th; an->d_tr = config.d_tr;
+        an->reference_green_weight = LumaFrameWeights(frame_count, config.grain_retention)[0];
+        for (auto& fo : aout.frames) {
+          FrameAnalysis fa;
+          fa.tiles_x = aout.ftx; fa.tiles_y = aout.fty;
+          fa.flow = std::move(fo.flow);
+          if (undo_y) FlipRows(fa.flow.data(), fa.tiles_x, fa.tiles_y, 2);
+          if (undo_x) FlipCols(fa.flow.data(), fa.tiles_x, fa.tiles_y, 2);
+          for (size_t i = 0; i < fa.flow.size(); i += 2) {
+            if (undo_x) fa.flow[i] = -fa.flow[i];
+            if (undo_y) fa.flow[i + 1] = -fa.flow[i + 1];
+          }
+          fa.r_width = aout.gw; fa.r_height = aout.gh;
+          fa.weight = std::move(fo.weight);
+          if (undo_y) FlipRows(fa.weight.data(), fa.r_width, fa.r_height, 1);
+          if (undo_x) FlipCols(fa.weight.data(), fa.r_width, fa.r_height, 1);
+          fa.blur_weight = fo.blur;
+          fa.green_weight = fo.green;
+          an->frames.push_back(std::move(fa));
+        }
+        an->coverage = std::move(aout.coverage);
+        if (!an->coverage.empty()) {
+          if (undo_y) FlipRows(an->coverage.data(), aout.gw, aout.gh, 1);
+          if (undo_x) FlipCols(an->coverage.data(), aout.gw, aout.gh, 1);
+        }
+        log.Line(Fmt("sr-pipeline: analysed %d comparison frames in %.1fs", frame_count - 1, MsSince(t0) / 1000.0));
+        if (progress) progress("done", 1.f);
+        an->log = log.Text();
+        return true;
+      }
     }
     if (progress) progress("tail", 0.f);
     // Tail: NaN pixels to black, undo the RGGB normalisation flips.
@@ -1007,8 +1093,30 @@ bool Merge(int frame_count, const BurstMeta& meta, const FrameFn& frames, const 
     out->log = log.Text();
     out->rgb.clear();
     out->rgb.shrink_to_fit();
+    if (an != nullptr) { an->frames.clear(); an->log = out->log; }
     return false;
   }
+}
+
+bool Merge(int frame_count, const BurstMeta& meta, const FrameFn& frames, const SpirvFn& spirv, const Params& params,
+           Result* out, std::string* err, const ProgressFn& progress) {
+  std::string local_err;
+  if (err == nullptr) err = &local_err;
+  if (out == nullptr) { *err = "null result"; return false; }
+  return RunBurst(frame_count, meta, frames, spirv, params, out, nullptr, err, progress);
+}
+
+bool Analyze(int frame_count, const BurstMeta& meta, const FrameFn& frames, const SpirvFn& spirv, const Params& params,
+             Analysis* out, std::string* err, const ProgressFn& progress) {
+  std::string local_err;
+  if (err == nullptr) err = &local_err;
+  if (out == nullptr) { *err = "null analysis"; return false; }
+  *out = Analysis{};
+  Params p = params;
+  p.scale = 1.f;          // scale independent; 1x keeps every buffer size minimal
+  p.keep_masks = false;
+  Result scratch;
+  return RunBurst(frame_count, meta, frames, spirv, p, &scratch, out, err, progress);
 }
 
 }  // namespace rawlens::mfsr
