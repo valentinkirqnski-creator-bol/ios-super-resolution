@@ -20,10 +20,26 @@ settings:
       - "$(SRCROOT)"
       - "$(SRCROOT)/vendor/LibRaw"
       - "$(SRCROOT)/vendor/LibRaw/libraw"
+      # RawLens engines (core/rawlens) + MoltenVK's Vulkan headers (scripts/fetch_moltenvk.sh)
+      - "$(SRCROOT)/core/rawlens/srp"
+      - "$(SRCROOT)/core/rawlens/lkrl"
+      - "$(SRCROOT)/core/rawlens/lkrl/gen"
+      - "$(SRCROOT)/core/rawlens/tinydng"
+      - "$(SRCROOT)/vendor/MoltenVK/MoltenVK/include"
     GCC_PREPROCESSOR_DEFINITIONS:
       - "$(inherited)"
       - "HAVE_LIBRAW=1"
       - "LIBRAW_NODLL=1"
+      # RawLens: MoltenVK portability flags in vulkan_core.h; TinyDNG reader-only build;
+      # LK-R's learned-prior weight files are desktop-only (no learned prior in the app).
+      - "VK_ENABLE_BETA_EXTENSIONS=1"
+      - "TINYDNG_NO_ZIP=1"
+      - "TINYDNG_NO_BASELINE_JPEG=1"
+      - "TINYDNG_NO_PSD=1"
+      - "TINYDNG_DISABLE_THREADS=1"
+      - 'LKRL_DENOISER_DEFAULT_BIN=\"\"'
+      - 'LKRL_PRIOR_DEFAULT_BIN=\"\"'
+      - 'LKRL_PRIOR_FB_DEFAULT_BIN=\"\"'
     # LibRaw emits many benign warnings; don't fail the build on them.
     OTHER_CFLAGS: "-w"
     OTHER_CPLUSPLUSFLAGS: "-w"
@@ -78,6 +94,22 @@ targets:
           - "srsr_pipeline.cpp"
           - "srsr_metal.mm"
           - "SRSRKernels.metal"
+          # RawLens engines (Config::rawlens_mfsr_enabled / rawlens_lkr_enabled), app side.
+          - "rawlens_pipeline.cpp"
+      # RawLens's own C++ (Apache-2.0, core/rawlens/README.md): Vulkan layer, LK-R Lite,
+      # MFSR, TinyDNG. Strict FP contract as RawLens builds it.
+      - path: core/rawlens
+        includes:
+          - "srp/*.cpp"
+          - "lkrl/*.cpp"
+          - "mfsr/*.cpp"
+          - "tinydng/*.c"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # MFSR SPIR-V modules, bundled as the folder "spv" (loaded at run time).
+      - path: core/rawlens/srp/spv
+        type: folder
+        buildPhase: resources
+        optional: true
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.
@@ -123,3 +155,10 @@ targets:
       - sdk: ImageIO.framework
       - sdk: CoreML.framework
       - sdk: StoreKit.framework
+      # MoltenVK (static) and the frameworks it needs.
+      - framework: vendor/MoltenVK/MoltenVK/static/MoltenVK.xcframework
+        embed: false
+      - sdk: IOSurface.framework
+      - sdk: QuartzCore.framework
+      - sdk: CoreGraphics.framework
+      - sdk: UIKit.framework

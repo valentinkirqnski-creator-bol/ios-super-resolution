@@ -111,6 +111,9 @@ struct TuningParams: Equatable, Codable {
     var srsr_denoise: Bool = true
     var srsr_unblocker: Bool = false
     var srsr_align_overlap16: Bool = true
+    /// RawLens engines (core/rawlens, Vulkan via MoltenVK): the whole burst through RawLens's MFSR or LK-R Lite.
+    var rawlens_mfsr_enabled: Bool = false
+    var rawlens_lkr_enabled: Bool = true
     /// Coarse gradient-overlay frame gate (drop rotated / parallax frames).
     var frame_drop_enabled: Bool = false
     var frame_drop_radius: Int = 9
@@ -625,7 +628,8 @@ struct TuningParams: Equatable, Codable {
         case flow_regularize_aperture_ratio
         case flow_reject_1d_ambiguity_ratio
         case k_detail, k_denoise, k_stretch, k_shrink, kernel_tensor16, wronski_raw_res_min, wronski_motion_boost, wronski_alg6_moving_stats,
-             srsr_enabled, srsr_denoise, srsr_unblocker, srsr_align_overlap16
+             srsr_enabled, srsr_denoise, srsr_unblocker, srsr_align_overlap16,
+             rawlens_mfsr_enabled, rawlens_lkr_enabled
         case frame_drop_enabled, frame_drop_radius, frame_drop_tile_score, frame_drop_max_bad_pct, frame_drop_min_frames
         case snr_auto_tune, alignment_tile_size, coarsest_search_radius_delta, coarsest_search_radius_fixed4
         case global_prealignment_enabled, global_prealignment_choose_reference
@@ -722,6 +726,8 @@ struct TuningParams: Equatable, Codable {
         srsr_denoise = try c.decodeIfPresent(Bool.self, forKey: .srsr_denoise) ?? srsr_denoise
         srsr_unblocker = try c.decodeIfPresent(Bool.self, forKey: .srsr_unblocker) ?? srsr_unblocker
         srsr_align_overlap16 = try c.decodeIfPresent(Bool.self, forKey: .srsr_align_overlap16) ?? srsr_align_overlap16
+        rawlens_mfsr_enabled = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr_enabled) ?? rawlens_mfsr_enabled
+        rawlens_lkr_enabled = try c.decodeIfPresent(Bool.self, forKey: .rawlens_lkr_enabled) ?? rawlens_lkr_enabled
         frame_drop_enabled = try c.decodeIfPresent(Bool.self, forKey: .frame_drop_enabled) ?? frame_drop_enabled
         frame_drop_radius = try c.decodeIfPresent(Int.self, forKey: .frame_drop_radius) ?? frame_drop_radius
         frame_drop_tile_score = try c.decodeIfPresent(Float.self, forKey: .frame_drop_tile_score) ?? frame_drop_tile_score
@@ -2692,6 +2698,8 @@ final class CameraModel: NSObject, ObservableObject {
             "srsr_denoise": NSNumber(value: tuningParams.srsr_denoise),
             "srsr_unblocker": NSNumber(value: tuningParams.srsr_unblocker),
             "srsr_align_overlap16": NSNumber(value: tuningParams.srsr_align_overlap16),
+            "rawlens_mfsr_enabled": NSNumber(value: tuningParams.rawlens_mfsr_enabled),
+            "rawlens_lkr_enabled": NSNumber(value: tuningParams.rawlens_lkr_enabled),
             "frame_drop_enabled": NSNumber(value: tuningParams.frame_drop_enabled),
             "frame_drop_radius": NSNumber(value: tuningParams.frame_drop_radius),
             "frame_drop_tile_score": NSNumber(value: tuningParams.frame_drop_tile_score),

@@ -486,6 +486,16 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"wronski_alg6_moving_stats"])
         cfg.wronski_alg6_moving_stats = tuning[@"wronski_alg6_moving_stats"].boolValue;
     if (tuning[@"srsr_enabled"]) cfg.srsr_enabled = tuning[@"srsr_enabled"].boolValue;
+    if (tuning[@"rawlens_mfsr_enabled"]) cfg.rawlens_mfsr_enabled = tuning[@"rawlens_mfsr_enabled"].boolValue;
+    if (tuning[@"rawlens_lkr_enabled"]) cfg.rawlens_lkr_enabled = tuning[@"rawlens_lkr_enabled"].boolValue;
+    if (cfg.rawlens_mfsr_enabled || cfg.rawlens_lkr_enabled) {
+        // RawLens engines: MFSR's SPIR-V modules ship in the bundle; LK-R keeps its Vulkan
+        // pipeline cache in Caches so later merges skip the MoltenVK shader compiles.
+        NSString *spv = [[NSBundle mainBundle] pathForResource:@"spv" ofType:nil];
+        if (spv) cfg.rawlens_spv_dir = spv.UTF8String;
+        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+        if (caches) cfg.rawlens_cache_dir = caches.UTF8String;
+    }
     if (tuning[@"srsr_denoise"]) cfg.srsr_denoise = tuning[@"srsr_denoise"].boolValue;
     if (tuning[@"srsr_unblocker"]) cfg.srsr_unblocker = tuning[@"srsr_unblocker"].boolValue;
     if (tuning[@"srsr_align_overlap16"]) cfg.srsr_align_overlap16 = tuning[@"srsr_align_overlap16"].boolValue;

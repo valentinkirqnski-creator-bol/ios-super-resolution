@@ -1429,6 +1429,17 @@ struct CameraView: View {
                     }
                 }
 
+                Section(header: Text("RawLens LK-R (Vulkan via MoltenVK)")) {
+                    Toggle("Use RawLens LK-R", isOn: Binding(
+                        get: { cam.tuningParams.rawlens_lkr_enabled },
+                        set: { on in
+                            cam.tuningParams.rawlens_lkr_enabled = on
+                            if on { cam.tuningParams.rawlens_mfsr_enabled = false }
+                        }))
+                    Text("Replaces the ENTIRE processing pipeline with RawLens's LK-R Lite: LK-Reloaded (Lecouat et al. 2021), which fits one image to all frames through a camera model (blur over each sensor pixel, Bayer sampling) instead of averaging aligned frames. Motion is a piecewise-affine model per tile plus a 16-pixel local motion field, refined while the image is solved; frames that disagree with the reference are down-weighted (robust weights, temporal test). Exposure brackets are merged as HDR. 12MP or 48MP only. Runs RawLens's own C++ and GPU shaders through MoltenVK; the first run compiles its shaders (slower), later runs use a cache. Without RawLens's learned prior (Android-only NPU model). If it cannot run, the standard pipeline is used. On by default.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
                 Section(header: Text("Motion Model")) {
                     Toggle("Bilinear Flow Upsample", isOn: Binding(
                         get: { !cam.tuningParams.flow_upsample_candidates },

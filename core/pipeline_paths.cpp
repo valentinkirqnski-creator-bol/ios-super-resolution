@@ -24,6 +24,9 @@
 #include "cref.h"
 #include "fusion_nn.h"
 #include "srsr_pipeline.h"
+#if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
+#include "rawlens_pipeline.h"
+#endif
 #if defined(__APPLE__)
 #include "metal_gpu.h"
 #include "neural_flow.h"
@@ -3477,6 +3480,19 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         Image p = process_burst_srsr_to_dng(frame_count, loader_in, cfg, dng_path, progress, maxPreviewDim, &why);
         if (p.h > 0) return p;
         if (progress) progress("SRSR unavailable (" + why + "), using the standard pipeline", 0.01f);
+    }
+#endif
+#if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
+    // Config::rawlens_mfsr_enabled / rawlens_lkr_enabled: the whole burst through RawLens's
+    // MFSR or LK-R Lite (core/rawlens, Vulkan via MoltenVK). Fallback: the standard pipeline.
+    if ((cfg.rawlens_mfsr_enabled || cfg.rawlens_lkr_enabled) && !cfg.internal_reference_pass) {
+        const RawLensEngine eng = cfg.rawlens_mfsr_enabled ? RawLensEngine::MFSR : RawLensEngine::LKR;
+        std::string why;
+        Image p = process_burst_rawlens_to_dng(eng, frame_count, loader_in, cfg, dng_path, progress, maxPreviewDim, &why);
+        if (p.h > 0) return p;
+        if (progress)
+            progress(std::string(eng == RawLensEngine::MFSR ? "RawLens MFSR" : "RawLens LK-R") + " unavailable (" + why +
+                         "), using the standard pipeline", 0.01f);
     }
 #endif
 

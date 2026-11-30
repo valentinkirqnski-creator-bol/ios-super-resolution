@@ -91,6 +91,10 @@ jobs:
       - name: Vendor LibRaw
         run: bash scripts/fetch_libraw.sh
 
+      # MoltenVK (Vulkan on Metal) for the RawLens engines (core/rawlens)
+      - name: Vendor MoltenVK
+        run: bash scripts/fetch_moltenvk.sh
+
       # ---------------------------------------------------------
       # Build neural flow Core ML model
       # ---------------------------------------------------------

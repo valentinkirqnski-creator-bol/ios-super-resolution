@@ -1438,6 +1438,15 @@ struct Config {
     bool  srsr_align_overlap16 = true;
     int   srsr_max_frames = 16;       // <= kSRSRMaxFrames (merge texture slots)
     float srsr_memory_budget_mb = 2300.f;   // whole-process footprint ceiling the run plans for
+    // RawLens engines (core/rawlens_pipeline.cpp): replace the WHOLE pipeline with RawLens's own
+    // C++/Vulkan code (MoltenVK on the iPhone). MFSR = RawLens "SABRE 2.0" MFSR (Wronski 2019 /
+    // IPOL + RawLens additions); LK-R = RawLens LK-R Lite (LK-Reloaded forward-model merge, 1x/2x).
+    // MFSR wins if both are on; SRSR wins over both. If the engine cannot run, the standard
+    // pipeline is used.
+    bool  rawlens_mfsr_enabled = false;
+    bool  rawlens_lkr_enabled = false;
+    std::string rawlens_spv_dir;      // MFSR SPIR-V modules (app bundle folder "spv" = core/rawlens/srp/spv)
+    std::string rawlens_cache_dir;    // LK-R Vulkan pipeline cache (app Caches); empty = none
     bool robustness_raw_resolution_active() const {
         // ALWAYS the Dodgson-x2 upscale+warp path for a Bayer burst: the half-res
         // 3-channel guide statistics are upscaled and flow-warped to raw resolution
