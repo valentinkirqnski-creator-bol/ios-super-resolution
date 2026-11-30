@@ -105,11 +105,7 @@ targets:
           - "mfsr/*.cpp"
           - "tinydng/*.c"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # MFSR SPIR-V modules, bundled as the folder "spv" (loaded at run time).
-      - path: core/rawlens/srp/spv
-        type: folder
-        buildPhase: resources
-        optional: true
+      # (MFSR's SPIR-V folder core/rawlens/srp/spv is added with the MFSR engine.)
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.
