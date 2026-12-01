@@ -96,6 +96,15 @@ targets:
           - "SRSRKernels.metal"
           # RawLens engines (Config::rawlens_mfsr_enabled / rawlens_lkr_enabled), app side.
           - "rawlens_pipeline.cpp"
+          # Wronski et al. + Unblocker engine (Config::wronskietal_enabled): app side + the port.
+          - "wronski_engine.cpp"
+          - "wronski/wr_align.cpp"
+          - "wronski/wr_prep.cpp"
+          - "wronski/wr_noise.cpp"
+          - "wronski/wr_shaders_cpu.cpp"
+          - "wronski/wr_pipeline.cpp"
+          - "wronski/wr_metal.mm"
+          - "wronski/WronskiKernels.metal"
       # RawLens's own C++ (Apache-2.0, core/rawlens/README.md): Vulkan layer, LK-R Lite,
       # MFSR, TinyDNG. Strict FP contract as RawLens builds it.
       - path: core/rawlens

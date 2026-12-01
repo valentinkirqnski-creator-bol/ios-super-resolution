@@ -488,6 +488,14 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"srsr_enabled"]) cfg.srsr_enabled = tuning[@"srsr_enabled"].boolValue;
     if (tuning[@"rawlens_mfsr_enabled"]) cfg.rawlens_mfsr_enabled = tuning[@"rawlens_mfsr_enabled"].boolValue;
     if (tuning[@"rawlens_lkr_enabled"]) cfg.rawlens_lkr_enabled = tuning[@"rawlens_lkr_enabled"].boolValue;
+    if (tuning[@"wronskietal_enabled"]) cfg.wronskietal_enabled = tuning[@"wronskietal_enabled"].boolValue;
+    if (tuning[@"wronskietal_unblocker"]) cfg.wronskietal_unblocker = tuning[@"wronskietal_unblocker"].boolValue;
+    if (tuning[@"wronskietal_edge_shift"]) cfg.wronskietal_edge_shift = tuning[@"wronskietal_edge_shift"].boolValue;
+    if (cfg.wronskietal_enabled) {
+        // Monte-Carlo noise draws of the package's noise LUT (Resources/wronski/wr_noise_draws.bin).
+        NSString *draws = [[NSBundle mainBundle] pathForResource:@"wr_noise_draws" ofType:@"bin"];
+        if (draws) cfg.wronskietal_noise_draws = draws.UTF8String;
+    }
     if (tuning[@"rawlens_mfsr_fuze_merge"]) cfg.rawlens_mfsr_fuze_merge = tuning[@"rawlens_mfsr_fuze_merge"].boolValue;
     if (tuning[@"rawlens_mfsr_k_detail"]) cfg.rawlens_mfsr_k_detail = tuning[@"rawlens_mfsr_k_detail"].floatValue;
     if (tuning[@"rawlens_mfsr_k_denoise"]) cfg.rawlens_mfsr_k_denoise = tuning[@"rawlens_mfsr_k_denoise"].floatValue;

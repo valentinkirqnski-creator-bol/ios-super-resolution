@@ -1429,12 +1429,35 @@ struct CameraView: View {
                     }
                 }
 
+                Section(header: Text("Wronski et al. + Unblocker")) {
+                    Toggle("Use Wronski et al. + Unblocker", isOn: Binding(
+                        get: { cam.tuningParams.wronskietal_enabled },
+                        set: { on in
+                            cam.tuningParams.wronskietal_enabled = on
+                            if on {
+                                cam.tuningParams.rawlens_mfsr_enabled = false
+                                cam.tuningParams.rawlens_lkr_enabled = false
+                            }
+                        }))
+                    Text("Replaces the ENTIRE processing pipeline with our port of wronskietalplusunblocker: the Handheld Multi-Frame Super-Resolution package (Wronski et al., IPOL 460 code as it now ships: Halide alignment, steerable kernels) with Google Camera SABRE 6.3 robustness (sqrt-space guide, noise-subtracted colour distance, motion boost, 5x5 dilate) and its unblocker (caps the merge where fine green detail would be lost under irregular motion), the accumulated rejection map and the reference fallback (where fewer than 4 frames merged, the reference kernel is widened so edges stay single and straight). Runs on the GPU. 12MP or 48MP. Turning it on turns the RawLens engines off. If it cannot run, the standard pipeline is used. Off by default.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    if cam.tuningParams.wronskietal_enabled {
+                        Toggle("Wronski: Unblocker", isOn: $cam.tuningParams.wronskietal_unblocker)
+                        Toggle("Wronski: Edge-shift rejection", isOn: $cam.tuningParams.wronskietal_edge_shift)
+                        Text("Rejects a frame wherever its difference from the reference has the shape of the reference edge shifted sideways (stair-stepped or doubled straight edges from slightly wrong alignment). Works with the SABRE robustness. On by default.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Toggle("Wronski: Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
+                        Text("Saves the accumulated rejection to Photos beside the DNG: how much of the comparison frames was merged at each point (white = all merged, black = only the reference), the map the reference fallback reads. Same setting as Save Robustness Mask above.")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+
                 Section(header: Text("RawLens Engines (Vulkan via MoltenVK)")) {
                     Toggle("Use RawLens MFSR", isOn: Binding(
                         get: { cam.tuningParams.rawlens_mfsr_enabled },
                         set: { on in
                             cam.tuningParams.rawlens_mfsr_enabled = on
-                            if on { cam.tuningParams.rawlens_lkr_enabled = false }
+                            if on { cam.tuningParams.rawlens_lkr_enabled = false; cam.tuningParams.wronskietal_enabled = false }
                         }))
                     Text("Replaces the ENTIRE processing pipeline with RawLens's MFSR (its \"SABRE 2.0\"): Wronski et al. 2019 / IPOL handheld multi-frame super-resolution as RawLens ships it, running RawLens's own C++ and GPU shaders through MoltenVK. Adds to the paper: flow regularisation (weak tiles borrow motion from their neighbours), supplement S.3 rejection of fine repeating patterns, colour-difference reconstruction against zipper fringes, ghost grow, frame sharpness weights, lateral chromatic aberration correction and noise evening. Noise is estimated from the reference frame, not the DNG profile. 12MP or 48MP (the 12/48 pill). Save Robustness Mask writes the mean keep over the comparison frames. If it cannot run, the standard pipeline is used. Off by default.")
                         .font(.footnote).foregroundColor(.secondary)
@@ -1469,7 +1492,7 @@ struct CameraView: View {
                         get: { cam.tuningParams.rawlens_lkr_enabled },
                         set: { on in
                             cam.tuningParams.rawlens_lkr_enabled = on
-                            if on { cam.tuningParams.rawlens_mfsr_enabled = false }
+                            if on { cam.tuningParams.rawlens_mfsr_enabled = false; cam.tuningParams.wronskietal_enabled = false }
                         }))
                     Text("Replaces the ENTIRE processing pipeline with RawLens's LK-R Lite: LK-Reloaded (Lecouat et al. 2021), which fits one image to all frames through a camera model (blur over each sensor pixel, Bayer sampling) instead of averaging aligned frames. Motion is a piecewise-affine model per tile plus a 16-pixel local motion field, refined while the image is solved; frames that disagree with the reference are down-weighted (robust weights, temporal test). Exposure brackets are merged as HDR. 12MP or 48MP only. Runs RawLens's own C++ and GPU shaders through MoltenVK; the first run compiles its shaders (slower), later runs use a cache. Without RawLens's learned prior (Android-only NPU model). If it cannot run, the standard pipeline is used. On by default.")
                         .font(.footnote).foregroundColor(.secondary)

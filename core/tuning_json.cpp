@@ -138,6 +138,9 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("wronski_alg6_moving_stats")) cfg.wronski_alg6_moving_stats = bv("wronski_alg6_moving_stats");
     if (has("srsr_enabled")) cfg.srsr_enabled = bv("srsr_enabled");
     if (has("rawlens_mfsr_enabled")) cfg.rawlens_mfsr_enabled = bv("rawlens_mfsr_enabled");
+    if (has("wronskietal_enabled")) cfg.wronskietal_enabled = bv("wronskietal_enabled");
+    if (has("wronskietal_unblocker")) cfg.wronskietal_unblocker = bv("wronskietal_unblocker");
+    if (has("wronskietal_edge_shift")) cfg.wronskietal_edge_shift = bv("wronskietal_edge_shift");
     if (has("rawlens_lkr_enabled")) cfg.rawlens_lkr_enabled = bv("rawlens_lkr_enabled");
     if (has("rawlens_mfsr_fuze_merge")) cfg.rawlens_mfsr_fuze_merge = bv("rawlens_mfsr_fuze_merge");
     if (has("rawlens_mfsr_k_detail")) cfg.rawlens_mfsr_k_detail = fv("rawlens_mfsr_k_detail");

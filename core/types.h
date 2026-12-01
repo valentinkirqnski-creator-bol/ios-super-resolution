@@ -1444,6 +1444,16 @@ struct Config {
     // MFSR wins if both are on; SRSR wins over both. If the engine cannot run, the standard
     // pipeline is used.
     bool  rawlens_mfsr_enabled = false;
+    // Wronski et al. + Unblocker engine (core/wronski_engine.cpp): the WHOLE burst through our port of
+    // Downloads/wronskietalplusunblocker (Halide alignment + Slang shaders -> C++ / Metal) with its unblocker,
+    // accumulated rejection and reference fallback. Wins over the RawLens engines; SRSR wins over it.
+    bool  wronskietal_enabled = false;
+    bool  wronskietal_unblocker = true;
+    // Edge-shift rejection (gradient-correlation test) on top of the engine's SABRE 6.3 robustness: rejects a
+    // comparison frame where its residual vs the reference is shaped like the reference edge shifted by more than
+    // ~0.2 output px (5x5 correlation with the across-edge gradient + implied shift). Removes stair-stepped edges.
+    bool  wronskietal_edge_shift = true;
+    std::string wronskietal_noise_draws;   // Resources/wronski/wr_noise_draws.bin (app bundle path)
     bool  rawlens_lkr_enabled = false;
     // MFSR hybrid: RawLens's alignment + robustness, then the standard Wronski kernel merge
     // (merge_external_to_dng) with these kernel parameters instead of RawLens's own merge.

@@ -1,0 +1,100 @@
+// Functional stand-in for <metal_stdlib> (tools/wronski only): compiles core/wronski/WronskiKernels.metal
+// as C++ and RUNS its kernels on the CPU (tools/wronski/shim_kernels.cpp). Textures are float storage
+// (mshim::TexStore, 1 or 4 channels); sample() emulates the hardware samplers the same way the CPU twin
+// does (wr_shaders_cpu.cpp: bilinear clamp-to-edge with 8-bit fixed-point weights, nearest =
+// floor(uv * size) clamped). min / max follow Metal (NaN-ignoring, like fmin / fmax).
+#pragma once
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include "shim_tex.h"
+
+#define kernel
+#define device
+#define constant const
+#define thread
+
+namespace metal {
+typedef unsigned uint;
+struct float2 { float x, y; float2(float a, float b) : x(a), y(b) {} };
+struct float4 { float x, y, z, w; float4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {} };
+struct uint2 { unsigned x, y; uint2(unsigned a = 0, unsigned b = 0) : x(a), y(b) {} };
+struct int2 { int x, y; };
+namespace coord { enum C { normalized, pixel }; }
+namespace address { enum A { clamp_to_edge, repeat }; }
+namespace filter { enum F { nearest, linear }; }
+struct sampler {
+    filter::F f;
+    constexpr sampler(coord::C, address::A, filter::F ff) : f(ff) {}
+};
+struct level { explicit level(float) {} };
+enum class access { sample, read, write, read_write };
+
+template <typename T, access A = access::sample> struct texture2d {
+    mshim::TexStore* s = nullptr;
+    texture2d() = default;
+    texture2d(mshim::TexStore* st) : s(st) {}
+    texture2d(mshim::TexStore& st) : s(&st) {}
+    float4 fetch(int x, int y) const {
+        const float* p = s->d + ((size_t)y * s->w + x) * s->nc;
+        return s->nc == 1 ? float4(p[0], 0.f, 0.f, 1.f) : float4(p[0], p[1], p[2], p[3]);
+    }
+    static float lerp1(float a, float b, float t) { return a + t * (b - a); }
+    static float4 lerp4(float4 a, float4 b, float t) {
+        return float4(lerp1(a.x, b.x, t), lerp1(a.y, b.y, t), lerp1(a.z, b.z, t), lerp1(a.w, b.w, t));
+    }
+    float4 sample(sampler sm, float2 uv, level) const {
+        if (sm.f == filter::nearest) {
+            int x = (int)std::floor(uv.x * (float)s->w), y = (int)std::floor(uv.y * (float)s->h);
+            x = x < 0 ? 0 : (x >= s->w ? s->w - 1 : x);
+            y = y < 0 ? 0 : (y >= s->h ? s->h - 1 : y);
+            return fetch(x, y);
+        }
+        const float x = uv.x * (float)s->w - 0.5f, y = uv.y * (float)s->h - 0.5f;
+        const float fx0 = std::floor(x), fy0 = std::floor(y);
+        const float ax = std::nearbyint((x - fx0) * 256.f) / 256.f, ay = std::nearbyint((y - fy0) * 256.f) / 256.f;
+        auto cl = [](int i, int n) { return i < 0 ? 0 : (i >= n ? n - 1 : i); };
+        const int x0 = cl((int)fx0, s->w), x1 = cl((int)fx0 + 1, s->w);
+        const int y0 = cl((int)fy0, s->h), y1 = cl((int)fy0 + 1, s->h);
+        return lerp4(lerp4(fetch(x0, y0), fetch(x1, y0), ax), lerp4(fetch(x0, y1), fetch(x1, y1), ax), ay);
+    }
+    float4 read(uint2 g) const { return fetch((int)g.x, (int)g.y); }
+    void write(float4 v, uint2 g) const {
+        float* p = s->d + ((size_t)g.y * s->w + g.x) * s->nc;
+        p[0] = v.x;
+        if (s->nc == 4) { p[1] = v.y; p[2] = v.z; p[3] = v.w; }
+    }
+    unsigned get_width() const { return (unsigned)s->w; }
+    unsigned get_height() const { return (unsigned)s->h; }
+};
+// half: only the float -> half -> float round trip is used (round to nearest even, subnormals,
+// overflow to infinity), as Metal converts
+struct half {
+    float v;
+    half(float x) {
+        if (!(std::fabs(x) < 65520.0f)) {
+            v = std::fabs(x) >= 65520.0f ? std::copysign(INFINITY, x) : x;
+            return;
+        }
+        int e = 0;
+        std::frexp(x, &e);
+        const int q = (e > -13 ? e : -13) - 11;
+        v = std::ldexp(std::nearbyint(std::ldexp(x, -q)), q);
+    }
+    operator float() const { return v; }
+};
+inline float rint(float v) { return std::nearbyint(v); }
+inline float fabs(float v) { return std::fabs(v); }
+inline float floor(float v) { return std::floor(v); }
+inline float min(float a, float b) { return std::fmin(a, b); }
+inline float max(float a, float b) { return std::fmax(a, b); }
+namespace precise {
+inline float sqrt(float v) { return std::sqrt(v); }
+inline float exp(float v) { return std::exp(v); }
+inline float exp2(float v) { return std::exp2(v); }
+inline float atan2(float y, float x) { return std::atan2(y, x); }
+inline float cos(float v) { return std::cos(v); }
+inline float sin(float v) { return std::sin(v); }
+}
+}
