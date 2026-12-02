@@ -2,6 +2,7 @@
 #include "sabre63_io.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cstring>
 #include <map>
 

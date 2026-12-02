@@ -50,13 +50,16 @@ std::vector<float> noise_lut(const RawFrame &base, const ShotParams &shot) {
     return lut;
 }
 
-std::vector<uint8_t> unblocker(const std::vector<RawFrame> &fr, const ShotParams &shot, int &OW, int &OH) {
+std::vector<uint8_t> unblocker(const std::vector<RawFrame> &fr, const ShotParams &shot, int &OW, int &OH, float scale_override,
+                               float offset_override) {
     const RawFrame &b = fr[0];
     UnblockerParams p;
     p.tile = 8;                                              // quads (16 raw px)
     p.green_on_even = b.cfa[0][0] == 1;
     p.scale = LIB.f32(libaddr::kUnblockerScale);
     p.offset = LIB.f32(libaddr::kUnblockerOffset);
+    if (scale_override >= 0.0f) p.scale = scale_override;
+    if (offset_override >= 0.0f) p.offset = offset_override;
     const int gx = p.green_on_even ? 0 : 1;
     const float black = b.black[gx];
     const float range = (float)b.white - black;
@@ -91,6 +94,7 @@ void Aligner::init(const RawFrame &base, const ShotParams &shot, const AlignLayo
 
 std::vector<uint16_t> Aligner::align(const RawFrame &fk, int k) const {
     gcam63::Flow f = gcam63::align_frame(bp_, wrap(fk, k), prm_, nullptr);
+    stress_corrupt(f, stress_p_, stress_sigma_, stress_rng_);   // no-op unless p > 0 or sigma > 0
     return gcam63::to_flow_texture(f, 1.0f / (float)f.gray_w, 1.0f / (float)f.gray_h, true);
 }
 

@@ -1451,9 +1451,78 @@ struct CameraView: View {
                     Text("Replaces EVERY other merge algorithm with our bit-exact reproduction of Google Camera 6.3.017's SABRE merge (alignment, robustness, unblocker, merge, resolve), running on the GPU with Google's own tuning read from the bundled GCam 6.3 library. 1x merges at 12 MP (JPEG: GCam finishing, then RAISR 2x to 48 MP); 2x merges on the 2x grid (48 MP). DNG: the merged linear image in the layout Lightroom expects. BGGR sensors (iPhone); if it cannot run, the other engines are used. Off by default.")
                         .font(.footnote).foregroundColor(.secondary)
                     if cam.tuningParams.gcam63_sabre_enabled {
+                        Toggle("Robustness", isOn: $cam.tuningParams.gcam63_robustness)
+                        Text("On: GCam's exact rejection. Off: no rejection, every frame merges with weight 1 everywhere (ghosts show; the masks are all white).")
+                            .font(.footnote).foregroundColor(.secondary)
+                        DisclosureGroup("GCam 6.3 SABRE: robustness tuning") {
+                            Text(cam.tuningParams.gcam63RobustnessIsDefault ? "Exact GCam 6.3" : "Modified (not GCam-exact)")
+                                .font(.footnote).foregroundColor(cam.tuningParams.gcam63RobustnessIsDefault ? .secondary : .orange)
+                            ispRow("RGB colour-difference multiplier", $cam.tuningParams.gcam63_rob_mult_rgb, 0.0...1.0, "%.3f")
+                            Text("Strictness of the colour comparison where all three channels are used (GCam 0.15). Higher = rejects more.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Green-only colour-difference multiplier", $cam.tuningParams.gcam63_rob_mult_green, 0.0...6.0, "%.2f")
+                            Text("Strictness of the green comparison in detailed areas (GCam 1.5). Higher = rejects more.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Green-only trigger (x green noise)", $cam.tuningParams.gcam63_rob_green_ratio, 1.0...10.0, "%.2f")
+                            Text("A pixel is compared on green only when its green variance exceeds this many times the noise (GCam 3). Lower = green-only in more areas.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Motion boost (x)", $cam.tuningParams.gcam63_rob_boost, 1.0...20.0, "%.1f")
+                            Text("Extra strictness where the flow varies locally on textured areas (GCam 6).")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Motion-boost variance gate (x noise)", $cam.tuningParams.gcam63_rob_boost_var, 1.0...100.0, "%.0f")
+                            Text("The boost applies only where the local variance exceeds this many times the noise (GCam 25). Lower = boost in more areas.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Motion threshold factor", $cam.tuningParams.gcam63_rob_motion_factor, 0.0...0.001, "%.5f")
+                            Text("Local flow variation above (2016 / guide width) x this enables the boost (GCam 0.0001). Lower = more areas boosted.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Unblocker threshold factor", $cam.tuningParams.gcam63_rob_unb_factor, 0.0...0.001, "%.5f")
+                            Text("The unblocker acts only where the flow variation exceeds (2016 / guide width) x this (GCam 0.0001).")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Unblocker scale", $cam.tuningParams.gcam63_rob_unb_scale, 0.0...1.0, "%.2f")
+                            Text("How strongly lost fine detail caps the merge (GCam 0.2). Higher = caps more.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Unblocker offset", $cam.tuningParams.gcam63_rob_unb_offset, 0.0...1.0, "%.2f")
+                            Text("Detail-loss ratio at which the unblocker starts (GCam 0.45). Lower = starts earlier.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Dilate divisor", $cam.tuningParams.gcam63_rob_dilate_div, 1.0...10.0, "%.2f")
+                            Text("A frame is fully rejected when its 5x5 rejection sum reaches this (GCam 3). Lower = rejection spreads further; 6 halves it.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Noise model (x GCam)", $cam.tuningParams.gcam63_rob_noise_mult, 0.25...4.0, "%.2f")
+                            Text("Scales the noise estimate used by the guide and the rejection (GCam x1). Higher = tolerates more difference (rejects less).")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Accumulated weight scale (x GCam)", $cam.tuningParams.gcam63_rob_wscale_mult, 0.25...4.0, "%.2f")
+                            Text("Scales the frame-count normalisation of the accumulated mask (GCam x1: 15 for 4..15 frames); changes where the demosaic fallback blends in.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            Button("Reset to GCam 6.3 defaults") {
+                                cam.tuningParams.resetGcam63RobustnessTuning()
+                            }
+                        }
                         Toggle("Save robustness mask", isOn: $cam.tuningParams.gcam63_sabre_save_mask)
                         Text("Saves GCam-style masks to Photos beside the output: per comparison frame the rejection weight and the dilated weight (white = merged), and the fraction of frames merged.")
                             .font(.footnote).foregroundColor(.secondary)
+                        Toggle("Robustness stress test (Google's alignment corruption)", isOn: $cam.tuningParams.gcam63_stress)
+                        Text("Switches on Google Camera 6.3's own debug hook that corrupts the alignment before the merge (reproduced bit-exactly): a fraction of the tiles is thrown about 64 px off at random and every tile vector gets random noise. The shot is then merged twice with the SAME corrupted alignment: robustness on (_stress_robustON) and robustness off (_stress_robustOFF), so you can see what the rejection catches. Saved masks are the robustness-on run's. Off by default.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        if cam.tuningParams.gcam63_stress {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text("Corrupted tile fraction")
+                                    Spacer()
+                                    Text(String(format: "%.1f %%", Double(cam.tuningParams.gcam63_stress_p) * 100.0))
+                                        .foregroundColor(.secondary)
+                                        .monospacedDigit()
+                                }
+                                Slider(value: $cam.tuningParams.gcam63_stress_p, in: 0.0...1.0)
+                            }
+                            Text("Google's corrupted-fraction flag: each tile is thrown 64 x N(0,1) px off with this probability (default 20 %).")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Vector noise \u{03C3} (px)", $cam.tuningParams.gcam63_stress_sigma, 0.0...8.0, "%.2f")
+                            Text("Google's noise flag: N(0,1) times this many pixels added to every tile vector (default 1.0).")
+                                .font(.footnote).foregroundColor(.secondary)
+                            Button("Reset stress test to defaults") {
+                                cam.tuningParams.resetGcam63Stress()
+                            }
+                        }
                     }
                 }
 

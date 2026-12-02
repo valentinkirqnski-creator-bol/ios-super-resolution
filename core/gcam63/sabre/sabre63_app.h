@@ -8,6 +8,9 @@
 //                                                  (core/gcam63/finish); 1x: + RAISR 2x -> 48 MP
 //   <stem>.gcam63_legacy.dng                       only if the finishing fails: the merge in the app's own DNG layout,
 //                                                  for the app's current JPEG export (fallback)
+// Stress test (Config::gcam63_stress, GCam's own alignment-corruption hook, cpu/stress.h): instead of <dng_path>,
+//   <stem>_stress_robustON.dng / <stem>_stress_robustOFF.dng (same corrupted flow, robustness on / off), each with its
+//   <stem>_stress_robust{ON,OFF}.gcam63.jpg in JPEG mode; the masks (named as above) are the ON run's.
 // Mode: Config::scale <= 1.5 -> the reference's --mode 1x, else --mode full2x. Returns the preview, or an empty Image
 // with the reason in *why (the caller then runs the other engines).
 #pragma once

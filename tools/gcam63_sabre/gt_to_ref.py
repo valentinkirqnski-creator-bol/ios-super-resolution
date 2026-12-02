@@ -12,6 +12,7 @@ g = np.load(os.path.join(work, 'merged_rgb_u16.npy'), mmap_mode='r')
 ax0, ax1, ay0, ay1 = m.get('rectA_out', m['rectA'])
 bx0, bx1, by0, by1 = m['rectB']
 np.ascontiguousarray(g[ay0 - by0:ay1 - by0, ax0 - bx0:ax1 - bx0]).astype('<u2').tofile(os.path.join(ref, 'ours_rgb_u16.raw'))
+del g   # release the memory map before the folder is deleted (Windows keeps mapped files locked)
 P = os.path.join(work, 'passes')
 for role, name in (('rejection', 'rejection'), ('dilate', 'dilate')):
     for f in glob.glob(os.path.join(P, 'f*_*_%s_att0.npy' % role)):

@@ -186,12 +186,23 @@ inline void sb_mul128(sb_u64 a, sb_u64 b, SB_THREAD sb_u64 &hi, SB_THREAD sb_u64
 #define SB_ALU_EXP_UP (SB_ALU_EXP_DIFF + 25u * 1048576u)   // slots of 2^23 bits, see SB_ALU_HDR_EXPUP
 #define SB_ALU_EXP_E0 102
 #define SB_ALU_EXP_NB 25
+// POSITIVE exp2 arguments (merge: an indefinite quantised covariance gives dist < 0): this GPU deviates there too
+// (measured by tools/gcam63_sabre/exp2_pos_probe.py; the reference sabre63_repro assumed correct rounding). Binades
+// 103 .. 126 tabulated (none below, none in 104), >= 127 by the fractional part x - floor(x). Offsets in the header.
+#define SB_ALU_HDR_EXPP_DIFF 4                // header int: byte offset of 24 x 2^23-bit diff bitmaps
+#define SB_ALU_HDR_EXPP_UP 5                  // header int: byte offset of the positive up slots
+#define SB_ALU_HDR_EXPP_SLOTS 6               // header int: byte offset of the 24 positive up-slot ints (-1 none)
+// (version 3; version 2 kept the 24 slots at header ints 48..71, which overran the 256-byte header into the first 8
+//  UNORM8 entries: q = 0..7 read as 13..20 x 2^-149 instead of q / 65280 -- the full2x merge's fw)
+#define SB_ALU_EXPP_E0 103
+#define SB_ALU_EXPP_NB 24
 
 typedef SB_DEV const sb_u8 *sb_alu_t;
 
 inline bool sb_bit(sb_alu_t alu, sb_u32 off, sb_u32 idx) { return ((alu[off + (idx >> 3)] >> (idx & 7u)) & 1u) != 0u; }
 inline float sb_alu_f32(sb_alu_t alu, sb_u32 off, sb_u32 idx) { return ((SB_DEV const float *)(alu + off))[idx]; }
-inline int sb_alu_i32(sb_alu_t alu, sb_u32 idx) { return ((SB_DEV const int *)alu)[idx]; }
+inline int sb_alu_i32(sb_alu_t alu, sb_u32 idx) { return ((SB_DEV const int *)alu)[id)SB63",
+R"SB63(x]; }
 // +-1 ulp deviation of a 2-bit table entry: returns 0, +1 or -1
 inline int sb_dev(sb_alu_t alu, sb_u32 diff_off, sb_u32 up_off, sb_u32 idx) {
     if (!sb_bit(alu, diff_off, idx)) return 0;
@@ -212,8 +223,7 @@ inline float sb_h2f(sb_u32 h) {
 }
 // float -> half bits; rtz = round toward zero (saturating to 65504), else round to nearest even
 inline sb_u32 sb_f2h(float f, bool rtz) {
-    const sb_u32 u = sb_fbits)SB63",
-R"SB63((f);
+    const sb_u32 u = sb_fbits(f);
     const sb_u32 s = (u >> 16) & 0x8000u;
     const sb_u32 a = u & 0x7fffffffu;
     if (a >= 0x7f800000u) return s | 0x7c00u | (a > 0x7f800000u ? 0x200u : 0u);
@@ -420,7 +430,8 @@ inline sb_u64 sb_exp2_tab(int j) {
 // rounded to nearest even (subnormal results included). Equality with the reference's libm expression on all
 // 2^32 inputs is checked by tools/gcam63_sabre/check_alu (with the exception list below when non-empty).
 inline float sb_exp2_dr(float x) {
-    const sb_u32 u = sb_fbits(x);
+    const sb_u32 u = sb_fbits)SB63",
+R"SB63((x);
     // the reference expression's two values (of 2^32) that differ from the correctly rounded result
     if (u == 0x3b429d37u) return sb_bitsf(0x3f804384u);
     if (u == 0xbcf3a937u) return sb_bitsf(0x3f7ac6b0u);
@@ -436,8 +447,7 @@ inline float sb_exp2_dr(float x) {
     const int E = ex - 150;   // x = +-M 2^E
     sb_i64 I;                 // integer part of |x|
     sb_u64 F;                 // fractional part of |x|, Q62
-    if (E >= 0) { I = (sb_i64)(M )SB63",
-R"SB63(<< E); F = 0ull; }
+    if (E >= 0) { I = (sb_i64)(M << E); F = 0ull; }
     else {
         const int d = -E;     // 1 .. 53
         I = d >= 24 ? 0 : (sb_i64)(M >> d);
@@ -485,8 +495,27 @@ R"SB63(<< E); F = 0ull; }
 // gpu::g_exp2: the reference's value plus the GPU's measured +-1 ulp deviations for negative x in the exponent
 // range 87 .. 132 (|x| in [2^-40, 64)). Deviations are zero below binade 102 and in binade 103; above |x| = 1 the
 // deviation equals that of the fractional part x - floor(x) - 1 (checked exhaustively when the blob is built).
+inline float sb_g_exp2_pos(sb_alu_t alu, float x, float r) {
+    sb_u32 u = sb_fbits(x);
+    int e = (int)((u >> 23) & 255u);
+    if (e < SB_ALU_EXPP_E0 || e > 132) return r;
+    if (e >= 127) {
+        const float xf = x - sb_floor(x);             // exact, [0, 1)
+        if (xf == 0.0f) return r;                     // integral x: no deviation (checked)
+        u = sb_fbits(xf);
+        e = (int)((u >> 23) & 255u);
+        if (e < SB_ALU_EXPP_E0) return r;
+    }
+    const int bi = e - SB_ALU_EXPP_E0;   // 0 .. 23
+    const sb_u32 idx = u & 0x7fffffu;
+    if (!sb_bit(alu, (sb_u32)sb_alu_i32(alu, SB_ALU_HDR_EXPP_DIFF) + (sb_u32)bi * 1048576u, idx)) return r;
+    const int slot = sb_alu_i32(alu, (sb_u32)sb_alu_i32(alu, SB_ALU_HDR_EXPP_SLOTS) / 4u + (sb_u32)bi);
+    const bool up = slot >= 0 && sb_bit(alu, (sb_u32)sb_alu_i32(alu, SB_ALU_HDR_EXPP_UP) + (sb_u32)slot * 1048576u, idx);
+    return sb_bitsf(sb_fbits(r) + (up ? 1u : 0xffffffffu));
+}
 inline float sb_g_exp2(sb_alu_t alu, float x) {
     const float r = sb_exp2_dr(x);
+    if (x > 0.0f) return sb_g_exp2_pos(alu, x, r);
     if (!(x < 0.0f)) return r;
     sb_u32 u = sb_fbits(x);
     int e = (int)((u >> 23) & 255u);
@@ -649,7 +678,8 @@ inline float sb_f32_bilerp(float t0, float t1, float t2, float t3, int W0, int W
     if (sh > 0) {
         if (Q > 0) {
             const sb_i64 fr = Q & (((sb_i64)1 << sh) - 1);
-            bool up;
+            bool u)SB63",
+R"SB63(p;
             if (sh >= 5) up = fr >= ((sb_i64)17 << (sh - 5));
             else up = (fr << 5) >= ((sb_i64)17 << sh);
             R = ((Q >> sh) + (up ? 1 : 0)) * ((sb_i64)1 << sh);
@@ -673,6 +703,7 @@ struct SbGuideP {
     float cov_rg_f[4];
     float cov_b_f[2];
     float force_rgb;
+    float green_ratio;        // green-only trigger: gvar > green_ratio * gvn (GCam shader constant 3.0; tunable)
     int W, H, GW, GH;
 };
 struct SbBaseRefP {
@@ -692,6 +723,7 @@ struct SbRejectP {
 };
 struct SbDilateP {
     float ts[4];
+    float inv_div;            // 1 / dilate divisor (GCam: 1.0f / 3.0f; tunable)
     int GW, GH;
 };
 struct SbAccumP {
@@ -707,8 +739,7 @@ struct SbMergeP {
     float frame_w;            // frame_info.w (0 for the base frame)
     int W, H, GW, GH, tw, th;
     int OW, y0, rows;         // output grid width, band start row, band rows
-    int is_base;      )SB63",
-R"SB63(        // the base frame: zero flow, no frame weight
+    int is_base;              // the base frame: zero flow, no frame weight
 };
 struct SbNormP {
     float a_scale, a_bias;
@@ -885,7 +916,8 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
     // second moments: the GPU compiler folds sqrt(v) * sqrt(v) -> v (acc_order 0)
     for (int i = 0; i < 9; ++i) {
         for (int c = 0; c < 3; ++c) m0[c] += tap_rgb[i][c];
-        m1[0] += tap_lin4[i][0];
+  )SB63",
+R"SB63(      m1[0] += tap_lin4[i][0];
         m1[1] = sb_mad(tap_rgb[i][1], tap_rgb[i][1], m1[1]);
         m1[2] += tap_lin4[i][3];
         m0g += tap_g[i][0] + tap_g[i][1];
@@ -909,7 +941,7 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
     sb_sample_lut(lut, nu, nv, ln);
     const float gvn = 2.0f * ln[1];
     float out[4];
-    if (gvar > 3.0f * gvn && P.force_rgb == 0.0f) {
+    if (gvar > P.green_ratio * gvn && P.force_rgb == 0.0f) {
         out[0] = avg[0]; out[1] = center_green; out[2] = avg[2];
         out[3] = -sb_max(rgbvar[1], gvar);
     } else {
@@ -930,8 +962,7 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
             dx[2] = 0.5f * (g21 - g00); dy[2] = 0.5f * (g01 - g20);
             dx[3] = 0.5f * (g31 - g10); dy[3] = 0.5f * (g11 - g30);
             for (int i = 0; i < 4; ++i) {
-                st0 = sb_mad(dx)SB63",
-R"SB63([i], dx[i], st0);
+                st0 = sb_mad(dx[i], dx[i], st0);
                 st1 = sb_mad(dy[i], dy[i], st1);
                 st2 = sb_mad(dx[i], dy[i], st2);
             }
@@ -1060,7 +1091,7 @@ inline sb_u32 sb_dilate_pixel(sb_alu_t alu, SbDilateP P, SB_DEV const sb_u8 *rej
     SB_G(1.5f, 1.5f); r += g[1];
 #undef SB_G
 #undef SB_D4
-    r = r * SB_K_1_3;
+    r = r * P.inv_div;
     return sb_to_unorm8(1.0f - r);
 }
 
@@ -1120,17 +1151,23 @@ inline void sb_merge_pixel(sb_alu_t alu, SbMergeP P, SB_DEV const sb_u16 *raw, S
             const int px = ix + x, py = iy + y;
             const float ox = subx + (float)x, oy = suby + (float)y;
             const float v = sb_raw_px(raw, P.W, P.H, px, py);
-            const int ind = ((py & 1) << 1) + (px & 1);
+            const int ind = )SB63",
+R"SB63(((py & 1) << 1) + (px & 1);
             int ch, gi;   // BAYER_BGGR: site 0 blue (gains[3]), 1 / 2 green (gains[1] / [2]), 3 red (gains[0])
             if (ind == 0) { ch = 2; gi = 3; }
             else if (ind == 1) { ch = 1; gi = 1; }
             else if (ind == 2) { ch = 1; gi = 2; }
             else { ch = 0; gi = 0; }
             const float c = sb_mad(v, P.gains[gi], P.blt[gi]);
-            const float oxx = ox * ox, oyy = oy * oy, oxy = ox * oy;
+            const float oxx = ox * ox, oyy = oy * oy;
             const float t1 = oxx * cx;
             const float t2 = sb_mad(oyy, cy, t1);
-            const float dist = sb_mad(oxy * cz, 2.0f, t2);
+            // cross term ((ox * oy) * cz) * 2: Google's GPU compile multiplies the first tap row (y = -1) as
+            // ox * (oy * cz) (oy * cz shared by the row), the other rows as (ox * oy) * cz. Found with
+            // scratchpad/g63fix/mergeoracle.py (the GCam-identical merge GLSL on this PC's GPU vs this model):
+            // with it every fp16 accumulator of burst12 1x is identical after every frame.
+            const float cross = (y == -1) ? ox * (oy * cz) : (ox * oy) * cz;
+            const float dist = sb_mad(cross, 2.0f, t2);
             const float w = sb_g_exp2(alu, -0.5f * dist) + SB_K_5EM5;
             for (int k = 0; k < 3; ++k) {
                 const float ci = (k == ch) ? c : 0.0f;
@@ -1163,8 +1200,7 @@ inline void sb_norm_pixel(sb_alu_t alu, SbNormP P, SB_DEV const sb_u8 *accum, fl
 
 kernel void sb_k_guide(constant SbGuideP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
                        device const ushort *raw [[buffer(2)]], device const float *lut [[buffer(3)]],
-                       device const float *tcx [[bu)SB63",
-R"SB63(ffer(4)]], device const float *tcy [[buffer(5)]],
+                       device const float *tcx [[buffer(4)]], device const float *tcy [[buffer(5)]],
                        device ushort *guide [[buffer(6)]], device uint *cov [[buffer(7)]],
                        uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;

@@ -10,7 +10,13 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
+#include <string>
+
+// The parameter generators (port of gcam63_finish_repro/src/pg_* + gf_shot), namespace gf63g, compiled in THIS
+// translation unit (unity) so that no target source list changes. See gen/gf63g_unity.inc.
+#include "gen/gf63g_unity.inc"
 
 // ------------------------------------------------------------------------------------------- derived (exact)
 // gcam63_finish_repro/src/st_params.cpp: pr_inputs + derive_yuv_params, same operation order.
@@ -217,61 +223,71 @@ void to_stage(const double M[9], float m[9]) {
     for (int k = 0; k < 3; k++)
         for (int c = 0; c < 3; c++) m[k * 3 + c] = (float)M[c * 3 + k];
 }
+bool any_nonzero(const double* v, int n) {
+    for (int i = 0; i < n; i++)
+        if (v[i] != 0.0) return true;
+    return false;
+}
 
-}  // namespace
+// Gcam63FinishMeta -> the generators' DNG input (exactly the values make_shot.py writes into shot.txt).
+// Returns false with `why` when a field the AE needs is missing (the tables only need the colour matrix).
+bool shot_dng_from_meta(const Gcam63FinishMeta& m, gf63g::ShotDng& d, std::string& why) {
+    why.clear();
+    const double* cm = any_nonzero(m.color_matrix2, 9) ? m.color_matrix2
+                       : (any_nonzero(m.color_matrix1, 9) ? m.color_matrix1 : nullptr);
+    if (cm) for (int i = 0; i < 9; i++) d.color_matrix2[i] = cm[i];
+    else why = "no DNG ColorMatrix";
+    d.exposure_s = m.exposure_time_s;
+    for (int c = 0; c < 3; c++) d.as_shot_neutral[c] = m.as_shot_neutral[c] > 0.0 ? m.as_shot_neutral[c] : 1.0;
+    d.noise_S = m.noise_profile_count >= 2 ? m.noise_profile[0] : 0.0;
+    d.noise_O = m.noise_profile_count >= 2 ? m.noise_profile[1] : 0.0;
+    for (int i = 0; i < 4; i++) d.black[i] = m.black_level[i];
+    d.white = (int)m.white_level;
+    d.bayer = m.bayer;
+    if (why.empty() && !(m.as_shot_neutral[0] > 0.0 && m.as_shot_neutral[1] > 0.0 && m.as_shot_neutral[2] > 0.0))
+        why = "no AsShotNeutral";
+    if (why.empty() && !(m.exposure_time_s > 0.0)) why = "no exposure time";
+    if (why.empty() && !(m.white_level > 0.f)) why = "no white level";
+    if (why.empty() && (m.bayer < 1 || m.bayer > 4)) why = "unknown CFA pattern";
+    return why.empty();
+}
 
-bool gf63_params_generate(const Gcam63FinishMeta& meta, const Gf63LibConsts& K, int mw, int mh, int final_w,
-                          int final_h, Gf63Params& P, std::string& err, const uint16_t* merged) {
-    // ---- crop / sizes (exact: as GCam hands the merge to FinishRaw, from the caller's crop)
-    P.crop_x0 = meta.crop_x0; P.crop_y0 = meta.crop_y0;
-    P.crop_x1 = meta.crop_x1 > 0 ? meta.crop_x1 : mw;
-    P.crop_y1 = meta.crop_y1 > 0 ? meta.crop_y1 : mh;
-    const int W = P.crop_x1 - P.crop_x0, H = P.crop_y1 - P.crop_y0;
-    if (W < 64 || H < 64 || P.crop_x0 < 0 || P.crop_y0 < 0 || P.crop_x1 > mw || P.crop_y1 > mh) {
-        err = "bad crop";
-        return false;
+// The generators' outputs -> the stage parameters (gcam63_finish_repro gfinish.cpp shot_params()).
+void fill_from_shot(const gf63g::ShotParams& sp, Gf63Params& P) {
+    const gf63g::FinishTables& T = sp.tables;
+    P.yuv_ow = T.yuv_ow; P.yuv_oh = T.yuv_oh;
+    P.box_log2 = T.box_log2;
+    for (int i = 0; i < 4; i++) P.yuv_black[i] = T.yuv_black[i];
+    for (int c = 0; c < 3; c++) {
+        P.luma_strength[c] = T.luma_strength[c];
+        P.luma_revert[c] = T.luma_revert[c];
+        P.chroma_strength[c] = T.chroma_strength[c];
+        P.cm1_lo[c] = T.cm1_lo[c]; P.cm1_hi[c] = T.cm1_hi[c];
+        P.cm2_lo[c] = T.cm2_lo[c]; P.cm2_hi[c] = T.cm2_hi[c];
     }
-    P.yuv_ow = ceil_to(W, 128);
-    P.yuv_oh = ceil_to(H, 16);
-    P.box_log2 = 2;
-    P.gu_factor = 4;
-    P.final_w = final_w;
-    P.final_h = final_h;
-    P.jpeg_quality = meta.jpeg_quality > 0 ? meta.jpeg_quality : 95;
-    const int SW = W >> P.box_log2, SH = H >> P.box_log2;
+    for (int i = 0; i < 9; i++) { P.cm1[i] = T.cm1[i]; P.cm2[i] = T.cm2[i]; P.ccm[i] = T.ccm[i]; }
+    P.gainmap = T.gainmap;
+    P.gm_w = T.gm_w; P.gm_h = T.gm_h;
+    P.gm_white = T.gm_white; P.gm_rate_x = T.gm_rate_x; P.gm_rate_y = T.gm_rate_y; P.gm_pgain = T.gm_pgain;
+    P.nexp = sp.curves.n;
+    P.tc = sp.curves.tc;
+    P.wc = sp.curves.wc;
+    P.g2l.assign(T.g2l, T.g2l + 4096);
+    P.lcf = T.lcf;
+    P.lcf_w = T.lcf_w; P.lcf_h = T.lcf_h;
+    P.dehaze_strength = T.dehaze_strength;
+    P.dehaze_haze = sp.haze;
+    P.gcurve.assign(T.gcurve, T.gcurve + 4096);
+    P.lut3d.assign(T.lut3d, T.lut3d + 3 * 17 * 17 * 17);
+    for (int i = 0; i < 24; i++) P.gu_curves[i] = T.gu_curves[i];
+    P.gu_factor = T.gu_factor;
+    P.gu_luma_sigma = T.gu_luma_sigma;
+    P.gu_bil_sigma = T.gu_bil_sigma;
+}
 
-    // ---- gains + noise: exact derivation (st_params.cpp) from WB, AE net gain and the NoiseProfile
-    float wb[3];
-    if (meta.wb_gains[0] > 0.f && meta.wb_gains[1] > 0.f && meta.wb_gains[2] > 0.f) {
-        for (int c = 0; c < 3; c++) wb[c] = meta.wb_gains[c];
-    } else if (meta.as_shot_neutral[0] > 0.f && meta.as_shot_neutral[1] > 0.f && meta.as_shot_neutral[2] > 0.f) {
-        for (int c = 0; c < 3; c++) wb[c] = meta.as_shot_neutral[1] / meta.as_shot_neutral[c];
-    } else {
-        wb[0] = wb[1] = wb[2] = 1.f;
-    }
-    // TODO(params agent): AE (ComputeAeResults) -> net gain. STUB: the caller's value, else a placeholder AE that
-    // brings the mean green of the crop to 18% (clamped to [0.5, 8]).
-    float net_gain = meta.net_gain > 0.f ? meta.net_gain : 1.0f;
-    if (!(meta.net_gain > 0.f) && merged) {
-        double sum = 0.0;
-        long cnt = 0;
-        const double range = (double)meta.merged_white - (double)meta.merged_black;
-        for (int y = P.crop_y0; y < P.crop_y1; y += 8)
-            for (int x = P.crop_x0; x < P.crop_x1; x += 8) {
-                sum += ((double)merged[((size_t)y * mw + x) * 3 + 1] - meta.merged_black) / range;
-                cnt++;
-            }
-        const double mean = cnt ? std::max(sum / cnt, 1e-4) : 0.12;
-        net_gain = (float)std::min(8.0, std::max(0.5, 0.18 / (mean * wb[1])));
-    }
-    const double S = meta.noise_profile_count >= 2 ? meta.noise_profile[0] : 1e-4;
-    const double O = meta.noise_profile_count >= 2 ? meta.noise_profile[1] : 1e-6;
-    for (int c = 0; c < 3; c++) P.yuv_black[c] = meta.merged_black;
-    P.yuv_black[3] = 0.f;
-    gf63_derive_gains_noise(wb, net_gain, S, O, K, P.yuv_gains, &P.luma_shot, &P.luma_read, P.chroma_shot,
-                            P.chroma_read);
-
-    // ================= STUB (TODO params agent): everything below is a neutral placeholder, NOT GCam's tuning.
+// STUB FALLBACK (only when the library tables cannot be generated): neutral placeholders computed with textbook
+// formulas, NOT GCam's tuning. Everything except crop / sizes / gains / noise.
+bool stub_tables(const Gcam63FinishMeta& meta, int SW, int SH, Gf63Params& P, std::string& err) {
     for (int i = 0; i < 3; i++) { P.luma_strength[i] = 1.f; P.luma_revert[i] = 0.f; P.chroma_strength[i] = 1.f; }
     // YUV (x8, BT.709 weights of the RgbRawToYuv stage) <-> RGB, consistent with GuidedUpsample's output transform
     {
@@ -292,12 +308,10 @@ bool gf63_params_generate(const Gcam63FinishMeta& meta, const Gf63LibConsts& K, 
     }
     // CCM camera -> sRGB from the DNG colour matrix (D65 one preferred), rows normalised
     {
-        const float* cm = meta.calibration_illuminant2 == 21 ? meta.color_matrix2
-                          : (meta.calibration_illuminant1 == 21 ? meta.color_matrix1 : meta.color_matrix2);
-        bool have = false;
-        for (int i = 0; i < 9; i++) have = have || cm[i] != 0.f;
+        const double* cm = meta.calibration_illuminant2 == 21 ? meta.color_matrix2
+                           : (meta.calibration_illuminant1 == 21 ? meta.color_matrix1 : meta.color_matrix2);
         double M[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-        if (have) {
+        if (any_nonzero(cm, 9)) {
             const double srgb2xyz[9] = {0.4124564, 0.3575761, 0.1804375, 0.2126729, 0.7151522,
                                         0.0721750, 0.0193339, 0.1191920, 0.9503041};
             double xyz2cam[9], s2c[9], c2s[9];
@@ -350,7 +364,169 @@ bool gf63_params_generate(const Gcam63FinishMeta& meta, const Gf63LibConsts& K, 
         for (int k = 0; k < 4; k++) { P.gu_curves[c * 4 + k] = (float)k; P.gu_curves[12 + c * 4 + k] = (float)k; }
     P.gu_luma_sigma = 6.f;
     P.gu_bil_sigma = 100.f;
-    // ================= end of STUB
-    P.source = "generated (gains/noise derived; AE, curves, haze, tables = STUB placeholders)";
+    return true;
+}
+
+// STUB FALLBACK AE net gain (only when GCam's AE could not run): brings the mean green of the crop to 18%.
+float stub_net_gain(const Gcam63FinishMeta& meta, const Gf63Params& P, const uint16_t* merged, int mw, float wb_g) {
+    if (!merged) return 1.0f;
+    double sum = 0.0;
+    long cnt = 0;
+    const double range = (double)meta.merged_white - (double)meta.merged_black;
+    for (int y = P.crop_y0; y < P.crop_y1; y += 8)
+        for (int x = P.crop_x0; x < P.crop_x1; x += 8) {
+            sum += ((double)merged[((size_t)y * mw + x) * 3 + 1] - meta.merged_black) / range;
+            cnt++;
+        }
+    const double mean = cnt ? std::max(sum / cnt, 1e-4) : 0.12;
+    return (float)std::min(8.0, std::max(0.5, 0.18 / (mean * wb_g)));
+}
+
+bool run_ae(const gf63g::Lib& lib, const Gcam63FinishMeta& meta, gf63g::ShotAe& ae, std::string& why) {
+    gf63g::ShotInput in;
+    if (!shot_dng_from_meta(meta, in.dng, why)) return false;
+    const Gcam63FinishBaseRaw& r = meta.base_raw;
+    if (!r.data || r.w < 32 || r.h < 32) { why = "no base frame raw"; return false; }
+    in.base_raw = r.data;
+    in.raw_w = r.w;
+    in.raw_h = r.h;
+    in.raw_stride = r.row_stride > 0 ? r.row_stride : r.w;
+    const char* e = nullptr;
+    if (!gf63g::shot_compute_ae(lib, in, &ae, &e)) { why = e ? e : "AE failed"; return false; }
+    return true;
+}
+
+}  // namespace
+
+bool gcam63_finish_compute_ae(const Gcam63FinishMeta& meta, const char* lib_path, Gcam63FinishAe& out, std::string& err) {
+    out = Gcam63FinishAe();
+    gf63g::Lib lib;
+    if (!lib_path || !gf63_lib_load_image(lib_path, lib.bytes, err)) {
+        if (!lib_path) err = "no library path";
+        out.note = err;
+        return false;
+    }
+    gf63g::ShotAe ae;
+    std::string why;
+    if (!run_ae(lib, meta, ae, why)) {
+        err = why;
+        out.note = why;
+        return false;
+    }
+    out.valid = true;
+    out.x628 = ae.x628;
+    out.net_gain = ae.net_gain;
+    out.hdr_ratio = ae.hdr_ratio;
+    out.short_tet = ae.short_tet;
+    out.long_tet = ae.long_tet;
+    return true;
+}
+
+bool gf63_params_generate(const Gcam63FinishMeta& meta, const Gf63LibConsts& K, const std::string& lib_path, int mw,
+                          int mh, int final_w, int final_h, Gf63Params& P, std::string& err, const uint16_t* merged) {
+    // ---- crop / sizes (exact: as GCam hands the merge to FinishRaw, from the caller's crop)
+    P.crop_x0 = meta.crop_x0; P.crop_y0 = meta.crop_y0;
+    P.crop_x1 = meta.crop_x1 > 0 ? meta.crop_x1 : mw;
+    P.crop_y1 = meta.crop_y1 > 0 ? meta.crop_y1 : mh;
+    const int W = P.crop_x1 - P.crop_x0, H = P.crop_y1 - P.crop_y0;
+    if (W < 64 || H < 64 || P.crop_x0 < 0 || P.crop_y0 < 0 || P.crop_x1 > mw || P.crop_y1 > mh) {
+        err = "bad crop";
+        return false;
+    }
+    P.yuv_ow = ceil_to(W, 128);
+    P.yuv_oh = ceil_to(H, 16);
+    P.box_log2 = 2;
+    P.gu_factor = 4;
+    P.final_w = final_w;
+    P.final_h = final_h;
+    P.jpeg_quality = meta.jpeg_quality > 0 ? meta.jpeg_quality : 95;
+    for (int c = 0; c < 3; c++) P.yuv_black[c] = meta.merged_black;
+    P.yuv_black[3] = 0.f;
+    std::string notes;
+
+    // ---- the DNG fields, the library image (read for this generation only, freed on return)
+    gf63g::ShotInput in;
+    std::string dng_why;
+    const bool dng_ok = shot_dng_from_meta(meta, in.dng, dng_why);
+    in.in_w = W;
+    in.in_h = H;
+    gf63g::Lib lib;
+    std::string lib_err;
+    const bool have_lib = gf63_lib_load_image(lib_path, lib.bytes, lib_err);
+    if (!have_lib) notes += "library: " + lib_err + "; ";
+
+    // ---- AE (FinishImage ComputeAeResults): precomputed (meta.ae), else on meta.base_raw, else STUB FALLBACK
+    gf63g::ShotAe ae;
+    bool ae_ok = false;
+    if (meta.net_gain > 0.f) {
+        notes += "AE skipped (meta.net_gain forced); ";
+    } else if (meta.ae.valid) {
+        ae.x628 = meta.ae.x628;
+        ae.net_gain = meta.ae.net_gain;
+        ae.hdr_ratio = meta.ae.hdr_ratio;
+        ae.short_tet = meta.ae.short_tet;
+        ae.long_tet = meta.ae.long_tet;
+        ae_ok = true;
+    } else if (have_lib) {
+        std::string why;
+        ae_ok = run_ae(lib, meta, ae, why);
+        if (!ae_ok) notes += "AE: " + (meta.ae.note.empty() ? why : meta.ae.note) + "; ";
+    } else if (!meta.ae.note.empty()) {
+        notes += "AE: " + meta.ae.note + "; ";
+    }
+    float wb[3];
+    gf63g::shot_wb(in.dng, wb);
+    if (meta.wb_gains[0] > 0.f && meta.wb_gains[1] > 0.f && meta.wb_gains[2] > 0.f)
+        for (int c = 0; c < 3; c++) wb[c] = meta.wb_gains[c];
+    if (!ae_ok) {
+        // ================= STUB FALLBACK (marked): GCam's AE did not run -- placeholder AE values, NOT GCam's.
+        ae = gf63g::ShotAe();
+        ae.net_gain = meta.net_gain > 0.f ? meta.net_gain : stub_net_gain(meta, P, merged, mw, wb[1]);
+        ae.hdr_ratio = 2.0f;   // typical GCam HDR ratio of daylight shots (1.7 .. 3.5 in the reference matrix)
+        if (have_lib && in.dng.exposure_s > 0.0) {   // x628 = TET(frame) * Tuning[0] needs only the tuning
+            gf63g::aerun::AeTuning t;
+            if (gf63g::aerun::ae_tuning_load(lib, &t)) {
+                gf63g::aerun::AeFrameMeta f{};
+                f.exposure_time_ms = (float)(in.dng.exposure_s * 1000.0);
+                f.analog_gain = 1.0f;
+                f.applied_digital_gain = 1.0f;
+                ae.x628 = gf63g::aerun::frame_tet(f) * t.tuning0;
+            }
+        }
+    }
+
+    // ---- curves, haze, constant tables (library) -- else the STUB FALLBACK tables
+    bool tables_ok = false;
+    if (have_lib && (dng_ok || any_nonzero(in.dng.color_matrix2, 9))) {
+        // heap: ShotParams holds the tables (~50 KB); the processing queue's thread stack is 512 KB
+        std::unique_ptr<gf63g::ShotParams> sp(new gf63g::ShotParams());
+        const char* e = nullptr;
+        if (gf63g::shot_finish_params(lib, in, ae, sp.get(), &e)) {
+            fill_from_shot(*sp, P);
+            tables_ok = true;
+        } else {
+            notes += std::string("tables: ") + (e ? e : "failed") + "; ";
+        }
+    } else if (have_lib) {
+        notes += "tables: " + dng_why + "; ";
+    }
+    std::vector<uint8_t>().swap(lib.bytes);
+    if (!tables_ok && !stub_tables(meta, W >> P.box_log2, H >> P.box_log2, P, err)) return false;
+
+    // ---- gains + noise: exact derivation (st_params.cpp) from WB, AE net gain and the NoiseProfile
+    const double S = meta.noise_profile_count >= 2 ? meta.noise_profile[0] : 1e-4;
+    const double O = meta.noise_profile_count >= 2 ? meta.noise_profile[1] : 1e-6;
+    if (meta.noise_profile_count < 2) notes += "no NoiseProfile (placeholder noise); ";
+    gf63_derive_gains_noise(wb, ae.net_gain, S, O, K, P.yuv_gains, &P.luma_shot, &P.luma_read, P.chroma_shot,
+                            P.chroma_read);
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "net gain %.6g, HDR ratio %.6g, haze %.6g, %d exposures", ae.net_gain, ae.hdr_ratio,
+                  P.dehaze_haze, P.nexp);
+    if (ae_ok && tables_ok) {
+        P.source = std::string("generated (GCam AE / curves / tables): ") + buf;
+    } else {
+        P.source = std::string("STUB FALLBACK (") + (ae_ok ? "" : "AE placeholder; ") +
+                   (tables_ok ? "" : "tables placeholder; ") + notes + "): " + buf;
+    }
     return true;
 }

@@ -27,6 +27,7 @@ struct SbGuideP {
     float cov_rg_f[4];
     float cov_b_f[2];
     float force_rgb;
+    float green_ratio;        // green-only trigger: gvar > green_ratio * gvn (GCam shader constant 3.0; tunable)
     int W, H, GW, GH;
 };
 struct SbBaseRefP {
@@ -46,6 +47,7 @@ struct SbRejectP {
 };
 struct SbDilateP {
     float ts[4];
+    float inv_div;            // 1 / dilate divisor (GCam: 1.0f / 3.0f; tunable)
     int GW, GH;
 };
 struct SbAccumP {
@@ -262,7 +264,7 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
     sb_sample_lut(lut, nu, nv, ln);
     const float gvn = 2.0f * ln[1];
     float out[4];
-    if (gvar > 3.0f * gvn && P.force_rgb == 0.0f) {
+    if (gvar > P.green_ratio * gvn && P.force_rgb == 0.0f) {
         out[0] = avg[0]; out[1] = center_green; out[2] = avg[2];
         out[3] = -sb_max(rgbvar[1], gvar);
     } else {
@@ -412,7 +414,7 @@ inline sb_u32 sb_dilate_pixel(sb_alu_t alu, SbDilateP P, SB_DEV const sb_u8 *rej
     SB_G(1.5f, 1.5f); r += g[1];
 #undef SB_G
 #undef SB_D4
-    r = r * SB_K_1_3;
+    r = r * P.inv_div;
     return sb_to_unorm8(1.0f - r);
 }
 
@@ -479,10 +481,15 @@ inline void sb_merge_pixel(sb_alu_t alu, SbMergeP P, SB_DEV const sb_u16 *raw, S
             else if (ind == 2) { ch = 1; gi = 2; }
             else { ch = 0; gi = 0; }
             const float c = sb_mad(v, P.gains[gi], P.blt[gi]);
-            const float oxx = ox * ox, oyy = oy * oy, oxy = ox * oy;
+            const float oxx = ox * ox, oyy = oy * oy;
             const float t1 = oxx * cx;
             const float t2 = sb_mad(oyy, cy, t1);
-            const float dist = sb_mad(oxy * cz, 2.0f, t2);
+            // cross term ((ox * oy) * cz) * 2: Google's GPU compile multiplies the first tap row (y = -1) as
+            // ox * (oy * cz) (oy * cz shared by the row), the other rows as (ox * oy) * cz. Found with
+            // scratchpad/g63fix/mergeoracle.py (the GCam-identical merge GLSL on this PC's GPU vs this model):
+            // with it every fp16 accumulator of burst12 1x is identical after every frame.
+            const float cross = (y == -1) ? ox * (oy * cz) : (ox * oy) * cz;
+            const float dist = sb_mad(cross, 2.0f, t2);
             const float w = sb_g_exp2(alu, -0.5f * dist) + SB_K_5EM5;
             for (int k = 0; k < 3; ++k) {
                 const float ci = (k == ch) ? c : 0.0f;

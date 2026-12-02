@@ -259,25 +259,33 @@ std::string gf63_md5_hex(const uint8_t* data, size_t n) {
     return std::string(out, 32);
 }
 
+bool gf63_lib_load_image(const std::string& path, std::vector<uint8_t>& lib, std::string& err) {
+    lib.clear();
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { err = "cannot open " + path; return false; }
+    std::fseek(f, 0, SEEK_END);
+    const long n = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    if (n <= 0) { std::fclose(f); err = "empty " + path; return false; }
+    lib.resize((size_t)n);
+    const bool ok = std::fread(lib.data(), 1, (size_t)n, f) == (size_t)n;
+    std::fclose(f);
+    if (!ok) { std::vector<uint8_t>().swap(lib); err = "cannot read " + path; return false; }
+    const std::string md5 = gf63_md5_hex(lib.data(), lib.size());
+    if (md5 != kLibMd5) {
+        std::vector<uint8_t>().swap(lib);
+        err = "libgcam_jni.so md5 " + md5 + " != expected 6.3.017 " + kLibMd5;
+        return false;
+    }
+    return true;
+}
+
 const Gf63LibConsts* gf63_lib_consts(const std::string& path, std::string& err) {
     std::lock_guard<std::mutex> lk(g_mu);
     auto it = g_cache.find(path);
     if (it != g_cache.end()) return it->second.get();
     std::vector<uint8_t> lib;
-    {
-        FILE* f = std::fopen(path.c_str(), "rb");
-        if (!f) { err = "cannot open " + path; return nullptr; }
-        std::fseek(f, 0, SEEK_END);
-        const long n = std::ftell(f);
-        std::fseek(f, 0, SEEK_SET);
-        if (n <= 0) { std::fclose(f); err = "empty " + path; return nullptr; }
-        lib.resize((size_t)n);
-        const bool ok = std::fread(lib.data(), 1, (size_t)n, f) == (size_t)n;
-        std::fclose(f);
-        if (!ok) { err = "cannot read " + path; return nullptr; }
-    }
-    const std::string md5 = gf63_md5_hex(lib.data(), lib.size());
-    if (md5 != kLibMd5) { err = "libgcam_jni.so md5 " + md5 + " != expected 6.3.017 " + kLibMd5; return nullptr; }
+    if (!gf63_lib_load_image(path, lib, err)) return nullptr;
     std::unique_ptr<Gf63LibConsts> k(new Gf63LibConsts());
     if (!extract(lib, *k, err)) return nullptr;
     const Gf63LibConsts* res = k.get();

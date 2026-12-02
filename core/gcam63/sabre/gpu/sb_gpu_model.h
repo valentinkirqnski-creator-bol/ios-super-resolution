@@ -33,6 +33,16 @@
 #define SB_ALU_EXP_UP (SB_ALU_EXP_DIFF + 25u * 1048576u)   // slots of 2^23 bits, see SB_ALU_HDR_EXPUP
 #define SB_ALU_EXP_E0 102
 #define SB_ALU_EXP_NB 25
+// POSITIVE exp2 arguments (merge: an indefinite quantised covariance gives dist < 0): this GPU deviates there too
+// (measured by tools/gcam63_sabre/exp2_pos_probe.py; the reference sabre63_repro assumed correct rounding). Binades
+// 103 .. 126 tabulated (none below, none in 104), >= 127 by the fractional part x - floor(x). Offsets in the header.
+#define SB_ALU_HDR_EXPP_DIFF 4                // header int: byte offset of 24 x 2^23-bit diff bitmaps
+#define SB_ALU_HDR_EXPP_UP 5                  // header int: byte offset of the positive up slots
+#define SB_ALU_HDR_EXPP_SLOTS 6               // header int: byte offset of the 24 positive up-slot ints (-1 none)
+// (version 3; version 2 kept the 24 slots at header ints 48..71, which overran the 256-byte header into the first 8
+//  UNORM8 entries: q = 0..7 read as 13..20 x 2^-149 instead of q / 65280 -- the full2x merge's fw)
+#define SB_ALU_EXPP_E0 103
+#define SB_ALU_EXPP_NB 24
 
 typedef SB_DEV const sb_u8 *sb_alu_t;
 
@@ -330,8 +340,27 @@ inline float sb_exp2_dr(float x) {
 // gpu::g_exp2: the reference's value plus the GPU's measured +-1 ulp deviations for negative x in the exponent
 // range 87 .. 132 (|x| in [2^-40, 64)). Deviations are zero below binade 102 and in binade 103; above |x| = 1 the
 // deviation equals that of the fractional part x - floor(x) - 1 (checked exhaustively when the blob is built).
+inline float sb_g_exp2_pos(sb_alu_t alu, float x, float r) {
+    sb_u32 u = sb_fbits(x);
+    int e = (int)((u >> 23) & 255u);
+    if (e < SB_ALU_EXPP_E0 || e > 132) return r;
+    if (e >= 127) {
+        const float xf = x - sb_floor(x);             // exact, [0, 1)
+        if (xf == 0.0f) return r;                     // integral x: no deviation (checked)
+        u = sb_fbits(xf);
+        e = (int)((u >> 23) & 255u);
+        if (e < SB_ALU_EXPP_E0) return r;
+    }
+    const int bi = e - SB_ALU_EXPP_E0;   // 0 .. 23
+    const sb_u32 idx = u & 0x7fffffu;
+    if (!sb_bit(alu, (sb_u32)sb_alu_i32(alu, SB_ALU_HDR_EXPP_DIFF) + (sb_u32)bi * 1048576u, idx)) return r;
+    const int slot = sb_alu_i32(alu, (sb_u32)sb_alu_i32(alu, SB_ALU_HDR_EXPP_SLOTS) / 4u + (sb_u32)bi);
+    const bool up = slot >= 0 && sb_bit(alu, (sb_u32)sb_alu_i32(alu, SB_ALU_HDR_EXPP_UP) + (sb_u32)slot * 1048576u, idx);
+    return sb_bitsf(sb_fbits(r) + (up ? 1u : 0xffffffffu));
+}
 inline float sb_g_exp2(sb_alu_t alu, float x) {
     const float r = sb_exp2_dr(x);
+    if (x > 0.0f) return sb_g_exp2_pos(alu, x, r);
     if (!(x < 0.0f)) return r;
     sb_u32 u = sb_fbits(x);
     int e = (int)((u >> 23) & 255u);

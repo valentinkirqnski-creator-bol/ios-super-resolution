@@ -1480,6 +1480,28 @@ struct Config {
     // JPEG output selected: the merge goes through the GCam 6.3 finishing port (core/gcam63/finish) and the engine
     // writes <stem>.gcam63.jpg beside the DNG (1x: + RAISR 2x -> 48 MP)
     bool  gcam63_sabre_jpeg = false;
+    // Robustness: false = no rejection (every comparison frame merges with weight 1; the rest stays exact).
+    bool  gcam63_robustness = true;
+    // Robustness tuning (Settings "GCam 6.3 SABRE: robustness tuning"); < 0 = GCam's own value (exact). Meaning:
+    // core/gcam63/sabre/sabre63_engine.h RobustnessTuning, README.md inventory.
+    float gcam63_rob_mult_rgb = -1.f;
+    float gcam63_rob_mult_green = -1.f;
+    float gcam63_rob_green_ratio = -1.f;
+    float gcam63_rob_boost = -1.f;
+    float gcam63_rob_boost_var = -1.f;
+    float gcam63_rob_motion_factor = -1.f;
+    float gcam63_rob_unb_factor = -1.f;
+    float gcam63_rob_unb_scale = -1.f;
+    float gcam63_rob_unb_offset = -1.f;
+    float gcam63_rob_dilate_div = -1.f;
+    float gcam63_rob_noise_mult = -1.f;
+    float gcam63_rob_wscale_mult = -1.f;
+    // "Robustness stress test" (Settings): GCam 6.3's own alignment-corruption debug hook, exact (core/gcam63/sabre/
+    // cpu/stress.h). SABRE runs twice on the same corrupted flow: <stem>_stress_robustON.dng (robustness on) and
+    // <stem>_stress_robustOFF.dng (robustness off), + .gcam63.jpg each in JPEG mode, masks of the ON run.
+    bool  gcam63_stress = false;
+    float gcam63_stress_p = 0.2f;       // corrupted tile fraction (GCam flag, vaddr 0x1ad11f8)
+    float gcam63_stress_sigma = 1.0f;   // vector noise sigma in gray px (GCam flag, vaddr 0x1ad1270)
     std::string gcam63_lib_path;   // Resources: libgcam_jni.so (6.3.017 arm64, md5-checked; tuning data read at run time)
     std::string gcam63_alu_path;   // Resources: sabre63_alu.bin (GPU-model tables)
     bool  rawlens_lkr_enabled = false;

@@ -135,6 +135,55 @@ struct TuningParams: Equatable, Codable {
     var gcam63_sabre_enabled: Bool = false
     /// GCam-style masks (per-frame rejection / dilated weight, fraction of frames merged) beside the output.
     var gcam63_sabre_save_mask: Bool = false
+    /// Robustness on (exact GCam) / off (no rejection: every frame merges with weight 1).
+    var gcam63_robustness: Bool = true
+    /// Robustness tuning, defaults = GCam 6.3.017 (constants, or x1 multipliers of per-shot values). A value equal to
+    /// its default is sent as -1 = "GCam's own value", so the default path stays bit-exact.
+    var gcam63_rob_mult_rgb: Float = 0.15
+    var gcam63_rob_mult_green: Float = 1.5
+    var gcam63_rob_green_ratio: Float = 3.0
+    var gcam63_rob_boost: Float = 6.0
+    var gcam63_rob_boost_var: Float = 25.0
+    var gcam63_rob_motion_factor: Float = 0.0001
+    var gcam63_rob_unb_factor: Float = 0.0001
+    var gcam63_rob_unb_scale: Float = 0.2
+    var gcam63_rob_unb_offset: Float = 0.45
+    var gcam63_rob_dilate_div: Float = 3.0
+    var gcam63_rob_noise_mult: Float = 1.0
+    var gcam63_rob_wscale_mult: Float = 1.0
+    mutating func resetGcam63RobustnessTuning() {
+        gcam63_rob_mult_rgb = 0.15
+        gcam63_rob_mult_green = 1.5
+        gcam63_rob_green_ratio = 3.0
+        gcam63_rob_boost = 6.0
+        gcam63_rob_boost_var = 25.0
+        gcam63_rob_motion_factor = 0.0001
+        gcam63_rob_unb_factor = 0.0001
+        gcam63_rob_unb_scale = 0.2
+        gcam63_rob_unb_offset = 0.45
+        gcam63_rob_dilate_div = 3.0
+        gcam63_rob_noise_mult = 1.0
+        gcam63_rob_wscale_mult = 1.0
+    }
+    /// "Robustness stress test": Google Camera 6.3's own alignment-corruption debug hook (CreateAlignTexture),
+    /// reproduced exactly (core/gcam63/sabre/cpu/stress.h). p = fraction of tiles whose vector gets 64 x N(0,1)
+    /// gray px, sigma = N(0,1) noise in gray px on every vector (Google's two flags, 1:1). SABRE then runs twice on
+    /// the same corrupted flow: <stem>_stress_robustON.dng (robustness on) and <stem>_stress_robustOFF.dng.
+    var gcam63_stress: Bool = false
+    var gcam63_stress_p: Float = 0.2
+    var gcam63_stress_sigma: Float = 1.0
+    mutating func resetGcam63Stress() {
+        gcam63_stress_p = 0.2
+        gcam63_stress_sigma = 1.0
+    }
+    var gcam63RobustnessIsDefault: Bool {
+        // arrays, not one long && chain (keeps the Swift type checker fast)
+        let values: [Float] = [gcam63_rob_mult_rgb, gcam63_rob_mult_green, gcam63_rob_green_ratio, gcam63_rob_boost,
+                               gcam63_rob_boost_var, gcam63_rob_motion_factor, gcam63_rob_unb_factor, gcam63_rob_unb_scale,
+                               gcam63_rob_unb_offset, gcam63_rob_dilate_div, gcam63_rob_noise_mult, gcam63_rob_wscale_mult]
+        let defaults: [Float] = [0.15, 1.5, 3.0, 6.0, 25.0, 0.0001, 0.0001, 0.2, 0.45, 3.0, 1.0, 1.0]
+        return gcam63_robustness && values == defaults
+    }
     mutating func resetWronskiSabreTuning() {
         wronskietal_sabre_mult_rgb = 0.15
         wronskietal_sabre_mult_green = 1.5
@@ -671,7 +720,7 @@ struct TuningParams: Equatable, Codable {
         case flow_reject_1d_ambiguity_ratio
         case k_detail, k_denoise, k_stretch, k_shrink, kernel_tensor16, wronski_raw_res_min, wronski_motion_boost, wronski_alg6_moving_stats,
              srsr_enabled, srsr_denoise, srsr_unblocker, srsr_align_overlap16,
-             rawlens_mfsr_enabled, rawlens_lkr_enabled, wronskietal_enabled, wronskietal_unblocker, wronskietal_edge_shift, wronskietal_gcam63_align, wronskietal_sabre_mult_rgb, wronskietal_sabre_mult_green, wronskietal_sabre_green_only_ratio, wronskietal_sabre_boost, wronskietal_sabre_boost_var_ratio, wronskietal_sabre_motion_factor, wronskietal_sabre_unblocker_factor, wronskietal_sabre_unblocker_scale, wronskietal_sabre_unblocker_offset, wronskietal_sabre_dilate_divisor, gcam63_sabre_enabled, gcam63_sabre_save_mask, rawlens_mfsr_fuze_merge, rawlens_mfsr_k_detail, rawlens_mfsr_k_denoise,
+             rawlens_mfsr_enabled, rawlens_lkr_enabled, wronskietal_enabled, wronskietal_unblocker, wronskietal_edge_shift, wronskietal_gcam63_align, wronskietal_sabre_mult_rgb, wronskietal_sabre_mult_green, wronskietal_sabre_green_only_ratio, wronskietal_sabre_boost, wronskietal_sabre_boost_var_ratio, wronskietal_sabre_motion_factor, wronskietal_sabre_unblocker_factor, wronskietal_sabre_unblocker_scale, wronskietal_sabre_unblocker_offset, wronskietal_sabre_dilate_divisor, gcam63_sabre_enabled, gcam63_sabre_save_mask, gcam63_robustness, gcam63_rob_mult_rgb, gcam63_rob_mult_green, gcam63_rob_green_ratio, gcam63_rob_boost, gcam63_rob_boost_var, gcam63_rob_motion_factor, gcam63_rob_unb_factor, gcam63_rob_unb_scale, gcam63_rob_unb_offset, gcam63_rob_dilate_div, gcam63_rob_noise_mult, gcam63_rob_wscale_mult, gcam63_stress, gcam63_stress_p, gcam63_stress_sigma, rawlens_mfsr_fuze_merge, rawlens_mfsr_k_detail, rawlens_mfsr_k_denoise,
              rawlens_mfsr_tile_size, rawlens_mfsr_sigma_floor, rawlens_mfsr_colour_diff
         case frame_drop_enabled, frame_drop_radius, frame_drop_tile_score, frame_drop_max_bad_pct, frame_drop_min_frames
         case snr_auto_tune, alignment_tile_size, coarsest_search_radius_delta, coarsest_search_radius_fixed4
@@ -774,6 +823,22 @@ struct TuningParams: Equatable, Codable {
         wronskietal_enabled = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_enabled) ?? wronskietal_enabled
         gcam63_sabre_enabled = try c.decodeIfPresent(Bool.self, forKey: .gcam63_sabre_enabled) ?? gcam63_sabre_enabled
         gcam63_sabre_save_mask = try c.decodeIfPresent(Bool.self, forKey: .gcam63_sabre_save_mask) ?? gcam63_sabre_save_mask
+        gcam63_robustness = try c.decodeIfPresent(Bool.self, forKey: .gcam63_robustness) ?? gcam63_robustness
+        gcam63_rob_mult_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_mult_rgb) ?? gcam63_rob_mult_rgb
+        gcam63_rob_mult_green = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_mult_green) ?? gcam63_rob_mult_green
+        gcam63_rob_green_ratio = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_green_ratio) ?? gcam63_rob_green_ratio
+        gcam63_rob_boost = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_boost) ?? gcam63_rob_boost
+        gcam63_rob_boost_var = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_boost_var) ?? gcam63_rob_boost_var
+        gcam63_rob_motion_factor = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_motion_factor) ?? gcam63_rob_motion_factor
+        gcam63_rob_unb_factor = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_unb_factor) ?? gcam63_rob_unb_factor
+        gcam63_rob_unb_scale = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_unb_scale) ?? gcam63_rob_unb_scale
+        gcam63_rob_unb_offset = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_unb_offset) ?? gcam63_rob_unb_offset
+        gcam63_rob_dilate_div = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_dilate_div) ?? gcam63_rob_dilate_div
+        gcam63_rob_noise_mult = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_noise_mult) ?? gcam63_rob_noise_mult
+        gcam63_rob_wscale_mult = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_wscale_mult) ?? gcam63_rob_wscale_mult
+        gcam63_stress = try c.decodeIfPresent(Bool.self, forKey: .gcam63_stress) ?? gcam63_stress
+        gcam63_stress_p = try c.decodeIfPresent(Float.self, forKey: .gcam63_stress_p) ?? gcam63_stress_p
+        gcam63_stress_sigma = try c.decodeIfPresent(Float.self, forKey: .gcam63_stress_sigma) ?? gcam63_stress_sigma
         wronskietal_unblocker = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_unblocker) ?? wronskietal_unblocker
         wronskietal_edge_shift = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_edge_shift) ?? wronskietal_edge_shift
         wronskietal_gcam63_align = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_gcam63_align) ?? wronskietal_gcam63_align
@@ -2768,6 +2833,23 @@ final class CameraModel: NSObject, ObservableObject {
             "wronskietal_enabled": NSNumber(value: tuningParams.wronskietal_enabled),
             "gcam63_sabre_enabled": NSNumber(value: tuningParams.gcam63_sabre_enabled),
             "gcam63_sabre_save_mask": NSNumber(value: tuningParams.gcam63_sabre_save_mask),
+            "gcam63_robustness": NSNumber(value: tuningParams.gcam63_robustness),
+            "gcam63_rob_mult_rgb": Self.gcam63Tuned(tuningParams.gcam63_rob_mult_rgb, 0.15),
+            "gcam63_rob_mult_green": Self.gcam63Tuned(tuningParams.gcam63_rob_mult_green, 1.5),
+            "gcam63_rob_green_ratio": Self.gcam63Tuned(tuningParams.gcam63_rob_green_ratio, 3.0),
+            "gcam63_rob_boost": Self.gcam63Tuned(tuningParams.gcam63_rob_boost, 6.0),
+            "gcam63_rob_boost_var": Self.gcam63Tuned(tuningParams.gcam63_rob_boost_var, 25.0),
+            "gcam63_rob_motion_factor": Self.gcam63Tuned(tuningParams.gcam63_rob_motion_factor, 0.0001),
+            "gcam63_rob_unb_factor": Self.gcam63Tuned(tuningParams.gcam63_rob_unb_factor, 0.0001),
+            "gcam63_rob_unb_scale": Self.gcam63Tuned(tuningParams.gcam63_rob_unb_scale, 0.2),
+            "gcam63_rob_unb_offset": Self.gcam63Tuned(tuningParams.gcam63_rob_unb_offset, 0.45),
+            "gcam63_rob_dilate_div": Self.gcam63Tuned(tuningParams.gcam63_rob_dilate_div, 3.0),
+            "gcam63_rob_noise_mult": Self.gcam63Tuned(tuningParams.gcam63_rob_noise_mult, 1.0),
+            "gcam63_rob_wscale_mult": Self.gcam63Tuned(tuningParams.gcam63_rob_wscale_mult, 1.0),
+            // Robustness stress test (Google's alignment corruption, exact): p / sigma passed 1:1
+            "gcam63_stress": NSNumber(value: tuningParams.gcam63_sabre_enabled && tuningParams.gcam63_stress),
+            "gcam63_stress_p": NSNumber(value: tuningParams.gcam63_stress_p),
+            "gcam63_stress_sigma": NSNumber(value: tuningParams.gcam63_stress_sigma),
             // JPEG output: the SABRE engine runs the GCam 6.3 finishing port and writes <stem>.gcam63.jpg
             "gcam63_sabre_jpeg": NSNumber(value: tuningParams.gcam63_sabre_enabled && exportFormat == .jpg),
             "wronskietal_unblocker": NSNumber(value: tuningParams.wronskietal_unblocker),
@@ -3056,11 +3138,20 @@ final class CameraModel: NSObject, ObservableObject {
             }
             // GCam: the reference frame alone through the same merge (<stem>_reference.dng), its own Photos asset.
             var extraDNGs: [URL] = []
+            // GCam 6.3 SABRE stress test: the engine wrote <stem>_stress_robustON.dng (the main asset) and
+            // <stem>_stress_robustOFF.dng (an extra asset) instead of <stem>.dng
+            var mainURL = outURL
+            if tuningParams.gcam63_sabre_enabled && tuningParams.gcam63_stress {
+                let onURL = URL(fileURLWithPath: base + "_stress_robustON.dng")
+                let offURL = URL(fileURLWithPath: base + "_stress_robustOFF.dng")
+                if FileManager.default.fileExists(atPath: onURL.path) { mainURL = onURL }
+                if FileManager.default.fileExists(atPath: offURL.path) { extraDNGs.append(offURL) }
+            }
             if tuningParams.gcam_save_reference && tuningParams.robustness_gcam_enabled {
                 let refURL = URL(fileURLWithPath: base + "_reference.dng")
                 if FileManager.default.fileExists(atPath: refURL.path) { extraDNGs.append(refURL) }
             }
-            saveToPhotos(url: outURL, robustnessMasks: robURLs, extraDNGs: extraDNGs, preview: preview,
+            saveToPhotos(url: mainURL, robustnessMasks: robURLs, extraDNGs: extraDNGs, preview: preview,
                          burstDir: burstDir)
         } else {
             removeBurstDir(burstDir)
@@ -3140,6 +3231,11 @@ final class CameraModel: NSObject, ObservableObject {
         if ok { return outURL }
         try? FileManager.default.removeItem(at: outURL)
         return nil
+    }
+
+    /// A robustness-tuning value for the bridge: -1 (= GCam's own value, bit-exact) when it equals its default.
+    private static func gcam63Tuned(_ v: Float, _ gcamDefault: Float) -> NSNumber {
+        return NSNumber(value: v == gcamDefault ? Float(-1) : v)
     }
 
     /// GCam 6.3 SABRE JPEG output: <stem>.gcam63.jpg written by the engine through the GCam 6.3 finishing port
@@ -3256,9 +3352,14 @@ final class CameraModel: NSObject, ObservableObject {
             // Photos can show the DNG, or the same JPEG render when exporting JPG.
             var extraFiles: [(url: URL, isDNG: Bool)] = []
             for dng in extraDNGs where FileManager.default.fileExists(atPath: dng.path) {
-                if format == .dng {
+                if format == .dng && gcam63Sabre {
+                    // GCam 6.3 SABRE (stress test robustness-OFF output): Adobe layout, already has its preview
+                    extraFiles.append((dng, true))
+                } else if format == .dng {
                     _ = SRBridge.embedJPEGPreview(inDNG: dng.path, maxSide: 4096)
                     extraFiles.append((dng, true))
+                } else if gcam63Sabre {
+                    if let jpg = Self.gcam63SabreJPEG(forDNG: dng) { extraFiles.append((jpg, false)) }
                 } else if let jpg = Self.renderExportJPEG(fromDNG: dng) {
                     extraFiles.append((jpg, false))
                 }

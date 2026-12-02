@@ -13,6 +13,7 @@
 #include "sabre63_metal.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <cstring>
 #include <vector>
 

@@ -41,5 +41,9 @@ struct Gf63LibConsts {
 // Returns nullptr with err on failure (missing file, wrong md5, unexpected instruction encodings).
 const Gf63LibConsts* gf63_lib_consts(const std::string& lib_path, std::string& err);
 
+// The whole library image, md5-checked (the parameter generators in gen/ read the AE training set, curve knots and
+// tuning immediates from it by address). Read at run time per generation and freed by the caller (28.5 MB).
+bool gf63_lib_load_image(const std::string& lib_path, std::vector<uint8_t>& bytes, std::string& err);
+
 // md5 of a byte range as 32 lowercase hex digits (exposed for tests)
 std::string gf63_md5_hex(const uint8_t* data, size_t n);

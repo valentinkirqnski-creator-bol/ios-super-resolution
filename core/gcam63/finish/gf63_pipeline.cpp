@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "gf63_jpeg.h"
 #include "gf63_shared.h"
@@ -88,20 +89,22 @@ bool gf63_pipeline_run(Gf63Dev& dev, const uint16_t* merged, int mw, int mh, con
     int bSmall = R.buf((size_t)3 * SN * 2);   // box-downsampled Y (after denoise), U, V; later the denoised YUV
     {
         const int BR = 256;   // band rows (multiple of F)
-        int bStage = R.buf((size_t)(BR + F) * W * 3 * 2);
+        // GCam reads the merged buffer beyond the crop for the 128 x 16 padding (clamped to the buffer edge)
+        const int XA = std::min(PW, mw - P.crop_x0), YA = std::min(PH, mh - P.crop_y0);
+        int bStage = R.buf((size_t)(BR + PH - H + F) * XA * 3 * 2);
         for (int b0 = 0; R.ok && b0 < H; b0 += BR) {
             const int b1 = std::min(b0 + BR, H);
-            const int r0 = std::max(0, b0 - F / 2), r1 = std::min(H, b1 + F / 2);
+            const int r0 = std::max(0, b0 - F / 2), r1 = b1 == H ? YA : std::min(H, b1 + F / 2);
             uint16_t* st = (uint16_t*)dev.ptr(bStage);
             for (int r = r0; r < r1; r++)
-                std::memcpy(st + (size_t)(r - r0) * W * 3, merged + ((size_t)(P.crop_y0 + r) * mw + P.crop_x0) * 3,
-                            (size_t)W * 3 * 2);
+                std::memcpy(st + (size_t)(r - r0) * XA * 3, merged + ((size_t)(P.crop_y0 + r) * mw + P.crop_x0) * 3,
+                            (size_t)XA * 3 * 2);
             GfYuvP q;
             std::memset(&q, 0, sizeof q);
-            q.W = W; q.H = H; q.PW = PW; q.PH = PH;
+            q.W = W; q.H = H; q.PW = PW; q.PH = PH; q.XA = XA; q.YA = YA;
             q.y0 = b0;
             q.rows = (b1 == H ? PH : b1) - b0;
-            q.raw_y0 = r0; q.raw_rows = r1 - r0; q.raw_stride = W * 3;
+            q.raw_y0 = r0; q.raw_rows = r1 - r0; q.raw_stride = XA * 3;
             for (int c = 0; c < 3; c++) { q.sh[c] = sh[c]; q.mt[c] = mt[c]; q.bg[c] = bg[c]; }
             q.k = k; q.SW = SW; q.SH = SH;
             q.bi0 = (b0 + F - 1) / F;
@@ -311,9 +314,9 @@ bool gf63_pipeline_run(Gf63Dev& dev, const uint16_t* merged, int mw, int mh, con
             R.rel(lap[i]);
             coarse = c2;
         }
-        uint16_t ext[4501];
-        gf63_g2l_ext(P.g2l.data(), ext);
-        int bExt = R.upload(ext, sizeof ext);
+        std::vector<uint16_t> ext(4501);   // heap: the iOS processing queue's thread stack is 512 KB
+        gf63_g2l_ext(P.g2l.data(), ext.data());
+        int bExt = R.upload(ext.data(), ext.size() * sizeof(uint16_t));
         {
             GfFusP q = fp(0);
             R.go(GF_K_FUS_END, q, SW, SH, {B(bRgb2), B(coarse), B(lap[0]), B(bExt), B(bTm)});
@@ -328,20 +331,21 @@ bool gf63_pipeline_run(Gf63Dev& dev, const uint16_t* merged, int mw, int mh, con
     // ------------------------------------------------------------------ 9 - 11 Dehaze, global curve, 3D LUT, RGB->YUV
     int bOut2 = R.buf((size_t)3 * SN * 2);
     {
-        float gain[4096];
+        std::vector<float> gain_v(4096);   // heap: the iOS processing queue's thread stack is 512 KB
+        float* gain = gain_v.data();
         int dh = 0;
         if (P.dehaze_strength > 0.0f) {   // histogram of R+G+B (C++ in GCam too)
-            int32_t hist[512] = {0};
+            std::vector<int32_t> hist(512, 0);
             const int16_t* tm = (const int16_t*)dev.ptr(bTm);
             for (int i = 0; i < SN; i++) {
                 int s = (int)tm[i] + tm[SN + i] + tm[2 * SN + i];
                 s = std::max(std::min(s, 511), 0);
                 hist[s]++;
             }
-            dh = gf63_dehaze_gain(hist, SN, P.dehaze_strength, P.dehaze_haze, K, gain) ? 1 : 0;
+            dh = gf63_dehaze_gain(hist.data(), SN, P.dehaze_strength, P.dehaze_haze, K, gain) ? 1 : 0;
         }
         if (!dh) std::fill(gain, gain + 4096, 0.f);
-        int bGain = R.upload(gain, sizeof gain);
+        int bGain = R.upload(gain, gain_v.size() * sizeof(float));
         int bCurve = R.upload(P.gcurve.data(), P.gcurve.size() * 2);
         int bLut = R.upload(P.lut3d.data(), P.lut3d.size() * 2);
         GfPostP q;

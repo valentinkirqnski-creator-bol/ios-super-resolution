@@ -1,0 +1,10 @@
+robustness OFF: rejection 0 / dilated weight 255 everywhere, all frames: True
+robustness OFF: accumulated mask unique values: [119]
+frame 1: rejection unchanged True; dilate divisor 6 vs (255 + w3)/2 where w3 > 0 (87.0 % of px): max |d| 0.5, mean dil 188.6 -> 208.3
+frame 2: rejection unchanged True; dilate divisor 6 vs (255 + w3)/2 where w3 > 0 (82.4 % of px): max |d| 0.5, mean dil 170.4 -> 195.1
+frame 3: rejection unchanged True; dilate divisor 6 vs (255 + w3)/2 where w3 > 0 (82.5 % of px): max |d| 0.5, mean dil 171.1 -> 195.1
+frame 4: rejection unchanged True; dilate divisor 6 vs (255 + w3)/2 where w3 > 0 (82.8 % of px): max |d| 0.5, mean dil 174.5 -> 196.6
+frame 5: rejection unchanged True; dilate divisor 6 vs (255 + w3)/2 where w3 > 0 (73.6 % of px): max |d| 0.5, mean dil 143.7 -> 173.6
+frame 6: rejection unchanged True; dilate divisor 6 vs (255 + w3)/2 where w3 > 0 (69.8 % of px): max |d| 0.5, mean dil 136.2 -> 165.6
+frame 7: rejection unchanged True; dilate divisor 6 vs (255 + w3)/2 where w3 > 0 (65.9 % of px): max |d| 0.5, mean dil 128.4 -> 156.9
+image values changed by robustness OFF: 71.360 %

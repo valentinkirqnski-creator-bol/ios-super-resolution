@@ -122,6 +122,7 @@ targets:
           - "cpu/rawio.cpp"
           - "cpu/unblocker.cpp"
           - "cpu/noise_unb.cpp"
+          - "cpu/stress.cpp"
           - "cpu/resolve_demosaic.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # GCam 6.3.017 finishing (SABRE merge -> JPEG; core/gcam63/finish/README.md). gf63_kernels.metal is compiled at

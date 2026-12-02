@@ -37,6 +37,8 @@ int main(int argc, char **argv) {
     o.dng_path = dng;
     o.dng_tags = sabre63::dng_tags_from_source(files[0]);
     o.keep_rgb = true;
+    Gcam63FinishMeta meta;   // GCam's AE on frame 0's raw BEFORE the engine frees the frames
+    sabre63::prepare_finish_meta(fr[0], o.dng_tags, lib, meta);
     sabre63::ShimDevice dev;
     sabre63::EngineResult r;
     if (!sabre63::run_sabre63(fr, o, dev, r)) { std::fprintf(stderr, "SABRE failed: %s\n", r.why.c_str()); return 1; }
@@ -44,11 +46,24 @@ int main(int argc, char **argv) {
     std::printf("SABRE: %dx%d, self-check %lld/%lld differing, %.1f s\n", r.OW, r.OH, r.verify_mismatch, r.verify_checked, t1);
     if (!rgbp.empty())
         if (FILE *f = std::fopen(rgbp.c_str(), "wb")) { std::fwrite(r.rgb.data(), 2, r.rgb.size(), f); std::fclose(f); }
-    Gcam63FinishMeta meta;
     sabre63::fill_finish_meta(fr[0], o.dng_tags, r, meta);
     std::vector<uint8_t> jpeg;
     Gcam63FinishStats st;
-    if (!sabre63::finish_jpeg(r, o.mode, meta, lib, 1, jpeg, &why, &st)) { std::fprintf(stderr, "finishing failed: %s\n", why.c_str()); return 1; }
+    bool fok;
+    if (o.mode == sabre63::Mode::X1) {   // as the app (sabre63_app.cpp): GCam's rect-B merge buffer, crop = rect A
+        std::vector<uint16_t> rb;
+        int bw = 0, bh = 0, crop[4] = {0, 0, 0, 0};
+        fok = sabre63::rect_b_merge(r, rb, bw, bh, crop);
+        if (fok) {
+            meta.crop_x0 = crop[0]; meta.crop_y0 = crop[1]; meta.crop_x1 = crop[2]; meta.crop_y1 = crop[3];
+            fok = gcam63_finish_to_jpeg_ex(rb.data(), bw, bh, meta, lib.c_str(), 2 * r.OW, 2 * r.OH, 1, jpeg, why, &st);
+        } else {
+            why = "no rect-B merge";
+        }
+    } else {
+        fok = sabre63::finish_jpeg(r, o.mode, meta, lib, 1, jpeg, &why, &st);
+    }
+    if (!fok) { std::fprintf(stderr, "finishing failed: %s\n", why.c_str()); return 1; }
     FILE *f = std::fopen(jpg.c_str(), "wb");
     if (!f || std::fwrite(jpeg.data(), 1, jpeg.size(), f) != jpeg.size()) { std::fprintf(stderr, "cannot write %s\n", jpg.c_str()); return 1; }
     std::fclose(f);

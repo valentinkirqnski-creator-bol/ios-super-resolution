@@ -285,9 +285,13 @@ GF_FN int gf_widx(GfWin wn, int x, int y) {
 
 // ------------------------------------------------------------------------------------------- 1 RgbRawToYuv
 // Banded: the crop rows [raw_y0, raw_y0 + raw_rows) of the merged image (interleaved u16 RGB, raw_stride elements
-// per row) sit in a staging buffer.
+// per row, columns from the crop's x0) sit in a staging buffer.
+// Padding (x >= W or y >= H up to PW x PH): GCam's RgbRawToYuv reads the merged BUFFER beyond the crop, clamped to
+// the buffer's last column / row (XA, YA = the extent available from the crop origin, capped at PW, PH); with the
+// rect-A image alone (XA = W, YA = H) that is the crop's edge repeat. README "Crop".
 struct GfYuvP {
     int W, H, PW, PH;            // crop size, padded YUV size (multiple of 128 x 16)
+    int XA, YA;                  // source extent from the crop origin: min(PW, buffer w - x0), min(PH, buffer h - y0)
     int y0, rows;                // Y rows of this band
     int raw_y0, raw_rows, raw_stride;
     int sh[3], mt[3], bg[3];     // fixed-point gains (rgb_gain_fixed)
@@ -320,7 +324,7 @@ GF_FN void gf_yuv_px(GF_DEV const ushort* raw, GF_THR const GfYuvP& p, int sx, i
 GF_FN short gf_yuv_y_at(GF_DEV const ushort* raw, GF_THR const GfYuvP& p, int x, int r) {
     const int y = p.y0 + r;
     short Y, U, V;
-    gf_yuv_px(raw, p, gf_mini(x, p.W - 1), gf_mini(y, p.H - 1), Y, U, V);
+    gf_yuv_px(raw, p, gf_mini(x, p.XA - 1), gf_mini(y, p.YA - 1), Y, U, V);
     return Y;
 }
 // BoxDownsample of U (ch 1) or V (ch 2) straight from the merged image: the padded YUV repeats the crop's edge, so
@@ -517,7 +521,8 @@ GF_FN void gf_cmgm_at(GF_DEV const short* yuv, GF_DEV const float* gx, GF_DEV co
         const float t2 = gf_fma(p.m2[c], v[0], t1);
         const float acc = gf_fma(p.m2[6 + c], v[2], t2);
         const float r = gf_fmax_a(gf_fmin_a(acc, p.wp), 0.0f);
-        o[c] = (short)(ushort)((uint)gf_fcvtzs(gf_rint(r)) & 0xffffu);
+)GF63",
+        R"GF63(        o[c] = (short)(ushort)((uint)gf_fcvtzs(gf_rint(r)) & 0xffffu);
     }
 }
 
@@ -530,8 +535,7 @@ struct GfFusP {
 };
 GF_FN int gf_fus_key(int r, int g, int b) {
     const int mn = gf_mini(gf_mini(r, g), b), mx = gf_maxi(gf_maxi(r, g), b);
-)GF63",
-        R"GF63(    return (int)(ushort)((mn + 3 * mx + 2) >> 2);
+    return (int)(ushort)((mn + 3 * mx + 2) >> 2);
 }
 // level 0 channels [e_0..e_{n-1}, w_0..w_{n-2}] of one pixel
 GF_FN short gf_fus_g0_at(GF_DEV const short* rgb, GF_DEV const short* tc, GF_DEV const short* wc,
@@ -787,7 +791,8 @@ GF_FN void gf_gu_lowreg_at(GF_DEV const short* dsg, GF_DEV const short* dsy, GF_
             const float t = r * dg;
             wt[k] = m == 0 ? p.K[k] * t : gf_fma(-t, p.K[k], p.K[k]);
             gf[k] = (float)g[k];
-            gg[k] = (float)(g[k] * g[k]);
+)GF63",
+        R"GF63(            gg[k] = (float)(g[k] * g[k]);
             yf[k] = (float)yv[k];
             gy[k] = (float)(g[k] * yv[k]);
         }
@@ -799,8 +804,7 @@ GF_FN void gf_gu_lowreg_at(GF_DEV const short* dsg, GF_DEV const short* dsy, GF_
             Sw = Sw + wt[6]; Sw = Sw + wt[7]; Sw = Sw + wt[8];
             Sw = Sw + 1e-4f;
             S1 = wt[1] * gf[1];
-)GF63",
-        R"GF63(            S1 = gf_fma(wt[0], gf[0], S1);
+            S1 = gf_fma(wt[0], gf[0], S1);
             for (int k = 2; k <= 5; k++) S1 = gf_fma(wt[k], gf[k], S1);
             for (int k = 6; k <= 8; k++) { const float pr = wt[k] * gf[k]; S1 = S1 + pr; }
             S2 = wt[1] * gg[1];
@@ -1020,7 +1024,8 @@ GF_FN void gf_r_feat_at(GF_DEV const uchar* g, GF_THR const GfRaisrP& p, int x, 
     const float s = P + Q;
     const float sp = s + D;
     const float l1 = (sp > 0.0f) ? gf_sqrt(sp * p.fhalf) : 0.0f;
-    const float smd = s - D;
+)GF63",
+        R"GF63(    const float smd = s - D;
     const float l2 = (D < s) ? gf_sqrt(smd * p.fhalf) : 0.0f;
     const float c2 = C + C;
     const bool lt = Q < P;
@@ -1032,8 +1037,7 @@ GF_FN void gf_r_feat_at(GF_DEV const uchar* g, GF_THR const GfRaisrP& p, int x, 
     const float l2o = l2 + p.one;
     const float den = l1 + l2o;
     float coh = gf_div(num, den);
-)GF63",
-        R"GF63(    coh = gf_fmaxnm(gf_fminnm(coh, p.f255), 0.0f);
+    coh = gf_fmaxnm(gf_fminnm(coh, p.f255), 0.0f);
     f3[1] = (uchar)(int)coh;
     const float dif = vx - vy, sum = vx + vy;
     const float mx = gf_fmaxnm(GF_FABS(vx - vy), GF_FABS(sum));
@@ -1247,14 +1251,14 @@ kernel void gf_k_fus_pfuse(constant GfFusP& p [[buffer(0)]], device const short*
 }
 kernel void gf_k_fus_fuse(constant GfFusP& p [[buffer(0)]], device const short* g [[buffer(1)]],
                           device short* out [[buffer(2)]], GF_GID) {
-    if ((int)gid.x >= p.W || (int)gid.y >= p.H) return;
+)GF63",
+        R"GF63(    if ((int)gid.x >= p.W || (int)gid.y >= p.H) return;
     const int i = (int)gid.y * p.W + (int)gid.x;
     out[i] = gf_fused_at(g, p.W * p.H, i, p.nexp);
 }
 kernel void gf_k_fus_collapse(constant GfFusP& p [[buffer(0)]], device const short* coarse [[buffer(1)]],
                               device const short* l [[buffer(2)]], device short* out [[buffer(3)]], GF_GID) {
-)GF63",
-        R"GF63(    if ((int)gid.x >= p.W || (int)gid.y >= p.H) return;
+    if ((int)gid.x >= p.W || (int)gid.y >= p.H) return;
     const GfFusP q = p;
     out[(int)gid.y * q.W + (int)gid.x] = gf_fus_collapse_at(coarse, l, q, (int)gid.x, (int)gid.y);
 }

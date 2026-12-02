@@ -51,7 +51,7 @@ public:
 #endif
         int32_t h[4];
         std::memcpy(h, data_, sizeof h);
-        if ((uint32_t)h[0] != SB_ALU_MAGIC0 || (uint32_t)h[1] != SB_ALU_MAGIC1 || h[2] != 1 || (size_t)h[3] != bytes_ ||
+        if ((uint32_t)h[0] != SB_ALU_MAGIC0 || (uint32_t)h[1] != SB_ALU_MAGIC1 || h[2] != 3 || (size_t)h[3] != bytes_ ||
             bytes_ < (size_t)SB_ALU_EXP_UP) {
             unload();
             if (why) *why = "sabre63_alu.bin: wrong format";

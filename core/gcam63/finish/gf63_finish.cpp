@@ -18,12 +18,21 @@ bool gcam63_finish_to_jpeg_ex(const uint16_t* merged_rgb, int w, int h, const Gc
     const Gf63LibConsts* K = gf63_lib_consts(lib_path, err);
     if (!K) return false;
     Gf63Params P;
+    const auto tp = std::chrono::steady_clock::now();
     if (!meta.params_dir.empty()) {
         if (!gf63_params_load_dir(meta.params_dir, *K, P, err)) return false;
         if (final_w > 0 && final_h > 0) { P.final_w = final_w; P.final_h = final_h; }
-    } else if (!gf63_params_generate(meta, *K, w, h, final_w, final_h, P, err, merged_rgb)) {
+        if (meta.crop_x1 > 0 && meta.crop_y1 > 0) {   // the caller's crop replaces the directory's (same size)
+            if (meta.crop_x1 - meta.crop_x0 != P.crop_x1 - P.crop_x0 || meta.crop_y1 - meta.crop_y0 != P.crop_y1 - P.crop_y0) {
+                err = "meta crop size differs from the parameter directory's";
+                return false;
+            }
+            P.crop_x0 = meta.crop_x0; P.crop_y0 = meta.crop_y0; P.crop_x1 = meta.crop_x1; P.crop_y1 = meta.crop_y1;
+        }
+    } else if (!gf63_params_generate(meta, *K, lib_path, w, h, final_w, final_h, P, err, merged_rgb)) {
         return false;
     }
+    const double ms_params = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
     std::unique_ptr<Gf63Dev> dev;
     std::string note;
 #if defined(__APPLE__)
@@ -43,6 +52,8 @@ bool gcam63_finish_to_jpeg_ex(const uint16_t* merged_rgb, int w, int h, const Gc
         stats->used_gpu = gpu;
         stats->backend_note = note;
         stats->peak_bytes = dev->peak_bytes;
+        stats->params_note = P.source;
+        stats->ms_params = ms_params;
         stats->ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
     return ok;

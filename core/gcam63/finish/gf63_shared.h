@@ -25,9 +25,13 @@ GF_FN int gf_widx(GfWin wn, int x, int y) {
 
 // ------------------------------------------------------------------------------------------- 1 RgbRawToYuv
 // Banded: the crop rows [raw_y0, raw_y0 + raw_rows) of the merged image (interleaved u16 RGB, raw_stride elements
-// per row) sit in a staging buffer.
+// per row, columns from the crop's x0) sit in a staging buffer.
+// Padding (x >= W or y >= H up to PW x PH): GCam's RgbRawToYuv reads the merged BUFFER beyond the crop, clamped to
+// the buffer's last column / row (XA, YA = the extent available from the crop origin, capped at PW, PH); with the
+// rect-A image alone (XA = W, YA = H) that is the crop's edge repeat. README "Crop".
 struct GfYuvP {
     int W, H, PW, PH;            // crop size, padded YUV size (multiple of 128 x 16)
+    int XA, YA;                  // source extent from the crop origin: min(PW, buffer w - x0), min(PH, buffer h - y0)
     int y0, rows;                // Y rows of this band
     int raw_y0, raw_rows, raw_stride;
     int sh[3], mt[3], bg[3];     // fixed-point gains (rgb_gain_fixed)
@@ -60,7 +64,7 @@ GF_FN void gf_yuv_px(GF_DEV const ushort* raw, GF_THR const GfYuvP& p, int sx, i
 GF_FN short gf_yuv_y_at(GF_DEV const ushort* raw, GF_THR const GfYuvP& p, int x, int r) {
     const int y = p.y0 + r;
     short Y, U, V;
-    gf_yuv_px(raw, p, gf_mini(x, p.W - 1), gf_mini(y, p.H - 1), Y, U, V);
+    gf_yuv_px(raw, p, gf_mini(x, p.XA - 1), gf_mini(y, p.YA - 1), Y, U, V);
     return Y;
 }
 // BoxDownsample of U (ch 1) or V (ch 2) straight from the merged image: the padded YUV repeats the crop's edge, so

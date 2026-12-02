@@ -27,6 +27,7 @@ c "$SB/cpu/shot.cpp" shot
 c "$SB/cpu/rawio.cpp" rawio -I"$LIBRAW_DIR"
 c "$SB/cpu/unblocker.cpp" unblocker
 c "$SB/cpu/noise_unb.cpp" noise_unb
+c "$SB/cpu/stress.cpp" stress
 c "$SB/cpu/resolve_demosaic.cpp" resolve_demosaic
 c "$SB/sabre63_io.cpp" sabre63_io
 c "$SB/sabre63_engine.cpp" sabre63_engine -mno-avx
@@ -37,6 +38,7 @@ c "$HERE/shim_kernels.cpp" shim_kernels -mno-avx
 c "$HERE/shim_device.cpp" shim_device -mno-avx
 $CXX -static "$HERE/sabre63_pc.cpp" $objs "$LIBRAW_LIB" -lws2_32 -o "$OUT/sabre63_pc.exe"
 echo "built $OUT/sabre63_pc.exe"
+$CXX -static -mno-avx "$HERE/probe_merge.cpp" $objs "$LIBRAW_LIB" -lws2_32 -o "$OUT/probe_merge.exe"
 # JPEG path end to end: the engine + the GCam 6.3 finishing port (core/gcam63/finish, its own flags; CPU backend)
 FIN="$ROOT/core/gcam63/finish"
 if [ -f "$FIN/gf63_finish.h" ]; then
@@ -53,3 +55,5 @@ if [ -d "$REF/src" ]; then
   $CXX -static -I"$REF/src" "$HERE/make_alu_blob.cpp" -o "$OUT/make_alu_blob.exe" && echo "built $OUT/make_alu_blob.exe"
 fi
 $CXX -static "$HERE/gen_noise_z.cpp" -o "$OUT/gen_noise_z.exe" && echo "built $OUT/gen_noise_z.exe"
+# regenerates core/gcam63/sabre/cpu/stress_logf_hard.h (the stress test's logf hard cases; Windows: the UCRT log)
+$CXX -static "$HERE/gen_logf_hard.cpp" -o "$OUT/gen_logf_hard.exe" && echo "built $OUT/gen_logf_hard.exe"

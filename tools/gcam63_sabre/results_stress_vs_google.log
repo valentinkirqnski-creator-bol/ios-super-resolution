@@ -1,0 +1,69 @@
+STRESS statics after _INIT_454: minstd state 1, uniform b 1.0, normal stddev 1.0, cached flag 0
+STRESS hook: corrupted fraction p = 0.2, sigma = 1.0 (float32 0.20000000298023224 / 1.0)
+Run returned after 64.9 s; halide errs []; unimplemented imports ['syscall']
+STRESS flag reads overwritten: p 14, sigma 7
+GT _work_burst12_1x_p0.2_s1 rectA (0, 4032, 0, 3024) rectB (-24, 4056, -32, 3056) frames 8
+stress test p 0.200000003 sigma 1: robustness ON and OFF runs done; OFF-run flow textures vs the ON run: 0 values differ
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.09206731 snr 30.38645 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 48.3 s
+  GPU self-check (C++ build vs kernels): 55792 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+Google flow uploads: 7 ['flowtex_upload1_f1.npy', 'flowtex_upload2_f2.npy', 'flowtex_upload3_f3.npy', 'flowtex_upload4_f4.npy', 'flowtex_upload5_f5.npy', 'flowtex_upload6_f6.npy', 'flowtex_upload7_f7.npy']
+  upload 1 (flowtex_upload1_f1.npy) vs flow_f1.u16: 0 of 195072 values differ 
+  upload 2 (flowtex_upload2_f2.npy) vs flow_f2.u16: 0 of 195072 values differ 
+  upload 3 (flowtex_upload3_f3.npy) vs flow_f3.u16: 0 of 195072 values differ 
+  upload 4 (flowtex_upload4_f4.npy) vs flow_f4.u16: 0 of 195072 values differ 
+  upload 5 (flowtex_upload5_f5.npy) vs flow_f5.u16: 0 of 195072 values differ 
+  upload 6 (flowtex_upload6_f6.npy) vs flow_f6.u16: 0 of 195072 values differ 
+  upload 7 (flowtex_upload7_f7.npy) vs flow_f7.u16: 0 of 195072 values differ 
+flow textures: 0 of 1365504 values differ -> BIT-IDENTICAL
+mask PNGs: 15/15 pixel-identical to post.py encoding of the ground truth
+STRESS statics after _INIT_454: minstd state 1, uniform b 1.0, normal stddev 1.0, cached flag 0
+STRESS hook: corrupted fraction p = 0.0, sigma = 2.5 (float32 0.0 / 2.5)
+Run returned after 78.1 s; halide errs []; unimplemented imports ['syscall']
+STRESS flag reads overwritten: p 14, sigma 14
+GT _work_burst12_1x_p0_s2.5 rectA (0, 4032, 0, 3024) rectB (-24, 4056, -32, 3056) frames 8
+stress test p 0 sigma 2.5: robustness ON and OFF runs done; OFF-run flow textures vs the ON run: 0 values differ
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.09206731 snr 30.38645 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 42.7 s
+  GPU self-check (C++ build vs kernels): 55792 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+Google flow uploads: 7 ['flowtex_upload1_f1.npy', 'flowtex_upload2_f2.npy', 'flowtex_upload3_f3.npy', 'flowtex_upload4_f4.npy', 'flowtex_upload5_f5.npy', 'flowtex_upload6_f6.npy', 'flowtex_upload7_f7.npy']
+  upload 1 (flowtex_upload1_f1.npy) vs flow_f1.u16: 0 of 195072 values differ 
+  upload 2 (flowtex_upload2_f2.npy) vs flow_f2.u16: 0 of 195072 values differ 
+  upload 3 (flowtex_upload3_f3.npy) vs flow_f3.u16: 0 of 195072 values differ 
+  upload 4 (flowtex_upload4_f4.npy) vs flow_f4.u16: 0 of 195072 values differ 
+  upload 5 (flowtex_upload5_f5.npy) vs flow_f5.u16: 0 of 195072 values differ 
+  upload 6 (flowtex_upload6_f6.npy) vs flow_f6.u16: 0 of 195072 values differ 
+  upload 7 (flowtex_upload7_f7.npy) vs flow_f7.u16: 0 of 195072 values differ 
+flow textures: 0 of 1365504 values differ -> BIT-IDENTICAL
+mask PNGs: 15/15 pixel-identical to post.py encoding of the ground truth
+STRESS statics after _INIT_454: minstd state 1, uniform b 1.0, normal stddev 1.0, cached flag 0
+STRESS hook: corrupted fraction p = 0.5, sigma = 0.0 (float32 0.5 / 0.0)
+Run returned after 64.1 s; halide errs []; unimplemented imports ['syscall']
+STRESS flag reads overwritten: p 14, sigma 7
+GT _work_burst12_1x_p0.5_s0 rectA (0, 4032, 0, 3024) rectB (-24, 4056, -32, 3056) frames 8
+stress test p 0.5 sigma 0: robustness ON and OFF runs done; OFF-run flow textures vs the ON run: 0 values differ
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.09206731 snr 30.38645 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 112.3 s
+  GPU self-check (C++ build vs kernels): 55792 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+Google flow uploads: 7 ['flowtex_upload1_f1.npy', 'flowtex_upload2_f2.npy', 'flowtex_upload3_f3.npy', 'flowtex_upload4_f4.npy', 'flowtex_upload5_f5.npy', 'flowtex_upload6_f6.npy', 'flowtex_upload7_f7.npy']
+  upload 1 (flowtex_upload1_f1.npy) vs flow_f1.u16: 0 of 195072 values differ 
+  upload 2 (flowtex_upload2_f2.npy) vs flow_f2.u16: 0 of 195072 values differ 
+  upload 3 (flowtex_upload3_f3.npy) vs flow_f3.u16: 0 of 195072 values differ 
+  upload 4 (flowtex_upload4_f4.npy) vs flow_f4.u16: 0 of 195072 values differ 
+  upload 5 (flowtex_upload5_f5.npy) vs flow_f5.u16: 0 of 195072 values differ 
+  upload 6 (flowtex_upload6_f6.npy) vs flow_f6.u16: 0 of 195072 values differ 
+  upload 7 (flowtex_upload7_f7.npy) vs flow_f7.u16: 0 of 195072 values differ 
+flow textures: 0 of 1365504 values differ -> BIT-IDENTICAL
+mask PNGs: 15/15 pixel-identical to post.py encoding of the ground truth

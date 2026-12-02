@@ -1,15 +1,17 @@
 // GCam 6.3.017 finishing port: the stage parameters of one shot, and where they come from.
 //
-// PARAMETER GENERATION IS A SEPARATE MODULE (gf63_params.cpp). Status (reference gcam63_finish_repro, 2026-12-02):
-//   * derived from metadata, exact (ported from src/st_params.cpp): RgbRawToYuv gains, luma / chroma noise
-//     (gf63_derive_gains_noise), given WB gains, the AE net gain and the DNG NoiseProfile;
-//   * NOT YET PORTED by the reference (another agent is working on it): AE (net gain, HDR ratio), the tone / weight
-//     curves (hdr_raw.cc), the Dehaze haze value and the per-camera constant tables (CCM, gain map, strengths,
-//     colour matrices, g2l LUT, global curve, 3D LUT, lcf map, sharpen curves, GuidedUpsample sigmas).
-//     gf63_params_generate fills those from a clearly marked STUB (TODO) -- neutral placeholders computed from the
-//     metadata with textbook formulas, NOT GCam's values: the JPEG is plausible but NOT GCam's until the
-//     generator is dropped in (replace gf63_params_generate's body; the struct below is the interface).
-//   * gf63_params_load_dir reads GCam's own values (export_params.py format) -- PC bit-exact tests / dev override.
+// PARAMETER GENERATION (gf63_params.cpp + gen/): every parameter is GCam's, generated from the base frame + its DNG
+// metadata + the library by our port of gcam63_finish_repro's generators (byte-identical JPEGs on the reference
+// matrix, README "PC results"):
+//   * AE (FinishImage ComputeAeResults: metering frame, kNN AE, Expose_HQ trial renders, safe underexposure,
+//     FinalizeAe) -> net gain, HDR ratio, x628 (gen/gf63g_aerun*, aemeter, aecore, exposehq);
+//   * tone / weight curves from the HDR ratio (gen/gf63g_hdrcurves), Dehaze haze = x628 * net gain * HDR ratio;
+//   * constant tables (CCM, gain map, strengths, colour matrices, g2l, global curve, 3D LUT, lcf map, sharpen
+//     curves, GuidedUpsample sigmas: gen/gf63g_tables);
+//   * gains + luma / chroma noise from WB, net gain and the DNG NoiseProfile (gf63_derive_gains_noise).
+// STUB FALLBACK (clearly marked in gf63_params.cpp, reported in Gf63Params::source): when GCam's AE cannot run (no
+// base raw / metadata, or GCam's AE rejects the input) the AE values are placeholders; when the library tables
+// cannot be generated, textbook tables. gf63_params_load_dir reads GCam's own values (dev override / tests).
 #pragma once
 #include <cstdint>
 #include <string>
@@ -55,7 +57,7 @@ struct Gf63Params {
     float gu_luma_sigma = 0, gu_bil_sigma = 0;
     // output
     int final_w = 0, final_h = 0, jpeg_quality = 95;
-    // provenance (for logs): "dir:<path>" or "generated (STUB: ...)"
+    // provenance (for logs): "dir:<path>", "generated (GCam AE / curves / tables): ..." or "STUB FALLBACK (...)"
     std::string source;
 };
 
@@ -68,10 +70,9 @@ void gf63_derive_gains_noise(const float wb[3], float net_gain, double S, double
 // are derived (gf63_derive_gains_noise) from wb_*, net_gain, noise_S / noise_O.
 bool gf63_params_load_dir(const std::string& dir, const Gf63LibConsts& k, Gf63Params& P, std::string& err);
 
-// The parameter generator: metadata -> parameters for a w x h merged buffer and the requested final size.
-// TODO(params agent): replace the STUB parts with the ported generators (see the header comment).
-// merged (optional): the merged buffer (interleaved RGB u16), used only by the STUB's placeholder AE when
-// meta.net_gain is unknown.
-bool gf63_params_generate(const Gcam63FinishMeta& meta, const Gf63LibConsts& k, int merged_w, int merged_h,
-                          int final_w, int final_h, Gf63Params& P, std::string& err,
+// The parameter generator: metadata (+ meta.ae / meta.base_raw) -> parameters for a w x h merged buffer and the
+// requested final size. lib_path: libgcam_jni.so (md5-checked; its image is read for this call only).
+// merged (optional): the merged buffer (interleaved RGB u16), used only by the STUB FALLBACK net gain.
+bool gf63_params_generate(const Gcam63FinishMeta& meta, const Gf63LibConsts& k, const std::string& lib_path,
+                          int merged_w, int merged_h, int final_w, int final_h, Gf63Params& P, std::string& err,
                           const uint16_t* merged = nullptr);

@@ -112,6 +112,15 @@ int main(int argc, char** argv) {
     if (fw >= 0) { P.final_w = fw; P.final_h = fh; }
     const int W = P.crop_x1 - P.crop_x0, H = P.crop_y1 - P.crop_y0, PW = P.yuv_ow, PH = P.yuv_oh;
     std::printf("input %dx%d, crop %dx%d, padded %dx%d, final %dx%d\n", mw, mh, W, H, PW, PH, P.final_w, P.final_h);
+    {   // the reference functions model GCam's harness input (the rect-A image, crop = whole): hand the port the same
+        // (with the rect-B buffer the port's padding reads beyond the crop, as GCam's FinishShot input; README "Crop")
+        std::vector<uint16_t> a((size_t)W * H * 3);
+        for (int y = 0; y < H; y++)
+            std::memcpy(&a[(size_t)y * W * 3], &merged[((size_t)(P.crop_y0 + y) * mw + P.crop_x0) * 3], (size_t)W * 6);
+        merged.swap(a);
+        mw = W; mh = H;
+        P.crop_x0 = P.crop_y0 = 0; P.crop_x1 = W; P.crop_y1 = H;
+    }
 
     // ---------------------------------------------------------------- the port (PC mirror)
     std::map<std::string, H128> mine;

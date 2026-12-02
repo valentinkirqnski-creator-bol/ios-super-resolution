@@ -29,19 +29,26 @@ double tag_num(const DngTag &t, size_t i) {
     default: return 0.0;
     }
 }
-void mat9(const std::vector<DngTag> &tags, uint16_t code, float *m) {
+// 3x3 matrix tag, num / den in double (exactly as the reference's make_shot.py reads ColorMatrix2)
+void mat9(const std::vector<DngTag> &tags, uint16_t code, double *m) {
     if (const DngTag *t = find_tag(tags, code))
         if (t->count >= 9)
-            for (int i = 0; i < 9; ++i) m[i] = (float)tag_num(*t, (size_t)i);
+            for (int i = 0; i < 9; ++i) m[i] = tag_num(*t, (size_t)i);
 }
-}  // namespace
-
-void fill_finish_meta(const RawFrame &base, const std::vector<DngTag> &tags, const EngineResult &res, Gcam63FinishMeta &m) {
-    m = Gcam63FinishMeta();
-    m.crop_x0 = m.crop_y0 = m.crop_x1 = m.crop_y1 = 0;   // res.rgb is rect A already: the whole buffer
+// RawFrame CFA (0 R, 1 G, 2 B per 2x2 site) -> GCam's Bayer enum (1 RGGB, 2 BGGR, 3 GRBG, 4 GBRG; 0 unknown)
+int bayer_of(const RawFrame &f) {
+    const int a = f.cfa[0][0], b = f.cfa[0][1], c = f.cfa[1][0], d = f.cfa[1][1];
+    if (a == 0 && b == 1 && c == 1 && d == 2) return 1;
+    if (a == 2 && b == 1 && c == 1 && d == 0) return 2;
+    if (a == 1 && b == 0 && c == 2 && d == 1) return 3;
+    if (a == 1 && b == 2 && c == 0 && d == 1) return 4;
+    return 0;
+}
+// the base frame's DNG fields + the IFD0 colour tags (no AE, nothing from the merge)
+void fill_dng_fields(const RawFrame &base, const std::vector<DngTag> &tags, Gcam63FinishMeta &m) {
     m.merged_black = 1024.f;
     m.merged_white = 16383.f;
-    for (int c = 0; c < 3; ++c) m.as_shot_neutral[c] = (float)base.neutral[c];
+    for (int c = 0; c < 3; ++c) m.as_shot_neutral[c] = base.neutral[c];
     mat9(tags, 50721, m.color_matrix1);
     mat9(tags, 50722, m.color_matrix2);
     mat9(tags, 50964, m.forward_matrix1);
@@ -53,12 +60,49 @@ void fill_finish_meta(const RawFrame &base, const std::vector<DngTag> &tags, con
     m.noise_profile[1] = base.noise_o;
     m.noise_profile_count = 2;
     m.iso = (float)base.iso;
-    m.exposure_time_s = (float)base.exp_s;
+    m.exposure_time_s = base.exp_s;
     for (int s = 0; s < 4; ++s) m.black_level[s] = base.black[s];
     m.white_level = (float)base.white;
-    m.mean_signal_level = res.msl;
-    m.net_gain = 0.f;   // unknown: the finishing port's AE generator decides
+    m.bayer = bayer_of(base);
     m.jpeg_quality = 95;
+}
+// the AE's raw input: SABRE rect A of the base frame = the whole frame in the app's 1x / full2x modes (no copy)
+bool set_base_raw(const RawFrame &base, Gcam63FinishMeta &m) {
+    m.base_raw = Gcam63FinishBaseRaw();
+    if (base.w <= 0 || base.h <= 0 || base.px.size() != (size_t)base.w * base.h) return false;
+    m.base_raw.data = base.px.data();
+    m.base_raw.w = base.w;
+    m.base_raw.h = base.h;
+    m.base_raw.row_stride = base.w;
+    return true;
+}
+}  // namespace
+
+bool prepare_finish_meta(const RawFrame &base, const std::vector<DngTag> &tags, const std::string &lib_path,
+                         Gcam63FinishMeta &m, std::string *why) {
+    m = Gcam63FinishMeta();
+    fill_dng_fields(base, tags, m);
+    std::string err;
+    bool ok = false;
+    if (!set_base_raw(base, m)) err = "base frame raw not decoded";
+    else ok = gcam63_finish_compute_ae(m, lib_path.c_str(), m.ae, err);
+    if (!ok && m.ae.note.empty()) m.ae.note = err;
+    m.base_raw = Gcam63FinishBaseRaw();   // the engine frees the frames: never keep the pointer
+    if (why) *why = ok ? std::string() : err;
+    return ok;
+}
+
+void fill_finish_meta(const RawFrame &base, const std::vector<DngTag> &tags, const EngineResult &res, Gcam63FinishMeta &m) {
+    const Gcam63FinishAe ae = m.ae;   // from prepare_finish_meta (before the engine freed the raw): kept
+    m = Gcam63FinishMeta();
+    fill_dng_fields(base, tags, m);
+    m.ae = ae;
+    // res.rgb is rect A already: the whole buffer is the crop. Exact: GCam's finishing reads nothing outside the
+    // crop of its rect-B merge buffer (core/gcam63/finish/README.md "Crop").
+    m.crop_x0 = m.crop_y0 = m.crop_x1 = m.crop_y1 = 0;
+    m.mean_signal_level = res.msl;
+    if (!m.ae.valid) set_base_raw(base, m);   // raw still decoded (caller kept it): the finishing runs the AE itself
+    m.net_gain = 0.f;   // GCam's AE; the finishing's STUB FALLBACK only when no AE is possible
 }
 
 bool finish_jpeg(const EngineResult &res, Mode mode, const Gcam63FinishMeta &meta, const std::string &lib_path, int backend,

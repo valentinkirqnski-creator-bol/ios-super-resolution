@@ -513,6 +513,22 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_sabre_enabled"]) cfg.gcam63_sabre_enabled = tuning[@"gcam63_sabre_enabled"].boolValue;
     if (tuning[@"gcam63_sabre_save_mask"]) cfg.gcam63_sabre_save_mask = tuning[@"gcam63_sabre_save_mask"].boolValue;
     if (tuning[@"gcam63_sabre_jpeg"]) cfg.gcam63_sabre_jpeg = tuning[@"gcam63_sabre_jpeg"].boolValue;
+    if (tuning[@"gcam63_robustness"]) cfg.gcam63_robustness = tuning[@"gcam63_robustness"].boolValue;
+    if (tuning[@"gcam63_rob_mult_rgb"]) cfg.gcam63_rob_mult_rgb = tuning[@"gcam63_rob_mult_rgb"].floatValue;
+    if (tuning[@"gcam63_rob_mult_green"]) cfg.gcam63_rob_mult_green = tuning[@"gcam63_rob_mult_green"].floatValue;
+    if (tuning[@"gcam63_rob_green_ratio"]) cfg.gcam63_rob_green_ratio = tuning[@"gcam63_rob_green_ratio"].floatValue;
+    if (tuning[@"gcam63_rob_boost"]) cfg.gcam63_rob_boost = tuning[@"gcam63_rob_boost"].floatValue;
+    if (tuning[@"gcam63_rob_boost_var"]) cfg.gcam63_rob_boost_var = tuning[@"gcam63_rob_boost_var"].floatValue;
+    if (tuning[@"gcam63_rob_motion_factor"]) cfg.gcam63_rob_motion_factor = tuning[@"gcam63_rob_motion_factor"].floatValue;
+    if (tuning[@"gcam63_rob_unb_factor"]) cfg.gcam63_rob_unb_factor = tuning[@"gcam63_rob_unb_factor"].floatValue;
+    if (tuning[@"gcam63_rob_unb_scale"]) cfg.gcam63_rob_unb_scale = tuning[@"gcam63_rob_unb_scale"].floatValue;
+    if (tuning[@"gcam63_rob_unb_offset"]) cfg.gcam63_rob_unb_offset = tuning[@"gcam63_rob_unb_offset"].floatValue;
+    if (tuning[@"gcam63_rob_dilate_div"]) cfg.gcam63_rob_dilate_div = tuning[@"gcam63_rob_dilate_div"].floatValue;
+    if (tuning[@"gcam63_rob_noise_mult"]) cfg.gcam63_rob_noise_mult = tuning[@"gcam63_rob_noise_mult"].floatValue;
+    if (tuning[@"gcam63_rob_wscale_mult"]) cfg.gcam63_rob_wscale_mult = tuning[@"gcam63_rob_wscale_mult"].floatValue;
+    if (tuning[@"gcam63_stress"]) cfg.gcam63_stress = tuning[@"gcam63_stress"].boolValue;
+    if (tuning[@"gcam63_stress_p"]) cfg.gcam63_stress_p = tuning[@"gcam63_stress_p"].floatValue;
+    if (tuning[@"gcam63_stress_sigma"]) cfg.gcam63_stress_sigma = tuning[@"gcam63_stress_sigma"].floatValue;
     if (cfg.gcam63_sabre_enabled) {
         // Google's 6.3.017 library (tuning data read at run time, md5-checked) and the GPU-model tables
         // the library the user imported in Settings (md5-checked by the engine); empty = not installed

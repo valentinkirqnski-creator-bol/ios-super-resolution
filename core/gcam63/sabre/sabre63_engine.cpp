@@ -3,6 +3,7 @@
 #include "sabre63_engine.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -152,24 +153,32 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
     const std::vector<DrawUniforms> &draws = shot.draws;
     res.W = W; res.H = H; res.OW = OW; res.OH = OH; res.frames = NF;
     res.msl = shot.msl; res.snr = shot.snr; res.force_rgb = shot.force_rgb;
+    for (int i = 0; i < 4; ++i) { res.rectA[i] = shot.rectA[i]; res.rectB[i] = shot.rectB[i]; }
     auto d_guide = [](int k) { return k == 0 ? 0 : 3 + 5 * (k - 1); };
     auto d_rej = [](int k) { return 4 + 5 * (k - 1); };
     auto d_copy = [](int k) { return 6 + 5 * (k - 1); };
     auto d_merge = [](int k) { return k == 0 ? 2 : 7 + 5 * (k - 1); };
     const ShotParams shp = compute_shot_params(frames);
     // ------------------------------------------------------------ CPU stages: noise LUT, unblocker, alignment setup
-    const std::vector<float> lut = noise_lut(frames[0], shp);
+    const RobustnessTuning &T = opt.rob;
+    std::vector<float> lut = noise_lut(frames[0], shp);
+    if (T.noise_mult >= 0.0f)
+        for (float &v : lut) v = v * T.noise_mult;
     if (!lut_exact(lut)) return fail("noise LUT outside the exact texture-filter model");
     int uw = 0, uh = 0;
-    const std::vector<uint8_t> unb = unblocker(frames, shp, uw, uh);
+    const std::vector<uint8_t> unb = unblocker(frames, shp, uw, uh, T.unb_scale, T.unb_offset);
+    // tuned thresholds: (2016 / guide width) x factor, as shot.cpp builds GCam's
+    const float flowref = LIB.f32(libaddr::kFlowScaleRef) / (float)GW;
     AlignLayout AL;
     AL.out_w = shot.layout.tw; AL.out_h = shot.layout.th;
     AL.x0 = shot.align_x0; AL.y0 = shot.align_y0;
     AL.tile = sabre_align_tile_size(shot.snr);
     res.align_tile = AL.tile;
     const int tw = shot.layout.tw, th = shot.layout.th;
-    const float wscale = draws[(size_t)d_copy(1)].f("accumulated_weight_scale");
-    const float a_scale = draws.back().f("alpha_scale"), a_bias = draws.back().f("alpha_bias");
+    const float wscale = draws[(size_t)d_copy(1)].f("accumulated_weight_scale") * (T.wscale_mult >= 0.0f ? T.wscale_mult : 1.0f);
+    const float a_scale = T.wscale_mult >= 0.0f ? wscale / (float)NF : draws.back().f("alpha_scale");
+    const float a_bias = draws.back().f("alpha_bias");
+    const float inv_div = 1.0f / (T.dilate_div > 0.0f ? T.dilate_div : 3.0f);   // GCam: 1.0f / 3.0f
     res.weight_scale = a_scale * (float)NF;
     if (LIB.bad) return fail("libgcam_jni.so read out of range");
     LIB.release();
@@ -204,7 +213,8 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
     std::memcpy(b_raw[0].cpu, frames[0].px.data(), (size_t)W * H * 2);
     Aligner aligner;
     aligner.init(frames[0], shp, AL);
-    std::vector<uint16_t>().swap(frames[0].px);
+    aligner.set_stress(opt.stress_p, opt.stress_sigma);   // stress test (GCam's own hook); off when both <= 0
+    if (!opt.keep_frames) std::vector<uint16_t>().swap(frames[0].px);
     // ------------------------------------------------------------ guide 0 + base reference filter
     auto guide_params = [&](int k) {
         const auto &u = draws[(size_t)d_guide(k)];
@@ -221,6 +231,7 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
         fill4(P.cov_rg_f, u.get("cov_range_rg_factors"));
         fill4(P.cov_b_f, u.get("cov_range_b_factor"), 2);
         P.W = W; P.H = H; P.GW = GW; P.GH = GH;
+        P.green_ratio = T.green_ratio >= 0.0f ? T.green_ratio : 3.0f;
         return P;
     };
     progress("SABRE 6.3: guides", 0.05f);
@@ -265,13 +276,14 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
                 for (int c = 0; c < 4; ++c) vcheck("base reference", 0, i, ((const sb_u16 *)b_baseref.cpu)[i * 4 + c], o4[c]);
             } else {
                 const SbRejectP &R = RP[(size_t)k];
-                vcheck("rejection", k, i, ((const uint8_t *)b_rej.cpu)[i],
+                if (T.enabled) vcheck("rejection", k, i, ((const uint8_t *)b_rej.cpu)[i],
                        sb_reject_pixel(alu_c, R, (const sb_u16 *)b_baseref.cpu, gk, (const sb_u16 *)b_flow[(size_t)k].cpu,
                                        (const sb_u8 *)b_unb.cpu, (const float *)b_lut.cpu, tgx[(size_t)x], tgy[(size_t)y]));
                 SbDilateP D;
                 std::memset(&D, 0, sizeof D);
                 std::memcpy(D.ts, R.ts, sizeof D.ts);
                 D.GW = GW; D.GH = GH;
+                D.inv_div = inv_div;
                 vcheck("dilate", k, i, ((const uint8_t *)b_dil[(size_t)k].cpu)[i],
                        sb_dilate_pixel(alu_c, D, (const sb_u8 *)b_rej.cpu, tgx[(size_t)x], tgy[(size_t)y]));
             }
@@ -284,7 +296,8 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
         // CPU: the frame to its device buffer, its flow (overlaps the GPU work of the previous frame)
         std::memcpy(b_raw[(size_t)k].cpu, frames[(size_t)k].px.data(), (size_t)W * H * 2);
         const std::vector<uint16_t> fl = aligner.align(frames[(size_t)k], k);
-        std::vector<uint16_t>().swap(frames[(size_t)k].px);
+        if (!opt.keep_frames) std::vector<uint16_t>().swap(frames[(size_t)k].px);
+        if (opt.on_flow) opt.on_flow(k, fl.data(), fl.size());
         {
             std::string why;
             if (!dev.wait(&why)) return fail("GPU: " + why);
@@ -307,15 +320,23 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
         R.motion_thresh = u.f("extra_motion_robustness_motion_threshold");
         fill4(R.cdm, u.get("color_difference_multiplier"), 2);
         R.GW = GW; R.GH = GH; R.tw = tw; R.th = th; R.uw = uw; R.uh = uh;
+        if (T.mult_rgb >= 0.0f) R.cdm[0] = T.mult_rgb;
+        if (T.mult_green >= 0.0f) R.cdm[1] = T.mult_green;
+        if (T.boost >= 0.0f) R.boost = T.boost;
+        if (T.boost_var >= 0.0f) R.boost_var_thresh = T.boost_var;
+        if (T.motion_factor >= 0.0f) R.motion_thresh = flowref * T.motion_factor;
+        if (T.unb_factor >= 0.0f) R.unb_thresh = flowref * T.unb_factor;
         RP[(size_t)k] = R;
-        dev.reject(R, b_alu, b_baseref, b_alt, b_flow[(size_t)k], b_unb, b_lut, b_tgx, b_tgy, b_rej);
+        if (T.enabled) dev.reject(R, b_alu, b_baseref, b_alt, b_flow[(size_t)k], b_unb, b_lut, b_tgx, b_tgy, b_rej);
+        else std::memset(b_rej.cpu, 0, gpx);   // robustness off: rejection 0 everywhere (the GPU is idle here)
         SbDilateP D;
         std::memset(&D, 0, sizeof D);
         std::memcpy(D.ts, R.ts, sizeof D.ts);
         D.GW = GW; D.GH = GH;
+        D.inv_div = inv_div;
         dev.dilate(D, b_alu, b_rej, b_tgx, b_tgy, b_dil[(size_t)k]);
         SbAccumP A;
-        A.scale = draws[(size_t)d_copy(k)].f("accumulated_weight_scale");
+        A.scale = draws[(size_t)d_copy(k)].f("accumulated_weight_scale") * (T.wscale_mult >= 0.0f ? T.wscale_mult : 1.0f);
         A.n = (int)gpx;
         dev.accum(A, GW, GH, b_alu, b_dil[(size_t)k], b_accum);
         dev.commit();
@@ -347,7 +368,7 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
         for (long long i = 17 % VS; i < (long long)gpx; i += VS) {
             sb_u32 a = 0;
             for (int k = 1; k < NF; ++k)
-                a = sb_accum_pixel(alu_c, draws[(size_t)d_copy(k)].f("accumulated_weight_scale"), ((const uint8_t *)b_dil[(size_t)k].cpu)[i], a);
+                a = sb_accum_pixel(alu_c, draws[(size_t)d_copy(k)].f("accumulated_weight_scale") * (T.wscale_mult >= 0.0f ? T.wscale_mult : 1.0f), ((const uint8_t *)b_dil[(size_t)k].cpu)[i], a);
             vcheck("accumulated mask", NF - 1, i, ((const uint8_t *)b_accum.cpu)[i], a);
         }
     if (opt.on_cov)
@@ -384,6 +405,22 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
         P.frame_w = u.f("frame_info", 3);
         P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.tw = tw; P.th = th; P.OW = OW;
         P.is_base = k == 0 ? 1 : 0;
+    }
+    if (opt.on_debug) {
+        DebugView v;
+        v.NF = NF; v.W = W; v.H = H; v.GW = GW; v.GH = GH; v.OW = OW; v.OH = OH;
+        v.alu = alu_blob.data();
+        for (int k = 0; k < NF; ++k) {
+            v.raw.push_back((const uint16_t *)b_raw[(size_t)k].cpu);
+            v.flow.push_back(k ? (const uint16_t *)b_flow[(size_t)k].cpu : nullptr);
+            v.cov.push_back((const uint32_t *)b_cov[(size_t)k].cpu);
+            v.dil.push_back(k ? (const uint8_t *)b_dil[(size_t)k].cpu : (const uint8_t *)b_accum.cpu);
+        }
+        v.accum = (const uint8_t *)b_accum.cpu;
+        v.tox = tox.data(); v.toy = toy.data();
+        v.mp = MP;
+        v.np.a_scale = a_scale; v.np.a_bias = a_bias; v.np.OW = OW; v.np.GW = GW; v.np.GH = GH;
+        opt.on_debug(v);
     }
     const int BR = std::max(16, std::min(opt.band_rows, OH));
     SbBuf b_acc = alloc((size_t)OW * BR * 12), b_norm = alloc((size_t)OW * BR * 8);
@@ -535,6 +572,19 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
     res.ok = true;
     res.seconds = now_s() - t0;
     progress("SABRE 6.3: done", 1.0f);
+    return true;
+}
+
+bool rect_b_merge(const EngineResult &res, std::vector<uint16_t> &out, int &bw, int &bh, int crop[4]) {
+    if (res.rgb.size() != (size_t)res.OW * res.OH * 3) return false;
+    const int ax = res.rectA[0] - res.rectB[0], ay = res.rectA[2] - res.rectB[2];
+    bw = res.rectB[1] - res.rectB[0];
+    bh = res.rectB[3] - res.rectB[2];
+    if (ax < 0 || ay < 0 || ax + res.OW > bw || ay + res.OH > bh) return false;
+    out.assign((size_t)bw * bh * 3, 0);
+    for (int y = 0; y < res.OH; ++y)
+        std::memcpy(&out[((size_t)(ay + y) * bw + ax) * 3], &res.rgb[(size_t)y * res.OW * 3], (size_t)res.OW * 3 * 2);
+    crop[0] = ax; crop[1] = ay; crop[2] = ax + res.OW; crop[3] = ay + res.OH;
     return true;
 }
 

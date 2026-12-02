@@ -74,31 +74,67 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
     if (o.lib_path.empty()) return fail("Import the Google Camera 6.3 library in Settings to use GCam 6.3 SABRE");
     if (o.alu_path.empty()) return fail("sabre63_alu.bin missing from the app bundle");
     o.mode = cfg.scale > 1.5f ? sabre63::Mode::Full2x : sabre63::Mode::X1;
+    o.rob.enabled = cfg.gcam63_robustness;
+    o.rob.mult_rgb = cfg.gcam63_rob_mult_rgb;
+    o.rob.mult_green = cfg.gcam63_rob_mult_green;
+    o.rob.green_ratio = cfg.gcam63_rob_green_ratio;
+    o.rob.boost = cfg.gcam63_rob_boost;
+    o.rob.boost_var = cfg.gcam63_rob_boost_var;
+    o.rob.motion_factor = cfg.gcam63_rob_motion_factor;
+    o.rob.unb_factor = cfg.gcam63_rob_unb_factor;
+    o.rob.unb_scale = cfg.gcam63_rob_unb_scale;
+    o.rob.unb_offset = cfg.gcam63_rob_unb_offset;
+    o.rob.dilate_div = cfg.gcam63_rob_dilate_div;
+    o.rob.noise_mult = cfg.gcam63_rob_noise_mult;
+    o.rob.wscale_mult = cfg.gcam63_rob_wscale_mult;
+
     o.dng_path = dng_path;
     o.dng_tags = tags;
     o.keep_rgb = cfg.gcam63_sabre_jpeg;
     o.save_masks = cfg.gcam63_sabre_save_mask;
     o.mask_dir = dir_of(dng_path);
     o.mask_tag = base_of(stem_of(dng_path));
-    o.progress = [&](const std::string &s, float f) { if (progress) progress(s, 0.02f + 0.9f * f); };
-    sabre63::EngineResult r;
-    if (!sabre63::run_sabre63(frames, o, *dev, r)) return fail(r.why);
-    dev.reset();
-    char line[256];
-    std::snprintf(line, sizeof line, "GCam 6.3 SABRE: %d frames %dx%d -> %dx%d, snr %.2f, %.1f s; GPU self-check %lld/%lld differing",
-                  r.frames, r.W, r.H, r.OW, r.OH, r.snr, r.seconds, r.verify_mismatch, r.verify_checked);
-    std::printf("%s%s%s\n", line, r.verify_first.empty() ? "" : ": ", r.verify_first.c_str());
-    if (progress) progress(line, 0.93f);
-    if (cfg.gcam63_sabre_jpeg) {
-        Gcam63FinishMeta meta;
-        sabre63::fill_finish_meta(frames[0], tags, r, meta);
+    // "Robustness stress test" (Config::gcam63_stress): GCam's own alignment-corruption hook; SABRE runs twice on the
+    // same corrupted flow (the hook's RNG restarts per run): robustness ON -> <stem>_stress_robustON.dng (+ masks),
+    // robustness OFF -> <stem>_stress_robustOFF.dng; JPEG mode: <that stem>.gcam63.jpg for each
+    const bool stress = cfg.gcam63_stress;
+    if (stress) {
+        o.stress_p = cfg.gcam63_stress_p;
+        o.stress_sigma = cfg.gcam63_stress_sigma;
+        o.rob.enabled = true;
+        o.keep_frames = true;   // the second run needs the frames again
+        o.dng_path = stem_of(dng_path) + "_stress_robustON.dng";
+    }
+    // the merge -> GCam 6.3 finishing -> <stem of out_dng>.gcam63.jpg (FALLBACK: <stem>.gcam63_legacy.dng)
+    // GCam's AE runs on frame 0's raw BEFORE the engine frees the frames (sabre63_finish_glue.h call order)
+    Gcam63FinishMeta meta0;
+    if (cfg.gcam63_sabre_jpeg) sabre63::prepare_finish_meta(frames[0], tags, cfg.gcam63_lib_path, meta0);
+    auto finish_to_jpeg = [&](sabre63::EngineResult &rr, const std::string &out_dng) {
+        Gcam63FinishMeta meta = meta0;
+        sabre63::fill_finish_meta(frames[0], tags, rr, meta);
         std::vector<uint8_t> jpeg;
         std::string ferr;
         Gcam63FinishStats st;
         if (progress) progress("GCam 6.3 finishing", 0.94f);
-        bool ok = sabre63::finish_jpeg(r, o.mode, meta, cfg.gcam63_lib_path, 0, jpeg, &ferr, &st);
+        bool ok;
+        if (o.mode == sabre63::Mode::X1) {
+            // 1x: GCam's finishing pads 4032 -> 4096 with the merge buffer's columns right of rect A, so it gets
+            // GCam's rect-B buffer (zero tile padding, as GCam's resolve leaves it) with crop = rect A; RAISR 2x
+            std::vector<uint16_t> rb;
+            int bw = 0, bh = 0, crop[4] = {0, 0, 0, 0};
+            ok = sabre63::rect_b_merge(rr, rb, bw, bh, crop);
+            if (ok) {
+                meta.crop_x0 = crop[0]; meta.crop_y0 = crop[1]; meta.crop_x1 = crop[2]; meta.crop_y1 = crop[3];
+                ok = gcam63_finish_to_jpeg_ex(rb.data(), bw, bh, meta, cfg.gcam63_lib_path.c_str(), 2 * rr.OW, 2 * rr.OH, 0,
+                                              jpeg, ferr, &st);
+            } else {
+                ferr = "no rect-B merge";
+            }
+        } else {
+            ok = sabre63::finish_jpeg(rr, o.mode, meta, cfg.gcam63_lib_path, 0, jpeg, &ferr, &st);
+        }
         if (ok) {
-            const std::string jp = stem_of(dng_path) + ".gcam63.jpg";
+            const std::string jp = stem_of(out_dng) + ".gcam63.jpg";
             FILE *f = std::fopen(jp.c_str(), "wb");
             ok = f && std::fwrite(jpeg.data(), 1, jpeg.size(), f) == jpeg.size();
             if (f) ok = (std::fclose(f) == 0) && ok;
@@ -113,9 +149,35 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
                 (void)load_raw_frame(*base_dng_for_fallback, m, true);
                 c = m;
             }
-            write_legacy_dng(stem_of(dng_path) + ".gcam63_legacy.dng", r, c);
+            write_legacy_dng(stem_of(out_dng) + ".gcam63_legacy.dng", rr, c);
         }
-        std::vector<uint16_t>().swap(r.rgb);
+        std::vector<uint16_t>().swap(rr.rgb);
+    };
+    o.progress = [&](const std::string &s, float f) { if (progress) progress(s, 0.02f + (stress ? 0.45f : 0.9f) * f); };
+    sabre63::EngineResult r;
+    if (!sabre63::run_sabre63(frames, o, *dev, r)) return fail(r.why);
+    char line[256];
+    std::snprintf(line, sizeof line, "GCam 6.3 SABRE: %d frames %dx%d -> %dx%d, snr %.2f, %.1f s; GPU self-check %lld/%lld differing",
+                  r.frames, r.W, r.H, r.OW, r.OH, r.snr, r.seconds, r.verify_mismatch, r.verify_checked);
+    std::printf("%s%s%s\n", line, r.verify_first.empty() ? "" : ": ", r.verify_first.c_str());
+    if (progress) progress(line, stress ? 0.47f : 0.93f);
+    dev.reset();
+    if (cfg.gcam63_sabre_jpeg) finish_to_jpeg(r, o.dng_path);
+    if (stress) {
+        dev = sabre63::make_metal_device(&err);   // a fresh device for the second run
+        if (!dev) return fail("Metal: " + err);
+        sabre63::EngineOptions o2 = o;
+        o2.rob.enabled = false;
+        o2.keep_frames = false;
+        o2.save_masks = false;
+        o2.dng_path = stem_of(dng_path) + "_stress_robustOFF.dng";
+        o2.progress = [&](const std::string &s, float f) { if (progress) progress(s + " (robustness off)", 0.48f + 0.45f * f); };
+        sabre63::EngineResult r2;
+        if (!sabre63::run_sabre63(frames, o2, *dev, r2)) return fail("stress test, robustness-off run: " + r2.why);
+        dev.reset();
+        std::printf("GCam 6.3 SABRE stress test (p %.4g, sigma %.4g): robustness ON + OFF written\n", (double)o.stress_p,
+                    (double)o.stress_sigma);
+        if (cfg.gcam63_sabre_jpeg) finish_to_jpeg(r2, o2.dng_path);
     }
     Image preview(r.PH, r.PW, 3);
     for (size_t i = 0; i < preview.data.size() && i < r.preview.size(); ++i) preview.data[i] = (float)r.preview[i] / 255.0f;

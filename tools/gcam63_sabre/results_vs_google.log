@@ -1,0 +1,50 @@
+GT _work_burst9_full2x rectA (0, 8064, 0, 6048) rectB (-48, 8112, -64, 6112) frames 8
+== burst9_full2x vs GOOGLE
+ok: 8 frames 4032x3024 -> 8064x6048 msl 0.102919 snr 32.19028 force_rgb 0 tile 16 weight_scale 15, device peak 417.1 MB, 66.1 s
+  GPU self-check (C++ build vs kernels): 91492 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 146313216  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+mask PNGs: 15/15 pixel-identical to post.py encoding of the ground truth
+GT _work_burst4_1x rectA (0, 4032, 0, 3024) rectB (-24, 4056, -32, 3056) frames 8
+== burst4_1x vs GOOGLE
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.08332454 snr 28.85169 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 23.1 s
+  GPU self-check (C++ build vs kernels): 55792 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+mask PNGs: 15/15 pixel-identical to post.py encoding of the ground truth
+GT _work_burst9_1x rectA (0, 4032, 0, 3024) rectB (-24, 4056, -32, 3056) frames 8
+== burst9_1x vs GOOGLE
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.102919 snr 32.19028 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 26.7 s
+  GPU self-check (C++ build vs kernels): 55792 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+mask PNGs: 15/15 pixel-identical to post.py encoding of the ground truth
+GT _work_burst11_1x rectA (0, 4032, 0, 3024) rectB (-24, 4056, -32, 3056) frames 7
+== burst11_1x vs GOOGLE
+ok: 7 frames 4032x3024 -> 4032x3024 msl 0.08206609 snr 28.62404 force_rgb 0 tile 16 weight_scale 15, device peak 359.2 MB, 20.2 s
+  GPU self-check (C++ build vs kernels): 50584 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 18289152  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 18289152  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+mask PNGs: 13/13 pixel-identical to post.py encoding of the ground truth
+GT _work_burst12_1x rectA (0, 4032, 0, 3024) rectB (-24, 4056, -32, 3056) frames 8
+== burst12_1x vs GOOGLE
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.09206731 snr 30.38645 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 22.9 s
+  GPU self-check (C++ build vs kernels): 55792 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+mask PNGs: 15/15 pixel-identical to post.py encoding of the ground truth
