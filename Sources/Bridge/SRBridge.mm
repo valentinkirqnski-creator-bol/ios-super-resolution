@@ -23,6 +23,9 @@
 
 using namespace hhsr;
 
+// The imported GCam 6.3 library's path (defined below); used by ApplyTuningParams before its definition.
+static NSString *Gcam63LibraryPath(BOOL create_dir);
+
 static UIImage* UIImageFromPreview(const Image& preview) {
     if (preview.h <= 0 || preview.w <= 0 || preview.c < 3) return nil;
 
