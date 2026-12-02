@@ -76,6 +76,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)importGcam63LibraryFromPath:(NSString *)path;
 /// "Library: installed (md5 OK)" / "Library: not installed" / "Library: wrong file (md5 ...)".
 + (NSString *)gcam63LibraryStatus;
+/// Why GCam 6.3 SABRE did not run for the last processed burst (empty if it ran or was off).
++ (NSString *)gcam63LastFailure;
 
 @end
 

@@ -3210,7 +3210,12 @@ final class CameraModel: NSObject, ObservableObject {
                 // reuse that exact render as the in-app thumbnail.
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
-                if let jpg = gcam63Sabre ? Self.gcam63SabreJPEG(forDNG: url) : Self.renderExportJPEG(fromDNG: url) {
+                // GCam 6.3 SABRE: its own finished JPEG; if the engine did not run for this shot (no library,
+                // unsupported input, ...), the DNG on disk came from the other engines -> the app's own export.
+                var exported: URL? = nil
+                if gcam63Sabre { exported = Self.gcam63SabreJPEG(forDNG: url) }
+                if exported == nil { exported = Self.renderExportJPEG(fromDNG: url) }
+                if let jpg = exported {
                     saveURL = jpg
                     tempJPEG = jpg
                     // Decoded back from the JPEG that was actually written, so
@@ -3260,8 +3265,13 @@ final class CameraModel: NSObject, ObservableObject {
             }
             let label = format == .jpg ? "JPG" : "DNG"
             // GCam 6.3 SABRE on but the Google library not imported: the other engines ran
-            let sabreNote = (gcam63Sabre && !SRBridge.gcam63LibraryStatus().contains("md5 OK"))
-                ? " (Import the Google Camera 6.3 library in Settings to use GCam 6.3 SABRE)" : ""
+            let sabreWhy = SRBridge.gcam63LastFailure()
+            var sabreNote = ""
+            if gcam63Sabre && !SRBridge.gcam63LibraryStatus().contains("md5 OK") {
+                sabreNote = " (Import the Google Camera 6.3 library in Settings to use GCam 6.3 SABRE)"
+            } else if gcam63Sabre && !sabreWhy.isEmpty {
+                sabreNote = " (GCam 6.3 SABRE did not run: " + sabreWhy + "; saved with the other engines)"
+            }
             PHPhotoLibrary.shared().performChanges({
                 let req = PHAssetCreationRequest.forAsset()
                 let opts = PHAssetResourceCreationOptions()

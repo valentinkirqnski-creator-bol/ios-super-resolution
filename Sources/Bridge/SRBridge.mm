@@ -25,6 +25,8 @@ using namespace hhsr;
 
 // The imported GCam 6.3 library's path (defined below); used by ApplyTuningParams before its definition.
 static NSString *Gcam63LibraryPath(BOOL create_dir);
+// Why GCam 6.3 SABRE did not run for the last burst (shown by the app after saving); empty = it ran / was off.
+static std::string g_gcam63_last_why;
 
 static UIImage* UIImageFromPreview(const Image& preview) {
     if (preview.h <= 0 || preview.w <= 0 || preview.c < 3) return nil;
@@ -1306,6 +1308,10 @@ static Image ProcessRawFramesGcam63Sabre(NSArray<NSDictionary<NSString *, id> *>
     return [NSString stringWithFormat:@"Library: %s", status.c_str()];
 }
 
++ (NSString *)gcam63LastFailure {
+    return g_gcam63_last_why.empty() ? @"" : (NSString *)[NSString stringWithUTF8String:g_gcam63_last_why.c_str()];
+}
+
 + (NSString *)gcam63LibraryStatus {
     NSString *p = Gcam63LibraryPath(NO);
     if (!p) return @"Library: not installed";
@@ -1370,6 +1376,7 @@ static Image ProcessRawFramesGcam63Sabre(NSArray<NSDictionary<NSString *, id> *>
         @autoreleasepool {
             preview = hhsr::process_burst_gcam63_sabre_paths(vpaths, cfg, std::string(outPath.UTF8String), cb, 256, &why);
         }
+        g_gcam63_last_why = preview.w > 0 ? std::string() : (why.empty() ? std::string("unknown error") : why);
         if (preview.w <= 0 && cb) cb("GCam 6.3 SABRE unavailable (" + why + "), using the other engines", 0.01f);
     }
     if (preview.w <= 0) {
@@ -1436,6 +1443,7 @@ static Image ProcessRawFramesGcam63Sabre(NSArray<NSDictionary<NSString *, id> *>
             Config scfg = cfg;
             preview = ProcessRawFramesGcam63Sabre(frames, scfg, std::string(outPath.UTF8String), cb, &why);
         }
+        g_gcam63_last_why = preview.w > 0 ? std::string() : (why.empty() ? std::string("unknown error") : why);
         if (preview.w <= 0 && cb) cb("GCam 6.3 SABRE unavailable (" + why + "), using the other engines", 0.01f);
     }
     if (preview.w <= 0) {
