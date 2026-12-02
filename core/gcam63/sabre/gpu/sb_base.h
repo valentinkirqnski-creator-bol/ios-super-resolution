@@ -33,8 +33,9 @@ typedef uchar sb_u8;
 #define SB_DEV device
 #define SB_CONSTANT constant
 #define SB_THREAD thread
-inline sb_u32 sb_fbits(float f) { return metal::as_type<uint>(f); }
-inline float sb_bitsf(sb_u32 u) { return metal::as_type<float>(u); }
+// as_type is a Metal built-in operator and must be unqualified (Apple: metal::as_type -> "expected unqualified-id")
+inline sb_u32 sb_fbits(float f) { return as_type<uint>(f); }
+inline float sb_bitsf(sb_u32 u) { return as_type<float>(u); }
 inline float sb_floor(float x) { return metal::floor(x); }
 inline float sb_fabs(float x) { return metal::fabs(x); }
 inline float sb_sqrt_estimate(float x) { return metal::precise::sqrt(x); }

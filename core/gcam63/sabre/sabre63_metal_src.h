@@ -87,8 +87,9 @@ typedef uchar sb_u8;
 #define SB_DEV device
 #define SB_CONSTANT constant
 #define SB_THREAD thread
-inline sb_u32 sb_fbits(float f) { return metal::as_type<uint>(f); }
-inline float sb_bitsf(sb_u32 u) { return metal::as_type<float>(u); }
+// as_type is a Metal built-in operator and must be unqualified (Apple: metal::as_type -> "expected unqualified-id")
+inline sb_u32 sb_fbits(float f) { return as_type<uint>(f); }
+inline float sb_bitsf(sb_u32 u) { return as_type<float>(u); }
 inline float sb_floor(float x) { return metal::floor(x); }
 inline float sb_fabs(float x) { return metal::fabs(x); }
 inline float sb_sqrt_estimate(float x) { return metal::precise::sqrt(x); }
@@ -200,9 +201,9 @@ inline void sb_mul128(sb_u64 a, sb_u64 b, SB_THREAD sb_u64 &hi, SB_THREAD sb_u64
 typedef SB_DEV const sb_u8 *sb_alu_t;
 
 inline bool sb_bit(sb_alu_t alu, sb_u32 off, sb_u32 idx) { return ((alu[off + (idx >> 3)] >> (idx & 7u)) & 1u) != 0u; }
-inline float sb_alu_f32(sb_alu_t alu, sb_u32 off, sb_u32 idx) { return ((SB_DEV const float *)(alu + off))[idx]; }
-inline int sb_alu_i32(sb_alu_t alu, sb_u32 idx) { return ((SB_DEV const int *)alu)[id)SB63",
-R"SB63(x]; }
+inline float sb_alu_f32(sb_alu_t alu, sb_u32 off, sb_u32 idx) { return ((SB_DEV const float *)(al)SB63",
+R"SB63(u + off))[idx]; }
+inline int sb_alu_i32(sb_alu_t alu, sb_u32 idx) { return ((SB_DEV const int *)alu)[idx]; }
 // +-1 ulp deviation of a 2-bit table entry: returns 0, +1 or -1
 inline int sb_dev(sb_alu_t alu, sb_u32 diff_off, sb_u32 up_off, sb_u32 idx) {
     if (!sb_bit(alu, diff_off, idx)) return 0;
@@ -428,10 +429,10 @@ inline sb_u64 sb_exp2_tab(int j) {
 }
 // (float)exp2((double)x): x = n + f, 2^f from the table and a degree-9 Taylor series in Q62 (error < 2^-58),
 // rounded to nearest even (subnormal results included). Equality with the reference's libm expression on all
-// 2^32 inputs is checked by tools/gcam63_sabre/check_alu (with the exception list below when non-empty).
+// 2^32 inputs is checked by tools/gcam63_sabre/check_alu (with the)SB63",
+R"SB63( exception list below when non-empty).
 inline float sb_exp2_dr(float x) {
-    const sb_u32 u = sb_fbits)SB63",
-R"SB63((x);
+    const sb_u32 u = sb_fbits(x);
     // the reference expression's two values (of 2^32) that differ from the correctly rounded result
     if (u == 0x3b429d37u) return sb_bitsf(0x3f804384u);
     if (u == 0xbcf3a937u) return sb_bitsf(0x3f7ac6b0u);
@@ -675,11 +676,11 @@ inline float sb_f32_bilerp(float t0, float t1, float t2, float t3, int W0, int W
     const int L2 = sb_bitlen64(aQ);
     const int sh = L2 - 24;
     sb_i64 R = Q;
-    if (sh > 0) {
+    if (sh > )SB63",
+R"SB63(0) {
         if (Q > 0) {
             const sb_i64 fr = Q & (((sb_i64)1 << sh) - 1);
-            bool u)SB63",
-R"SB63(p;
+            bool up;
             if (sh >= 5) up = fr >= ((sb_i64)17 << (sh - 5));
             else up = (fr << 5) >= ((sb_i64)17 << sh);
             R = ((Q >> sh) + (up ? 1 : 0)) * ((sb_i64)1 << sh);
@@ -913,11 +914,11 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
             for (int k = 0; k < 4; ++k) tap_lin4[idx][k] = sb_max(0.0f, vals[x + 1][k]);
         }
     }
-    // second moments: the GPU compiler folds sqrt(v) * sqrt(v) -> v (acc_order 0)
+    // second moments: the GPU compiler folds sqrt(v) * sqrt(v) -> v (acc_or)SB63",
+R"SB63(der 0)
     for (int i = 0; i < 9; ++i) {
         for (int c = 0; c < 3; ++c) m0[c] += tap_rgb[i][c];
-  )SB63",
-R"SB63(      m1[0] += tap_lin4[i][0];
+        m1[0] += tap_lin4[i][0];
         m1[1] = sb_mad(tap_rgb[i][1], tap_rgb[i][1], m1[1]);
         m1[2] += tap_lin4[i][3];
         m0g += tap_g[i][0] + tap_g[i][1];
@@ -1149,10 +1150,10 @@ inline void sb_merge_pixel(sb_alu_t alu, SbMergeP P, SB_DEV const sb_u16 *raw, S
     for (int y = -1; y <= 1; ++y)
         for (int x = -1; x <= 1; ++x) {
             const int px = ix + x, py = iy + y;
-            const float ox = subx + (float)x, oy = suby + (float)y;
+            const float ox = subx + (float)x, oy = suby)SB63",
+R"SB63( + (float)y;
             const float v = sb_raw_px(raw, P.W, P.H, px, py);
-            const int ind = )SB63",
-R"SB63(((py & 1) << 1) + (px & 1);
+            const int ind = ((py & 1) << 1) + (px & 1);
             int ch, gi;   // BAYER_BGGR: site 0 blue (gains[3]), 1 / 2 green (gains[1] / [2]), 3 red (gains[0])
             if (ind == 0) { ch = 2; gi = 3; }
             else if (ind == 1) { ch = 1; gi = 1; }

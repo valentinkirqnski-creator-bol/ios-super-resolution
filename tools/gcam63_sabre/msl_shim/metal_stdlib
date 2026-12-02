@@ -37,3 +37,4 @@ using metal::uint;
 using metal::ushort;
 using metal::uchar;
 using metal::uint2;
+using metal::as_type;   // like Metal: as_type is a built-in usable unqualified (and metal::as_type is NOT valid MSL)
