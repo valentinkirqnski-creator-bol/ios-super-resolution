@@ -152,6 +152,9 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("wronskietal_sabre_unblocker_scale")) cfg.wronskietal_sabre_unblocker_scale = fv("wronskietal_sabre_unblocker_scale");
     if (has("wronskietal_sabre_unblocker_offset")) cfg.wronskietal_sabre_unblocker_offset = fv("wronskietal_sabre_unblocker_offset");
     if (has("wronskietal_sabre_dilate_divisor")) cfg.wronskietal_sabre_dilate_divisor = fv("wronskietal_sabre_dilate_divisor");
+    if (has("gcam63_sabre_enabled")) cfg.gcam63_sabre_enabled = bv("gcam63_sabre_enabled");
+    if (has("gcam63_sabre_save_mask")) cfg.gcam63_sabre_save_mask = bv("gcam63_sabre_save_mask");
+    if (has("gcam63_sabre_jpeg")) cfg.gcam63_sabre_jpeg = bv("gcam63_sabre_jpeg");
     if (has("rawlens_lkr_enabled")) cfg.rawlens_lkr_enabled = bv("rawlens_lkr_enabled");
     if (has("rawlens_mfsr_fuze_merge")) cfg.rawlens_mfsr_fuze_merge = bv("rawlens_mfsr_fuze_merge");
     if (has("rawlens_mfsr_k_detail")) cfg.rawlens_mfsr_k_detail = fv("rawlens_mfsr_k_detail");

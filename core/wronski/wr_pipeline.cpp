@@ -348,8 +348,17 @@ bool prepare_burst(const BurstInput& in, const Config& cfg, BurstPrep& P, std::s
     if (cfg.robustness_model == RobustnessModel::SABRE63) {
         for (int c = 0; c < 4; ++c)
             if (!(in.wb[c] > 0.f) || !std::isfinite(in.wb[c])) { err = "wb must be finite and > 0"; return false; }
-        P.rob.unblocker = compute_unblocker_sabre(ref, cfg.unblocker_enabled, in.alpha, in.beta, cfg.sabre_unblocker_scale,
-                                                  cfg.sabre_unblocker_offset);
+        if (in.white > 0.f) {
+            // GCam 6.3's own unblocker: in DN, in the sensor's CFA orientation (the RGGB flip is its own inverse)
+            Plane ref_cfa = ref;
+            cfa_to_rggb(ref_cfa, in.cfa);
+            P.rob.unblocker = compute_unblocker_gcam63(ref_cfa, in.cfa, in.black, in.white, in.alpha[0], in.beta[0],
+                                                       cfg.unblocker_enabled, cfg.sabre_unblocker_scale,
+                                                       cfg.sabre_unblocker_offset);
+        } else {
+            P.rob.unblocker = compute_unblocker_sabre(ref, cfg.unblocker_enabled, in.alpha, in.beta,
+                                                      cfg.sabre_unblocker_scale, cfg.sabre_unblocker_offset);
+        }
         const std::vector<float> lut = sabre_noise_lut(in.alpha, in.beta, in.wb);
         P.rob.sabre_lut = Tex4(10, 1);
         P.rob.sabre_lut.d = lut;

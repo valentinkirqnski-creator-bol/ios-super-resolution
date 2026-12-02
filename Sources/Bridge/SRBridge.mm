@@ -18,6 +18,8 @@
 #include "core/finish_hdr.h"
 #include "core/dng_writer.h"
 #include "core/parallel.h"
+#include "core/gcam63/sabre/sabre63_app.h"
+#include "core/gcam63/sabre/sabre63_libimport.h"
 
 using namespace hhsr;
 
@@ -502,6 +504,18 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"wronskietal_sabre_unblocker_scale"]) cfg.wronskietal_sabre_unblocker_scale = tuning[@"wronskietal_sabre_unblocker_scale"].floatValue;
     if (tuning[@"wronskietal_sabre_unblocker_offset"]) cfg.wronskietal_sabre_unblocker_offset = tuning[@"wronskietal_sabre_unblocker_offset"].floatValue;
     if (tuning[@"wronskietal_sabre_dilate_divisor"]) cfg.wronskietal_sabre_dilate_divisor = tuning[@"wronskietal_sabre_dilate_divisor"].floatValue;
+    // GCam 6.3.017 SABRE (exact): overrides every other merge engine (processDNGs / processRawFrames dispatch)
+    if (tuning[@"gcam63_sabre_enabled"]) cfg.gcam63_sabre_enabled = tuning[@"gcam63_sabre_enabled"].boolValue;
+    if (tuning[@"gcam63_sabre_save_mask"]) cfg.gcam63_sabre_save_mask = tuning[@"gcam63_sabre_save_mask"].boolValue;
+    if (tuning[@"gcam63_sabre_jpeg"]) cfg.gcam63_sabre_jpeg = tuning[@"gcam63_sabre_jpeg"].boolValue;
+    if (cfg.gcam63_sabre_enabled) {
+        // Google's 6.3.017 library (tuning data read at run time, md5-checked) and the GPU-model tables
+        // the library the user imported in Settings (md5-checked by the engine); empty = not installed
+        NSString *lib = Gcam63LibraryPath(NO);
+        NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre63_alu" ofType:@"bin"];
+        if (lib && [NSFileManager.defaultManager fileExistsAtPath:lib]) cfg.gcam63_lib_path = lib.UTF8String;
+        if (alu) cfg.gcam63_alu_path = alu.UTF8String;
+    }
     if (cfg.wronskietal_enabled) {
         // Monte-Carlo noise draws of the package's noise LUT (Resources/wronski/wr_noise_draws.bin).
         NSString *draws = [[NSBundle mainBundle] pathForResource:@"wr_noise_draws" ofType:@"bin"];
@@ -866,6 +880,15 @@ static NSDictionary *EXIFMetadata(NSDictionary *metadata) {
     return DictValue(metadata, @"{Exif}");
 }
 
+// Application Support/gcam63/libgcam_jni.so: the user-imported Google Camera 6.3.017 library (never in the bundle).
+static NSString *Gcam63LibraryPath(BOOL create_dir) {
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
+                     .firstObject URLByAppendingPathComponent:@"gcam63" isDirectory:YES];
+    if (!dir) return nil;
+    if (create_dir) [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:@"libgcam_jni.so"].path;
+}
+
 static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) {
     NSDictionary *metadata = DictValue(frame, @"metadata");
     NSDictionary *dng = DNGMetadata(metadata);
@@ -1209,7 +1232,82 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     return img;
 }
 
+// GCam 6.3 SABRE (exact) on captured raw buffers: the reference reads 16-bit samples and the DNG tags (AsShotNeutral,
+// NoiseProfile, BlackLevel, WhiteLevel, ExposureTime, ISO); here they come from the capture's own metadata.
+static Image ProcessRawFramesGcam63Sabre(NSArray<NSDictionary<NSString *, id> *> *frames, Config &cfg,
+                                         const std::string &out, const ProgressFn &cb, std::string *why) {
+    std::vector<hhsr::Gcam63CaptureFrame> in;
+    std::vector<NSData *> keep;   // keeps mapped file data alive
+    hhsr::Gcam63CaptureMeta meta;
+    for (NSUInteger k = 0; k < frames.count && k < 8; ++k) {
+        NSDictionary *frame = frames[k];
+        if (![frame isKindOfClass:NSDictionary.class]) { if (why) *why = "bad frame"; return Image(); }
+        NSData *data = frame[@"data"];
+        if (![data isKindOfClass:NSData.class]) {
+            NSString *path = frame[@"path"];
+            if ([path isKindOfClass:NSString.class])
+                data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+        }
+        NSNumber *wn = frame[@"width"], *hn = frame[@"height"], *bn = frame[@"bytesPerRow"];
+        if (![data isKindOfClass:NSData.class] || ![wn isKindOfClass:NSNumber.class] || ![hn isKindOfClass:NSNumber.class] ||
+            ![bn isKindOfClass:NSNumber.class] || data.length < (NSUInteger)(bn.intValue * hn.intValue)) {
+            if (why) *why = "raw buffer missing";
+            return Image();
+        }
+        keep.push_back(data);
+        hhsr::Gcam63CaptureFrame f;
+        f.data = (const uint8_t *)data.bytes;
+        f.w = wn.intValue;
+        f.h = hn.intValue;
+        f.bytes_per_row = bn.intValue;
+        NSDictionary *md = DictValue(frame, @"metadata");
+        NSDictionary *exif = EXIFMetadata(md);
+        std::vector<double> v;
+        CollectNumbers(FirstValueForKeys(exif, @[(__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), v);
+        f.exposure_s = v.empty() ? 0.0 : v[0];
+        v.clear();
+        CollectNumbers(FirstValueForKeys(exif, @[(__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), v);
+        f.iso = v.empty() ? 0 : (int)std::lround(v[0]);
+        in.push_back(f);
+        if (k == 0) {
+            FillReferenceMetadataFromRawFrame(frame, cfg);   // make / model / orientation / colour matrix / CFA
+            NSDictionary *dng = DNGMetadata(md);
+            std::vector<double> n, np, bl;
+            CollectNumbers(FirstValueForKeys(dng, @[@"AsShotNeutral"]), n);
+            CollectNumbers(FirstValueForKeys(dng, @[@"NoiseProfile"]), np);
+            CollectNumbers(FirstValueForKeys(dng, @[@"BlackLevel"]), bl);
+            if (n.size() < 3 || np.size() < 2) { if (why) *why = "capture metadata lacks AsShotNeutral / NoiseProfile"; return Image(); }
+            for (int c = 0; c < 3; ++c) meta.neutral[c] = n[(size_t)c];
+            meta.noise_s = np[0];
+            meta.noise_o = np[1];
+            for (int s = 0; s < 4; ++s) meta.black[s] = bl.empty() ? 0.f : (float)bl[bl.size() >= 4 ? (size_t)s : 0];
+            meta.white = (int)std::lround(cfg.white_level);
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j) meta.cfa[i][j] = (int)cfg.cfa.p[i][j];
+        }
+    }
+    return hhsr::process_burst_gcam63_sabre_capture(in, meta, cfg, out, cb, 256, why);
+}
+
 @implementation SRBridge
+
++ (NSString *)importGcam63LibraryFromPath:(NSString *)path {
+    NSString *dst = Gcam63LibraryPath(YES);
+    if (!dst || path.length == 0) return @"Library: not installed";
+    std::string status;
+    const auto r = sabre63::import_gcam_library(path.UTF8String, dst.UTF8String, &status);
+    if (r == sabre63::LibImportResult::Installed) {
+        NSURL *u = [NSURL fileURLWithPath:dst];
+        [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [NSString stringWithFormat:@"Library: %s", status.c_str()];
+}
+
++ (NSString *)gcam63LibraryStatus {
+    NSString *p = Gcam63LibraryPath(NO);
+    if (!p) return @"Library: not installed";
+    return [NSString stringWithFormat:@"Library: %s", sabre63::gcam_library_status(p.UTF8String).c_str()];
+}
 
 + (void)setGyroSeed:(NSArray<NSNumber *> *)seed {
     g_pending_gyro_seed.clear();
@@ -1264,9 +1362,18 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     }
 
     Image preview;
-    @autoreleasepool {
-        preview = process_burst_paths_to_dng(
-            vpaths, cfg, std::string(outPath.UTF8String), cb, 256);
+    if (cfg.gcam63_sabre_enabled) {   // GCam 6.3 SABRE (exact) overrides every other merge engine
+        std::string why;
+        @autoreleasepool {
+            preview = hhsr::process_burst_gcam63_sabre_paths(vpaths, cfg, std::string(outPath.UTF8String), cb, 256, &why);
+        }
+        if (preview.w <= 0 && cb) cb("GCam 6.3 SABRE unavailable (" + why + "), using the other engines", 0.01f);
+    }
+    if (preview.w <= 0) {
+        @autoreleasepool {
+            preview = process_burst_paths_to_dng(
+                vpaths, cfg, std::string(outPath.UTF8String), cb, 256);
+        }
     }
 
     if (preview.w <= 0) return NO;
@@ -1320,9 +1427,19 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         };
 
     Image preview;
-    @autoreleasepool {
-        preview = process_burst_loader_to_dng(
-            (int)frames.count, loader, cfg, std::string(outPath.UTF8String), cb, 256);
+    if (cfg.gcam63_sabre_enabled) {   // GCam 6.3 SABRE (exact) overrides every other merge engine
+        std::string why;
+        @autoreleasepool {
+            Config scfg = cfg;
+            preview = ProcessRawFramesGcam63Sabre(frames, scfg, std::string(outPath.UTF8String), cb, &why);
+        }
+        if (preview.w <= 0 && cb) cb("GCam 6.3 SABRE unavailable (" + why + "), using the other engines", 0.01f);
+    }
+    if (preview.w <= 0) {
+        @autoreleasepool {
+            preview = process_burst_loader_to_dng(
+                (int)frames.count, loader, cfg, std::string(outPath.UTF8String), cb, 256);
+        }
     }
 
     if (preview.w <= 0) return NO;

@@ -44,6 +44,23 @@ UnblockerGrid compute_unblocker(const Plane& rggb, bool enabled, const double al
 UnblockerGrid compute_unblocker_sabre(const Plane& rggb, bool enabled, const double alpha[4], const double beta[4],
                                       float scale, float offset);
 
+// GCam 6.3.017 SABRE unblocker (bit-exact with GCam's own code on the raw reference), computed in the
+// sensor's CFA orientation on the reference in DN (DN = v x (white - black) + black, rounded), green noise
+// var = noise_offset + noise_scale x signal with noise_scale = S x (white - black), noise_offset =
+// O x (white - black)^2 (S, O = the first DNG NoiseProfile plane), black = the green site of row 0:
+//  - average green per Bayer quad (g1 + g2 + 1) >> 1, blurred by a rounding-halving [1 2 1] vertically then
+//    horizontally; the quad index mirrors at the borders so the CFA phase is kept;
+//  - per tile of 8 x 8 quads (16 raw px): window A = the 128 greens at the quad sites (1,0) and (0,1),
+//    window B = the 64 blurred averages; integer variances floor((N S2 - S^2 + N^2 / 2) / N^2), mean
+//    floor((S + N / 2) / N); u = trunc(255 clamp(scale (sqrt(max(VarA - 4 var_noise(meanA - black), 0) /
+//    (VarB x 128 / 9)) - offset), 0, 1)) (VarB = 0: scale if the numerator is positive, else 0);
+//  - output = the same rounding-halving [1 2 1] blur of the tile scores (tiles -1 and n from the mirrored
+//    mosaic). Grid ceil(W / 16) x ceil(H / 16) in sensor orientation, flipped like the CFA -> RGGB flip and
+//    sampled at guide uv x 1 (GCam's unblocker_scale). Disabled: zeros.
+// ref_cfa: the reference, black-subtracted and white-normalized, in the burst's own CFA orientation.
+UnblockerGrid compute_unblocker_gcam63(const Plane& ref_cfa, const int cfa[2][2], const float black[4], float white,
+                                       double noise_s, double noise_o, bool enabled, float scale, float offset);
+
 // Flow texture of the merge/robustness shaders: (tiles_x, tiles_y) x 4 floats per tile:
 // 3x3-median-filtered flow in uv units (dx / grey_w, dy / grey_h), hypot of the 3x3 max - min
 // spread of that filtered flow, 0.

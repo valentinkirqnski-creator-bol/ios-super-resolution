@@ -106,6 +106,37 @@ targets:
           - "wronski/wr_pipeline.cpp"
           - "wronski/wr_metal.mm"
           - "wronski/WronskiKernels.metal"
+      # GCam 6.3.017 SABRE, exact (Config::gcam63_sabre_enabled, core/gcam63/sabre/README.md). Strict FP: the CPU
+      # stages must round like the PC reference (no contraction). The Metal kernels are NOT a target source: they are
+      # compiled at run time with fast math off from sabre63_metal_src.h (generated from core/gcam63/sabre/gpu/).
+      - path: core/gcam63/sabre
+        includes:
+          - "sabre63_engine.cpp"
+          - "sabre63_io.cpp"
+          - "sabre63_app.cpp"
+          - "sabre63_finish_glue.cpp"
+          - "sabre63_libimport.cpp"
+          - "sabre63_metal.mm"
+          - "cpu/preproc.cpp"
+          - "cpu/shot.cpp"
+          - "cpu/rawio.cpp"
+          - "cpu/unblocker.cpp"
+          - "cpu/noise_unb.cpp"
+          - "cpu/resolve_demosaic.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # GCam 6.3.017 finishing (SABRE merge -> JPEG; core/gcam63/finish/README.md). gf63_kernels.metal is compiled at
+      # run time (fast math off) from gf63_kernels_src.h, so it is not a target source either.
+      - path: core/gcam63/finish
+        includes:
+          - "gf63_finish.cpp"
+          - "gf63_lib.cpp"
+          - "gf63_params.cpp"
+          - "gf63_tables.cpp"
+          - "gf63_jpeg.cpp"
+          - "gf63_pipeline.cpp"
+          - "gf63_cpu.cpp"
+          - "gf63_metal.mm"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # RawLens's own C++ (Apache-2.0, core/rawlens/README.md): Vulkan layer, LK-R Lite,
       # MFSR, TinyDNG. Strict FP contract as RawLens builds it.
       - path: core/rawlens

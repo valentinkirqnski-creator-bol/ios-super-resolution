@@ -70,6 +70,13 @@ NS_ASSUME_NONNULL_BEGIN
 // tuningParams["gyro_prealign_enabled"] is true; see Config::gyro_seed.
 + (void)setGyroSeed:(nullable NSArray<NSNumber *> *)seed;
 
+/// GCam 6.3 SABRE: Google Camera 6.3.017's libgcam_jni.so is never bundled; the user imports it once (the .so or the
+/// GCam 6.3.017 APK). Checked by md5 and installed to Application Support/gcam63/ (excluded from backup).
+/// Returns the status line ("Library: installed (md5 OK)", "Library: wrong file (md5 ...)", ...).
++ (NSString *)importGcam63LibraryFromPath:(NSString *)path;
+/// "Library: installed (md5 OK)" / "Library: not installed" / "Library: wrong file (md5 ...)".
++ (NSString *)gcam63LibraryStatus;
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -130,6 +130,11 @@ struct TuningParams: Equatable, Codable {
     var wronskietal_sabre_unblocker_scale: Float = 0.2
     var wronskietal_sabre_unblocker_offset: Float = 0.45
     var wronskietal_sabre_dilate_divisor: Float = 3.0
+    /// GCam 6.3.017 SABRE, exact (core/gcam63/sabre): our bit-exact reproduction of Google Camera 6.3's SABRE merge on
+    /// the GPU. Overrides every other merge engine. 1x = 12 MP merge, 2x = merge on the 2x grid (48 MP).
+    var gcam63_sabre_enabled: Bool = false
+    /// GCam-style masks (per-frame rejection / dilated weight, fraction of frames merged) beside the output.
+    var gcam63_sabre_save_mask: Bool = false
     mutating func resetWronskiSabreTuning() {
         wronskietal_sabre_mult_rgb = 0.15
         wronskietal_sabre_mult_green = 1.5
@@ -666,7 +671,7 @@ struct TuningParams: Equatable, Codable {
         case flow_reject_1d_ambiguity_ratio
         case k_detail, k_denoise, k_stretch, k_shrink, kernel_tensor16, wronski_raw_res_min, wronski_motion_boost, wronski_alg6_moving_stats,
              srsr_enabled, srsr_denoise, srsr_unblocker, srsr_align_overlap16,
-             rawlens_mfsr_enabled, rawlens_lkr_enabled, wronskietal_enabled, wronskietal_unblocker, wronskietal_edge_shift, wronskietal_gcam63_align, wronskietal_sabre_mult_rgb, wronskietal_sabre_mult_green, wronskietal_sabre_green_only_ratio, wronskietal_sabre_boost, wronskietal_sabre_boost_var_ratio, wronskietal_sabre_motion_factor, wronskietal_sabre_unblocker_factor, wronskietal_sabre_unblocker_scale, wronskietal_sabre_unblocker_offset, wronskietal_sabre_dilate_divisor, rawlens_mfsr_fuze_merge, rawlens_mfsr_k_detail, rawlens_mfsr_k_denoise,
+             rawlens_mfsr_enabled, rawlens_lkr_enabled, wronskietal_enabled, wronskietal_unblocker, wronskietal_edge_shift, wronskietal_gcam63_align, wronskietal_sabre_mult_rgb, wronskietal_sabre_mult_green, wronskietal_sabre_green_only_ratio, wronskietal_sabre_boost, wronskietal_sabre_boost_var_ratio, wronskietal_sabre_motion_factor, wronskietal_sabre_unblocker_factor, wronskietal_sabre_unblocker_scale, wronskietal_sabre_unblocker_offset, wronskietal_sabre_dilate_divisor, gcam63_sabre_enabled, gcam63_sabre_save_mask, rawlens_mfsr_fuze_merge, rawlens_mfsr_k_detail, rawlens_mfsr_k_denoise,
              rawlens_mfsr_tile_size, rawlens_mfsr_sigma_floor, rawlens_mfsr_colour_diff
         case frame_drop_enabled, frame_drop_radius, frame_drop_tile_score, frame_drop_max_bad_pct, frame_drop_min_frames
         case snr_auto_tune, alignment_tile_size, coarsest_search_radius_delta, coarsest_search_radius_fixed4
@@ -767,6 +772,8 @@ struct TuningParams: Equatable, Codable {
         rawlens_mfsr_enabled = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr_enabled) ?? rawlens_mfsr_enabled
         rawlens_lkr_enabled = try c.decodeIfPresent(Bool.self, forKey: .rawlens_lkr_enabled) ?? rawlens_lkr_enabled
         wronskietal_enabled = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_enabled) ?? wronskietal_enabled
+        gcam63_sabre_enabled = try c.decodeIfPresent(Bool.self, forKey: .gcam63_sabre_enabled) ?? gcam63_sabre_enabled
+        gcam63_sabre_save_mask = try c.decodeIfPresent(Bool.self, forKey: .gcam63_sabre_save_mask) ?? gcam63_sabre_save_mask
         wronskietal_unblocker = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_unblocker) ?? wronskietal_unblocker
         wronskietal_edge_shift = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_edge_shift) ?? wronskietal_edge_shift
         wronskietal_gcam63_align = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_gcam63_align) ?? wronskietal_gcam63_align
@@ -2759,6 +2766,10 @@ final class CameraModel: NSObject, ObservableObject {
             "rawlens_mfsr_enabled": NSNumber(value: tuningParams.rawlens_mfsr_enabled),
             "rawlens_lkr_enabled": NSNumber(value: tuningParams.rawlens_lkr_enabled),
             "wronskietal_enabled": NSNumber(value: tuningParams.wronskietal_enabled),
+            "gcam63_sabre_enabled": NSNumber(value: tuningParams.gcam63_sabre_enabled),
+            "gcam63_sabre_save_mask": NSNumber(value: tuningParams.gcam63_sabre_save_mask),
+            // JPEG output: the SABRE engine runs the GCam 6.3 finishing port and writes <stem>.gcam63.jpg
+            "gcam63_sabre_jpeg": NSNumber(value: tuningParams.gcam63_sabre_enabled && exportFormat == .jpg),
             "wronskietal_unblocker": NSNumber(value: tuningParams.wronskietal_unblocker),
             "wronskietal_edge_shift": NSNumber(value: tuningParams.wronskietal_edge_shift),
             "wronskietal_gcam63_align": NSNumber(value: tuningParams.wronskietal_gcam63_align),
@@ -3020,6 +3031,15 @@ final class CameraModel: NSObject, ObservableObject {
                 maskSuffixes.append("_robustness.pgm")
             }
             let base = outURL.deletingPathExtension().path
+            // GCam 6.3 SABRE (exact): GCam-style mask PNGs <stem>_gcam63emu_*.png (core/gcam63/sabre/sabre63_app.h)
+            if tuningParams.gcam63_sabre_enabled && tuningParams.gcam63_sabre_save_mask {
+                let dir = outURL.deletingLastPathComponent()
+                let prefix = outURL.deletingPathExtension().lastPathComponent + "_gcam63emu_"
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+                for n in names.sorted() where n.hasPrefix(prefix) && n.hasSuffix(".png") {
+                    maskSuffixes.append(String(n.dropFirst(outURL.deletingPathExtension().lastPathComponent.count)))
+                }
+            }
             var robURLs = maskSuffixes
                 .map { URL(fileURLWithPath: base + $0) }
                 .filter { FileManager.default.fileExists(atPath: $0.path) }
@@ -3122,6 +3142,26 @@ final class CameraModel: NSObject, ObservableObject {
         return nil
     }
 
+    /// GCam 6.3 SABRE JPEG output: <stem>.gcam63.jpg written by the engine through the GCam 6.3 finishing port
+    /// (core/gcam63/finish). FALLBACK (when the finishing failed): the app's own JPEG export of
+    /// <stem>.gcam63_legacy.dng (the merge in the app's DNG layout).
+    private static func gcam63SabreJPEG(forDNG dngURL: URL) -> URL? {
+        let stem = dngURL.deletingPathExtension().path
+        let fm = FileManager.default
+        let finished = URL(fileURLWithPath: stem + ".gcam63.jpg")
+        if fm.fileExists(atPath: finished.path) {
+            let outURL = fm.temporaryDirectory.appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
+            if (try? fm.moveItem(at: finished, to: outURL)) != nil { return outURL }
+        }
+        let legacy = URL(fileURLWithPath: stem + ".gcam63_legacy.dng")
+        if fm.fileExists(atPath: legacy.path) {
+            let jpg = renderExportJPEG(fromDNG: legacy)
+            try? fm.removeItem(at: legacy)
+            return jpg
+        }
+        return nil
+    }
+
     /// Downscaled thumbnail of an on-disk image, decoded straight to `maxSide`
     /// via ImageIO so a 48MP JPEG is not fully decoded just to show a thumbnail.
     private static func thumbnailImage(fromFile url: URL, maxSide: Int) -> UIImage? {
@@ -3159,13 +3199,18 @@ final class CameraModel: NSObject, ObservableObject {
             // because both render the finished merged DNG the same way (the old
             // in-app `preview` was a flatter, non-tone-mapped pipeline render).
             var ispThumb: UIImage? = preview
-            if format == .dng {
+            let gcam63Sabre = self.tuningParams.gcam63_sabre_enabled
+            if format == .dng && gcam63Sabre {
+                // GCam 6.3 SABRE: Adobe-layout DNG (IFD0 = RGB preview, SubIFD = LinearRaw) -- already has a preview,
+                // and the embedder expects the app's own layout
+                ispThumb = preview
+            } else if format == .dng {
                 // DNG-only asset: embed tone-mapped JPEG SubIFD so Photos can
                 // thumbnail (ImageIO cannot decode Deflate LinearRaw IFD0), and
                 // reuse that exact render as the in-app thumbnail.
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
-                if let jpg = Self.renderExportJPEG(fromDNG: url) {
+                if let jpg = gcam63Sabre ? Self.gcam63SabreJPEG(forDNG: url) : Self.renderExportJPEG(fromDNG: url) {
                     saveURL = jpg
                     tempJPEG = jpg
                     // Decoded back from the JPEG that was actually written, so
@@ -3186,6 +3231,12 @@ final class CameraModel: NSObject, ObservableObject {
             // three are distinguishable once they land in Photos.
             var maskJPEGs: [URL] = []
             for rob in robustnessMasks {
+                if rob.pathExtension.lowercased() == "png" {   // GCam 6.3 SABRE masks: the PNG itself
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("\(rob.deletingPathExtension().lastPathComponent)_\(UUID().uuidString).png")
+                    if (try? FileManager.default.copyItem(at: rob, to: tmp)) != nil { maskJPEGs.append(tmp) }
+                    continue
+                }
                 guard FileManager.default.fileExists(atPath: rob.path),
                       let img = Self.uiImageFromPGM(url: rob),
                       let jpeg = img.jpegData(compressionQuality: 0.92) else { continue }
@@ -3208,6 +3259,9 @@ final class CameraModel: NSObject, ObservableObject {
                 }
             }
             let label = format == .jpg ? "JPG" : "DNG"
+            // GCam 6.3 SABRE on but the Google library not imported: the other engines ran
+            let sabreNote = (gcam63Sabre && !SRBridge.gcam63LibraryStatus().contains("md5 OK"))
+                ? " (Import the Google Camera 6.3 library in Settings to use GCam 6.3 SABRE)" : ""
             PHPhotoLibrary.shared().performChanges({
                 let req = PHAssetCreationRequest.forAsset()
                 let opts = PHAssetResourceCreationOptions()
@@ -3254,7 +3308,7 @@ final class CameraModel: NSObject, ObservableObject {
                                 message: success
                                     ? (savedMask
                                        ? "Saved \(label) + \(maskJPEGs.count) robustness mask\(maskJPEGs.count == 1 ? "" : "s") to Photos"
-                                       : "Saved super-res \(label) to Photos")
+                                       : "Saved super-res \(label) to Photos" + sabreNote)
                                     : "Could not save to Photos")
                 }
                 self.removeBurstDir(burstDir)

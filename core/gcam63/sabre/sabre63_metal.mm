@@ -1,0 +1,207 @@
+// sabre63_metal.mm - Metal device of the GCam 6.3 SABRE engine (see sabre63_device.h / sabre63_metal.h).
+//
+// Kernels: gpu/Sabre63Kernels.metal + its headers, embedded as sabre63_metal_src.h (tools/gcam63_sabre/gen_metal_src.py)
+// and compiled HERE at run time with fast math off (fastMathEnabled = NO; on iOS 18+ also mathMode = safe and
+// precise math functions): the default library Xcode builds uses fast math, which may reassociate / contract and
+// would break bit-identity with the reference. The source itself also sets `fp contract(off)`.
+// Buffers: shared storage (unified memory: the CPU writes inputs and reads outputs in place), default hazard
+// tracking. All dispatches go to one serial compute encoder per command buffer, so each dispatch sees the previous
+// one's writes. commit() ends and commits the command buffer; wait() waits for every committed one.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "sabre63_metal.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+#include "sabre63_metal_src.h"
+
+namespace sabre63 {
+
+namespace {
+
+class MetalDevice : public SabreDevice {
+public:
+    bool init(std::string *why) {
+        dev_ = MTLCreateSystemDefaultDevice();
+        if (!dev_) { if (why) *why = "no Metal device"; return false; }
+        if (![dev_ supportsFamily:MTLGPUFamilyApple4]) { if (why) *why = "GPU older than Apple4"; return false; }
+        queue_ = [dev_ newCommandQueue];
+        if (!queue_) { if (why) *why = "no command queue"; return false; }
+        NSMutableString *src = [NSMutableString string];
+        for (int i = 0; kSabre63MetalSrc[i]; ++i) [src appendString:[NSString stringWithUTF8String:kSabre63MetalSrc[i]]];
+        MTLCompileOptions *opt = [MTLCompileOptions new];
+        opt.languageVersion = MTLLanguageVersion2_4;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opt.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+#if (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
+        if (@available(iOS 18.0, macOS 15.0, *)) {   // Xcode 16+ SDK
+            opt.mathMode = MTLMathModeSafe;
+            opt.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        }
+#endif
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:opt error:&err];
+        if (!lib) {
+            if (why) *why = std::string("SABRE kernels did not compile: ") + (err ? err.localizedDescription.UTF8String : "?");
+            return false;
+        }
+        auto pso = [&](NSString *name) -> id<MTLComputePipelineState> {
+            id<MTLFunction> f = [lib newFunctionWithName:name];
+            if (!f) return nil;
+            NSError *e = nil;
+            return [dev_ newComputePipelineStateWithFunction:f error:&e];
+        };
+        k_guide_ = pso(@"sb_k_guide");
+        k_baseref_ = pso(@"sb_k_baseref");
+        k_reject_ = pso(@"sb_k_reject");
+        k_dilate_ = pso(@"sb_k_dilate");
+        k_accum_ = pso(@"sb_k_accum");
+        k_merge_ = pso(@"sb_k_merge");
+        k_norm_ = pso(@"sb_k_norm");
+        if (!k_guide_ || !k_baseref_ || !k_reject_ || !k_dilate_ || !k_accum_ || !k_merge_ || !k_norm_) {
+            if (why) *why = "SABRE pipeline creation failed";
+            return false;
+        }
+        return true;
+    }
+    ~MetalDevice() override {
+        std::string w;
+        wait(&w);
+    }
+    const char *name() const override { return "Metal"; }
+
+    SbBuf alloc(size_t bytes) override {
+        id<MTLBuffer> b = [dev_ newBufferWithLength:(NSUInteger)std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
+        if (!b) return SbBuf();
+        std::memset(b.contents, 0, b.length);   // the engine relies on zero-filled buffers (accumulated mask)
+        SbBuf r;
+        r.handle = (__bridge_retained void *)b;
+        r.cpu = b.contents;
+        r.bytes = bytes;
+        return r;
+    }
+    SbBuf wrap(const void *data, size_t bytes) override {
+        // the ALU blob is a page-aligned read-only mapping of whole pages (sabre63_alu.h): no copy
+        id<MTLBuffer> b = [dev_ newBufferWithBytesNoCopy:const_cast<void *>(data) length:(NSUInteger)bytes
+                                                 options:MTLResourceStorageModeShared deallocator:nil];
+        if (!b) b = [dev_ newBufferWithBytes:data length:(NSUInteger)bytes options:MTLResourceStorageModeShared];
+        if (!b) return SbBuf();
+        SbBuf r;
+        r.handle = (__bridge_retained void *)b;
+        r.cpu = const_cast<void *>(data);
+        r.bytes = bytes;
+        return r;
+    }
+    void release(SbBuf &b) override {
+        if (b.handle) {
+            id<MTLBuffer> m = (__bridge_transfer id<MTLBuffer>)b.handle;
+            m = nil;
+        }
+        b = SbBuf();
+    }
+
+    void guide(const SbGuideP &p, SbBuf alu, SbBuf raw, SbBuf lut, SbBuf tcx, SbBuf tcy, SbBuf g, SbBuf cov) override {
+        id<MTLComputeCommandEncoder> e = enc(k_guide_, &p, sizeof p);
+        bind(e, {alu, raw, lut, tcx, tcy, g, cov});
+        dispatch(e, k_guide_, p.GW, p.GH);
+    }
+    void baseref(const SbBaseRefP &p, SbBuf alu, SbBuf guide0, SbBuf tcx, SbBuf tcy, SbBuf out) override {
+        id<MTLComputeCommandEncoder> e = enc(k_baseref_, &p, sizeof p);
+        bind(e, {alu, guide0, tcx, tcy, out});
+        dispatch(e, k_baseref_, p.GW, p.GH);
+    }
+    void reject(const SbRejectP &p, SbBuf alu, SbBuf baseref, SbBuf alt, SbBuf flow, SbBuf unb, SbBuf lut, SbBuf tcx, SbBuf tcy,
+                SbBuf rej) override {
+        id<MTLComputeCommandEncoder> e = enc(k_reject_, &p, sizeof p);
+        bind(e, {alu, baseref, alt, flow, unb, lut, tcx, tcy, rej});
+        dispatch(e, k_reject_, p.GW, p.GH);
+    }
+    void dilate(const SbDilateP &p, SbBuf alu, SbBuf rej, SbBuf tcx, SbBuf tcy, SbBuf dil) override {
+        id<MTLComputeCommandEncoder> e = enc(k_dilate_, &p, sizeof p);
+        bind(e, {alu, rej, tcx, tcy, dil});
+        dispatch(e, k_dilate_, p.GW, p.GH);
+    }
+    void accum(const SbAccumP &p, int gw, int gh, SbBuf alu, SbBuf dil, SbBuf acc) override {
+        id<MTLComputeCommandEncoder> e = enc(k_accum_, &p, sizeof p);
+        bind(e, {alu, dil, acc});
+        [e setBytes:&gw length:sizeof gw atIndex:4];
+        dispatch(e, k_accum_, gw, gh);
+    }
+    void merge(const SbMergeP &p, SbBuf alu, SbBuf raw, SbBuf cov, SbBuf dil, SbBuf flow, SbBuf tcx, SbBuf tcy, SbBuf acc) override {
+        id<MTLComputeCommandEncoder> e = enc(k_merge_, &p, sizeof p);
+        bind(e, {alu, raw, cov, dil, flow, tcx, tcy, acc});
+        dispatch(e, k_merge_, p.OW, p.rows);
+    }
+    void norm(const SbNormP &p, SbBuf alu, SbBuf accum, SbBuf tcx, SbBuf tcy, SbBuf acc, SbBuf out) override {
+        id<MTLComputeCommandEncoder> e = enc(k_norm_, &p, sizeof p);
+        bind(e, {alu, accum, tcx, tcy, acc, out});
+        dispatch(e, k_norm_, p.OW, p.rows);
+    }
+    void commit() override {
+        if (!cb_) return;
+        if (ce_) [ce_ endEncoding];
+        ce_ = nil;
+        [cb_ commit];
+        inflight_.push_back(cb_);
+        cb_ = nil;
+    }
+    bool wait(std::string *why) override {
+        commit();
+        bool ok = true;
+        for (id<MTLCommandBuffer> c : inflight_) {
+            [c waitUntilCompleted];
+            if (c.status != MTLCommandBufferStatusCompleted) {
+                ok = false;
+                if (why) *why = c.error ? c.error.localizedDescription.UTF8String : "command buffer failed";
+            }
+        }
+        inflight_.clear();
+        return ok;
+    }
+
+private:
+    id<MTLComputeCommandEncoder> enc(id<MTLComputePipelineState> k, const void *params, size_t n) {
+        if (!cb_) cb_ = [queue_ commandBuffer];
+        if (!ce_) ce_ = [cb_ computeCommandEncoder];   // serial dispatch type: each dispatch sees the previous ones
+        [ce_ setComputePipelineState:k];
+        [ce_ setBytes:params length:(NSUInteger)n atIndex:0];
+        return ce_;
+    }
+    static void bind(id<MTLComputeCommandEncoder> e, std::initializer_list<SbBuf> bufs) {
+        NSUInteger i = 1;
+        for (const SbBuf &b : bufs) {
+            [e setBuffer:(__bridge id<MTLBuffer>)b.handle offset:0 atIndex:i];
+            ++i;
+        }
+    }
+    static void dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> k, int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        const NSUInteger tw = k.threadExecutionWidth;
+        const NSUInteger th = std::max<NSUInteger>(1, k.maxTotalThreadsPerThreadgroup / tw);
+        [e dispatchThreads:MTLSizeMake((NSUInteger)w, (NSUInteger)h, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+    }
+
+    id<MTLDevice> dev_ = nil;
+    id<MTLCommandQueue> queue_ = nil;
+    id<MTLCommandBuffer> cb_ = nil;
+    id<MTLComputeCommandEncoder> ce_ = nil;
+    std::vector<id<MTLCommandBuffer>> inflight_;
+    id<MTLComputePipelineState> k_guide_ = nil, k_baseref_ = nil, k_reject_ = nil, k_dilate_ = nil, k_accum_ = nil,
+                                k_merge_ = nil, k_norm_ = nil;
+};
+
+}  // namespace
+
+std::unique_ptr<SabreDevice> make_metal_device(std::string *why) {
+    std::unique_ptr<MetalDevice> d(new MetalDevice());
+    if (!d->init(why)) return nullptr;
+    return std::unique_ptr<SabreDevice>(d.release());
+}
+
+}  // namespace sabre63

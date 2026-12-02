@@ -1468,6 +1468,20 @@ struct Config {
     float wronskietal_sabre_unblocker_offset = 0.45f;
     float wronskietal_sabre_dilate_divisor = 3.0f;
     std::string wronskietal_noise_draws;   // Resources/wronski/wr_noise_draws.bin (app bundle path)
+    // GCam 6.3.017 SABRE, exact (core/gcam63/sabre): the whole burst through our bit-exact reproduction of Google
+    // Camera 6.3.017's SABRE merge (scratchpad sabre63_repro), GPU passes as Metal compute kernels. OVERRIDES every
+    // other merge engine (SRSR, Wronski et al., RawLens, the standard pipeline) when on. scale 1 -> the reference's
+    // --mode 1x (12 MP merge), scale 2 -> --mode full2x (2x output grid). If it cannot run (non-BGGR sensor,
+    // missing resources, no Metal) the other engines run as before.
+    bool  gcam63_sabre_enabled = false;
+    // GCam-style masks beside the output (post.py encoding): <stem>_gcam63emu_frame<k>_rejection_weight.png,
+    // <stem>_gcam63emu_frame<k>_dilated_weight.png, <stem>_gcam63emu_fraction_of_frames_merged.png
+    bool  gcam63_sabre_save_mask = false;
+    // JPEG output selected: the merge goes through the GCam 6.3 finishing port (core/gcam63/finish) and the engine
+    // writes <stem>.gcam63.jpg beside the DNG (1x: + RAISR 2x -> 48 MP)
+    bool  gcam63_sabre_jpeg = false;
+    std::string gcam63_lib_path;   // Resources: libgcam_jni.so (6.3.017 arm64, md5-checked; tuning data read at run time)
+    std::string gcam63_alu_path;   // Resources: sabre63_alu.bin (GPU-model tables)
     bool  rawlens_lkr_enabled = false;
     // MFSR hybrid: RawLens's alignment + robustness, then the standard Wronski kernel merge
     // (merge_external_to_dng) with these kernel parameters instead of RawLens's own merge.

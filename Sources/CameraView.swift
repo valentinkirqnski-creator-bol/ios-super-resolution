@@ -16,6 +16,9 @@ struct CameraView: View {
     /// Manual capture controls (burst length, shutter) shown above the
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
+    // GCam 6.3 SABRE: the user-imported Google Camera 6.3 library (never bundled)
+    @State private var showGcam63LibImporter = false
+    @State private var gcam63LibStatus = SRBridge.gcam63LibraryStatus()
     @State private var showGallery = false
     /// GCam-style chrome: the chevron in the top pill opens the quick panel (frames,
     /// import, format); PRO shows the ISO / shutter bar over the viewfinder.
@@ -1425,6 +1428,31 @@ struct CameraView: View {
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("SRSR: Unblocker (reconstructed)", isOn: $cam.tuningParams.srsr_unblocker)
                         Text("SABRE stage 2f, rebuilt from its constants (Google compiles it from Halide, so its arithmetic is not recoverable): caps merging where fine green detail would be lost under irregular motion. GCam's own map measured zero on the device, so off by default.")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+
+                Section(header: Text("GCam 6.3 SABRE (exact)")) {
+                    Toggle("GCam 6.3 SABRE (exact)", isOn: $cam.tuningParams.gcam63_sabre_enabled)
+                    Button("Import Google Camera 6.3 library\u{2026}") { showGcam63LibImporter = true }
+                        .fileImporter(isPresented: $showGcam63LibImporter,
+                                      allowedContentTypes: [.data, .item],
+                                      allowsMultipleSelection: false) { result in
+                            guard case .success(let urls) = result, let url = urls.first else { return }
+                            let scoped = url.startAccessingSecurityScopedResource()
+                            gcam63LibStatus = SRBridge.importGcam63Library(fromPath: url.path)
+                            if scoped { url.stopAccessingSecurityScopedResource() }
+                        }
+                    Text(gcam63LibStatus)
+                        .font(.footnote)
+                        .foregroundColor(gcam63LibStatus.contains("md5 OK") ? .secondary : .orange)
+                    Text("The library is not part of the app: pick libgcam_jni.so (arm64) or the Google Camera 6.3.017 APK once; it is checked (md5) and kept on this device only. Without it the other engines run.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Text("Replaces EVERY other merge algorithm with our bit-exact reproduction of Google Camera 6.3.017's SABRE merge (alignment, robustness, unblocker, merge, resolve), running on the GPU with Google's own tuning read from the bundled GCam 6.3 library. 1x merges at 12 MP (JPEG: GCam finishing, then RAISR 2x to 48 MP); 2x merges on the 2x grid (48 MP). DNG: the merged linear image in the layout Lightroom expects. BGGR sensors (iPhone); if it cannot run, the other engines are used. Off by default.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    if cam.tuningParams.gcam63_sabre_enabled {
+                        Toggle("Save robustness mask", isOn: $cam.tuningParams.gcam63_sabre_save_mask)
+                        Text("Saves GCam-style masks to Photos beside the output: per comparison frame the rejection weight and the dilated weight (white = merged), and the fraction of frames merged.")
                             .font(.footnote).foregroundColor(.secondary)
                     }
                 }

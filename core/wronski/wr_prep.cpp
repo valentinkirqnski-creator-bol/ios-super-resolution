@@ -1,9 +1,13 @@
 // Port of the Python preparation steps of Downloads/wronskietal -- see wr_prep.h.
 #include "wr_prep.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <vector>
 
 #include "wr_align_shared.h"
+#include "wr_pipeline.h"   // cfa_flips
 
 namespace wr {
 
@@ -474,6 +478,103 @@ bool cfa_to_rggb(Plane& img, const int cfa[2][2]) {
     }
     img = std::move(o);
     return true;
+}
+
+UnblockerGrid compute_unblocker_gcam63(const Plane& ref_cfa, const int cfa[2][2], const float black[4], float white,
+                                       double noise_s, double noise_o, bool enabled, float scale, float offset) {
+    const int W = ref_cfa.w, H = ref_cfa.h, QW = W / 2, QH = H / 2, T = 8;   // T in quads (16 raw px)
+    const int OW = std::max(1, (QW + T - 1) / T), OH = std::max(1, (QH + T - 1) / T);
+    UnblockerGrid g;
+    g.score = Plane(OW, OH, 0.f);
+    g.uv_scale_u = 1.f;
+    g.uv_scale_v = 1.f;
+    if (!enabled || QW < 1 || QH < 1) return g;
+
+    // reference back in DN (the loader normalised (raw - black) / (white - black) per site)
+    std::vector<int32_t> dn((size_t)W * H);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const float b = black[(y & 1) * 2 + (x & 1)];
+            const float v = std::nearbyint(ref_cfa.at(x, y) * (white - b) + b);
+            dn[(size_t)y * W + x] = (int32_t)std::min(65535.f, std::max(0.f, v));
+        }
+    const bool green_even = cfa[0][0] == 1;          // GRBG / GBRG: greens at (0,0), (1,1)
+    const int g1x = green_even ? 0 : 1, g2x = green_even ? 1 : 0;
+    auto mirror = [](int q, int n) {
+        const int p = 2 * n;
+        q %= p;
+        if (q < 0) q += p;
+        return q < n ? q : p - 1 - q;
+    };
+    auto site = [&](int qx, int qy, int sx, int sy) -> int64_t {
+        return dn[(size_t)(2 * mirror(qy, QH) + sy) * W + (2 * mirror(qx, QW) + sx)];
+    };
+    auto halve = [](int64_t a, int64_t b) { return (a + b + 1) >> 1; };
+    auto floordiv = [](int64_t n, int64_t d) {
+        int64_t q = n / d;
+        if ((n % d != 0) && ((n < 0) != (d < 0))) --q;
+        return q;
+    };
+    auto avg_green = [&](int qx, int qy) { return halve(site(qx, qy, g1x, 0), site(qx, qy, g2x, 1)); };
+
+    // blurred average green over quads -T-1 .. (O+1)T: [1 2 1] vertical, then horizontal
+    const int bx0 = -T - 1, by0 = -T - 1, BW = (OW + 2) * T + 2, BH = (OH + 2) * T + 2;
+    std::vector<int64_t> vblur((size_t)BW * BH);
+    for (int j = 0; j < BH; ++j)
+        for (int i = 0; i < BW; ++i) {
+            const int qx = bx0 + i, qy = by0 + j;
+            vblur[(size_t)j * BW + i] = halve(halve(avg_green(qx, qy - 1), avg_green(qx, qy + 1)), avg_green(qx, qy));
+        }
+    auto vb = [&](int qx, int qy) { return vblur[(size_t)(qy - by0) * BW + (qx - bx0)]; };
+    auto blur = [&](int qx, int qy) { return halve(halve(vb(qx - 1, qy), vb(qx + 1, qy)), vb(qx, qy)); };
+
+    const float black_g = black[g1x];                // green site of row 0
+    const float range = white - black_g;
+    const float nscale = (float)noise_s * range;
+    const float noffset = ((float)noise_o * range) * range;
+    const int SW = OW + 2, SH = OH + 2;
+    std::vector<int64_t> tile_score((size_t)SW * SH);
+    const int64_t NA = 2LL * T * T, NB = (int64_t)T * T;
+    for (int ty = -1; ty <= OH; ++ty)
+        for (int tx = -1; tx <= OW; ++tx) {
+            int64_t sa = 0, sa2 = 0, sb = 0, sb2 = 0;
+            for (int y = 0; y < T; ++y)
+                for (int x = 0; x < T; ++x) {
+                    const int qx = tx * T + x, qy = ty * T + y;
+                    // the 128 greens of window A are the quad sites (1,0) and (0,1) for every CFA (GCam's choice)
+                    const int64_t a = site(qx, qy, 1, 0), b = site(qx, qy, 0, 1), c = blur(qx, qy);
+                    sa += a + b;
+                    sa2 += a * a + b * b;
+                    sb += c;
+                    sb2 += c * c;
+                }
+            const int64_t var_a = floordiv(NA * sa2 - sa * sa + NA * NA / 2, NA * NA);
+            const int64_t var_b = floordiv(NB * sb2 - sb * sb + NB * NB / 2, NB * NB);
+            const int64_t mean_a = floordiv(sa + NA / 2, NA);
+            const float sig = std::max((float)mean_a - black_g, 0.f);
+            const float num0 = std::fmaf(std::fmaf(nscale, sig, noffset), -4.f, (float)var_a);
+            float u;
+            if (var_b == 0) {
+                u = num0 > 0.f ? scale : 0.f;
+            } else {
+                const float num = num0 > 0.f ? num0 : 0.f;
+                u = scale * (std::sqrt(num / ((float)var_b * (128.f / 9.f))) - offset);
+            }
+            u = std::min(1.f, std::max(0.f, u));
+            tile_score[(size_t)(ty + 1) * SW + (tx + 1)] = (int64_t)(u * 255.f);
+        }
+    auto sc = [&](int x, int y) { return tile_score[(size_t)(y + 1) * SW + (x + 1)]; };
+    bool fx = false, fy = false;
+    cfa_flips(cfa, fx, fy);
+    for (int ty = 0; ty < OH; ++ty)
+        for (int tx = 0; tx < OW; ++tx) {
+            auto vcol = [&](int x) { return halve(halve(sc(x, ty - 1), sc(x, ty + 1)), sc(x, ty)); };
+            const int64_t v = halve(halve(vcol(tx - 1), vcol(tx + 1)), vcol(tx));
+            // the engine samples in the RGGB-flipped orientation: reverse the grid along each flipped axis
+            const int ox = fx ? OW - 1 - tx : tx, oy = fy ? OH - 1 - ty : ty;
+            g.score.at(ox, oy) = (float)v / 255.f;
+        }
+    return g;
 }
 
 }  // namespace wr

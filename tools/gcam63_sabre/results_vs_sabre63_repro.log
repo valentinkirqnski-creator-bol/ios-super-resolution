@@ -1,0 +1,65 @@
+== burst4_1x
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.08332454 snr 28.85169 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 31.8 s
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  norm       values 48771072  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst11_1x
+ok: 7 frames 4032x3024 -> 4032x3024 msl 0.08206609 snr 28.62404 force_rgb 0 tile 16 weight_scale 15, device peak 359.2 MB, 28.3 s
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 18289152  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 18289152  differing 0  max|d| 0  -> BIT-IDENTICAL
+  norm       values 48771072  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst12_1x
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.09206731 snr 30.38645 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 33.4 s
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  norm       values 48771072  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst9_1x
+ok: 8 frames 4032x3024 -> 4032x3024 msl 0.102919 snr 32.19028 force_rgb 0 tile 16 weight_scale 15, device peak 397.4 MB, 31.5 s
+  GPU self-check (C++ build vs kernels): 55792 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  norm       values 48771072  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst9_full2x
+ok: 8 frames 4032x3024 -> 8064x6048 msl 0.102919 snr 32.19028 force_rgb 0 tile 16 weight_scale 15, device peak 417.1 MB, 71.6 s
+  GPU self-check (C++ build vs kernels): 91492 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 146313216  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst4_full2x
+ok: 8 frames 4032x3024 -> 8064x6048 msl 0.08332454 snr 28.85169 force_rgb 0 tile 16 weight_scale 15, device peak 417.1 MB, 69.9 s
+  GPU self-check (C++ build vs kernels): 91492 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 146313216  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst11_full2x
+ok: 7 frames 4032x3024 -> 8064x6048 msl 0.08206609 snr 28.62404 force_rgb 0 tile 16 weight_scale 15, device peak 378.9 MB, 67.9 s
+  GPU self-check (C++ build vs kernels): 86284 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 18289152  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 18289152  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 146313216  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst12_full2x
+ok: 8 frames 4032x3024 -> 8064x6048 msl 0.09206731 snr 30.38645 force_rgb 0 tile 16 weight_scale 15, device peak 417.1 MB, 73.5 s
+  GPU self-check (C++ build vs kernels): 91492 texel values compared, 0 differing
+  mask copy  values 3048192  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask dil   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  mask rej   values 21337344  differing 0  max|d| 0  -> BIT-IDENTICAL
+  rgb        values 146313216  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
