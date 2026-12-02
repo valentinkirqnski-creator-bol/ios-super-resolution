@@ -3,6 +3,8 @@
 // rawio.cpp - see rawio.h
 #include "rawio.h"
 
+#include <memory>
+
 #include "libraw/libraw.h"
 // Bit-exactness: IEEE float / double, no contraction of a*b+c (PC: -ffp-contract=off; Xcode: these pragmas).
 #if defined(__clang__)
@@ -42,7 +44,9 @@ struct Tiff {
 
 bool read_raw_frame(const std::string &path, RawFrame &f) {
     {
-        LibRaw lr;
+        // LibRaw is several hundred KB: on the heap, never on a worker thread's 512 KB stack.
+        std::unique_ptr<LibRaw> lr_owner(new LibRaw());
+        LibRaw &lr = *lr_owner;
         if (lr.open_file(path.c_str()) != LIBRAW_SUCCESS) return false;
         if (lr.unpack() != LIBRAW_SUCCESS || !lr.imgdata.rawdata.raw_image) return false;
         const auto &S = lr.imgdata.rawdata.sizes;
