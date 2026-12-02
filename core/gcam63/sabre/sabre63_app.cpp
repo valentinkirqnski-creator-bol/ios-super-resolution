@@ -6,8 +6,6 @@
 #include <cstdio>
 #include <cstring>
 
-#include "../../dng_writer.h"
-#include "../../raw_io.h"
 #include "sabre63_engine.h"
 #include "sabre63_finish_glue.h"
 #if defined(__APPLE__)
@@ -31,49 +29,96 @@ std::string base_of(const std::string &path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
-// JPEG fallback (the finishing port failed): the merge in the app's own LinearRaw layout, so the app's current
-// JPEG export (exportHDRJPEG) can render it. Linear camera RGB, 1 = white level, the capture's colour data.
-bool write_legacy_dng(const std::string &path, const sabre63::EngineResult &r, const Config &c) {
-    DngStreamWriter w;
-    const std::string model = c.camera_model.empty() ? std::string("GCam63-SABRE") : c.camera_model;
-    const std::string make = c.camera_make.empty() ? std::string("HandheldSR") : c.camera_make;
-    const CaptureExif exif = DngStreamWriter::exif_from_config(c);
-    if (!w.open(path, r.OW, r.OH, model, c.orientation, c.has_color_matrix ? c.color_matrix : nullptr, c.white_balance, false,
-                make, c.has_cam_to_srgb ? c.cam_to_srgb : nullptr, false, c.dng_codec, &exif, c.num_threads))
-        return false;
-    std::vector<uint16_t> row((size_t)r.OW * 3 * 64);
-    for (int y0 = 0; y0 < r.OH; y0 += 64) {
-        const int rows = std::min(64, r.OH - y0);
-        for (size_t i = 0; i < (size_t)rows * r.OW * 3; ++i) {
-            const float v = ((float)r.rgb[(size_t)y0 * r.OW * 3 + i] - 1024.0f) / 15359.0f;
-            row[i] = (uint16_t)std::lround(std::min(1.0f, std::max(0.0f, v)) * 65535.0f);
+// The build the app was compiled from: FUZEFRAME_GIT_SHA (project.yml: CI's $(GITHUB_SHA)), else the compile date.
+#ifndef FUZEFRAME_GIT_SHA
+#define FUZEFRAME_GIT_SHA ""
+#endif
+std::string build_id() {
+    const std::string sha = FUZEFRAME_GIT_SHA;
+    if (sha.size() >= 7) return sha.substr(0, 7);
+    std::string d = __DATE__;   // "Mmm dd yyyy", day space-padded
+    const size_t dd = d.find("  ");
+    if (dd != std::string::npos) d.erase(dd, 1);
+    return "built " + d;
+}
+
+// TIFF tag 274 (Orientation, SHORT) from the output DNG's IFD0 tags; 0 = not present.
+int orientation_of(const std::vector<sabre63::DngTag> &tags) {
+    for (const sabre63::DngTag &t : tags)
+        if (t.code == 274 && t.type == 3 && t.data.size() >= 2) {
+            const int v = (int)t.data[0] | ((int)t.data[1] << 8);
+            return (v >= 1 && v <= 8) ? v : 0;
         }
-        if (!w.write_rows(row.data(), rows)) return false;
-    }
-    return w.close();
+    return 0;
+}
+
+void put16(std::vector<uint8_t> &b, uint32_t v) { b.push_back((uint8_t)(v & 0xff)); b.push_back((uint8_t)((v >> 8) & 0xff)); }
+void put32(std::vector<uint8_t> &b, uint32_t v) { put16(b, v & 0xffff); put16(b, v >> 16); }
+
+// Provenance in the finished JPEG: an APP1 Exif segment (IFD0: Orientation if known, Software = the provenance
+// string) and a COM segment with the same string, inserted after the encoder's SOI + JFIF APP0. Pixel data and every
+// other byte of GCam's JPEG stay as they are.
+void add_jpeg_provenance(std::vector<uint8_t> &jpeg, const std::string &software, int orientation) {
+    if (jpeg.size() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) return;
+    size_t at = 2;   // after SOI, and after a JFIF APP0 if present
+    if (jpeg.size() >= 6 && jpeg[2] == 0xFF && jpeg[3] == 0xE0) at = 4 + (((size_t)jpeg[4] << 8) | jpeg[5]);
+    if (at > jpeg.size()) return;
+    const std::string sw = software.substr(0, 4000);
+    // TIFF (little endian): header, IFD0 with 1-2 entries, next-IFD 0, then the Software string
+    std::vector<uint8_t> tiff = {'I', 'I', 0x2A, 0x00};
+    put32(tiff, 8);
+    const uint32_t n = orientation > 0 ? 2u : 1u;
+    put16(tiff, n);
+    const uint32_t str_off = 8 + 2 + 12 * n + 4;
+    if (orientation > 0) { put16(tiff, 274); put16(tiff, 3); put32(tiff, 1); put16(tiff, (uint32_t)orientation); put16(tiff, 0); }
+    put16(tiff, 305); put16(tiff, 2); put32(tiff, (uint32_t)sw.size() + 1); put32(tiff, str_off);
+    put32(tiff, 0);
+    tiff.insert(tiff.end(), sw.begin(), sw.end());
+    tiff.push_back(0);
+    std::vector<uint8_t> seg = {0xFF, 0xE1};
+    const size_t app1_len = 2 + 6 + tiff.size();
+    seg.push_back((uint8_t)(app1_len >> 8)); seg.push_back((uint8_t)(app1_len & 0xff));
+    const uint8_t exif_id[6] = {'E', 'x', 'i', 'f', 0, 0};
+    seg.insert(seg.end(), exif_id, exif_id + 6);
+    seg.insert(seg.end(), tiff.begin(), tiff.end());
+    seg.push_back(0xFF); seg.push_back(0xFE);
+    const size_t com_len = 2 + sw.size();
+    seg.push_back((uint8_t)(com_len >> 8)); seg.push_back((uint8_t)(com_len & 0xff));
+    seg.insert(seg.end(), sw.begin(), sw.end());
+    jpeg.insert(jpeg.begin() + (long)at, seg.begin(), seg.end());
+}
+
+// The library and the GPU tables, checked before any frame is read.
+bool missing_resource(const Config &cfg, std::string *why) {
+    const char *m = cfg.gcam63_lib_path.empty() ? "the Google Camera 6.3 library is not imported (Settings > Import Google Camera 6.3 library)"
+                    : cfg.gcam63_alu_path.empty() ? "sabre63_alu.bin is missing from the app bundle" : nullptr;
+    if (m && why) *why = m;
+    return m != nullptr;
 }
 
 Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::DngTag> &tags, const Config &cfg,
-          const std::string &dng_path, const ProgressFn &progress, int maxPreviewDim, std::string *why,
-          const std::string *base_dng_for_fallback) {
+          const std::string &dng_path, const ProgressFn &progress, std::string *why, std::string *finish_error) {
+    if (finish_error) finish_error->clear();
     auto fail = [&](const std::string &m) {
         if (why) *why = m;
         return Image();
     };
-#if defined(__APPLE__)
+#if !defined(__APPLE__)
+    (void)frames; (void)tags; (void)cfg; (void)dng_path; (void)progress;
+    return fail("the GCam 6.3 SABRE engine needs Metal (the PC mirror is tools/gcam63_sabre)");
+#else
     std::string err;
     std::unique_ptr<sabre63::SabreDevice> dev = sabre63::make_metal_device(&err);
-    if (!dev) return fail("Metal: " + err);
-#else
-    return fail("the GCam 6.3 SABRE engine needs Metal (the PC mirror is tools/gcam63_sabre)");
-#endif
-#if defined(__APPLE__)
+    if (!dev) return fail("Metal setup failed: " + err);
     sabre63::EngineOptions o;
     o.lib_path = cfg.gcam63_lib_path;
     o.alu_path = cfg.gcam63_alu_path;
-    if (o.lib_path.empty()) return fail("Import the Google Camera 6.3 library in Settings to use GCam 6.3 SABRE");
-    if (o.alu_path.empty()) return fail("sabre63_alu.bin missing from the app bundle");
     o.mode = cfg.scale > 1.5f ? sabre63::Mode::Full2x : sabre63::Mode::X1;
+    // provenance: IFD0 Software of every DNG this run writes (and EXIF Software / COM of its JPEGs)
+    const std::string provenance = "FuzeFrame GCam 6.3 SABRE replica (" + build_id() + "), mode " +
+                                   (o.mode == sabre63::Mode::X1 ? "1x" : "2x");
+    o.software = provenance;
+    const int jpeg_orientation = orientation_of(tags);
     o.rob.enabled = cfg.gcam63_robustness;
     o.rob.mult_rgb = cfg.gcam63_rob_mult_rgb;
     o.rob.mult_green = cfg.gcam63_rob_mult_green;
@@ -104,12 +149,15 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
         o.rob.enabled = true;
         o.keep_frames = true;   // the second run needs the frames again
         o.dng_path = stem_of(dng_path) + "_stress_robustON.dng";
+        char st[96];
+        std::snprintf(st, sizeof st, ", stress test p %.4g sigma %.4g", (double)o.stress_p, (double)o.stress_sigma);
+        o.software = provenance + st + ", robustness ON";
     }
-    // the merge -> GCam 6.3 finishing -> <stem of out_dng>.gcam63.jpg (FALLBACK: <stem>.gcam63_legacy.dng)
-    // GCam's AE runs on frame 0's raw BEFORE the engine frees the frames (sabre63_finish_glue.h call order)
+    // the merge -> GCam 6.3 finishing -> <stem of out_dng>.gcam63.jpg (no fallback renderer: on failure the reason goes
+    // to *finish_error and the caller keeps the SABRE DNG). GCam's AE runs on frame 0's raw BEFORE the engine frees the frames (sabre63_finish_glue.h call order)
     Gcam63FinishMeta meta0;
     if (cfg.gcam63_sabre_jpeg) sabre63::prepare_finish_meta(frames[0], tags, cfg.gcam63_lib_path, meta0);
-    auto finish_to_jpeg = [&](sabre63::EngineResult &rr, const std::string &out_dng) {
+    auto finish_to_jpeg = [&](sabre63::EngineResult &rr, const std::string &out_dng, const std::string &software) {
         Gcam63FinishMeta meta = meta0;
         sabre63::fill_finish_meta(frames[0], tags, rr, meta);
         std::vector<uint8_t> jpeg;
@@ -134,6 +182,7 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
             ok = sabre63::finish_jpeg(rr, o.mode, meta, cfg.gcam63_lib_path, 0, jpeg, &ferr, &st);
         }
         if (ok) {
+            add_jpeg_provenance(jpeg, software, jpeg_orientation);
             const std::string jp = stem_of(out_dng) + ".gcam63.jpg";
             FILE *f = std::fopen(jp.c_str(), "wb");
             ok = f && std::fwrite(jpeg.data(), 1, jpeg.size(), f) == jpeg.size();
@@ -141,47 +190,41 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
             if (!ok) std::remove(jp.c_str());
         }
         if (!ok) {
-            // FALLBACK (marked): the app's current JPEG path renders the merge from a DNG in the app's own layout
-            std::printf("GCam 6.3 finishing failed (%s): app JPEG fallback\n", ferr.c_str());
-            Config c = cfg;
-            if (base_dng_for_fallback) {   // DNG input: the capture metadata the app's writer needs
-                Config m = cfg;
-                (void)load_raw_frame(*base_dng_for_fallback, m, true);
-                c = m;
-            }
-            write_legacy_dng(stem_of(out_dng) + ".gcam63_legacy.dng", rr, c);
+            if (ferr.empty()) ferr = "could not write the JPEG";
+            std::printf("GCam 6.3 finishing failed (%s): no JPEG for %s\n", ferr.c_str(), out_dng.c_str());
+            if (finish_error && finish_error->empty()) *finish_error = ferr;
         }
         std::vector<uint16_t>().swap(rr.rgb);
     };
     o.progress = [&](const std::string &s, float f) { if (progress) progress(s, 0.02f + (stress ? 0.45f : 0.9f) * f); };
     sabre63::EngineResult r;
-    if (!sabre63::run_sabre63(frames, o, *dev, r)) return fail(r.why);
+    if (!sabre63::run_sabre63(frames, o, *dev, r)) return fail("GCam 6.3 SABRE engine failed: " + (r.why.empty() ? std::string("unknown error") : r.why));
     char line[256];
     std::snprintf(line, sizeof line, "GCam 6.3 SABRE: %d frames %dx%d -> %dx%d, snr %.2f, %.1f s; GPU self-check %lld/%lld differing",
                   r.frames, r.W, r.H, r.OW, r.OH, r.snr, r.seconds, r.verify_mismatch, r.verify_checked);
     std::printf("%s%s%s\n", line, r.verify_first.empty() ? "" : ": ", r.verify_first.c_str());
     if (progress) progress(line, stress ? 0.47f : 0.93f);
     dev.reset();
-    if (cfg.gcam63_sabre_jpeg) finish_to_jpeg(r, o.dng_path);
+    if (cfg.gcam63_sabre_jpeg) finish_to_jpeg(r, o.dng_path, o.software);
     if (stress) {
         dev = sabre63::make_metal_device(&err);   // a fresh device for the second run
-        if (!dev) return fail("Metal: " + err);
+        if (!dev) return fail("Metal setup failed (stress test, second run): " + err);
         sabre63::EngineOptions o2 = o;
         o2.rob.enabled = false;
         o2.keep_frames = false;
         o2.save_masks = false;
         o2.dng_path = stem_of(dng_path) + "_stress_robustOFF.dng";
+        o2.software = provenance + ", stress test, robustness OFF";
         o2.progress = [&](const std::string &s, float f) { if (progress) progress(s + " (robustness off)", 0.48f + 0.45f * f); };
         sabre63::EngineResult r2;
         if (!sabre63::run_sabre63(frames, o2, *dev, r2)) return fail("stress test, robustness-off run: " + r2.why);
         dev.reset();
         std::printf("GCam 6.3 SABRE stress test (p %.4g, sigma %.4g): robustness ON + OFF written\n", (double)o.stress_p,
                     (double)o.stress_sigma);
-        if (cfg.gcam63_sabre_jpeg) finish_to_jpeg(r2, o2.dng_path);
+        if (cfg.gcam63_sabre_jpeg) finish_to_jpeg(r2, o2.dng_path, o2.software);
     }
     Image preview(r.PH, r.PW, 3);
     for (size_t i = 0; i < preview.data.size() && i < r.preview.size(); ++i) preview.data[i] = (float)r.preview[i] / 255.0f;
-    (void)maxPreviewDim;
     if (progress) progress("Done", 1.0f);
     return preview;
 #endif
@@ -190,24 +233,26 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
 }  // namespace
 
 Image process_burst_gcam63_sabre_paths(const std::vector<std::string> &paths, const Config &cfg, const std::string &dng_path,
-                                       const ProgressFn &progress, int maxPreviewDim, std::string *why) {
+                                       const ProgressFn &progress, std::string *why, std::string *finish_error) {
     // the burst in the given order (frame 0 = base), first 8 frames, decoded like the reference (LibRaw + TIFF tags)
     const size_t n = std::min<size_t>(paths.size(), 8);
     if (n < 2) { if (why) *why = "needs at least 2 frames"; return Image(); }
+    if (missing_resource(cfg, why)) return Image();
     std::vector<sabre63::RawFrame> frames(n);
     for (size_t k = 0; k < n; ++k) {
         if (progress) progress("GCam 6.3 SABRE: reading frame " + std::to_string(k + 1), 0.01f * (float)k / (float)n);
         if (!sabre63::read_raw_frame(paths[k], frames[k])) { if (why) *why = "cannot read " + paths[k]; return Image(); }
     }
     const std::vector<sabre63::DngTag> tags = sabre63::dng_tags_from_source(paths[0]);
-    return run(frames, tags, cfg, dng_path, progress, maxPreviewDim, why, &paths[0]);
+    return run(frames, tags, cfg, dng_path, progress, why, finish_error);
 }
 
 Image process_burst_gcam63_sabre_capture(const std::vector<Gcam63CaptureFrame> &in, const Gcam63CaptureMeta &meta,
                                          const Config &cfg, const std::string &dng_path, const ProgressFn &progress,
-                                         int maxPreviewDim, std::string *why) {
+                                         std::string *why, std::string *finish_error) {
     const size_t n = std::min<size_t>(in.size(), 8);
     if (n < 2) { if (why) *why = "needs at least 2 frames"; return Image(); }
+    if (missing_resource(cfg, why)) return Image();
     std::vector<sabre63::RawFrame> frames(n);
     for (size_t k = 0; k < n; ++k) {
         const Gcam63CaptureFrame &c = in[k];
@@ -246,7 +291,7 @@ Image process_burst_gcam63_sabre_capture(const std::vector<Gcam63CaptureFrame> &
         for (int i = 0; i < 3; ++i) { nn.push_back((uint32_t)std::llround(meta.neutral[i] * 1000000000.0)); nn.push_back(1000000000u); }
         tags.push_back(sabre63::dng_tag_rational(50728, nn));
     }
-    return run(frames, tags, cfg, dng_path, progress, maxPreviewDim, why, nullptr);
+    return run(frames, tags, cfg, dng_path, progress, why, finish_error);
 }
 
 }  // namespace hhsr

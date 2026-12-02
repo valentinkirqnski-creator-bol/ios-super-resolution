@@ -77,7 +77,7 @@ engine must hand the finishing the rect-B buffer (or at least rect A + the 24 co
 `meta.crop = rect A inside it` (request to the SABRE engine owner; the finishing side is done).
 
 ## For the SABRE agent: wiring + Xcode (project.yml)
-Source block (strict FP, like core/rawlens) -- UNCHANGED by the parameter port: the generators (`gen/*.cpp`) are
+Source block (strict FP) -- UNCHANGED by the parameter port: the generators (`gen/*.cpp`) are
 compiled inside `gf63_params.cpp` (`#include "gen/gf63g_unity.inc"`, one translation unit), so neither project.yml
 nor tools/gcam63_sabre/build.sh needs a new file. Do NOT add `gen/*.cpp` to a target (duplicate symbols).
 ```yaml

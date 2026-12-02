@@ -1,24 +1,24 @@
-// sabre63_app.h - the app side of the GCam 6.3.017 SABRE engine (Config::gcam63_sabre_enabled): burst in (DNG files
-// or captured raw buffers), outputs beside dng_path:
+// sabre63_app.h - the app side of the GCam 6.3.017 SABRE engine, FuzeFrame's only processing engine: burst in (DNG
+// files or captured raw buffers), outputs beside dng_path:
 //   <dng_path>                                     Adobe-layout linear DNG, the reference's u16 values (black 1024,
 //                                                  white 16383, the source's colour tags) -- always written
 //   <stem>_gcam63emu_frame<k>_rejection_weight.png / _dilated_weight.png, <stem>_gcam63emu_fraction_of_frames_merged.png
 //                                                  (Config::gcam63_sabre_save_mask; post.py encoding)
 //   <stem>.gcam63.jpg                              JPEG output (Config::gcam63_sabre_jpeg): GCam 6.3 finishing port
 //                                                  (core/gcam63/finish); 1x: + RAISR 2x -> 48 MP
-//   <stem>.gcam63_legacy.dng                       only if the finishing fails: the merge in the app's own DNG layout,
-//                                                  for the app's current JPEG export (fallback)
 // Stress test (Config::gcam63_stress, GCam's own alignment-corruption hook, cpu/stress.h): instead of <dng_path>,
 //   <stem>_stress_robustON.dng / <stem>_stress_robustOFF.dng (same corrupted flow, robustness on / off), each with its
 //   <stem>_stress_robust{ON,OFF}.gcam63.jpg in JPEG mode; the masks (named as above) are the ON run's.
 // Mode: Config::scale <= 1.5 -> the reference's --mode 1x, else --mode full2x. Returns the preview, or an empty Image
-// with the reason in *why (the caller then runs the other engines).
+// with the reason in *why (there is no other engine: the caller saves nothing). If the engine ran but the JPEG
+// finishing failed, the preview is still returned, the SABRE DNG(s) exist, no .gcam63.jpg was written for that output
+// and *finish_error says why (empty when the finishing succeeded or was not requested).
 #pragma once
 #include <cstdint>
 #include <string>
 #include <vector>
 
-#include "../../pipeline.h"
+#include "../../types.h"
 
 namespace hhsr {
 
@@ -38,9 +38,9 @@ struct Gcam63CaptureMeta {           // of the base frame (frame 0)
 };
 
 Image process_burst_gcam63_sabre_paths(const std::vector<std::string> &paths, const Config &cfg, const std::string &dng_path,
-                                       const ProgressFn &progress, int maxPreviewDim, std::string *why);
+                                       const ProgressFn &progress, std::string *why, std::string *finish_error);
 Image process_burst_gcam63_sabre_capture(const std::vector<Gcam63CaptureFrame> &frames, const Gcam63CaptureMeta &meta,
                                          const Config &cfg, const std::string &dng_path, const ProgressFn &progress,
-                                         int maxPreviewDim, std::string *why);
+                                         std::string *why, std::string *finish_error);
 
 }  // namespace hhsr

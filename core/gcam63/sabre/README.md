@@ -1,8 +1,9 @@
 # GCam 6.3.017 SABRE, exact — app port (Metal) of scratchpad/sabre63_repro
 
-Settings toggle **"GCam 6.3 SABRE (exact)"** (`Config::gcam63_sabre_enabled`): the whole burst through our reproduction
-of Google Camera 6.3.017's SABRE (pre-alignment statistics, GCam 6.3 alignment, noise LUT, unblocker, guide, base
-reference filter, rejection, dilate, accumulate, merge, normalise, resolve). It overrides every other merge engine.
+FuzeFrame's ONLY processing engine (since 2026-12-03; every other engine was removed, git tag `pre-sabre-only`): the
+whole burst through our reproduction of Google Camera 6.3.017's SABRE (pre-alignment statistics, GCam 6.3 alignment,
+noise LUT, unblocker, guide, base reference filter, rejection, dilate, accumulate, merge, normalise, resolve). There
+is no engine toggle and no fallback engine: if it cannot run, nothing is saved and the app shows `why`.
 Target: bit-identical to Google's run (gcam63_sabre.exe) and — before the kernel-covariance rule below — to the reference
 program `scratchpad/sabre63_repro/build/sabre63.exe`.
 
@@ -25,11 +26,16 @@ Beside the output path `<stem>.dng` (`sabre63_app.h`):
   `<stem>_gcam63emu_frame<k>_rejection_weight.png` (255 - rejection code), `..._frame<k>_dilated_weight.png`,
   `<stem>_gcam63emu_fraction_of_frames_merged.png` (float32: a/255 * weight_scale / (N-1) * 255, rint). The app saves
   them to Photos as PNG assets.
-* JPEG output (`Config::gcam63_sabre_jpeg` = toggle on and export format JPG): the merge (kept in RAM) goes to the GCam
+* JPEG output (`Config::gcam63_sabre_jpeg` = export format JPG): the merge (kept in RAM) goes to the GCam
   6.3 finishing port `gcam63_finish_to_jpeg` (core/gcam63/finish; 1x: final = 2 x crop -> RAISR 2x -> 8064 x 6048;
-  2x: no RAISR) -> `<stem>.gcam63.jpg`, which CameraModel.gcam63SabreJPEG picks up. FALLBACK (marked in
-  sabre63_app.cpp / CameraModel.swift): if the finishing fails, `<stem>.gcam63_legacy.dng` (app layout) is written and
-  the app's current JPEG export renders it.
+  2x: no RAISR) -> `<stem>.gcam63.jpg`, which CameraModel.gcam63SabreJPEG picks up. No fallback renderer: if the
+  finishing fails, its reason comes back in `finish_error` and the app saves the SABRE DNG instead and says so.
+* Provenance (app glue only, sabre63_app.cpp): every DNG's IFD0 Software (0x0131) = "FuzeFrame GCam 6.3 SABRE replica
+  (<git short hash from CI's GITHUB_SHA, else the compile date>), mode 1x|2x" (+ the stress-test run); the JPEG
+  gets the same string as EXIF Software (APP1 inserted after GCam's JFIF APP0, + Orientation from the DNG tags) and a
+  COM segment; the entropy-coded data stays GCam's byte for byte (checked: pixels identical after decoding).
+* Failure report: SRBridge.mm writes `<yyyyMMdd-HHmmss>_gcam63_error.txt` to the app's Documents (Files app) with the
+  full `why` (Metal compile log included), device, GPU, library status, ALU blob size, mode and the frames.
 * finishing crop: the engine's image is rect A; GCam's merge buffer is rect B (rect A + tile padding; 1x burst12:
   x -24..4056, y -32..3056), whose padding GCam's resolve leaves 0 (checked on Google's run). GCam's finishing reads it
   (1x: the 4032 -> 4096 pad takes the 24 columns right of rect A), so at 1x the app hands it `rect_b_merge()` (zero
@@ -43,19 +49,19 @@ bundle. Settings > GCam 6.3 SABRE (exact) > "Import Google Camera 6.3 library...
 or the GCam 6.3.017 APK (`sabre63_libimport.cpp`: ZIP central directory, stored / deflate (zlib) entry
 `lib/arm64-v8a/libgcam_jni.so`), checks md5 6e0c8ea2fa3a28e2f913458ea2b0bc16 and installs it to
 `Application Support/gcam63/libgcam_jni.so` (excluded from backup). Status line: "Library: installed (md5 OK)" /
-"not installed" / "wrong file (md5 ...)". Without it the toggle falls back to the other engines and the save
-message says "Import the Google Camera 6.3 library in Settings to use GCam 6.3 SABRE". The engine and the finishing read
+"not installed" / "wrong file (md5 ...)". Without it nothing is processed and the app says the library is not
+imported. The engine and the finishing read
 it from that path (Config::gcam63_lib_path) and check the md5 again. PC test: tools/gcam63_sabre/test_libimport.cpp
 (.so, stored-entry APK, wrong file: OK; the deflate path needs zlib, not on this PC).
 
 ## Wiring
-Swift `TuningParams.gcam63_sabre_enabled / gcam63_sabre_save_mask` (CameraModel.swift, Settings section "GCam 6.3 SABRE
-(exact)" in CameraView.swift) -> tuning dict (+ `gcam63_sabre_jpeg` = enabled && exportFormat == .jpg) ->
+Swift `TuningParams.gcam63_*` (CameraModel.swift, Settings sections "GCam 6.3 SABRE", "Robustness", "Robustness
+mask", "Robustness stress test" in CameraView.swift) -> tuning dict (+ `gcam63_sabre_jpeg` = exportFormat == .jpg) ->
 SRBridge.mm ApplyTuningParams (Config fields, the imported library path, the bundled `sabre63_alu.bin`) ->
 `processDNGs`: `hhsr::process_burst_gcam63_sabre_paths` (DNGs read like the reference: LibRaw + TIFF tags);
 `processRawFrames`: `ProcessRawFramesGcam63Sabre` -> `hhsr::process_burst_gcam63_sabre_capture` (u16 buffers + the
 capture's AsShotNeutral / NoiseProfile / BlackLevel / WhiteLevel / ExposureTime / ISO). If the engine cannot run (non-
-BGGR, missing resources, Metal failure) the other engines run as before. Also `core/tuning_json.cpp` keys.
+BGGR, missing resources, Metal failure) nothing is saved; SRBridge `gcam63LastFailure` / `gcam63LastReportName`.
 Frames: the first 8 in the given order, frame 0 = base (the reference: sorted file names).
 
 ## Design (bit-identical on any GPU)
@@ -233,6 +239,10 @@ kernels vs the C++ build of the same headers) reported 0 differing texels in eve
 * Library importer: .so, stored-entry APK and wrong file behave as specified (`test_libimport.cpp`).
 
 ## Not compile-verified (no Mac here)
+2026-12-03 (SABRE-only app): the rewritten SRBridge.{h,mm} (failure report, provenance plumbing), CameraModel.swift /
+CameraView.swift (Settings reduced to the SABRE sections, no fallback), project.yml (FUZEFRAME_GIT_SHA define),
+sabre63_metal.mm's fuller NSError text. sabre63_app.cpp is g++-syntax-checked with and without -D__APPLE__; the JPEG
+provenance insertion is PC-tested (tools: scratchpad t_provenance).
 2026-12-02 additions: the stress-test UI (CameraView.swift toggle / slider / reset, CameraModel.swift fields, coding
 keys, tuning dict, save flow: main asset <stem>_stress_robustON.dng, extra asset _robustOFF), SRBridge.mm keys,
 sabre63_app.cpp (double run, rect-B JPEG path; syntax-checked with g++ -D__APPLE__), cpu/stress.cpp under Apple clang

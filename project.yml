@@ -1,5 +1,7 @@
 # XcodeGen spec — generates FuzeFrame.xcodeproj from these sources.
 # Run `xcodegen generate` (CI does this) after `scripts/fetch_libraw.sh`.
+# The app's only processing engine is our GCam 6.3.017 SABRE reproduction (core/gcam63/sabre/README.md) with its
+# GCam 6.3 finishing (core/gcam63/finish/README.md).
 name: FuzeFrame
 options:
   bundleIdPrefix: com.handheldsr
@@ -15,31 +17,18 @@ settings:
     ENABLE_BITCODE: NO
     # Bridge Swift <-> Objective-C++.
     SWIFT_OBJC_BRIDGING_HEADER: "Sources/Bridge/HandheldSR-Bridging-Header.h"
-    # Portable C++ core (vendored into this repo) + vendored LibRaw headers.
+    # The C++ core (vendored into this repo) + vendored LibRaw headers (core/gcam63/sabre/cpu/rawio.cpp).
     HEADER_SEARCH_PATHS:
       - "$(SRCROOT)"
       - "$(SRCROOT)/vendor/LibRaw"
       - "$(SRCROOT)/vendor/LibRaw/libraw"
-      # RawLens engines (core/rawlens) + MoltenVK's Vulkan headers (scripts/fetch_moltenvk.sh)
-      - "$(SRCROOT)/core/rawlens/srp"
-      - "$(SRCROOT)/core/rawlens/lkrl"
-      - "$(SRCROOT)/core/rawlens/lkrl/gen"
-      - "$(SRCROOT)/core/rawlens/tinydng"
-      - "$(SRCROOT)/vendor/MoltenVK/MoltenVK/include"
     GCC_PREPROCESSOR_DEFINITIONS:
       - "$(inherited)"
-      - "HAVE_LIBRAW=1"
       - "LIBRAW_NODLL=1"
-      # RawLens: MoltenVK portability flags in vulkan_core.h; TinyDNG reader-only build;
-      # LK-R's learned-prior weight files are desktop-only (no learned prior in the app).
-      - "VK_ENABLE_BETA_EXTENSIONS=1"
-      - "TINYDNG_NO_ZIP=1"
-      - "TINYDNG_NO_BASELINE_JPEG=1"
-      - "TINYDNG_NO_PSD=1"
-      - "TINYDNG_DISABLE_THREADS=1"
-      - 'LKRL_DENOISER_DEFAULT_BIN=\"\"'
-      - 'LKRL_PRIOR_DEFAULT_BIN=\"\"'
-      - 'LKRL_PRIOR_FB_DEFAULT_BIN=\"\"'
+      # Provenance (core/gcam63/sabre/sabre63_app.cpp: DNG Software tag, JPEG EXIF Software): the commit CI builds
+      # (GitHub Actions' GITHUB_SHA environment variable, which xcodebuild sees as a build setting). Empty elsewhere ->
+      # the compile date is used instead.
+      - 'FUZEFRAME_GIT_SHA=\"$(GITHUB_SHA)\"'
     # LibRaw emits many benign warnings; don't fail the build on them.
     OTHER_CFLAGS: "-w"
     OTHER_CPLUSPLUSFLAGS: "-w"
@@ -52,61 +41,13 @@ targets:
       # App (Swift) + Objective-C++ bridge.
       - path: Sources
       - path: Resources
-      # Portable pipeline (vendored copy of the desktop/Android core).
+      # GCam 6.3.017 burst alignment (independent reimplementation, used by the SABRE engine's cpu/noise_unb and
+      # cpu/stress). The file carries its own `#pragma clang fp contract(off)`; strict FP like the gcam63 blocks.
       - path: core
         includes:
-          - "grey_pyramid.cpp"
-          - "align.cpp"
-          - "robustness.cpp"
-          - "kernels.cpp"
-          - "merge.cpp"
-          - "pipeline.cpp"
-          - "pipeline_paths.cpp"
-          - "structure_map.cpp"
-          - "frame_gate.cpp"
-          - "cref.cpp"
-          - "ref_demosaic.cpp"
-          - "hfnn.cpp"
-          - "fusion_nn.cpp"
-          - "mann.cpp"
-          - "fb_confidence.cpp"
-          - "burst_consensus.cpp"
-          - "feat_metric.cpp"
-          - "global_homography.cpp"
-          - "flow_consensus.cpp"
-          - "isa_prealign.cpp"
-          - "raw_io.cpp"
-          - "dng_writer.cpp"
-          - "ljpeg.cpp"
-          - "snr_tuning.cpp"
-          - "preset_lut.cpp"
-          - "render_isp.cpp"
-          - "finish_hdr.cpp"
-          - "metal_gpu.mm"
-          - "mps_fft.mm"
-          - "debug_utils.mm"
-          - "prof.mm"
-          - "neural_flow.mm"
-          - "robustness_nn.mm"
-          - "HHSRKernels.metal"
-          # SRSR (Config::srsr_enabled): GCam 6.1 SABRE pipeline. srsr_cpu.cpp is the
-          # PC test harness backend and stays out of the app.
-          - "srsr_pipeline.cpp"
-          - "srsr_metal.mm"
-          - "SRSRKernels.metal"
-          # RawLens engines (Config::rawlens_mfsr_enabled / rawlens_lkr_enabled), app side.
-          - "rawlens_pipeline.cpp"
-          # Wronski et al. + Unblocker engine (Config::wronskietal_enabled): app side + the port.
-          - "wronski_engine.cpp"
           - "gcam63_align.cpp"
-          - "wronski/wr_align.cpp"
-          - "wronski/wr_prep.cpp"
-          - "wronski/wr_noise.cpp"
-          - "wronski/wr_shaders_cpu.cpp"
-          - "wronski/wr_pipeline.cpp"
-          - "wronski/wr_metal.mm"
-          - "wronski/WronskiKernels.metal"
-      # GCam 6.3.017 SABRE, exact (Config::gcam63_sabre_enabled, core/gcam63/sabre/README.md). Strict FP: the CPU
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # GCam 6.3.017 SABRE, exact (core/gcam63/sabre/README.md). Strict FP: the CPU
       # stages must round like the PC reference (no contraction). The Metal kernels are NOT a target source: they are
       # compiled at run time with fast math off from sabre63_metal_src.h (generated from core/gcam63/sabre/gpu/).
       - path: core/gcam63/sabre
@@ -138,19 +79,6 @@ targets:
           - "gf63_cpu.cpp"
           - "gf63_metal.mm"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # RawLens's own C++ (Apache-2.0, core/rawlens/README.md): Vulkan layer, LK-R Lite,
-      # MFSR, TinyDNG. Strict FP contract as RawLens builds it.
-      - path: core/rawlens
-        includes:
-          - "srp/*.cpp"
-          - "lkrl/*.cpp"
-          - "mfsr/*.cpp"
-          - "tinydng/*.c"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # MFSR SPIR-V modules (43, tools/rawlens_pc/gen_mfsr_spv.sh), bundled as the folder "spv".
-      - path: core/rawlens/srp/spv
-        type: folder
-        buildPhase: resources
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.
@@ -186,20 +114,12 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_UIApplicationSupportsIndoorMaps: NO
     dependencies:
-      - sdk: Accelerate.framework
       - sdk: Metal.framework
-      - sdk: MetalPerformanceShaders.framework
-      - sdk: MetalPerformanceShadersGraph.framework
       - sdk: Foundation.framework
       - sdk: libz.tbd
       - sdk: CoreImage.framework
       - sdk: ImageIO.framework
-      - sdk: CoreML.framework
       - sdk: StoreKit.framework
-      # MoltenVK (static) and the frameworks it needs.
-      - framework: vendor/MoltenVK/MoltenVK/static/MoltenVK.xcframework
-        embed: false
-      - sdk: IOSurface.framework
       - sdk: QuartzCore.framework
       - sdk: CoreGraphics.framework
       - sdk: UIKit.framework

@@ -93,6 +93,10 @@ ios/
   .github/workflows/ios-build.yml
 ```
 
-The heavy lifting (`grey_pyramid/align/robustness/kernels/merge/pipeline/
-raw_io/dng_writer`) is the shared core under
-`../android/app/src/main/cpp/core` — the exact code validated on the desktop.
+Processing: the app's only engine is our reproduction of Google Camera 6.3.017's
+SABRE merge (`core/gcam63/sabre`, README there) with its GCam 6.3 finishing
+(`core/gcam63/finish`) and the GCam 6.3 alignment (`core/gcam63_align.*`).
+Google's library is never bundled: the user imports it in Settings. If the
+engine cannot run for a shot, nothing is saved and the reason is shown (a
+report `<timestamp>_gcam63_error.txt` goes to Files > FuzeFrame). Every other
+engine of earlier builds was removed (git tag `pre-sabre-only`).

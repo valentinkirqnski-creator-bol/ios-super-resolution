@@ -3,72 +3,31 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Thin Objective-C facade over the portable C++ Handheld MFSR core.
+// Thin Objective-C facade over FuzeFrame's only processing engine: our reproduction of Google Camera 6.3.017's SABRE
+// merge (core/gcam63/sabre) and its GCam 6.3 finishing (core/gcam63/finish). There is no fallback engine: when SABRE
+// cannot run for a shot, nothing is written and +gcam63LastFailure says why.
 @interface SRBridge : NSObject
 
-// Decodes the given DNG burst paths from disk (first == reference), runs the
-// low-memory pipeline and writes a 2x (e.g. 48 MP) DNG to `outPath`.
-// `progress` is invoked on an arbitrary thread with (stageName, 0..1).
-// On success, optionally returns a small sRGB preview UIImage (not the full DNG).
+// Decodes the given DNG burst paths (first == base frame; the first 8 are used) and runs SABRE. Writes the SABRE
+// Adobe-layout DNG to `outPath` (stress test: <stem>_stress_robustON.dng / _robustOFF.dng instead), the mask PNGs
+// beside it when requested, and in JPEG mode (tuning "gcam63_sabre_jpeg") <stem>.gcam63.jpg through the GCam 6.3
+// finishing. scale <= 1.5 -> 1x (12 MP merge), else 2x (48 MP). `progress` is invoked on an arbitrary thread with
+// (stageName, 0..1). On success, optionally returns the small preview (the DNG's preview) as a UIImage.
 + (BOOL)processDNGs:(NSArray<NSString *> *)paths
              toPath:(NSString *)outPath
               scale:(float)scale
-           cropZoom:(float)cropZoom
        tuningParams:(NSDictionary<NSString *, NSNumber *> *)tuning
            progress:(nullable void (^)(NSString *stage, float fraction))progress
         previewImage:(UIImage * _Nullable * _Nullable)previewOut;
 
-// Same pipeline/output as processDNGs, but frames are already captured RAW Bayer
-// buffers. Each frame dictionary contains: data or path, width, height,
-// bytesPerRow, cfa ([R,G,G,B] color indices), and metadata.
+// Same engine and outputs as processDNGs, but frames are already captured RAW Bayer buffers. Each frame dictionary
+// contains: data or path, width, height, bytesPerRow, cfa ([R,G,G,B] color indices), and metadata.
 + (BOOL)processRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
                   toPath:(NSString *)outPath
                    scale:(float)scale
-                cropZoom:(float)cropZoom
             tuningParams:(NSDictionary<NSString *, NSNumber *> *)tuning
                 progress:(nullable void (^)(NSString *stage, float fraction))progress
              previewImage:(UIImage * _Nullable * _Nullable)previewOut;
-
-/// Decode our LinearRaw Deflate DNG and write a calibrated sRGB JPEG.
-/// Uses the same renderer as the embedded DNG preview. No CI sharpen or NR.
-+ (BOOL)exportJPEGFromLinearDNG:(NSString *)dngPath
-                         toPath:(NSString *)jpgPath;
-
-/// HDR finish (core/finish_hdr): decode the LinearRaw DNG in its own camera
-/// space and write a tone-mapped sRGB JPEG -- shadows lifted, highlights
-/// compressed, sensor-clipped highlights rendered neutral rather than pink, and
-/// no sharpening of any kind. Independent of exportJPEGFromLinearDNG, which
-/// keeps the older calibrated look. The JPEG is tagged with the DNG's own
-/// orientation.
-+ (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
-                            toPath:(NSString *)jpgPath;
-
-/// Render the LinearRaw DNG (same look as export JPEG), encode a JPEG preview
-/// (longest side ≤ maxSide), and embed it as a DNG SubIFD so Photos can thumbnail
-/// a DNG-only asset. Lightroom still reads the LinearRaw IFD0.
-// Build the MPSGraph FFT plan for this sensor size ahead of the shutter.
-// MPSGraph compiles on first use (~1100ms at 12MP) and that would otherwise land
-// on the reference frame of the first burst. Safe to call repeatedly.
-+ (void)prewarmFFTWidth:(NSInteger)width height:(NSInteger)height;
-
-/// Create the Metal device, library and every compute pipeline state ahead of
-/// the first capture. Idempotent; safe from any thread.
-+ (void)prewarmGPU;
-
-// Renders the tone-mapped (ISP) preview and embeds it as the DNG's JPEG SubIFD
-// so Apple Photos can thumbnail. Returns the rendered preview as a UIImage (nil
-// on failure) so the app can show the EXACT same tone-mapped image in-app that
-// Photos and the exported JPEG use -- the three then always match.
-+ (UIImage *)embedJPEGPreviewInDNG:(NSString *)dngPath
-                           maxSide:(NSInteger)maxSide;
-
-// Gyro-seeded global pre-alignment (IMU sensor fusion). Set the per-frame
-// image-plane rigid seed before the next processDNGs/processRawFrames call; it is
-// consumed by that call and then cleared. The array is 4 floats per burst frame
-// -- {dx, dy, rot_radians, valid(0|1)} -- indexed by the absolute frame index, in
-// reference-grey pixels. Pass nil or an empty array to clear. Only used when
-// tuningParams["gyro_prealign_enabled"] is true; see Config::gyro_seed.
-+ (void)setGyroSeed:(nullable NSArray<NSNumber *> *)seed;
 
 /// GCam 6.3 SABRE: Google Camera 6.3.017's libgcam_jni.so is never bundled; the user imports it once (the .so or the
 /// GCam 6.3.017 APK). Checked by md5 and installed to Application Support/gcam63/ (excluded from backup).
@@ -76,8 +35,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)importGcam63LibraryFromPath:(NSString *)path;
 /// "Library: installed (md5 OK)" / "Library: not installed" / "Library: wrong file (md5 ...)".
 + (NSString *)gcam63LibraryStatus;
-/// Why GCam 6.3 SABRE did not run for the last processed burst (empty if it ran or was off).
+/// Why GCam 6.3 SABRE could not run for the last processed burst (empty if it ran).
 + (NSString *)gcam63LastFailure;
+/// Why the GCam 6.3 finishing (JPEG) failed for the last processed burst although SABRE ran (empty if the JPEG was
+/// written or not requested). The SABRE DNG exists in that case.
++ (NSString *)gcam63LastFinishError;
+/// File name of the failure report written for the last processed burst (<yyyyMMdd-HHmmss>_gcam63_error.txt in the
+/// app's Documents folder, visible in the Files app), or empty if none was written. Written when SABRE could not run
+/// (the full reason, incl. a Metal compile log, the device, the library status and the frames) or when its JPEG
+/// finishing failed.
++ (NSString *)gcam63LastReportName;
 
 @end
 

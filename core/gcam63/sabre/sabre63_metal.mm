@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <string>
 #include <cstring>
 #include <vector>
 
@@ -23,14 +24,35 @@ namespace sabre63 {
 
 namespace {
 
+// The full text of a Metal NSError for the app's failure report: domain and code, the description (for a compile
+// failure: the complete compiler log), the failure reason and every other user-info entry.
+std::string ns_error_text(NSError *e) {
+    if (!e) return std::string("(no NSError)");
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@ code %ld: %@", e.domain, (long)e.code,
+                                                           e.localizedDescription ? e.localizedDescription : @""];
+    if (e.localizedFailureReason.length) [s appendFormat:@"\nreason: %@", e.localizedFailureReason];
+    for (id key in e.userInfo) {
+        if ([key isEqual:NSLocalizedDescriptionKey] || [key isEqual:NSLocalizedFailureReasonErrorKey]) continue;
+        [s appendFormat:@"\n%@: %@", key, e.userInfo[key]];
+    }
+    const char *u = s.UTF8String;
+    return u ? std::string(u) : std::string("(unprintable NSError)");
+}
+
+std::string ns_text(NSString *s) {
+    const char *u = s ? s.UTF8String : nullptr;
+    return u ? std::string(u) : std::string();
+}
+
 class MetalDevice : public SabreDevice {
 public:
     bool init(std::string *why) {
         dev_ = MTLCreateSystemDefaultDevice();
-        if (!dev_) { if (why) *why = "no Metal device"; return false; }
-        if (![dev_ supportsFamily:MTLGPUFamilyApple4]) { if (why) *why = "GPU older than Apple4"; return false; }
+        if (!dev_) { if (why) *why = "no Metal device (MTLCreateSystemDefaultDevice returned nil)"; return false; }
+        const std::string gpu = ns_text(dev_.name);
+        if (![dev_ supportsFamily:MTLGPUFamilyApple4]) { if (why) *why = "GPU older than Apple4: " + gpu; return false; }
         queue_ = [dev_ newCommandQueue];
-        if (!queue_) { if (why) *why = "no command queue"; return false; }
+        if (!queue_) { if (why) *why = "no Metal command queue on " + gpu; return false; }
         NSMutableString *src = [NSMutableString string];
         for (int i = 0; kSabre63MetalSrc[i]; ++i) [src appendString:[NSString stringWithUTF8String:kSabre63MetalSrc[i]]];
         MTLCompileOptions *opt = [MTLCompileOptions new];
@@ -49,14 +71,20 @@ public:
         NSError *err = nil;
         id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:opt error:&err];
         if (!lib) {
-            if (why) *why = std::string("SABRE kernels did not compile: ") + (err ? err.localizedDescription.UTF8String : "?");
+            if (why) *why = "SABRE kernels did not compile (run-time Metal compile on " + gpu + "):\n" + ns_error_text(err);
             return false;
         }
+        std::string pso_err;
         auto pso = [&](NSString *name) -> id<MTLComputePipelineState> {
             id<MTLFunction> f = [lib newFunctionWithName:name];
-            if (!f) return nil;
+            if (!f) {
+                if (pso_err.empty()) pso_err = "kernel function missing: " + ns_text(name);
+                return nil;
+            }
             NSError *e = nil;
-            return [dev_ newComputePipelineStateWithFunction:f error:&e];
+            id<MTLComputePipelineState> p = [dev_ newComputePipelineStateWithFunction:f error:&e];
+            if (!p && pso_err.empty()) pso_err = "pipeline state " + ns_text(name) + ":\n" + ns_error_text(e);
+            return p;
         };
         k_guide_ = pso(@"sb_k_guide");
         k_baseref_ = pso(@"sb_k_baseref");
@@ -66,7 +94,7 @@ public:
         k_merge_ = pso(@"sb_k_merge");
         k_norm_ = pso(@"sb_k_norm");
         if (!k_guide_ || !k_baseref_ || !k_reject_ || !k_dilate_ || !k_accum_ || !k_merge_ || !k_norm_) {
-            if (why) *why = "SABRE pipeline creation failed";
+            if (why) *why = "SABRE pipeline creation failed on " + gpu + ": " + pso_err;
             return false;
         }
         return true;
@@ -159,7 +187,7 @@ public:
             [c waitUntilCompleted];
             if (c.status != MTLCommandBufferStatusCompleted) {
                 ok = false;
-                if (why) *why = c.error ? c.error.localizedDescription.UTF8String : "command buffer failed";
+                if (why) *why = "Metal command buffer failed (status " + std::to_string((long)c.status) + "): " + ns_error_text(c.error);
             }
         }
         inflight_.clear();
