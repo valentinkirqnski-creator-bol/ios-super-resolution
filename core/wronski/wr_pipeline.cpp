@@ -5,6 +5,7 @@
 
 #include "wr_align_shared.h"
 #include "wr_noise.h"
+#include "../gcam63_align.h"
 
 namespace wr {
 
@@ -55,19 +56,18 @@ WrSabreParams sabre_params(const Config& cfg, const RobustnessSetup& rs, const F
     p.gain1 = rs.gains[1];
     p.gain2 = rs.gains[2];
     p.gain3 = rs.gains[3];
-    p.flow_offset_u = f.offset_u;
-    p.flow_offset_v = f.offset_v;
-    p.flow_scale_u = f.scale_u;
-    p.flow_scale_v = f.scale_v;
+    p.flow = flow_map(f);
     p.unb_scale_u = rs.unblocker.uv_scale_u;
     p.unb_scale_v = rs.unblocker.uv_scale_v;
-    const float per_width = 2016.0f / (float)f.w;   // thresholds scale with the flow grid width
+    const float per_width = 2016.0f / (float)f.threshold_grid_w;   // thresholds scale with the grid width
     p.unb_threshold = per_width * cfg.sabre_unblocker_factor;
     p.motion_threshold = per_width * cfg.sabre_motion_factor;
     p.mult_rgb = cfg.sabre_mult_rgb;
     p.mult_green = cfg.sabre_mult_green;
     p.boost = cfg.sabre_boost;
     p.boost_var_ratio = cfg.sabre_boost_var_ratio;
+    p.green_only_ratio = cfg.sabre_green_only_ratio;
+    p.dilate_divisor = cfg.sabre_dilate_divisor;
     p.es_enabled = cfg.edge_shift_enabled ? 1 : 0;
     p.flow_w = f.w;
     p.flow_h = f.h;
@@ -95,12 +95,12 @@ bool CpuBackend::frame(const Plane& rggb, const FlowTex& flow) {
         Tex4 alt = sabre_guide(rggb, rs_.sabre_lut, sp);
         Plane wk;
         if (sp.es_enabled) {
-            if (flow.pdx.size() != (size_t)flow.w * flow.h) return false;
-            wk = es_warp(grey_decimating(rggb), flow);
+            if (flow.mode == 0 && flow.pdx.size() != (size_t)flow.w * flow.h) return false;
+            wk = es_warp(grey_decimating(rggb), flow, sp);
         }
         Plane rej = sp.es_enabled ? sabre_reject(ref_stats_, alt, flow, rs_.unblocker, rs_.sabre_lut, sp, &es_ref_, &es_gn_, &wk)
                                   : sabre_reject(ref_stats_, alt, flow, rs_.unblocker, rs_.sabre_lut, sp);
-        R = sabre_dilate_accumulate(rej, accumulated_);
+        R = sabre_dilate_accumulate(rej, accumulated_, cfg_.sabre_dilate_divisor);
         if (debug_dump && sp.es_enabled) {
             Plane es = es_weights(es_ref_, es_gn_, wk, sp);
             debug_dump("es", frame_, es.d.data(), es.w, es.h, 1);
@@ -179,6 +179,84 @@ void apply_site_div(Plane& p, const BurstInput& in) {
     });
 }
 
+std::function<void(int k, const FlowTex& flow)> g_debug_flow;
+
+float exposure_gain(const Config& cfg, double e_ref, double e_k) {
+    if (!cfg.exposure_match || !(e_ref > 0) || !(e_k > 0)) return 1.f;
+    const float g = std::min(1.5f, std::max(0.67f, (float)e_ref / (float)e_k));   // as the app (f32 exposures)
+    return std::fabs(g - 1.f) > 0.002f ? g : 1.f;
+}
+
+void apply_exposure_gain(Plane& p, float g) {
+    if (g == 1.f) return;
+    parallel_for(p.h, [&](int y) {
+        float* row = &p.d[(size_t)y * p.w];
+        for (int x = 0; x < p.w; ++x) row[x] = wr_expo_gain(row[x], g, 1.0f);
+    });
+}
+
+struct GcamAligner::Impl {
+    gcam63::BasePyramid base;
+    gcam63::AlignParams prm;
+    GcamTileLayout L;
+    FlowTex geom;
+    int W = 0, H = 0, cfa[2][2] = {{0, 1}, {1, 2}};
+    float black[4] = {0, 0, 0, 0}, white = 0;
+    gcam63::RawFrame frame(const std::vector<uint16_t>& dn, float gain) const {
+        gcam63::RawFrame r;
+        r.format = gcam63::RawFormat::RAW16;
+        r.data = dn.data();
+        r.width = W;
+        r.height = H;
+        r.stride = W;
+        r.x0 = -2 * L.off_x;   // SabreAlignBurst translates the raw buffer by the TileLayout offset
+        r.y0 = -2 * L.off_y;
+        for (int s = 0; s < 4; ++s) r.black[s] = black[s];
+        r.gain = gain;
+        return r;
+    }
+};
+
+bool GcamAligner::begin(const Plane& ref_rggb, const BurstInput& in, int align_tile) {
+    if (!(in.white > 0.f)) return false;
+    impl_ = std::make_shared<Impl>();
+    Impl& m = *impl_;
+    m.W = ref_rggb.w;
+    m.H = ref_rggb.h;
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) m.cfa[i][j] = in.cfa[i][j];
+    for (int s = 0; s < 4; ++s) m.black[s] = in.black[s];
+    m.white = in.white;
+    m.L = gcam_tile_layout(m.W / 2, m.H / 2, 16, 8);
+    m.geom = gcam_flow_geometry(m.L, m.W / 2, m.H / 2, m.cfa);
+    m.prm.tile_size = align_tile;
+    m.prm.flow_stride = m.L.stride;
+    m.prm.white_level = (int)std::lround(in.white);
+    m.prm.out_x0 = 0;
+    m.prm.out_y0 = 0;
+    m.prm.out_w = m.L.tiles_w;
+    m.prm.out_h = m.L.tiles_h;
+    Plane cfa_ref = ref_rggb;
+    cfa_to_rggb(cfa_ref, in.cfa);   // back to the original orientation (the flip is its own inverse)
+    std::vector<uint16_t> dn;
+    normalized_to_dn(cfa_ref, m.black, m.white, dn);
+    m.base = gcam63::build_base(m.frame(dn, 1.0f), m.prm);
+    return true;
+}
+
+FlowTex GcamAligner::align(const Plane& cfa_frame, float gain) const {
+    const Impl& m = *impl_;
+    std::vector<uint16_t> dn;
+    normalized_to_dn(cfa_frame, m.black, m.white, dn);
+    const gcam63::Flow f = gcam63::align_frame(m.base, m.frame(dn, gain), m.prm);
+    const std::vector<uint16_t> tex =
+        gcam63::to_flow_texture(f, 1.0f / (float)(m.W / 2), 1.0f / (float)(m.H / 2), true);
+    return gcam_flow_tex(tex, m.L, m.W / 2, m.H / 2, m.cfa);
+}
+
+FlowTex GcamAligner::geometry() const { return impl_->geom; }
+const GcamTileLayout& GcamAligner::layout() const { return impl_->L; }
+
 void cfa_flips(const int cfa[2][2], bool& fx, bool& fy) {
     fx = (cfa[0][0] == 2) || (cfa[0][0] == 1 && cfa[0][1] == 0);    // BGGR, GBRG
     fy = (cfa[0][0] == 2) || (cfa[0][0] == 1 && cfa[0][1] == 2);    // BGGR, GRBG
@@ -206,6 +284,7 @@ bool prepare_burst(const BurstInput& in, const Config& cfg, BurstPrep& P, std::s
         return false;
     }
     WR_LAP("load ref");
+    P.exposure_ref = in.exposure ? in.exposure(0) : 0.0;
     apply_site_div(ref, in);
     if (!cfa_to_rggb(ref, in.cfa)) { err = "unsupported CFA pattern"; return false; }
 
@@ -304,11 +383,15 @@ bool process_burst(const BurstInput& in, const Config& cfg, Backend& gpu,
     if (!prepare_burst(in, cfg, P, err, progress)) return false;
     Plane& ref = P.ref;
     const AlignOptions& ao = P.ao;
-    Plane ref_grey = grey_decimating(ref);
-    Pyramid ref_pyr = build_reference_pyramid(ref_grey, ao);
+    const int grey_w = ref.w / 2, grey_h = ref.h / 2;
+    GcamAligner gal;
+    const bool gcam = cfg.gcam63_align_enabled && gal.begin(ref, in, P.sp.tile_size);
+    Pyramid ref_pyr;
+    if (!gcam) {
+        Plane ref_grey = grey_decimating(ref);
+        ref_pyr = build_reference_pyramid(ref_grey, ao);
+    }
     WR_LAP("ref grey + pyramid");
-    const int grey_w = ref_grey.w, grey_h = ref_grey.h;
-    ref_grey = Plane();
     if (!gpu.init(ref.w, ref.h, out_w, out_h, P.lut, cfg, P.prec)) { err = "GPU init failed"; return false; }
     report("Reference", 0.05f);
     if (!gpu.reference(ref, P.rob)) { err = "reference pass failed"; return false; }
@@ -321,16 +404,26 @@ bool process_burst(const BurstInput& in, const Config& cfg, Backend& gpu,
         if (!in.load(k, raw) || raw.w != in.width || raw.h != in.height) { err = "cannot load frame " + std::to_string(k); return false; }
         WR_LAP("load frame");
         apply_site_div(raw, in);
+        const float g = exposure_gain(cfg, P.exposure_ref, in.exposure ? in.exposure(k) : 0.0);
+        FlowTex ft;
+        if (gcam) {   // the GCam aligner takes the unscaled frame (original orientation) and g as its gain
+            ft = gal.align(raw, g);
+            WR_LAP("gcam align");
+        }
+        apply_exposure_gain(raw, g);
         cfa_to_rggb(raw, in.cfa);
         WR_LAP("cfa flip");
-        Plane grey = grey_decimating(raw);
-        WR_LAP("grey");
-        Pyramid mov = build_moving_pyramid(grey, ao);
-        WR_LAP("pyramid");
-        Flow flow = align(ref_pyr, mov);
-        WR_LAP("align");
-        FlowTex ft = prepare_flow(flow, grey.w, grey.h);
-        WR_LAP("flow tex");
+        if (!gcam) {
+            Plane grey = grey_decimating(raw);
+            WR_LAP("grey");
+            Pyramid mov = build_moving_pyramid(grey, ao);
+            WR_LAP("pyramid");
+            Flow flow = align(ref_pyr, mov);
+            WR_LAP("align");
+            ft = prepare_flow(flow, grey.w, grey.h);
+            WR_LAP("flow tex");
+        }
+        if (g_debug_flow) g_debug_flow(k, ft);
         if (ft.rgba.empty()) { err = "flow texture size mismatch"; return false; }
         if (!gpu.frame(raw, ft)) { err = "frame pass failed"; return false; }
         WR_LAP("backend frame");

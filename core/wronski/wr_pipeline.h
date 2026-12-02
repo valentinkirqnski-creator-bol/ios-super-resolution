@@ -23,6 +23,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 
 #include "wr_shaders_cpu.h"
@@ -69,6 +70,17 @@ struct Config {
     // correlates with the reference edge profile (|rho| from rho_lo to rho_hi) and implies a shift of tau
     // to 2 tau guide px is rejected; min()'d with the SABRE weight before the 8-bit store
     bool edge_shift_enabled = true;
+    float sabre_green_only_ratio = 3.f;   // green-only guide: green variance > ratio x 2 x LUT green variance
+    float sabre_dilate_divisor = 3.f;     // merge weight = 1 - (5x5 sum of 1 - w) / divisor
+    // Alignment: the GCam 6.3.017 aligner (core/gcam63_align, bit-exact vs GCam's AlignBurst) instead of the
+    // package's. Needs BurstInput::black / white. CPU path only so far: process_burst_metal reports a setup
+    // failure when it is on, so callers fall back to process_burst.
+    bool gcam63_align_enabled = true;
+    // Exposure match of the comparison frames (the app's rule, Config::exposure_match_enabled): g =
+    // exposure(0) / exposure(k) clamped to [0.67, 1.5], none when |g - 1| <= 0.002 or an exposure is unknown;
+    // the frame is scaled by g (brightened samples capped at saturation, 1.0 normalised) after the GCam
+    // aligner took its unscaled DN (which gets g as its own gain), before the Wronski aligner and robustness.
+    bool exposure_match = true;
     float edge_shift_tau = 0.05f, edge_shift_rho_lo = 0.5f, edge_shift_rho_hi = 0.8f;
     // UnblockerConfig (unblocker_enabled switches the active model's unblocker)
     bool unblocker_enabled = true;
@@ -97,6 +109,12 @@ struct BurstInput {
     // data. process_burst_metal calls it once per frame, k = 0 on the calling thread, then k = 1 .. N-1
     // in order on one background thread (never concurrently with itself).
     std::function<bool(int k, Plane& raw)> load;
+    // Exposure of frame k (shutter x ISO), queried after load(k); unset / <= 0 = unknown (no exposure match).
+    std::function<double(int k)> exposure;
+    // Raw levels for the GCam aligner: black per CFA site (y & 1) * 2 + (x & 1) in the burst's own
+    // orientation, and white, in DN; white <= 0 = unknown (the GCam aligner is then not used).
+    float black[4] = {0.f, 0.f, 0.f, 0.f};
+    float white = 0.f;
 };
 
 // Per-burst robustness inputs: the active model's unblocker grid; SABRE63: its noise LUT and gains.
@@ -179,6 +197,7 @@ bool process_burst(const BurstInput& in, const Config& cfg, Backend& gpu,
 // parameters, alignment options, unblocker grid.
 struct BurstPrep {
     Plane ref;                  // normalized reference, RGGB
+    double exposure_ref = 0;    // in.exposure(0)
     double snr = 0;
     SnrParams sp;
     NoiseLut lut;
@@ -191,6 +210,30 @@ bool prepare_burst(const BurstInput& in, const Config& cfg, BurstPrep& out, std:
 void site_multipliers(const BurstInput& in, float m[4]);   // 1.0f / site_div
 void apply_site_div(Plane& p, const BurstInput& in);       // in the burst's CFA orientation
 void cfa_flips(const int cfa[2][2], bool& fx, bool& fy);   // rggb_to_cfa as x / y flips
+// Debug (PC tests): process_burst passes every comparison frame's flow texture here when set.
+extern std::function<void(int k, const FlowTex& flow)> g_debug_flow;
+// Exposure-match gain of a comparison frame (Config::exposure_match), 1 = none.
+float exposure_gain(const Config& cfg, double exposure_ref, double exposure_k);
+// Scales a normalised frame by g (wr_expo_gain, saturation 1.0); no-op for g == 1.
+void apply_exposure_gain(Plane& p, float g);
+
+// The GCam 6.3 aligner (core/gcam63_align) fed and read as GCam's SabreProcessor does: base = frame 0,
+// RAW16 DN in the original orientation (from the normalised frames: rint(v (white - black) + black)),
+// raw buffer origin (-2 off_x, -2 off_y) of MergeRaw's TileLayout (16 px tiles, stride 8, gcam_tile_layout),
+// AlignOptions tile = the SNR tile size (32 / 64 / 16 at SNR < 0.5 / < 2.7 / above, GCam's curve), white,
+// per-frame gain; output its ConvertAlignmentHalide texture as a mode-1 FlowTex.
+class GcamAligner {
+public:
+    // ref_rggb: the reference as prepare_burst leaves it (RGGB, site_div applied)
+    bool begin(const Plane& ref_rggb, const BurstInput& in, int align_tile);
+    // frame: CFA orientation, site_div applied, before the exposure gain; gain: GCam's per-frame gain
+    FlowTex align(const Plane& cfa_frame, float gain) const;
+    FlowTex geometry() const;
+    const GcamTileLayout& layout() const;
+private:
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
+};
 
 // Output size for a raw size and scale (round(scale * size)).
 inline int output_size(int raw, float scale) { return (int)std::nearbyint((double)scale * raw); }   // Python round()

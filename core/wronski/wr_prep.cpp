@@ -277,10 +277,102 @@ UnblockerGrid compute_unblocker_sabre(const Plane& ref, bool enabled, const doub
     return g;
 }
 
+GcamTileLayout gcam_tile_layout(int gw, int gh, int tile, int stride) {
+    // tile counts and centring offsets (GCam 6.3 tile-layout routine; arguments gray w, gray h, tile, stride)
+    GcamTileLayout L;
+    L.tile = tile;
+    L.stride = stride;
+    const int lap = stride - tile;
+    const int pad = tile - ((lap == 0 || stride < tile) ? 1 : 0);
+    int tw = stride != 0 ? (gw + pad + 3) / stride : 0, th = stride != 0 ? (gh + pad + 1) / stride : 0;
+    if (tw < 2) tw = 1;
+    if (th < 2) th = 1;
+    auto half_toward_zero = [](int v) { return (v < 0 ? v + 1 : v) >> 1; };
+    auto offsets = [&](int w_tiles, int h_tiles, int& ox, int& oy, int& rx, int& ry) {
+        rx = (lap + gw) - w_tiles * stride;   // uncovered remainder (negative: overhang)
+        ry = (lap + gh) - h_tiles * stride;
+        ox = half_toward_zero(rx);
+        oy = half_toward_zero(ry);
+    };
+    int ox, oy, rx, ry;
+    offsets(tw, th, ox, oy, rx, ry);
+    // nudge by one quad away from the overhang and round down to multiples of 4 (x) / 2 (y)
+    {
+        const int nx = (-2 < rx ? 2 : -2) + ox, ny = (-2 < ry ? 1 : -1) + oy;
+        L.off_x = (nx < 0 ? nx + 3 : nx) & ~3;
+        L.off_y = (ny < 0 ? ny + 1 : ny) & ~1;
+    }
+    L.tiles_w = tw;
+    L.tiles_h = th;
+    if (th & 1) {   // MergeRaw: an odd row count gets one more row, offsets recomputed ...
+        L.tiles_h = th + 1;
+        offsets(tw, L.tiles_h, ox, oy, rx, ry);
+        // ... and rounded to multiples of (4, 2) towards the sign
+        auto round_to = [](int off, int m) {
+            int s = (off < 0 ? -1 : 1) * m;
+            if (s < 0) s += 1;
+            return ((off + (s >> 1)) / m) * m;
+        };
+        L.off_x = round_to(ox, 4);
+        L.off_y = round_to(oy, 2);
+    }
+    return L;
+}
+
+FlowTex gcam_flow_geometry(const GcamTileLayout& L, int gw, int gh, const int cfa[2][2]) {
+    FlowTex t;
+    t.mode = 1;
+    t.w = L.tiles_w;
+    t.h = L.tiles_h;
+    t.scale_u = (float)gw / (float)(L.tile + L.stride * (L.tiles_w - 1));
+    t.scale_v = (float)gh / (float)(L.tile + L.stride * (L.tiles_h - 1));
+    t.offset_u = (float)(-L.off_x) / (float)gw;
+    t.offset_v = (float)(-L.off_y) / (float)gh;
+    t.guide_w = gw;
+    t.guide_h = gh;
+    const bool fx = (cfa[0][0] == 2) || (cfa[0][0] == 1 && cfa[0][1] == 0);   // BGGR, GBRG
+    const bool fy = (cfa[0][0] == 2) || (cfa[0][0] == 1 && cfa[0][1] == 2);   // BGGR, GRBG
+    t.flip_x = fx ? 1 : 0;
+    t.flip_y = fy ? 1 : 0;
+    t.threshold_grid_w = gw;
+    return t;
+}
+
+float half_to_float(uint16_t h) {
+    const int s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    float v;
+    if (e == 0) v = std::ldexp((float)m, -24);
+    else if (e == 31) v = m ? NAN : INFINITY;
+    else v = std::ldexp((float)(m | 1024), e - 25);
+    return s ? -v : v;
+}
+
+FlowTex gcam_flow_tex(const std::vector<uint16_t>& halves, const GcamTileLayout& L, int gw, int gh, const int cfa[2][2]) {
+    FlowTex t = gcam_flow_geometry(L, gw, gh, cfa);
+    t.rgba.resize(halves.size());
+    for (size_t i = 0; i < halves.size(); ++i) t.rgba[i] = half_to_float(halves[i]);
+    return t;
+}
+
+void normalized_to_dn(const Plane& p, const float black[4], float white, std::vector<uint16_t>& dn) {
+    dn.resize((size_t)p.w * p.h);
+    parallel_for(p.h, [&](int y) {
+        for (int x = 0; x < p.w; ++x) {
+            const int s = (y & 1) * 2 + (x & 1);
+            const double v = std::nearbyint((double)p.at(x, y) * ((double)white - black[s]) + black[s]);
+            dn[(size_t)y * p.w + x] = (uint16_t)(v < 0 ? 0 : (v > 65535 ? 65535 : v));
+        }
+    });
+}
+
 void tex_geometry(FlowTex& t, int gw, int gh) {
     const int TS = 16, ST = 8;
     t.h = (gh - TS) / ST + 1;
     t.w = (gw - TS) / ST + 1;
+    t.mode = 0;
+    t.guide_w = gw;
+    t.guide_h = gh;
+    t.threshold_grid_w = t.w;
     // create_flow_texture (Python floats = double, passed to the shader as float)
     const double tw_px = (double)ST * t.w, th_px = (double)ST * t.h;
     t.scale_u = (float)(gw / tw_px);

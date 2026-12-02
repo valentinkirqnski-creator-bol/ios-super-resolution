@@ -74,6 +74,9 @@ bool run_burst_gpu(G& g, const BurstInput& in, const Config& cfg,
         return false;
     };
     if (in.frame_count < 1 || !in.load) { err = "no frames"; return false; }
+    // The GCam 6.3 aligner runs on the CPU path only so far: report a setup failure (before any load) so the
+    // caller runs process_burst + CpuBackend.
+    if (cfg.gcam63_align_enabled && in.white > 0.f) return setup_fail("GCam 6.3 aligner: CPU path only");
     const int W = in.width, H = in.height;
     if (W <= 0 || H <= 0 || (W & 1) || (H & 1) || out_w <= 0 || out_h <= 0) { err = "bad raw / output size"; return false; }
     const int gw = W / 2, gh = H / 2;
@@ -274,7 +277,7 @@ bool run_burst_gpu(G& g, const BurstInput& in, const Config& cfg,
         g.prec(rawt, lut_tex, precision, pp);
         for (size_t b = 0; b < num.size(); ++b) {
             const int y0 = (int)b * band_rows, h = std::min(band_rows, out_h - y0);
-            const WrFusionParams fp = {out_w, out_h, W, H, y0, h, fg.offset_u, fg.offset_v, fg.scale_u, fg.scale_v,
+            const WrFusionParams fp = {out_w, out_h, W, H, y0, h, flow_map(fg),
                                        is_reference ? 1 : 0, cfg.frame_t, cfg.reference_fallback_boost};
             g.fusion(rawt, flowt, precision, rob, acc, num[b], den[b], fp);
         }
@@ -288,7 +291,7 @@ bool run_burst_gpu(G& g, const BurstInput& in, const Config& cfg,
     P.ref = Plane();
     g.call([&] {
         g.begin();
-        g.unpack(upload[0], raw_ref, WrUnpackParams{W, H, 0, 0, 1.f, 1.f, 1.f, 1.f});   // already RGGB, site_div applied
+        g.unpack(upload[0], raw_ref, WrUnpackParams{W, H, 0, 0, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f});   // already RGGB, site_div applied
         if (cfg.robustness_enabled && sabre) {
             g.sabre_guide(raw_ref, sabre_lut, mov_stats, sp);   // mov_stats as the unfiltered scratch
             g.sabre_base(mov_stats, ref_stats, sp);
@@ -317,6 +320,7 @@ bool run_burst_gpu(G& g, const BurstInput& in, const Config& cfg,
         std::condition_variable cv;
         bool ready = false, held = false, stop = false, fail = false;
         Plane p;
+        float gain = 1.f;
     } hq;
     // two upload slots: frame k + 1 decodes while frame k waits for its slot (<= 2 decoded frames on the
     // host); one slot (> 16 MP): the next decode starts once the previous frame is in the upload buffer
@@ -331,10 +335,12 @@ bool run_burst_gpu(G& g, const BurstInput& in, const Config& cfg,
             Plane p;
             bool ok = g.call([&] { return in.load(k, p); });
             ok = ok && p.w == W && p.h == H && p.d.size() == raw_px;
+            const float gain = exposure_gain(cfg, P.exposure_ref, in.exposure ? in.exposure(k) : 0.0);
             std::unique_lock<std::mutex> lk(hq.m);
             hq.cv.wait(lk, [&] { return hq.stop || (!hq.ready && !hq.held); });
             if (hq.stop) return;
             hq.p = std::move(p);
+            hq.gain = gain;
             hq.fail = !ok;
             hq.ready = true;
             hq.cv.notify_all();
@@ -353,20 +359,22 @@ bool run_burst_gpu(G& g, const BurstInput& in, const Config& cfg,
     cfa_flips(in.cfa, fx, fy);
     float m[4];
     site_multipliers(in, m);
-    const WrUnpackParams up = {W, H, fx ? 1 : 0, fy ? 1 : 0, m[0], m[1], m[2], m[3]};
+    const WrUnpackParams up0 = {W, H, fx ? 1 : 0, fy ? 1 : 0, m[0], m[1], m[2], m[3], 1.f, 1.0f};
     const WrRejectParams rp = {gw, gh, cfg.robustness_noise_correction ? 1 : 0, cfg.local_stats_warp_filter,
                                P.lut.offset_u, P.lut.offset_v, P.lut.scale_u, P.lut.scale_v,
-                               fg.offset_u, fg.offset_v, fg.scale_u, fg.scale_v,
+                               flow_map(fg),
                                cfg.R_mult, cfg.R_threshold, cfg.M_th, cfg.k_std, cfg.R_boost,
                                cfg.unblocker_motion_threshold, P.rob.unblocker.uv_scale_u, P.rob.unblocker.uv_scale_v};
     for (int k = 1; k < in.frame_count; ++k) {
         report("Frame " + std::to_string(k + 1), 0.05f + 0.8f * (float)k / std::max(1, in.frame_count - 1));
         Plane p;
         bool load_failed = false;
+        float frame_gain = 1.f;
         {
             std::unique_lock<std::mutex> lk(hq.m);
             hq.cv.wait(lk, [&] { return hq.ready; });
             p = std::move(hq.p);
+            frame_gain = hq.gain;
             load_failed = hq.fail;
             hq.ready = false;
             hq.held = true;
@@ -393,14 +401,16 @@ bool run_burst_gpu(G& g, const BurstInput& in, const Config& cfg,
         hq.cv.notify_all();
         g.call([&] {
             g.begin();
+            WrUnpackParams up = up0;
+            up.gain = frame_gain;   // exposure match (wr_expo_gain), after the site multiplier
             g.unpack(upload[slot], raw, up);
             grey_pyramid(raw, false);
             align();
             if (cfg.robustness_enabled && sabre) {
                 g.sabre_guide(raw, sabre_lut, mov_stats, sp);
-                if (edge_shift) g.es_warp(L[0].mov, pdx, pdy, q, sp);
+                if (edge_shift) g.es_warp(L[0].mov, pdx, pdy, flow_tex, q, sp);
                 g.sabre_reject(ref_stats, mov_stats, flow_tex, unb_tex, sabre_lut, rej, L[0].ref, es_gn, q, sp);
-                g.sabre_dilate(rej, rob, acc, WrPlaneParams{gw, gh, 0, 0, 0});
+                g.sabre_dilate(rej, rob, acc, sp);
             } else if (cfg.robustness_enabled) {
                 g.guide(raw, mov_stats, gp);
                 g.reject(ref_stats, mov_stats, flow_tex, lut_tex, rej, unb_tex, rp);

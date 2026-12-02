@@ -3,6 +3,8 @@
 // config.py SNR resolution, and the CFA <-> RGGB flips.
 #pragma once
 
+#include <cstdint>
+
 #include "wr_align.h"
 
 namespace wr {
@@ -48,8 +50,16 @@ UnblockerGrid compute_unblocker_sabre(const Plane& rggb, bool enabled, const dou
 struct FlowTex {
     int w = 0, h = 0;
     std::vector<float> rgba;          // w * h * 4
-    float offset_u = 0, offset_v = 0; // image uv -> flow uv: (uv - offset) * scale
-    float scale_u = 1, scale_v = 1;
+    float offset_u = 0, offset_v = 0; // mode 0: image uv -> flow uv: (uv - offset) * scale
+    float scale_u = 1, scale_v = 1;   // mode 1: flow uv = tc * scale + offset (GCam's flow_scale_offset)
+    // 0 = the Wronski aligner's grid; 1 = the GCam 6.3 aligner's TileLayout grid, in the original sensor
+    // orientation (wr_shaders_shared.h WrFlowMap: looked up per guide pixel and flipped to RGGB)
+    int mode = 0;
+    int guide_w = 0, guide_h = 0;     // guide grid
+    int flip_x = 0, flip_y = 0;       // mode 1: CFA -> RGGB flips
+    // SABRE motion / unblocker thresholds = (2016 / threshold_grid_w) x factor: the Wronski grid's width in
+    // mode 0 (unchanged behaviour), GCam's gray width in mode 1 (= GCam's uploaded uniforms)
+    int threshold_grid_w = 0;
     // prepare_flow only: the 3x3-median-filtered flow in grey px (dx then dy planes, w * h each), used by
     // the SABRE edge-shift test to warp the comparison grey like the merge
     std::vector<float> pdx, pdy;
@@ -59,6 +69,25 @@ FlowTex prepare_flow(const Flow& flow, int grey_w, int grey_h);
 FlowTex zero_flow_tex(int grey_w, int grey_h);
 // create_flow_texture's grid size and uv mapping only (rgba left empty).
 void tex_geometry(FlowTex& t, int grey_w, int grey_h);
+
+// ---------------------------------------------------------------- GCam 6.3 aligner glue (core/gcam63_align)
+// MergeRaw's TileLayout of the flow grid for a gray (raw / 2) size: tiles = (g + tile - 1 + 3 or + 1) /
+// stride, offsets from the uncovered remainder, rounded to multiples of 4 / 2, and an odd tile row count
+// made even with the offsets recomputed and re-rounded (as GCam 6.3 does, see wr_prep.cpp).
+struct GcamTileLayout {
+    int tiles_w = 0, tiles_h = 0, tile = 16, stride = 8, off_x = 0, off_y = 0;
+};
+GcamTileLayout gcam_tile_layout(int gray_w, int gray_h, int tile = 16, int stride = 8);
+// The flow texture geometry of a layout (mode 1): scale = gray / (tile + stride (tiles - 1)), offset =
+// -off / gray, as in GCam's flow_scale_offset uniform; rgba left empty.
+FlowTex gcam_flow_geometry(const GcamTileLayout& L, int gray_w, int gray_h, const int cfa[2][2]);
+// ConvertAlignmentHalide output (tiles_w x tiles_h x 4 halves, original orientation) -> mode-1 FlowTex.
+FlowTex gcam_flow_tex(const std::vector<uint16_t>& halves, const GcamTileLayout& L, int gray_w, int gray_h,
+                      const int cfa[2][2]);
+float half_to_float(uint16_t h);
+// Normalised CFA-orientation frame -> 12/16-bit DN for the aligner: clamp(rint(v (white - black_s) + black_s),
+// 0, 65535) per CFA site s = (y & 1) * 2 + (x & 1).
+void normalized_to_dn(const Plane& cfa_plane, const float black[4], float white, std::vector<uint16_t>& dn);
 
 // estimate_image_snr on a normalized RGGB frame; alpha/beta in R, G1, B, G2 order.
 double estimate_image_snr(const Plane& rggb, const float alpha[4], const float beta[4]);

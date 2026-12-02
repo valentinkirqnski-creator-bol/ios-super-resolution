@@ -157,20 +157,20 @@ kernel void wr_k_es_warp(constant WrSabreParams& p [[buffer(0)]],
                          device const float* fdx [[buffer(2)]],
                          device const float* fdy [[buffer(3)]],
                          device float* warped [[buffer(4)]],
+                         texture2d<float> flow [[texture(0)]],
                          uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.gw || (int)gid.y >= p.gh) return;
-    warped[(int)gid.y * p.gw + (int)gid.x] =
-        wr_es_warp(mov, p.gw, p.gh, fdx, fdy, p.flow_w, p.flow_h, (int)gid.x, (int)gid.y);
+    warped[(int)gid.y * p.gw + (int)gid.x] = wr_es_warp(mov, p.gw, p.gh, fdx, fdy, flow, p, (int)gid.x, (int)gid.y);
 }
 
 // dilation: the merge weight of the frame; accumulated rejection += it
-kernel void wr_k_sabre_dilate(constant WrPlaneParams& p [[buffer(0)]],
+kernel void wr_k_sabre_dilate(constant WrSabreParams& p [[buffer(0)]],
                               texture2d<float> rej [[texture(0)]],
                               texture2d<float, access::write> out [[texture(1)]],
                               texture2d<float, access::read_write> accumulated [[texture(2)]],
                               uint2 gid [[thread_position_in_grid]]) {
-    if ((int)gid.x >= p.w || (int)gid.y >= p.h) return;
-    const float m = wr_sabre_dilate((int)gid.x, (int)gid.y, p.w, p.h, rej);
+    if ((int)gid.x >= p.gw || (int)gid.y >= p.gh) return;
+    const float m = wr_sabre_dilate((int)gid.x, (int)gid.y, p.gw, p.gh, rej, p.dilate_divisor);
     out.write(float4(m, 0.f, 0.f, 0.f), gid);
     const float a = accumulated.read(gid).x;
     accumulated.write(float4(a + m, 0.f, 0.f, 0.f), gid);
@@ -189,7 +189,8 @@ kernel void wr_k_unpack(constant WrUnpackParams& p [[buffer(0)]],
     const int sy = p.fy != 0 ? p.h - 1 - (int)gid.y : (int)gid.y;
     const int site = (sy & 1) * 2 + (sx & 1);
     const float m = site == 0 ? p.m0 : (site == 1 ? p.m1 : (site == 2 ? p.m2 : p.m3));
-    raw.write(float4(src[sy * p.w + sx] * m, 0.f, 0.f, 0.f), gid);
+    const float v = src[sy * p.w + sx] * m;
+    raw.write(float4(wr_expo_gain(v, p.gain, p.cap), 0.f, 0.f, 0.f), gid);
 }
 
 // constant fill of a texture (accumulated rejection = 0, unit rejection mask = 1, zero flow)

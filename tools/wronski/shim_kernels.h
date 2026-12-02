@@ -52,7 +52,8 @@ void k_sabre_base(const WrSabreParams& p, TexStore& guide, TexStore& out);
 void k_sabre_reject(const WrSabreParams& p, const float* grey_ref, const float* gn, const float* warped,
                     TexStore& base, TexStore& alt, TexStore& flow, TexStore& unb, TexStore& lut, TexStore& out);
 void k_es_ref(const WrSabreParams& p, const float* grey, float* gn);
-void k_es_warp(const WrSabreParams& p, const float* mov, const float* fdx, const float* fdy, float* warped);
-void k_sabre_dilate(const WrPlaneParams& p, TexStore& rej, TexStore& out, TexStore& acc);
+void k_es_warp(const WrSabreParams& p, const float* mov, const float* fdx, const float* fdy, float* warped,
+               TexStore& flow);
+void k_sabre_dilate(const WrSabreParams& p, TexStore& rej, TexStore& out, TexStore& acc);
 
 }  // namespace mshim

@@ -141,6 +141,17 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("wronskietal_enabled")) cfg.wronskietal_enabled = bv("wronskietal_enabled");
     if (has("wronskietal_unblocker")) cfg.wronskietal_unblocker = bv("wronskietal_unblocker");
     if (has("wronskietal_edge_shift")) cfg.wronskietal_edge_shift = bv("wronskietal_edge_shift");
+    if (has("wronskietal_gcam63_align")) cfg.wronskietal_gcam63_align = bv("wronskietal_gcam63_align");
+    if (has("wronskietal_sabre_mult_rgb")) cfg.wronskietal_sabre_mult_rgb = fv("wronskietal_sabre_mult_rgb");
+    if (has("wronskietal_sabre_mult_green")) cfg.wronskietal_sabre_mult_green = fv("wronskietal_sabre_mult_green");
+    if (has("wronskietal_sabre_green_only_ratio")) cfg.wronskietal_sabre_green_only_ratio = fv("wronskietal_sabre_green_only_ratio");
+    if (has("wronskietal_sabre_boost")) cfg.wronskietal_sabre_boost = fv("wronskietal_sabre_boost");
+    if (has("wronskietal_sabre_boost_var_ratio")) cfg.wronskietal_sabre_boost_var_ratio = fv("wronskietal_sabre_boost_var_ratio");
+    if (has("wronskietal_sabre_motion_factor")) cfg.wronskietal_sabre_motion_factor = fv("wronskietal_sabre_motion_factor");
+    if (has("wronskietal_sabre_unblocker_factor")) cfg.wronskietal_sabre_unblocker_factor = fv("wronskietal_sabre_unblocker_factor");
+    if (has("wronskietal_sabre_unblocker_scale")) cfg.wronskietal_sabre_unblocker_scale = fv("wronskietal_sabre_unblocker_scale");
+    if (has("wronskietal_sabre_unblocker_offset")) cfg.wronskietal_sabre_unblocker_offset = fv("wronskietal_sabre_unblocker_offset");
+    if (has("wronskietal_sabre_dilate_divisor")) cfg.wronskietal_sabre_dilate_divisor = fv("wronskietal_sabre_dilate_divisor");
     if (has("rawlens_lkr_enabled")) cfg.rawlens_lkr_enabled = bv("rawlens_lkr_enabled");
     if (has("rawlens_mfsr_fuze_merge")) cfg.rawlens_mfsr_fuze_merge = bv("rawlens_mfsr_fuze_merge");
     if (has("rawlens_mfsr_k_detail")) cfg.rawlens_mfsr_k_detail = fv("rawlens_mfsr_k_detail");

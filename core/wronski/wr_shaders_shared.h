@@ -72,6 +72,39 @@ inline WrV4 wr_lerp4(WrV4 a, WrV4 b, float t) {
     return r;
 }
 
+// Flow texture mapping of a frame (identical layout in C++ and Metal).
+//  mode 0 (the Wronski aligner's grid): point sample at ((u, v) - offset) * scale.
+//  mode 1 (the GCam 6.3 aligner's TileLayout grid, a dense guide-resolution flow): the guide pixel that
+//         contains (u, v) is mapped to the aligner's (original sensor) orientation, its centre tc is mapped
+//         as GCam's shaders do, flow_tc = tc * scale + offset, the texel is taken nearest with clamp-to-edge,
+//         and the vector is flipped back to the engine's RGGB orientation (dx -> -dx under an x flip).
+struct WrFlowMap {
+    int mode;
+    int gw, gh;                  // guide grid (mode 1)
+    int tw, th;                  // flow texture size (mode 1)
+    int flip_x, flip_y;          // mode 1
+    float scale_u, scale_v, offset_u, offset_v;
+};
+
+WR_TPL(typename P)
+inline WrV4 wr_flow_lookup(WR_TEX(P, flow), float u, float v, WrFlowMap m) {
+    if (m.mode == 0) return WR_SAMPLE_PT(flow, (u - m.offset_u) * m.scale_u, (v - m.offset_v) * m.scale_v);
+    int gx = (int)WR_FLOOR(u * (float)m.gw), gy = (int)WR_FLOOR(v * (float)m.gh);
+    gx = gx < 0 ? 0 : (gx > m.gw - 1 ? m.gw - 1 : gx);
+    gy = gy < 0 ? 0 : (gy > m.gh - 1 ? m.gh - 1 : gy);
+    if (m.flip_x != 0) gx = m.gw - 1 - gx;
+    if (m.flip_y != 0) gy = m.gh - 1 - gy;
+    const float tcu = ((float)gx + 0.5f) / (float)m.gw, tcv = ((float)gy + 0.5f) / (float)m.gh;
+    const float fu = tcu * m.scale_u, fv = tcv * m.scale_v;
+    int tx = (int)WR_FLOOR((fu + m.offset_u) * (float)m.tw), ty = (int)WR_FLOOR((fv + m.offset_v) * (float)m.th);
+    tx = tx < 0 ? 0 : (tx > m.tw - 1 ? m.tw - 1 : tx);
+    ty = ty < 0 ? 0 : (ty > m.th - 1 ? m.th - 1 : ty);
+    WrV4 f = WR_LOAD4(flow, tx, ty);
+    if (m.flip_x != 0) f.x = -f.x;
+    if (m.flip_y != 0) f.y = -f.y;
+    return f;
+}
+
 // Uniform blocks (identical layout in C++ and Metal: 4-byte scalars only).
 struct WrGuideParams {
     int out_w, out_h;            // guide = raw / 2
@@ -84,7 +117,7 @@ struct WrRejectParams {
     int noise_correction;
     int filter;
     float noise_offset_u, noise_offset_v, noise_scale_u, noise_scale_v;
-    float flow_offset_u, flow_offset_v, flow_scale_u, flow_scale_v;
+    WrFlowMap flow;
     float R_mult, R_threshold, M_th, k_std;
     float R_boost;
     // unblocker (rejection_mask.slang): weight = min(1 - unblocker, weight); the unblocker grid is
@@ -105,7 +138,7 @@ struct WrFusionParams {
     int out_w, out_h;            // full output size (uv of an output pixel is relative to it)
     int lr_w, lr_h;              // raw size
     int band_y0, band_h;         // the output rows held by the accumulation band
-    float flow_offset_u, flow_offset_v, flow_scale_u, flow_scale_v;
+    WrFlowMap flow;
     // fusion.slang reference fallback: for the reference frame (merged last), the precision matrix
     // is divided by reference_fallback_boost where the accumulated rejection (linear, at uv) < frame_t.
     int is_reference;
@@ -197,7 +230,7 @@ inline float wr_rejection(int x, int y, WR_TEX(L, ref_stats), WR_TEX(S, mov_stat
                           WR_TEX(N, noise_lut), WR_TEX(U, unblocker), WrRejectParams p) {
     const float tsu = 1.0f / (float)p.w, tsv = 1.0f / (float)p.h;
     const float u = ((float)x + 0.5f) * tsu, v = ((float)y + 0.5f) * tsv;
-    const WrV4 lf = WR_SAMPLE_PT(flow, (u - p.flow_offset_u) * p.flow_scale_u, (v - p.flow_offset_v) * p.flow_scale_v);
+    const WrV4 lf = wr_flow_lookup(flow, u, v, p.flow);
     const WrV4 rs = WR_LOAD4(ref_stats, x, y);
     const WrV4 ms = wr_warp_local_stats(u + lf.x, v + lf.y, tsu, tsv, mov_stats, p.filter);
     float stdv = WR_MIN(rs.w, ms.w);
@@ -321,7 +354,7 @@ inline void wr_fusion(int ox, int oy, WR_TEX(R, raw), WR_TEX(P, flow), WR_TEX(S,
                       WR_TEX(Q, robustness), WR_TEX(A, accumulated), WrFusionParams p, WR_T float* num,
                       WR_T float* den) {
     const float u = ((float)ox + 0.5f) / (float)p.out_w, v = ((float)oy + 0.5f) / (float)p.out_h;
-    const WrV4 fl = WR_SAMPLE_PT(flow, (u - p.flow_offset_u) * p.flow_scale_u, (v - p.flow_offset_v) * p.flow_scale_v);
+    const WrV4 fl = wr_flow_lookup(flow, u, v, p.flow);
     const float r = WR_SAMPLE_LIN(robustness, u, v).x;
     const float um = u + fl.x, vm = v + fl.y;
     const WrV4 pm = WR_SAMPLE_LIN(precision, um, vm);

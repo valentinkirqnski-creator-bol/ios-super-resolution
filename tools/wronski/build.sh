@@ -26,6 +26,8 @@
 #   Robustness model: --model sabre (default, SABRE 6.3) | wronski (upstream parity); --lut prints the SABRE
 #   noise LUT; --dump <dir> (cpu) writes dil_k / rej_k / es_k / unb / guide_ref / final .npy and per-frame
 #   stats; --no-edge-shift turns the SABRE edge-shift test off.
+#   --no-gcam-align (default on: the GCam 6.3 aligner, CPU path only), --no-expo (exposure match), --tune /
+#   --green-ratio r / --dilate-div d (non-default SABRE values), --check-flow <dir> (flow vs GCam flowtex_upload*.f32.npy).
 #   tools/wronski/build/test_unblocker.exe <out_dir> <alpha_G1> <alpha_G2> <beta_G1> <beta_G2>
 # (pass Windows paths, C:/..., to the executables).
 set -e
@@ -55,7 +57,9 @@ obj "$WR/wr_shaders_cpu.cpp" wr_shaders_cpu
 obj "$WR/wr_pipeline.cpp" wr_pipeline
 obj "$WR/wr_io.cpp" wr_io -I"$LIBRAW_DIR"
 obj "$HERE/shim_kernels.cpp" shim_kernels -I"$HERE/msl_shim" -I"$WR"
-PORT="$OUT/wr_align.o $OUT/wr_prep.o $OUT/wr_noise.o $OUT/wr_shaders_cpu.o $OUT/wr_pipeline.o"
+# the GCam 6.3 aligner: true fused fmaf and no contraction (bit-exact vs GCam)
+obj "$ROOT/core/gcam63_align.cpp" gcam63_align -mfma -ffp-contract=off
+PORT="$OUT/wr_align.o $OUT/wr_prep.o $OUT/wr_noise.o $OUT/wr_shaders_cpu.o $OUT/wr_pipeline.o $OUT/gcam63_align.o"
 for t in $TARGETS; do
     case "$t" in
         test_burst) $CXX -static "$HERE/test_burst.cpp" $PORT "$OUT/wr_io.o" "$OUT/shim_kernels.o" "$LIBRAW_LIB" -lws2_32 -o "$OUT/test_burst.exe" ;;

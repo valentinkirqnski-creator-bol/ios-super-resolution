@@ -66,6 +66,15 @@ Image process_burst_wronskietal_to_dng(int frame_count, const RawFrameLoaderFn& 
         in.beta[c] = (double)work.beta_dng[m[c]];
     }
     in.noise_draws_path = work.wronskietal_noise_draws;
+    // raw levels (DN) for the GCam 6.3 aligner: black per CFA site from the per-colour blacks, white
+    if (work.has_black_levels && work.white_level > 0.f) {
+        for (int s = 0; s < 4; ++s) in.black[s] = work.black_levels[in.cfa[s / 2][s % 2]];
+        in.white = work.white_level;
+    }
+    // exposures (shutter x ISO) of the loaded frames, for the exposure match
+    std::vector<double> exposures((size_t)frame_count, 0.0);
+    exposures[0] = ref.exposure;
+    in.exposure = [&exposures](int k) { return exposures[(size_t)k]; };
     // The loader's buffer is handed over as is (no copy); the port divides out the pre-whitening per CFA
     // site right after load (BurstInput::site_div: v * (1 / gain), on the GPU in the Metal path).
     for (int s = 0; s < 4; ++s) in.site_div[s] = site_gain[s];
@@ -88,6 +97,7 @@ Image process_burst_wronskietal_to_dng(int frame_count, const RawFrameLoaderFn& 
         if (k == 0 && ref.h > 0) return take(ref, out);   // the reference decoded above, handed over once
         Config c = work;
         Image im = loader(k, c, k == 0, H, W);
+        exposures[(size_t)k] = im.exposure;
         return take(im, out);
     };
 
@@ -95,6 +105,19 @@ Image process_burst_wronskietal_to_dng(int frame_count, const RawFrameLoaderFn& 
     wc.scale = work.scale > 0.f ? work.scale : 2.f;
     wc.unblocker_enabled = work.wronskietal_unblocker;
     wc.edge_shift_enabled = work.wronskietal_edge_shift;
+    wc.gcam63_align_enabled = work.wronskietal_gcam63_align;
+    wc.exposure_match = work.exposure_match_enabled;
+    // SABRE 6.3 tuning (Settings; defaults = GCam 6.3.017)
+    wc.sabre_mult_rgb = work.wronskietal_sabre_mult_rgb;
+    wc.sabre_mult_green = work.wronskietal_sabre_mult_green;
+    wc.sabre_green_only_ratio = work.wronskietal_sabre_green_only_ratio;
+    wc.sabre_boost = work.wronskietal_sabre_boost;
+    wc.sabre_boost_var_ratio = work.wronskietal_sabre_boost_var_ratio;
+    wc.sabre_motion_factor = work.wronskietal_sabre_motion_factor;
+    wc.sabre_unblocker_factor = work.wronskietal_sabre_unblocker_factor;
+    wc.sabre_unblocker_scale = work.wronskietal_sabre_unblocker_scale;
+    wc.sabre_unblocker_offset = work.wronskietal_sabre_unblocker_offset;
+    wc.sabre_dilate_divisor = work.wronskietal_sabre_dilate_divisor;
     const int ow = wr::output_size(W, wc.scale), oh = wr::output_size(H, wc.scale);
 
     // Output: linear camera RGB (no white balance, 1 = clip) -> the app's DNG rows, exactly as the RawLens

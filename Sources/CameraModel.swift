@@ -118,6 +118,30 @@ struct TuningParams: Equatable, Codable {
     var wronskietal_enabled: Bool = false
     var wronskietal_unblocker: Bool = true
     var wronskietal_edge_shift: Bool = true
+    var wronskietal_gcam63_align: Bool = true
+    // SABRE 6.3 robustness tuning (GCam 6.3.017 defaults; resetWronskiSabreTuning() restores them)
+    var wronskietal_sabre_mult_rgb: Float = 0.15
+    var wronskietal_sabre_mult_green: Float = 1.5
+    var wronskietal_sabre_green_only_ratio: Float = 3.0
+    var wronskietal_sabre_boost: Float = 6.0
+    var wronskietal_sabre_boost_var_ratio: Float = 25.0
+    var wronskietal_sabre_motion_factor: Float = 0.0001
+    var wronskietal_sabre_unblocker_factor: Float = 0.0001
+    var wronskietal_sabre_unblocker_scale: Float = 0.2
+    var wronskietal_sabre_unblocker_offset: Float = 0.45
+    var wronskietal_sabre_dilate_divisor: Float = 3.0
+    mutating func resetWronskiSabreTuning() {
+        wronskietal_sabre_mult_rgb = 0.15
+        wronskietal_sabre_mult_green = 1.5
+        wronskietal_sabre_green_only_ratio = 3.0
+        wronskietal_sabre_boost = 6.0
+        wronskietal_sabre_boost_var_ratio = 25.0
+        wronskietal_sabre_motion_factor = 0.0001
+        wronskietal_sabre_unblocker_factor = 0.0001
+        wronskietal_sabre_unblocker_scale = 0.2
+        wronskietal_sabre_unblocker_offset = 0.45
+        wronskietal_sabre_dilate_divisor = 3.0
+    }
     /// MFSR: RawLens's alignment + robustness, then FuzeFrame's Wronski kernel merge with these kernel parameters.
     var rawlens_mfsr_fuze_merge: Bool = true
     var rawlens_mfsr_k_detail: Float = 0.17
@@ -642,7 +666,7 @@ struct TuningParams: Equatable, Codable {
         case flow_reject_1d_ambiguity_ratio
         case k_detail, k_denoise, k_stretch, k_shrink, kernel_tensor16, wronski_raw_res_min, wronski_motion_boost, wronski_alg6_moving_stats,
              srsr_enabled, srsr_denoise, srsr_unblocker, srsr_align_overlap16,
-             rawlens_mfsr_enabled, rawlens_lkr_enabled, wronskietal_enabled, wronskietal_unblocker, wronskietal_edge_shift, rawlens_mfsr_fuze_merge, rawlens_mfsr_k_detail, rawlens_mfsr_k_denoise,
+             rawlens_mfsr_enabled, rawlens_lkr_enabled, wronskietal_enabled, wronskietal_unblocker, wronskietal_edge_shift, wronskietal_gcam63_align, wronskietal_sabre_mult_rgb, wronskietal_sabre_mult_green, wronskietal_sabre_green_only_ratio, wronskietal_sabre_boost, wronskietal_sabre_boost_var_ratio, wronskietal_sabre_motion_factor, wronskietal_sabre_unblocker_factor, wronskietal_sabre_unblocker_scale, wronskietal_sabre_unblocker_offset, wronskietal_sabre_dilate_divisor, rawlens_mfsr_fuze_merge, rawlens_mfsr_k_detail, rawlens_mfsr_k_denoise,
              rawlens_mfsr_tile_size, rawlens_mfsr_sigma_floor, rawlens_mfsr_colour_diff
         case frame_drop_enabled, frame_drop_radius, frame_drop_tile_score, frame_drop_max_bad_pct, frame_drop_min_frames
         case snr_auto_tune, alignment_tile_size, coarsest_search_radius_delta, coarsest_search_radius_fixed4
@@ -745,6 +769,17 @@ struct TuningParams: Equatable, Codable {
         wronskietal_enabled = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_enabled) ?? wronskietal_enabled
         wronskietal_unblocker = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_unblocker) ?? wronskietal_unblocker
         wronskietal_edge_shift = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_edge_shift) ?? wronskietal_edge_shift
+        wronskietal_gcam63_align = try c.decodeIfPresent(Bool.self, forKey: .wronskietal_gcam63_align) ?? wronskietal_gcam63_align
+        wronskietal_sabre_mult_rgb = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_mult_rgb) ?? wronskietal_sabre_mult_rgb
+        wronskietal_sabre_mult_green = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_mult_green) ?? wronskietal_sabre_mult_green
+        wronskietal_sabre_green_only_ratio = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_green_only_ratio) ?? wronskietal_sabre_green_only_ratio
+        wronskietal_sabre_boost = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_boost) ?? wronskietal_sabre_boost
+        wronskietal_sabre_boost_var_ratio = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_boost_var_ratio) ?? wronskietal_sabre_boost_var_ratio
+        wronskietal_sabre_motion_factor = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_motion_factor) ?? wronskietal_sabre_motion_factor
+        wronskietal_sabre_unblocker_factor = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_unblocker_factor) ?? wronskietal_sabre_unblocker_factor
+        wronskietal_sabre_unblocker_scale = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_unblocker_scale) ?? wronskietal_sabre_unblocker_scale
+        wronskietal_sabre_unblocker_offset = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_unblocker_offset) ?? wronskietal_sabre_unblocker_offset
+        wronskietal_sabre_dilate_divisor = try c.decodeIfPresent(Float.self, forKey: .wronskietal_sabre_dilate_divisor) ?? wronskietal_sabre_dilate_divisor
         rawlens_mfsr_fuze_merge = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr_fuze_merge) ?? rawlens_mfsr_fuze_merge
         rawlens_mfsr_k_detail = try c.decodeIfPresent(Float.self, forKey: .rawlens_mfsr_k_detail) ?? rawlens_mfsr_k_detail
         rawlens_mfsr_k_denoise = try c.decodeIfPresent(Float.self, forKey: .rawlens_mfsr_k_denoise) ?? rawlens_mfsr_k_denoise
@@ -2726,6 +2761,17 @@ final class CameraModel: NSObject, ObservableObject {
             "wronskietal_enabled": NSNumber(value: tuningParams.wronskietal_enabled),
             "wronskietal_unblocker": NSNumber(value: tuningParams.wronskietal_unblocker),
             "wronskietal_edge_shift": NSNumber(value: tuningParams.wronskietal_edge_shift),
+            "wronskietal_gcam63_align": NSNumber(value: tuningParams.wronskietal_gcam63_align),
+            "wronskietal_sabre_mult_rgb": NSNumber(value: tuningParams.wronskietal_sabre_mult_rgb),
+            "wronskietal_sabre_mult_green": NSNumber(value: tuningParams.wronskietal_sabre_mult_green),
+            "wronskietal_sabre_green_only_ratio": NSNumber(value: tuningParams.wronskietal_sabre_green_only_ratio),
+            "wronskietal_sabre_boost": NSNumber(value: tuningParams.wronskietal_sabre_boost),
+            "wronskietal_sabre_boost_var_ratio": NSNumber(value: tuningParams.wronskietal_sabre_boost_var_ratio),
+            "wronskietal_sabre_motion_factor": NSNumber(value: tuningParams.wronskietal_sabre_motion_factor),
+            "wronskietal_sabre_unblocker_factor": NSNumber(value: tuningParams.wronskietal_sabre_unblocker_factor),
+            "wronskietal_sabre_unblocker_scale": NSNumber(value: tuningParams.wronskietal_sabre_unblocker_scale),
+            "wronskietal_sabre_unblocker_offset": NSNumber(value: tuningParams.wronskietal_sabre_unblocker_offset),
+            "wronskietal_sabre_dilate_divisor": NSNumber(value: tuningParams.wronskietal_sabre_dilate_divisor),
             "rawlens_mfsr_fuze_merge": NSNumber(value: tuningParams.rawlens_mfsr_fuze_merge),
             "rawlens_mfsr_k_detail": NSNumber(value: tuningParams.rawlens_mfsr_k_detail),
             "rawlens_mfsr_k_denoise": NSNumber(value: tuningParams.rawlens_mfsr_k_denoise),

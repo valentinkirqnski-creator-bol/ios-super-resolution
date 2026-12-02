@@ -200,11 +200,11 @@ public:
         run(k_sreject_, &p, sizeof p, {grey_ref, gn, warped}, {base, alt, flow, unb, lut, out}, p.gw, p.gh);
     }
     void es_ref(Buf grey, Buf gn, const WrSabreParams& p) { run(k_esref_, &p, sizeof p, {grey, gn}, {}, p.gw, p.gh); }
-    void es_warp(Buf mov, Buf fdx, Buf fdy, Buf warped, const WrSabreParams& p) {
-        run(k_eswarp_, &p, sizeof p, {mov, fdx, fdy, warped}, {}, p.gw, p.gh);
+    void es_warp(Buf mov, Buf fdx, Buf fdy, Tex flow, Buf warped, const WrSabreParams& p) {
+        run(k_eswarp_, &p, sizeof p, {mov, fdx, fdy, warped}, {flow}, p.gw, p.gh);
     }
-    void sabre_dilate(Tex rej, Tex out, Tex acc, const WrPlaneParams& p) {
-        run(k_sdilate_, &p, sizeof p, {}, {rej, out, acc}, p.w, p.h);
+    void sabre_dilate(Tex rej, Tex out, Tex acc, const WrSabreParams& p) {
+        run(k_sdilate_, &p, sizeof p, {}, {rej, out, acc}, p.gw, p.gh);
     }
 
 private:

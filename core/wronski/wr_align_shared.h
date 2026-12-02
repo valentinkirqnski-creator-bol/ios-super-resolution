@@ -37,6 +37,7 @@ struct WrF2 {
 struct WrUnpackParams {      // CFA raw buffer -> RGGB texture: flip + per-site multiplier (by SOURCE site)
     int w, h, fx, fy;
     float m0, m1, m2, m3;    // site (y & 1) * 2 + (x & 1) of the source (burst CFA orientation)
+    float gain, cap;         // exposure match (wr_expo_gain); gain 1 = none
 };
 struct WrPlaneParams {       // generic plane pass: source w x h, destination ow x oh, flag
     int w, h, ow, oh, flag;
@@ -64,6 +65,13 @@ struct WrFlipParams {
 };
 
 // ---------------------------------------------------------------- helpers
+inline float wr_smax_(float a, float b) { return (a < b) ? b : a; }
+// Exposure match of a comparison frame (the app's apply_raw_gain): v * g, a brightened sample capped at the
+// saturation level cap unless it was already above it.
+inline float wr_expo_gain(float v, float g, float cap) {
+    const float q = v * g;
+    return (g > 1.0f && cap > 0.f && q > cap) ? wr_smax_(v, cap) : q;
+}
 inline float wr_smin(float a, float b) { return (b < a) ? b : a; }   // std::min(a, b)
 inline float wr_smax(float a, float b) { return (a < b) ? b : a; }   // std::max(a, b)
 inline int wr_clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }

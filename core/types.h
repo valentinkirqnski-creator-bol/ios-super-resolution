@@ -1453,6 +1453,20 @@ struct Config {
     // comparison frame where its residual vs the reference is shaped like the reference edge shifted by more than
     // ~0.2 output px (5x5 correlation with the across-edge gradient + implied shift). Removes stair-stepped edges.
     bool  wronskietal_edge_shift = true;
+    // GCam 6.3.017 burst alignment (core/gcam63_align: independent reimplementation, bit-exact vs the shipped
+    // AlignBurst + flow texture) instead of the Wronski / IPOL aligner, with GCam's tile layout and flow sampling.
+    bool  wronskietal_gcam63_align = true;
+    // SABRE 6.3 robustness tuning of the Wronski engine (defaults = GCam 6.3.017; Settings has a reset button).
+    float wronskietal_sabre_mult_rgb = 0.15f;
+    float wronskietal_sabre_mult_green = 1.5f;
+    float wronskietal_sabre_green_only_ratio = 3.0f;
+    float wronskietal_sabre_boost = 6.0f;
+    float wronskietal_sabre_boost_var_ratio = 25.0f;
+    float wronskietal_sabre_motion_factor = 0.0001f;
+    float wronskietal_sabre_unblocker_factor = 0.0001f;
+    float wronskietal_sabre_unblocker_scale = 0.2f;
+    float wronskietal_sabre_unblocker_offset = 0.45f;
+    float wronskietal_sabre_dilate_divisor = 3.0f;
     std::string wronskietal_noise_draws;   // Resources/wronski/wr_noise_draws.bin (app bundle path)
     bool  rawlens_lkr_enabled = false;
     // MFSR hybrid: RawLens's alignment + robustness, then the standard Wronski kernel merge

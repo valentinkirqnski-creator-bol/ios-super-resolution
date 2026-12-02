@@ -37,6 +37,7 @@
 #include "../../core/wronski/wr_gpu_burst.h"
 #include "../../core/wronski/wr_io.h"
 #include "../../core/wronski/wr_noise.h"
+#include "../../core/gcam63_align.h"
 #include "../../core/wronski/wr_pipeline.h"
 #include "npy.h"
 #include "shim_gpu.h"
@@ -85,7 +86,9 @@ int main(int argc, char** argv) {
     std::string backend = "cpu", ref_out, ref_acc, save;
     size_t maxbuf_mb = 0;
     int slots = 0;
-    bool up2 = false, print_lut = false, edge_shift = true;
+    bool up2 = false, print_lut = false, edge_shift = true, gcam_align = true, expo = true, tune = false;
+    float green_ratio = 3.f, dilate_div = 3.f;
+    std::string check_flow_dir;
     std::string model = "sabre", dump_dir;
     float prewhiten[4] = {1.f, 1.f, 1.f, 1.f};
     bool no_unblocker = false;
@@ -106,6 +109,12 @@ int main(int argc, char** argv) {
         else if (a == "--dump") dump_dir = next();
         else if (a == "--lut") print_lut = true;
         else if (a == "--no-edge-shift") edge_shift = false;
+        else if (a == "--no-gcam-align") gcam_align = false;
+        else if (a == "--no-expo") expo = false;
+        else if (a == "--green-ratio") green_ratio = (float)std::atof(next().c_str());
+        else if (a == "--dilate-div") dilate_div = (float)std::atof(next().c_str());
+        else if (a == "--tune") tune = true;
+        else if (a == "--check-flow") check_flow_dir = next();
         else if (a == "--prewhiten") {
             const std::string s = next();
             std::sscanf(s.c_str(), "%f,%f,%f,%f", &prewhiten[0], &prewhiten[1], &prewhiten[2], &prewhiten[3]);
@@ -129,11 +138,16 @@ int main(int argc, char** argv) {
     for (int c = 0; c < 4; ++c) { in.alpha[c] = info.alpha[c]; in.beta[c] = info.beta[c]; }
     in.noise_draws_path = draws;
     int loads = 0;
+    std::vector<double> exposures(paths.size(), 0.0);
+    in.exposure = [&](int k) { return exposures[(size_t)k]; };
+    for (int s = 0; s < 4; ++s) in.black[s] = (float)info.black[info.pattern[s / 2][s % 2]];
+    in.white = (float)info.white;
     in.load = [&](int k, wr::Plane& p) {
         ++loads;
         std::vector<uint16_t> r;
         wr::RawInfo inf;
         if (!wr::read_dng(paths[k], r, inf)) return false;
+        exposures[(size_t)k] = inf.exposure;
         // get_raw_arrays normalizes every frame with the reference's black / white levels
         wr::normalize_raw(r.data(), inf.width, inf.height, inf.width, info, p);
         if (up2) {   // synthetic 4x-pixel frame: every Bayer quad repeated 2 x 2 (CFA phase kept)
@@ -159,6 +173,54 @@ int main(int argc, char** argv) {
     if (frame_t >= 0.f) cfg.frame_t = frame_t;
     cfg.robustness_model = model == "wronski" ? wr::RobustnessModel::WRONSKI : wr::RobustnessModel::SABRE63;
     cfg.edge_shift_enabled = edge_shift;
+    cfg.gcam63_align_enabled = gcam_align;
+    cfg.exposure_match = expo;
+    cfg.sabre_green_only_ratio = green_ratio;
+    cfg.sabre_dilate_divisor = dilate_div;
+    if (tune) {   // one non-default value of every SABRE setting
+        cfg.sabre_mult_rgb = 0.2f; cfg.sabre_mult_green = 1.2f; cfg.sabre_boost = 4.f; cfg.sabre_boost_var_ratio = 20.f;
+        cfg.sabre_motion_factor = 2e-4f; cfg.sabre_unblocker_factor = 2e-4f; cfg.sabre_unblocker_scale = 0.25f;
+        cfg.sabre_unblocker_offset = 0.4f;
+    }
+    std::printf("gcam63 aligner %s, exposure match %s, green-only ratio %g, dilate divisor %g%s\n", gcam_align ? "on" : "off",
+                expo ? "on" : "off", green_ratio, dilate_div, tune ? ", tuned SABRE values" : "");
+    if (!check_flow_dir.empty()) {
+        // (a) the engine's per-guide-pixel flow (after the flip) vs GCam's uploaded flow texture sampled with GCam's
+        // mapping (flowtex_upload<k>_f<k>.f32.npy: float32 (th, tw, 4) from the RGBA16F bits) in the ORIGINAL
+        // orientation; plus the texel equality of the two textures
+        wr::g_debug_flow = [&](int k, const wr::FlowTex& ft) {
+            char nm[256];
+            std::snprintf(nm, sizeof nm, "%s/flowtex_upload%d_f%d.f32.npy", check_flow_dir.c_str(), k, k);
+            npy::Array g = npy::load(nm);
+            const int th = (int)g.shape[0], tw = (int)g.shape[1];
+            size_t tex_same = 0;
+            for (size_t i = 0; i < g.data.size(); ++i) tex_same += std::memcmp(&g.data[i], &ft.rgba[i], 4) == 0;
+            const int gw = ft.guide_w, gh = ft.guide_h;
+            const WrFlowMap m = wr::flow_map(ft);
+            wr::Tex4 tx(ft.w, ft.h);
+            tx.d = ft.rgba;
+            struct L4 { const wr::Tex4* t; WrV4 load(int x, int y) const { return t->at(x, y); }
+                        WrV4 sample(float, float) const { WrV4 z = {0, 0, 0, 0}; return z; } } L{&tx};
+            size_t same = 0, n = 0;
+            for (int y = 0; y < gh; ++y)
+                for (int x = 0; x < gw; ++x) {
+                    const WrV4 e = wr_flow_lookup(L, ((float)x + 0.5f) / (float)gw, ((float)y + 0.5f) / (float)gh, m);
+                    // GCam: its guide pixel (original orientation), tc * flow_scale_offset.xy + .zw, nearest, clamp
+                    const int xo = ft.flip_x ? gw - 1 - x : x, yo = ft.flip_y ? gh - 1 - y : y;
+                    const float tu = ((float)xo + 0.5f) / (float)gw, tv = ((float)yo + 0.5f) / (float)gh;
+                    int ix = (int)std::floor((tu * ft.scale_u + ft.offset_u) * (float)tw);
+                    int iy = (int)std::floor((tv * ft.scale_v + ft.offset_v) * (float)th);
+                    ix = std::min(std::max(ix, 0), tw - 1);
+                    iy = std::min(std::max(iy, 0), th - 1);
+                    const float* q = &g.data[((size_t)iy * tw + ix) * 4];
+                    const float ex = ft.flip_x ? -q[0] : q[0], ey = ft.flip_y ? -q[1] : q[1];
+                    same += (std::memcmp(&ex, &e.x, 4) == 0 && std::memcmp(&ey, &e.y, 4) == 0 && std::memcmp(&q[2], &e.z, 4) == 0);
+                    ++n;
+                }
+            std::printf("frame %d flow: texture %dx%d texels identical %.4f%%, guide pixels identical %.4f%% (%zu)\n", k, tw,
+                        th, 100.0 * tex_same / g.data.size(), 100.0 * same / n, n);
+        };
+    }
     {   // the edge-shift tile index (integer formula) vs the point-sampled flow texture lookup of the shaders
         wr::FlowTex ft;
         wr::tex_geometry(ft, in.width / 2, in.height / 2);

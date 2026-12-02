@@ -97,6 +97,7 @@ bool read_dng(const std::string& path, std::vector<uint16_t>& raw, RawInfo& info
     for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 2; ++j) info.pattern[i][j] = lr.COLOR(i, j);
     info.has_noise = read_noise_profile(path, info.alpha, info.beta);
+    info.exposure = lr.imgdata.other.shutter * lr.imgdata.other.iso_speed;
     {
         float m[4];
         for (int c = 0; c < 4; ++c) m[c] = lr.imgdata.color.cam_mul[c];

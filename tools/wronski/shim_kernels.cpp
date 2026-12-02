@@ -106,11 +106,12 @@ void k_sabre_reject(const WrSabreParams& p, const float* grey_ref, const float* 
 void k_es_ref(const WrSabreParams& p, const float* grey, float* gn) {
     grid(p.gw, p.gh, [&](uint2 g) { wr_k_es_ref(p, grey, gn, g); });
 }
-void k_es_warp(const WrSabreParams& p, const float* mov, const float* fdx, const float* fdy, float* warped) {
-    grid(p.gw, p.gh, [&](uint2 g) { wr_k_es_warp(p, mov, fdx, fdy, warped, g); });
+void k_es_warp(const WrSabreParams& p, const float* mov, const float* fdx, const float* fdy, float* warped,
+               TexStore& flow) {
+    grid(p.gw, p.gh, [&](uint2 g) { wr_k_es_warp(p, mov, fdx, fdy, warped, &flow, g); });
 }
-void k_sabre_dilate(const WrPlaneParams& p, TexStore& rej, TexStore& out, TexStore& acc) {
-    grid(p.w, p.h, [&](uint2 g) { wr_k_sabre_dilate(p, &rej, &out, &acc, g); });
+void k_sabre_dilate(const WrSabreParams& p, TexStore& rej, TexStore& out, TexStore& acc) {
+    grid(p.gw, p.gh, [&](uint2 g) { wr_k_sabre_dilate(p, &rej, &out, &acc, g); });
 }
 
 }  // namespace mshim

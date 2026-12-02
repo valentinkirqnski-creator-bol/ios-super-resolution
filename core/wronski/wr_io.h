@@ -22,6 +22,8 @@ struct RawInfo {
     // as-shot white balance R, G1, B, G2, G-normalised: LibRaw cam_mul (= 1 / AsShotNeutral for DNGs,
     // what rawpy's camera_whitebalance returns), a zero G2 replaced by G1
     float wb[4] = {1.f, 1.f, 1.f, 1.f};
+    // shutter (s) x ISO from the EXIF (0 = unknown): the app's Image::exposure
+    float exposure = 0.f;
     // CFA colour indices (G2 -> 1), as the reference's CFA array
     void cfa(int out[2][2]) const {
         for (int i = 0; i < 2; ++i)

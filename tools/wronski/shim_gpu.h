@@ -109,10 +109,11 @@ public:
         mshim::k_sabre_reject(p, grey_ref->data(), gn->data(), warped->data(), *base, *alt, *flow, *unb, *lut, *out);
     }
     void es_ref(const Buf& grey, const Buf& gn, const WrSabreParams& p) { mshim::k_es_ref(p, grey->data(), gn->data()); }
-    void es_warp(const Buf& mov, const Buf& fdx, const Buf& fdy, const Buf& warped, const WrSabreParams& p) {
-        mshim::k_es_warp(p, mov->data(), fdx->data(), fdy->data(), warped->data());
+    void es_warp(const Buf& mov, const Buf& fdx, const Buf& fdy, const Tex& flow, const Buf& warped,
+                 const WrSabreParams& p) {
+        mshim::k_es_warp(p, mov->data(), fdx->data(), fdy->data(), warped->data(), *flow);
     }
-    void sabre_dilate(const Tex& rej, const Tex& out, const Tex& acc, const WrPlaneParams& p) {
+    void sabre_dilate(const Tex& rej, const Tex& out, const Tex& acc, const WrSabreParams& p) {
         mshim::k_sabre_dilate(p, *rej, *out, *acc);
     }
 

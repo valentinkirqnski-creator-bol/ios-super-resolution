@@ -25,6 +25,13 @@ struct Tex4 {  // RGBA float texture, row-major
     }
 };
 
+// The shader-side mapping of a flow texture (wr_shaders_shared.h).
+inline WrFlowMap flow_map(const FlowTex& f) {
+    WrFlowMap m = {f.mode, f.guide_w, f.guide_h, f.w, f.h, f.flip_x, f.flip_y,
+                   f.scale_u, f.scale_v, f.offset_u, f.offset_v};
+    return m;
+}
+
 // noise_lut.py: (2, points, 4) texture + uv mapping.
 struct NoiseLut {
     Tex4 tex;
@@ -55,10 +62,10 @@ Plane sabre_reject(const Tex4& base, const Tex4& alt, const FlowTex& flow, const
 // edge shift: normal gradient of the reference grey (once), the comparison grey warped by the tile flow
 // (flow.pdx / pdy), and the edge-shift weights alone (debug)
 Plane es_normal_grad(const Plane& grey_ref);
-Plane es_warp(const Plane& grey_mov, const FlowTex& flow);
+Plane es_warp(const Plane& grey_mov, const FlowTex& flow, const WrSabreParams& p);
 Plane es_weights(const Plane& grey_ref, const Plane& gn, const Plane& warped, const WrSabreParams& p);
 // dilated merge weight (k / 255), also added to `accumulated`
-Plane sabre_dilate_accumulate(const Plane& rej, Plane& accumulated);
+Plane sabre_dilate_accumulate(const Plane& rej, Plane& accumulated, float divisor = 3.0f);
 // Adds one frame's contribution to output rows [band_y0, band_y0 + band_h) of num/den (3 floats per pixel).
 // accumulated / is_reference / frame_t / boost: fusion.slang's reference fallback (accumulated is only
 // read when is_reference).

@@ -39,6 +39,7 @@ struct Linear4 {
 
 struct Point4 {
     const Tex4* t;
+    WrV4 load(int x, int y) const { return t->at(x, y); }
     WrV4 sample(float u, float v) const {
         int x = (int)std::floor(u * (float)t->w), y = (int)std::floor(v * (float)t->h);
         x = x < 0 ? 0 : (x >= t->w ? t->w - 1 : x);
@@ -109,7 +110,7 @@ Plane rejection_coeff(const Tex4& ref_stats, const Tex4& mov_stats, const FlowTe
                       const UnblockerGrid& unblocker, float unblocker_motion_threshold) {
     WrRejectParams p = {ref_stats.w, ref_stats.h, nc ? 1 : 0, filter,
                         lut.offset_u, lut.offset_v, lut.scale_u, lut.scale_v,
-                        flow.offset_u, flow.offset_v, flow.scale_u, flow.scale_v,
+                        flow_map(flow),
                         R_mult, R_threshold, M_th, k_std, R_boost,
                         unblocker_motion_threshold, unblocker.uv_scale_u, unblocker.uv_scale_v};
     Plane out(p.w, p.h);
@@ -216,11 +217,14 @@ Plane es_normal_grad(const Plane& g) {
     return out;
 }
 
-Plane es_warp(const Plane& mov, const FlowTex& f) {
+Plane es_warp(const Plane& mov, const FlowTex& f, const WrSabreParams& p) {
     Plane out(mov.w, mov.h);
+    Tex4 ft = flow_to_tex(f);
+    Point4 F{&ft};
+    const float* fdx = f.pdx.empty() ? nullptr : f.pdx.data();
+    const float* fdy = f.pdy.empty() ? nullptr : f.pdy.data();
     parallel_for(mov.h, [&](int y) {
-        for (int x = 0; x < mov.w; ++x)
-            out.at(x, y) = wr_es_warp(mov.d.data(), mov.w, mov.h, f.pdx.data(), f.pdy.data(), f.w, f.h, x, y);
+        for (int x = 0; x < mov.w; ++x) out.at(x, y) = wr_es_warp(mov.d.data(), mov.w, mov.h, fdx, fdy, F, p, x, y);
     });
     return out;
 }
@@ -234,12 +238,12 @@ Plane es_weights(const Plane& ref, const Plane& gn, const Plane& wk, const WrSab
     return out;
 }
 
-Plane sabre_dilate_accumulate(const Plane& rej, Plane& acc) {
+Plane sabre_dilate_accumulate(const Plane& rej, Plane& acc, float divisor) {
     Plane out(rej.w, rej.h);
     PlaneLoad L{&rej};
     parallel_for(rej.h, [&](int y) {
         for (int x = 0; x < rej.w; ++x) {
-            const float m = wr_sabre_dilate(x, y, rej.w, rej.h, L);
+            const float m = wr_sabre_dilate(x, y, rej.w, rej.h, L, divisor);
             out.at(x, y) = m;
             acc.at(x, y) = acc.at(x, y) + m;
         }
@@ -251,7 +255,7 @@ void fusion_accumulate(const Plane& raw, const FlowTex& flow, const Tex4& precis
                        int out_w, int out_h, int band_y0, int band_h, float* num, float* den,
                        const Plane* accumulated, bool is_reference, float frame_t, float boost) {
     WrFusionParams p = {out_w, out_h, raw.w, raw.h, band_y0, band_h,
-                        flow.offset_u, flow.offset_v, flow.scale_u, flow.scale_v,
+                        flow_map(flow),
                         (is_reference && accumulated) ? 1 : 0, frame_t, boost};
     RawLoad R{&raw};
     Tex4 ft = flow_to_tex(flow);

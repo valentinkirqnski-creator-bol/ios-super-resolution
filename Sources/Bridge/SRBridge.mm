@@ -491,6 +491,17 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"wronskietal_enabled"]) cfg.wronskietal_enabled = tuning[@"wronskietal_enabled"].boolValue;
     if (tuning[@"wronskietal_unblocker"]) cfg.wronskietal_unblocker = tuning[@"wronskietal_unblocker"].boolValue;
     if (tuning[@"wronskietal_edge_shift"]) cfg.wronskietal_edge_shift = tuning[@"wronskietal_edge_shift"].boolValue;
+    if (tuning[@"wronskietal_gcam63_align"]) cfg.wronskietal_gcam63_align = tuning[@"wronskietal_gcam63_align"].boolValue;
+    if (tuning[@"wronskietal_sabre_mult_rgb"]) cfg.wronskietal_sabre_mult_rgb = tuning[@"wronskietal_sabre_mult_rgb"].floatValue;
+    if (tuning[@"wronskietal_sabre_mult_green"]) cfg.wronskietal_sabre_mult_green = tuning[@"wronskietal_sabre_mult_green"].floatValue;
+    if (tuning[@"wronskietal_sabre_green_only_ratio"]) cfg.wronskietal_sabre_green_only_ratio = tuning[@"wronskietal_sabre_green_only_ratio"].floatValue;
+    if (tuning[@"wronskietal_sabre_boost"]) cfg.wronskietal_sabre_boost = tuning[@"wronskietal_sabre_boost"].floatValue;
+    if (tuning[@"wronskietal_sabre_boost_var_ratio"]) cfg.wronskietal_sabre_boost_var_ratio = tuning[@"wronskietal_sabre_boost_var_ratio"].floatValue;
+    if (tuning[@"wronskietal_sabre_motion_factor"]) cfg.wronskietal_sabre_motion_factor = tuning[@"wronskietal_sabre_motion_factor"].floatValue;
+    if (tuning[@"wronskietal_sabre_unblocker_factor"]) cfg.wronskietal_sabre_unblocker_factor = tuning[@"wronskietal_sabre_unblocker_factor"].floatValue;
+    if (tuning[@"wronskietal_sabre_unblocker_scale"]) cfg.wronskietal_sabre_unblocker_scale = tuning[@"wronskietal_sabre_unblocker_scale"].floatValue;
+    if (tuning[@"wronskietal_sabre_unblocker_offset"]) cfg.wronskietal_sabre_unblocker_offset = tuning[@"wronskietal_sabre_unblocker_offset"].floatValue;
+    if (tuning[@"wronskietal_sabre_dilate_divisor"]) cfg.wronskietal_sabre_dilate_divisor = tuning[@"wronskietal_sabre_dilate_divisor"].floatValue;
     if (cfg.wronskietal_enabled) {
         // Monte-Carlo noise draws of the package's noise LUT (Resources/wronski/wr_noise_draws.bin).
         NSString *draws = [[NSBundle mainBundle] pathForResource:@"wr_noise_draws" ofType:@"bin"];

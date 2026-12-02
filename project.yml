@@ -98,6 +98,7 @@ targets:
           - "rawlens_pipeline.cpp"
           # Wronski et al. + Unblocker engine (Config::wronskietal_enabled): app side + the port.
           - "wronski_engine.cpp"
+          - "gcam63_align.cpp"
           - "wronski/wr_align.cpp"
           - "wronski/wr_prep.cpp"
           - "wronski/wr_noise.cpp"

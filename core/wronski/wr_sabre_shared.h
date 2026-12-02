@@ -53,12 +53,14 @@ struct WrSabreParams {
     int gw, gh;                         // guide grid (raw / 2)
     int rw, rh;                         // raw size
     float gain0, gain1, gain2, gain3;   // per RGGB site (0,0) R, (1,0) G1, (0,1) G2, (1,1) B: WB x exposure
-    float flow_offset_u, flow_offset_v, flow_scale_u, flow_scale_v;
+    WrFlowMap flow;
     float unb_scale_u, unb_scale_v;     // unblocker grid uv = guide uv * scale
     float unb_threshold;                // flow.z below it: no unblocker
     float motion_threshold;             // flow.z above it: motion prior (boost allowed)
     float mult_rgb, mult_green;         // colour-difference multipliers
     float boost, boost_var_ratio;       // motion boost and its variance gate (x minimum noise variance)
+    float green_only_ratio;             // green-only guide when the green variance > ratio x 2 x LUT green (3)
+    float dilate_divisor;               // merge weight = 1 - (5x5 sum) / divisor (3)
     // edge shift
     int es_enabled;
     int flow_w, flow_h;                 // flow tile grid (16 px tiles, stride 8, on the grey)
@@ -172,7 +174,7 @@ inline WrV4 wr_sabre_guide(WR_TEX(R, raw), WR_TEX(L, lut), int gx, int gy, WrSab
     const float green_noise = 2.0f * wr_sabre_noise(lut, luma).y;   // the LUT holds the averaged-green variance
     const float third = 1.0f / 3.0f;
     WrV4 o;
-    if (var_gg > 3.0f * green_noise) {
+    if (var_gg > p.green_only_ratio * green_noise) {
         o.x = mean_r; o.y = centre_g; o.z = mean_b;
         o.w = -WR_MAX(var_g, var_gg);                                  // negative: compare on green only
     } else {
@@ -227,12 +229,23 @@ inline int wr_es_tile(int x, int n) {
     const int t = t2 < 0 ? -1 : t2 / 16;
     return t < 0 ? 0 : (t > n - 1 ? n - 1 : t);
 }
-// the comparison grey warped like the merge: tile flow (grey px), bilinear, replicated border
-inline float wr_es_warp(WR_GP const float* mov, int w, int h, WR_GP const float* fdx, WR_GP const float* fdy, int tw,
-                        int th, int x, int y) {
+// the comparison grey warped like the merge, bilinear, replicated border. Flow (grey px): mode 0 the tile flow
+// fdx / fdy of the pixel's tile; mode 1 the GCam flow texture looked up at the pixel (uv x guide size).
+WR_TPL(typename F)
+inline float wr_es_warp(WR_GP const float* mov, int w, int h, WR_GP const float* fdx, WR_GP const float* fdy,
+                        WR_TEX(F, flow), WrSabreParams p, int x, int y) {
     WR_NOCONTRACT
-    const int k = wr_es_tile(y, th) * tw + wr_es_tile(x, tw);
-    const float px = (float)x + fdx[k], py = (float)y + fdy[k];
+    float dx, dy;
+    if (p.flow.mode == 1) {
+        const WrV4 f = wr_flow_lookup(flow, ((float)x + 0.5f) / (float)w, ((float)y + 0.5f) / (float)h, p.flow);
+        dx = f.x * (float)w;
+        dy = f.y * (float)h;
+    } else {
+        const int k = wr_es_tile(y, p.flow_h) * p.flow_w + wr_es_tile(x, p.flow_w);
+        dx = fdx[k];
+        dy = fdy[k];
+    }
+    const float px = (float)x + dx, py = (float)y + dy;
     const float fx0 = WR_FLOOR(px), fy0 = WR_FLOOR(py);
     const float ax = px - fx0, ay = py - fy0;
     const int x0 = (int)fx0, y0 = (int)fy0;
@@ -280,7 +293,7 @@ inline float wr_sabre_reject(int x, int y, WR_TEX(B, base), WR_TEX(A, alt), WR_T
                              WR_GP const float* warped, WrSabreParams p) {
     WR_NOCONTRACT
     const float u = ((float)x + 0.5f) / (float)p.gw, v = ((float)y + 0.5f) / (float)p.gh;
-    const WrV4 fl = WR_SAMPLE_PT(flow, (u - p.flow_offset_u) * p.flow_scale_u, (v - p.flow_offset_v) * p.flow_scale_v);
+    const WrV4 fl = wr_flow_lookup(flow, u, v, p.flow);
     const float eu = 1.5f / (float)p.gw, ev = 1.5f / (float)p.gh;
     const float wu = wr_sabre_reflect(u + fl.x, eu, 1.0f - eu), wv = wr_sabre_reflect(v + fl.y, ev, 1.0f - ev);
     float unb = WR_SAMPLE_LIN(unblocker, u * p.unb_scale_u, v * p.unb_scale_v).x;
@@ -322,7 +335,7 @@ inline float wr_sabre_reject(int x, int y, WR_TEX(B, base), WR_TEX(A, alt), WR_T
 
 // ---------------------------------------------------------------- dilation: the frame's merge weight
 WR_TPL(typename R)
-inline float wr_sabre_dilate(int x, int y, int w, int h, WR_TEX(R, rej)) {
+inline float wr_sabre_dilate(int x, int y, int w, int h, WR_TEX(R, rej), float divisor) {
     float s = 0.f;
     for (int j = -2; j <= 2; ++j)
         for (int i = -2; i <= 2; ++i) {
@@ -330,5 +343,5 @@ inline float wr_sabre_dilate(int x, int y, int w, int h, WR_TEX(R, rej)) {
             const int ty = y + j < 0 ? 0 : (y + j > h - 1 ? h - 1 : y + j);
             s += WR_LOAD1(rej, tx, ty);
         }
-    return wr_unorm8(1.0f - s / 3.0f);
+    return wr_unorm8(1.0f - s / divisor);
 }
