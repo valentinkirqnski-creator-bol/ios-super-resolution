@@ -534,20 +534,23 @@ struct CameraView: View {
     }
 
     /// Top-of-viewfinder pill: the output size, i.e. the merge factor -- 12MP (1x) or
-    /// 48MP (2x super-resolution).
+    /// 48MP (2x super-resolution). With GCam's 2x digital zoom (the 2x lens button) the engine
+    /// merges a quarter of the sensor, so the same two choices give 3MP / 12MP.
     private var resolutionToggle: some View {
-        HStack(spacing: 4) {
+        let zoom2x = cam.zoom2xActive
+        return HStack(spacing: 4) {
             ForEach(OutputResolutionMode.allCases) { mode in
                 let selected = cam.outputResolutionMode == mode
+                let title: String = zoom2x ? mode.zoom2xLabel : mode.label
                 Button(action: { if !cam.isBusy { cam.outputResolutionMode = mode } }) {
-                    Text(mode.label)   // "12MP" / "48MP"
+                    Text(title)   // "12MP" / "48MP" (2x zoom: "3MP" / "12MP")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(selected ? Color(white: 0.2) : GC.toggleText)
                         .frame(width: 44, height: 24)
                         .background(Capsule().fill(selected ? GC.toggleSelected : Color.clear))
                 }
                 .disabled(cam.isBusy)
-                .accessibilityLabel(mode.label)
+                .accessibilityLabel(title)
             }
         }
         .padding(2)
@@ -744,8 +747,10 @@ struct CameraView: View {
 
     // MARK: - Lens picker (over viewfinder)
 
-    /// GCam's vertical lens column on the right edge: longest lens on top. Only the
-    /// physical lenses this device has (the 2x sensor crop stays on the zoom ruler).
+    /// The lens pill: the physical lenses this device has, plus "2x" = GCam's 2x digital zoom
+    /// on the wide camera (the preview zooms to 2x and the engine merges the sensor's centre
+    /// crop: 3 MP at 12MP, 12 MP at 48MP). 2x is offered only when the wide camera serves it
+    /// (not on a device whose telephoto is itself ~2x: its own chip covers that).
     private var backLensPicker: some View {
         HStack(spacing: 14) {
             if cam.availableCameras.contains(.ultraWide) {
@@ -758,6 +763,12 @@ struct CameraView: View {
                 lensChip(title: "1x", selected: cam.isAtZoom(1)) {
                     cam.setLensZoom(.wide1x)
                 }
+            }
+            if cam.zoom2xAvailable {
+                lensChip(title: "2x", selected: cam.zoom2xActive) {
+                    cam.setLensZoom(.wide2x)
+                }
+                .accessibilityLabel("2x digital zoom")
             }
             if cam.availableCameras.contains(.telephoto) {
                 lensChip(title: cam.telephotoLensLabel,
@@ -795,6 +806,12 @@ struct CameraView: View {
                 shutterButton
                 galleryButton
                     .offset(x: 120)
+                // After a stress-test shot: both merged results (robustness ON / OFF) side by side.
+                if !cam.lastStressPreviews.isEmpty && !cam.isBusy {
+                    stressCompareButton
+                        .offset(x: 66)
+                        .transition(.opacity)
+                }
             }
             .frame(maxWidth: .infinity)
             Spacer(minLength: 0)
@@ -946,6 +963,23 @@ struct CameraView: View {
         .disabled(cam.isBusy && shown == nil)
     }
 
+    /// Small round button between the shutter and the thumbnail, shown after a stress-test shot:
+    /// opens the ON / OFF comparison (resultViewer). Both files are also in Photos / the gallery as
+    /// FuzeFrame_<time>_robustness_ON / _OFF.
+    private var stressCompareButton: some View {
+        Button(action: { if !cam.isBusy { showViewer = true } }) {
+            ZStack {
+                Circle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(width: 34, height: 34)
+                Image(systemName: "square.split.2x1")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(.white)
+            }
+        }
+        .accessibilityLabel("Compare robustness ON and OFF")
+    }
+
     private func thumbCircle(_ img: UIImage?, d: CGFloat) -> some View {
         Group {
             if let img = img {
@@ -983,15 +1017,20 @@ struct CameraView: View {
 
     // MARK: - Sheets
 
+    /// The last capture; after a stress-test shot, both merged results with their captions
+    /// (robustness ON / robustness OFF): side by side in landscape, one above the other in portrait
+    /// (where side by side would make each image tiny).
     private var resultViewer: some View {
         NavigationView {
             ZStack {
                 Color.black.ignoresSafeArea()
-                if let thumb = cam.lastThumbnail {
+                if !cam.lastStressPreviews.isEmpty {
+                    stressComparison
+                } else if let thumb = cam.lastThumbnail {
                     Image(uiImage: thumb).resizable().scaledToFit().padding()
                 }
             }
-            .navigationTitle("Last capture")
+            .navigationTitle(cam.lastStressPreviews.isEmpty ? "Last capture" : "Robustness ON / OFF")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1001,6 +1040,38 @@ struct CameraView: View {
         }
         .navigationViewStyle(.stack)
         .preferredColorScheme(.dark)
+    }
+
+    private var stressComparison: some View {
+        GeometryReader { g in
+            VStack(spacing: 8) {
+                if g.size.width > g.size.height {
+                    HStack(spacing: 8) { stressPanels }
+                } else {
+                    VStack(spacing: 8) { stressPanels }
+                }
+                Text(verbatim: "Same corrupted alignment, merged with robustness on and off. Both full-size files are in Photos (and the gallery) as FuzeFrame_<time>_robustness_ON / _OFF.")
+                    .font(.footnote)
+                    .foregroundColor(.white.opacity(0.6))
+                    .multilineTextAlignment(.center)
+            }
+            .padding(8)
+            .frame(width: g.size.width, height: g.size.height)
+        }
+    }
+
+    private var stressPanels: some View {
+        ForEach(cam.lastStressPreviews) { p in
+            VStack(spacing: 4) {
+                Image(uiImage: p.image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text(p.label)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+        }
     }
 
     private var permissionView: some View {
@@ -1075,7 +1146,25 @@ struct CameraView: View {
                 .foregroundColor(gcam84LibraryOK ? .secondary : .orange)
             Text("The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 8.4.167 APK, or the APKMirror .apkm bundle once (the library is taken from base.apk inside it); it is checked (md5 f5e5c600\u{2026}) and kept on this device only. Without it no photo can be processed.")
                 .font(.footnote).foregroundColor(.secondary)
-            Text("Every shot goes through our bit-exact reproduction of Google Camera 8.4.167's SABRE (GCam's frame selection, alignment, robustness, unblocker, merge, resolve) on the GPU, with Google's own tuning read from the imported library. 1x merges at 12 MP (JPG: GCam 8.4 finishing, then RAISR2020 2x to 48 MP); 2x merges the full frame on the 2x grid (48 MP; JPG: GCam 8.4 finishing at 48 MP). DNG: the merged linear image in the layout Lightroom expects. If it cannot run, nothing is saved and the reason is shown (a report is written to Files > FuzeFrame).")
+            Text("Every shot goes through our bit-exact reproduction of Google Camera 8.4.167's SABRE (GCam's frame selection, alignment, robustness, unblocker, merge, resolve) on the GPU, with Google's own tuning read from the imported library. 12MP merges the full frame at 12 MP (JPG: GCam 8.4 finishing at 12 MP); 48MP merges the full frame on the 2x grid (48 MP; JPG: GCam 8.4 finishing at 48 MP). The 2x lens button is GCam's 2x digital zoom: the centre quarter of the sensor, merged at 3 MP (12MP) or on the 2x grid at 12 MP (48MP). Optional RAISR (below, 12MP only) upscales the finished JPEG 2x as GCam does for its real 2x shots. DNG: the merged linear image in the layout Lightroom expects. If it cannot run, nothing is saved and the reason is shown (a report is written to Files > FuzeFrame).")
+                .font(.footnote).foregroundColor(.secondary)
+            gcam84ShotOptions
+        }
+    }
+
+    /// RAISR (12MP pill only) and the non-Google global pre-alignment, inside the GCam 8.4 SABRE section.
+    @ViewBuilder
+    private var gcam84ShotOptions: some View {
+        if cam.outputResolutionMode == .native12mp {
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("RAISR upscale (12MP JPEG)", isOn: $cam.tuningParams.gcam84_raisr)
+                Text("Optional, off by default. After the GCam 8.4 finishing, runs GCam 8.4's own ResampleRAISR2020 x2 on the JPEG: 12MP at 1x becomes a 48 MP JPEG; with the 2x zoom the 3 MP crop becomes a 12 MP JPEG, exactly what GCam 8.4 does for a real 2x shot (its real 1x shots are NOT RAISR-upscaled). JPG only; the DNG is unaffected. Not used at 48MP (that merge is already on the 2x grid).")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Global pre-alignment (not Google)", isOn: $cam.tuningParams.gcam84_prealign)
+            Text("NOT part of Google's algorithm; off by default (off = Google's exact path). Estimates a rotation + scale + translation of every frame against the base frame, then lets SABRE's tile alignment find only the residual; every pixel is sampled at its own rotated position, the RAW is never resampled. Helps the small edge shifts that hand rotation leaves. Outputs made with it are stamped \"+ global prealign\".")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
@@ -1093,6 +1182,9 @@ struct CameraView: View {
                 gcam84TuningRowsA
                 gcam84TuningRowsB
                 gcam84TuningRowsC
+                gcam84KernelRows
+                gcam84WronskiRows
+                gcam84AlignTileRow
                 Button("Reset to GCam 8.4 defaults") {
                     cam.tuningParams.resetGcam84RobustnessTuning()
                 }
@@ -1142,11 +1234,139 @@ struct CameraView: View {
                         "Scales the frame-count normalisation of the accumulated mask (GCam x1: 15 for 4..15 frames); changes where the demosaic fallback blends in.")
     }
 
+    /// "GCam's value of the last shot: x" for kernel value `index` (k_detail, k_denoise, k_stretch, k_shrink).
+    private func gcamKernelValueText(_ index: Int) -> String {
+        let v = cam.lastGcamKernelValues
+        if index < v.count { return String(format: "GCam's own value in the last shot: %.3f", Double(v[index])) }
+        return "GCam's own value is shown here after the first shot."
+    }
+
+    /// Override toggle of one kernel value. Turning it on starts the slider at GCam's own value of the last shot
+    /// (clamped to the slider range) when that is known.
+    private func kernelOverrideBinding(_ flag: WritableKeyPath<TuningParams, Bool>,
+                                       _ value: WritableKeyPath<TuningParams, Float>,
+                                       _ index: Int, _ range: ClosedRange<Float>) -> Binding<Bool> {
+        Binding<Bool>(
+            get: { cam.tuningParams[keyPath: flag] },
+            set: { on in
+                var tp = cam.tuningParams
+                tp[keyPath: flag] = on
+                let last = cam.lastGcamKernelValues
+                if on && index < last.count {
+                    tp[keyPath: value] = min(range.upperBound, max(range.lowerBound, last[index]))
+                }
+                cam.tuningParams = tp
+            })
+    }
+
+    /// One merge-kernel value: "GCam auto" unless its override is on, then a slider; GCam's own value of the last
+    /// shot and the explanation underneath. One view (keeps the ViewBuilder blocks small).
+    private func gcam84KernelRow(_ title: String, _ flag: WritableKeyPath<TuningParams, Bool>,
+                                 _ value: WritableKeyPath<TuningParams, Float>, _ index: Int,
+                                 _ range: ClosedRange<Float>, _ help: String) -> some View {
+        let overridden = cam.tuningParams[keyPath: flag]
+        return VStack(alignment: .leading, spacing: 4) {
+            Toggle(title + (overridden ? ": override" : ": GCam auto"),
+                   isOn: kernelOverrideBinding(flag, value, index, range))
+            if overridden {
+                ispRow(title, Binding<Float>(get: { cam.tuningParams[keyPath: value] },
+                                             set: { cam.tuningParams[keyPath: value] = $0 }), range, "%.2f")
+            }
+            Text(gcamKernelValueText(index))
+                .font(.footnote).foregroundColor(.secondary)
+            Text(help)
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
+    /// Merge kernel (k_detail, k_denoise, k_stretch, k_shrink): GCam auto by default.
+    @ViewBuilder
+    private var gcam84KernelRows: some View {
+        Text(verbatim: "Merge kernel. GCam derives k_detail and k_denoise per shot from an SNR curve; k_stretch (3) and k_shrink (1.5) are constants. Each value stays GCam's own unless you override it.")
+            .font(.footnote).foregroundColor(.secondary)
+        gcam84KernelRow("k_detail", \.gcam84_k_detail_override, \.gcam84_k_detail, 0, 0.1...1.0,
+                        "Base size of the merge kernel. Larger = wider kernel = softer, smoother result; smaller = sharper but noisier.")
+        gcam84KernelRow("k_denoise", \.gcam84_k_denoise_override, \.gcam84_k_denoise, 1, 1.0...8.0,
+                        "How much the kernel widens (blurs) in flat, noisy areas. Higher = stronger smoothing there.")
+        gcam84KernelRow("k_stretch", \.gcam84_k_stretch_override, \.gcam84_k_stretch, 2, 1.0...6.0,
+                        "Elongation of the kernel ALONG edges (GCam 3). Higher = smoother edges, less noise along them.")
+        gcam84KernelRow("k_shrink", \.gcam84_k_shrink_override, \.gcam84_k_shrink, 3, 0.5...4.0,
+                        "Narrowing of the kernel ACROSS edges (GCam 1.5). Higher = crisper edges.")
+    }
+
+    /// "Wronski merge": commit 88759c3's kernel-regression merge in place of SABRE's merge, with its own fixed kernel
+    /// values (defaults 0.17 / 1.0 / 3 / 1). One view (keeps the ViewBuilder blocks small).
+    private var gcam84WronskiRows: some View {
+        let on = cam.tuningParams.gcam84_wronski
+        return VStack(alignment: .leading, spacing: 6) {
+            Toggle("Wronski merge (88759c3, not Google)", isOn: $cam.tuningParams.gcam84_wronski)
+            Text("Replaces only SABRE's merge with the Wronski et al. kernel regression of FuzeFrame commit 88759c3. GCam's frame selection, alignment and robustness masks stay exactly GCam's and feed it; the result goes through GCam's resolve, DNG and finishing as before. Outputs are stamped \"merge: Wronski (88759c3)\". The four kernel values below are fixed (no SNR auto-tune); the SABRE kernel values above do not apply while this is on.")
+                .font(.footnote).foregroundColor(.secondary)
+            if on {
+                ispRow("Wronski k_detail", $cam.tuningParams.gcam84_wronski_k_detail, 0.05...1.0, "%.2f")
+                Text("Base kernel size (default 0.17). Larger = softer and less noisy; smaller = sharper but noisier.")
+                    .font(.footnote).foregroundColor(.secondary)
+                ispRow("Wronski k_denoise", $cam.tuningParams.gcam84_wronski_k_denoise, 0.5...8.0, "%.2f")
+                Text("Kernel growth in flat areas (default 1.0; 88759c3's own SNR tuning used 3-5). Higher = smoother flat areas.")
+                    .font(.footnote).foregroundColor(.secondary)
+                ispRow("Wronski k_stretch", $cam.tuningParams.gcam84_wronski_k_stretch, 1.0...6.0, "%.2f")
+                Text("Elongation along edges (default 3).")
+                    .font(.footnote).foregroundColor(.secondary)
+                ispRow("Wronski k_shrink", $cam.tuningParams.gcam84_wronski_k_shrink, 0.5...4.0, "%.2f")
+                Text("Narrowing across edges (default 1).")
+                    .font(.footnote).foregroundColor(.secondary)
+                Button("Reset Wronski kernel to 0.17 / 1.0 / 3 / 1") {
+                    cam.tuningParams.resetGcam84Wronski()
+                }
+            }
+        }
+    }
+
+    /// Alignment tile size: GCam auto (its SNR curve) or a fixed 16 / 32 / 64.
+    private var gcam84AlignTileRow: some View {
+        let lastTile = cam.lastGcamAlignTile
+        let lastTileText: String = lastTile > 0
+            ? "GCam's own tile in the last shot: \(lastTile) px"
+            : "GCam's own tile is shown here after the first shot."
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Alignment tile size")
+            Picker("Alignment tile size", selection: $cam.tuningParams.gcam84_align_tile) {
+                Text("GCam auto").tag(0)
+                Text("16").tag(16)
+                Text("32").tag(32)
+                Text("64").tag(64)
+            }
+            .pickerStyle(.segmented)
+            Text(lastTileText)
+                .font(.footnote).foregroundColor(.secondary)
+            Text("GCam picks 16 px in daylight and 32 / 64 px in low light from the shot's SNR. Larger tiles are more robust to noise but follow local motion less. Only the alignment tile changes; the merge tile is unchanged.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
+    /// JPEG look on top of GCam 8.4's finishing (FuzeFrame controls; 1.0 = GCam's byte-identical JPEG).
+    private var gcam84LookSection: some View {
+        Section(header: Text("JPEG look (GCam 8.4 finishing)")) {
+            Text(cam.tuningParams.gcam84LookIsDefault ? "GCam 8.4 defaults" : "Modified (not GCam's look)")
+                .font(.footnote)
+                .foregroundColor(cam.tuningParams.gcam84LookIsDefault ? .secondary : .orange)
+            ispRow("Saturation", $cam.tuningParams.gcam84_look_saturation, 0.0...2.0, "%.2f")
+            ispRow("Contrast", $cam.tuningParams.gcam84_look_contrast, 0.5...1.5, "%.2f")
+            ispRow("Luma noise reduction", $cam.tuningParams.gcam84_nr_luma, 0.0...3.0, "%.2f")
+            ispRow("Chroma noise reduction", $cam.tuningParams.gcam84_nr_chroma, 0.0...3.0, "%.2f")
+            Text("JPEG only; the DNG is unaffected. These are FuzeFrame controls, not GCam's: saturation scales the colour (U / V) in GCam's 3D colour LUT, contrast is an S-curve through mid-grey on the LUT's luma, and noise reduction scales the noise thresholds of GCam's luma / chroma denoisers (0 = off). At 1.0 each, the JPEG is byte-identical to GCam's finishing.")
+                .font(.footnote).foregroundColor(.secondary)
+            Button("Reset JPEG to GCam 8.4 defaults") {
+                cam.tuningParams.resetGcam84Look()
+            }
+        }
+    }
+
     /// Google's alignment-corruption hook, reproduced exactly: merges the shot twice (robustness on / off).
     private var gcam84StressSection: some View {
         Section(header: Text("Robustness stress test")) {
             Toggle("Robustness stress test (Google's alignment corruption)", isOn: $cam.tuningParams.gcam84_stress)
-            Text("Switches on Google Camera 8.4's own debug hook (at the start of ConvertAlignment) that corrupts the alignment before the merge (reproduced bit-exactly): a fraction of the tiles is thrown about 64 px off at random and every tile vector gets random noise. The shot is then merged twice with the SAME corrupted alignment: robustness on (_stress_robustON) and robustness off (_stress_robustOFF), so you can see what the rejection catches. Saved masks are the robustness-on run's. Off by default.")
+            Text(verbatim: "Switches on Google Camera 8.4's own debug hook (at the start of ConvertAlignment) that corrupts the alignment before the merge (reproduced bit-exactly): a fraction of the tiles is thrown about 64 px off at random and every tile vector gets random noise. The shot is then merged twice with the SAME corrupted alignment, robustness on and robustness off, so you can see what the rejection catches. BOTH results are saved to Photos in the chosen format (DNG: both DNGs; JPG: both JPEGs) as separate photos named FuzeFrame_<time>_robustness_ON and FuzeFrame_<time>_robustness_OFF; after the shot the split button next to the thumbnail shows them side by side. A saved mask is the robustness-on run's. Off by default.")
                 .font(.footnote).foregroundColor(.secondary)
             if cam.tuningParams.gcam84_stress {
                 gcam84StressControls
@@ -1176,11 +1396,25 @@ struct CameraView: View {
         }
     }
 
-    /// GCam-style mask PNGs saved to Photos beside the output.
+    /// The one GCam-style mask PNG saved to Photos beside the output.
     private var gcam84MaskSection: some View {
         Section(header: Text("Robustness mask")) {
             Toggle("Save robustness mask", isOn: $cam.tuningParams.gcam84_sabre_save_mask)
-            Text("Saves GCam-style masks to Photos beside the output: per comparison frame the rejection weight and the dilated weight (white = merged), the fraction of frames merged and the merge count map.")
+            Text(verbatim: "Saves ONE extra PNG to Photos beside the output (FuzeFrame_<time>_robustness_mask.png): GCam's accumulated robustness mask over all frames, i.e. per pixel the fraction of frames that were merged (white = every frame merged, darker = fewer frames merged there, i.e. frames rejected). With the stress test it is the robustness-ON run's mask. Off by default.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
+    /// OIS during burst: the toggle, whether the current camera / format supports it, and what it does.
+    private var oisRows: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("OIS during burst", isOn: $cam.tuningParams.gcam84_burst_ois)
+            Text(cam.oisBracketSupported
+                 ? "Supported on the current camera."
+                 : "Not supported on this camera/format: bursts are captured without OIS (the engine records \"requested but not supported\").")
+                .font(.footnote)
+                .foregroundColor(cam.oisBracketSupported ? .secondary : .orange)
+            Text("Keeps optical image stabilization on while the burst is taken. iOS only lets an app turn OIS on explicitly for bracketed captures, so the burst is taken as RAW brackets (as many frames per bracket as the camera allows) at exactly the locked exposure and ISO. After the shot the status line says on how many frames the camera reported OIS active; the state is recorded in the DNG's provenance. Zero-shutter-lag frames (taken before the shutter) cannot use it and are reported as not applied. Off by default.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
@@ -1228,10 +1462,12 @@ struct CameraView: View {
             Form {
                 Section(header: Text("Camera")) {
                     Toggle("Shutter Sound", isOn: $cam.shutterSoundEnabled)
+                    oisRows
                 }
                 unlimitedShootingSection
                 gcam84LibrarySection
                 gcam84RobustnessSection
+                gcam84LookSection
                 gcam84MaskSection
                 gcam84StressSection
             }

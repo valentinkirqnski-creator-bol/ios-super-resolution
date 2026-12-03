@@ -1,0 +1,45 @@
+// Minimal stand-in for <metal_stdlib> (tools/gcam84_wronski only): lets core/gcam84/wronski/Wronski84Kernels.metal (and
+// the SABRE port's sb84_*.h it includes) compile as C++ and RUN on the CPU -- the PC mirror of the Wronski Metal path.
+// A superset of tools/gcam84_sabre/msl_shim/metal_stdlib: address-space keywords, scalar types, uint2, as_type, and
+// the metal:: functions the kernels call. Every function is the libm one the CPU build (wr84_merge.cpp) calls, so the
+// shim run is bit-identical to the CPU device by construction of the shared source, not by accident of the shim.
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#define kernel
+#define device
+#define constant const
+#define thread
+
+namespace metal {
+typedef unsigned int uint;
+typedef unsigned short ushort;
+typedef unsigned char uchar;
+struct uint2 {
+    unsigned x, y;
+    uint2(unsigned a = 0, unsigned b = 0) : x(a), y(b) {}
+};
+inline float floor(float v) { return std::floor(v); }
+inline float fabs(float v) { return std::fabs(v); }
+inline float fma(float a, float b, float c) { return std::fma(a, b, c); }
+inline float trunc(float v) { return std::trunc(v); }
+inline float round(float v) { return std::round(v); }
+inline float copysign(float a, float b) { return std::copysign(a, b); }
+inline bool isfinite(float v) { return std::isfinite(v); }
+namespace precise {
+inline float sqrt(float v) { return std::sqrt(v); }
+inline float exp(float v) { return std::exp(v); }
+}  // namespace precise
+}  // namespace metal
+using metal::uint;
+using metal::ushort;
+using metal::uchar;
+using metal::uint2;
+template <typename T, typename F> inline T as_type(F f) {
+    static_assert(sizeof(T) == sizeof(F), "as_type size");
+    T t;
+    std::memcpy(&t, &f, sizeof t);
+    return t;
+}

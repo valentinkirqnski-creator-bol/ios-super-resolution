@@ -729,6 +729,8 @@ struct Sb84RejectP {
     float boost, boost_var, motion_thresh;
     float cdm[2];             // color_difference_multiplier (rgb, green-only)
     float k_green, k_rgb;     // kFilterVarianceScale (green-only, rgb)
+    float pre[6];             // global pre-alignment (NOT Google's): flow += (pre0 u + pre1 v + pre2, pre3 u + pre4 v + pre5)
+    int pre_on;               //   in texture units, added to the residual tile flow; 0 = GCam's exact path
     int W, H, GW, GH, tw, th, uw, uh;
 };
 struct Sb84DilateP {
@@ -748,6 +750,8 @@ struct Sb84MergeP {
     float border[4];          // 1.5 raw px
     float cov_rg[4], cov_b[2];
     float frame_w;            // frame_info.w (0 for the base frame)
+    float pre[6];             // global pre-alignment (as Sb84RejectP); pre_on 0 = GCam's exact path
+    int pre_on;
     int W, H, GW, GH, QW, QH, tw, th;
     int type_off_x, type_off_y;   // CFA type offset (RGGB (1,1), GRBG (0,1), GBRG (1,0), BGGR (0,0))
     int OW, y0, rows;         // output grid width, band start row, band rows
@@ -851,14 +855,14 @@ inline void sb84_bicubic_abs(sb84_alu_t alu, SB84_DEV const sb84_u16 *t, int w, 
     for (int a = 0; a < 2; ++a) {
         const float x = sb84_mad(uv[a], tsz[a], 0.5f);
         const float iuv = sb84_floor(x);
-        const float f = x - iuv;
+        const float f = )SB84",
+R"SB84(x - iuv;
         const float s6 = SB84_K_1_6;
         const float w0 = s6 * sb84_mad(f, sb84_mad(f, -f + 3.0f, -3.0f), 1.0f);
         const float w1 = s6 * sb84_mad(f * f, sb84_mad(3.0f, f, -6.0f), 4.0f);
         const float w2 = s6 * sb84_mad(f, sb84_mad(f, sb84_mad(-3.0f, f, 3.0f), 3.0f), 1.0f);
         const float ff = f * f;
-        const float w)SB84",
-R"SB84(3 = s6 * (ff * f);
+        const float w3 = s6 * (ff * f);
         g0[a] = w0 + w1;
         g1[a] = w2 + w3;
         const float h0 = -1.0f + sb84_g_div(alu, w1, g0[a]);
@@ -1045,7 +1049,12 @@ inline sb84_u32 sb84_reject_pixel(sb84_alu_t alu, Sb84RejectP P, SB84_DEV const 
     const int fxi = sb84_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
     const int fyi = sb84_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
     const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
-    const float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]), fl2 = sb84_h2f(flow[fo + 2]);
+    float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]);
+    const float fl2 = sb84_h2f(flow[fo + 2]);
+    if (P.pre_on != 0) {   // global pre-alignment (not Google's): the model's per-pixel displacement + the residual tile flow
+        fl0 = fl0 + sb84_mad(tcx, P.pre[0], sb84_mad(tcy, P.pre[1], P.pre[2]));
+        fl1 = fl1 + sb84_mad(tcx, P.pre[3], sb84_mad(tcy, P.pre[4], P.pre[5]));
+    }
     float wu = tcx + fl0, wv = tcy + fl1;
     sb84_mirror(wu, wv, P.border[0], P.border[1], P.border[2], P.border[3]);
     float unblocker = sb84_sample_u8(alu, unb, P.uw, P.uh, tcx * P.unb_scale[0], tcy * P.unb_scale[1]);
@@ -1073,7 +1082,8 @@ inline sb84_u32 sb84_reject_pixel(sb84_alu_t alu, Sb84RejectP P, SB84_DEV const 
     const float minv = green_only ? rn[1] : sb84_dot13(rn[0], rn[1], rn[2]);
     float boost = 1.0f;
     if (R[3] > P.boost_var * minv && prior) boost = P.boost;
-    float nvar[3];
+    f)SB84",
+R"SB84(loat nvar[3];
     for (int c = 0; c < 3; ++c) nvar[c] = rn[c] + cn[c];
     pv = pv * 2.0f;
     float d2[3];
@@ -1090,8 +1100,7 @@ inline sb84_u32 sb84_reject_pixel(sb84_alu_t alu, Sb84RejectP P, SB84_DEV const 
     return sb84_to_unorm8(1.0f - weight);
 }
 
-// ----------------------------------------------)SB84",
-R"SB84(-------------------- dilate (passes84.h dilate_pixel), quarter resolution
+// ------------------------------------------------------------------ dilate (passes84.h dilate_pixel), quarter resolution
 // 5 x 5 rejection texels around the output centre; 1 - (sum - 0.2) / 2 -> R8 code
 inline sb84_u32 sb84_dilate_pixel(sb84_alu_t alu, Sb84DilateP P, SB84_DEV const sb84_u8 *rej, float tcx, float tcy) {
     float r = 0.0f, g[4];
@@ -1151,6 +1160,10 @@ inline void sb84_merge_pixel(sb84_alu_t alu, Sb84MergeP P, SB84_DEV const sb84_u
         const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
         fl0 = sb84_h2f(flow[fo]);
         fl1 = sb84_h2f(flow[fo + 1]);
+        if (P.pre_on != 0) {   // global pre-alignment (not Google's), as in the rejection pass
+            fl0 = fl0 + sb84_mad(tcx, P.pre[0], sb84_mad(tcy, P.pre[1], P.pre[2]));
+            fl1 = fl1 + sb84_mad(tcx, P.pre[3], sb84_mad(tcy, P.pre[4], P.pre[5]));
+        }
     }
     float su = tcx + fl0, sv = tcy + fl1;
     sb84_mirror(su, sv, P.border[0], P.border[1], P.border[2], P.border[3]);
@@ -1282,7 +1295,8 @@ kernel void sb84_k_accum(constant Sb84AccumP &p [[buffer(0)]], device const ucha
                          uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.QW || (int)gid.y >= p.QH) return;
     const sb84_i64 i = (sb84_i64)gid.y * p.QW + gid.x;
-    accum[i] = (uchar)sb84_accum_pixel(alu, p, dil, tqx[gid.x], tqy[gid.y], (uint)accum[i]);
+    accum[i] = (uchar)sb84_accum_pixel(alu, p, dil, tqx[gid.x], tqy[gid.)SB84",
+R"SB84(y], (uint)accum[i]);
 }
 
 // one frame into the six fp16 accumulators of the output band rows [y0, y0 + rows)
@@ -1296,8 +1310,7 @@ kernel void sb84_k_merge(constant Sb84MergeP &p [[buffer(0)]], device const ucha
     uint a6[6];
     for (int c = 0; c < 6; ++c) a6[c] = (uint)acc[i + c];
     sb84_merge_pixel(alu, p, raw, cov, dil, flow, tcx[gid.x], tcy[p.y0 + (int)gid.y], a6);
-    for (int c = 0; c )SB84",
-R"SB84(< 6; ++c) acc[i + c] = (ushort)a6[c];
+    for (int c = 0; c < 6; ++c) acc[i + c] = (ushort)a6[c];
 }
 
 // normalise the band: RGBA16F

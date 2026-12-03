@@ -142,7 +142,10 @@ void params_static_luts(const Lib& lib, std::vector<int16_t>& lut_s6, std::vecto
 namespace f84 {
 // Apply3DLutHalide x2: 25x25x25x3 int16 ([c][b][g][r], dim0 = R) from the colour-look parameters in the blob
 // (FRP+0xc4 saturation, +0xc8, +0xcc keep-green flag, +0xd0 / +0xd4 contrast, +0xd8 mode).
-bool params_lut3d(const Lib& lib, const uint8_t* frp_blob, std::vector<int16_t>& lut, std::string& err);
+// look_saturation / look_contrast: FuzeFrame's JPEG look controls (not GCam; 1 = GCam's LUT byte for byte): U / V
+// scaled about neutral, and an S-curve on Y through mid-grey, applied to each LUT entry before quantisation.
+bool params_lut3d(const Lib& lib, const uint8_t* frp_blob, std::vector<int16_t>& lut, std::string& err,
+                  float look_saturation = 1.0f, float look_contrast = 1.0f);
 }  // namespace f84
 
 namespace f84 {

@@ -32,8 +32,8 @@ struct Image {
 using ProgressFn = std::function<void(const std::string &, float)>;
 
 struct Config {
-    // Output mode: scale <= 1.5 -> SABRE 1x (12 MP merge; JPEG: finishing + RAISR 2x -> 48 MP),
-    // else SABRE on the 2x output grid (48 MP).
+    // Output mode: scale <= 1.5 -> SABRE on the raw grid (1x: 12 MP; 2x zoom: 3 MP), else SABRE on the 2x output grid
+    // (1x: 48 MP; 2x zoom: 12 MP).
     float scale = 1.0f;
 
     // Capture metadata for the output DNG's IFD0 (captured raw buffers only; imported DNGs carry their own tags).
@@ -44,11 +44,11 @@ struct Config {
     float color_matrix[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
 
     // ---- GCam 8.4.167 SABRE (core/gcam84/sabre/sabre84_app.cpp; README.md there)
-    // GCam-style masks beside the output (post84.py encodings): <stem>_gcam84emu_frame<k>_rejection_weight.png,
-    // _frame<k>_dilated_weight.png, _fraction_of_frames_merged.png, _merge_count_map.png
+    // GCam's accumulated robustness mask over all frames beside the output (post84.py encoding):
+    // <stem>_gcam84emu_fraction_of_frames_merged.png (the only mask the app writes)
     bool gcam84_sabre_save_mask = false;
-    // JPEG output: the merge goes through the GCam 8.4 finishing port (core/gcam84/finish) -> <stem>.gcam84.jpg
-    // (1x: finishing at 12 MP + RAISR 2x -> 48 MP; 2x: the 48 MP merge as is)
+    // JPEG output: the merge goes through the GCam 8.4 finishing port (core/gcam84/finish) -> <stem>.gcam84.jpg,
+    // finished at the merge size (gcam84_raisr: + RAISR2020 x2 at the 12MP setting)
     bool gcam84_sabre_jpeg = false;
     // GCam's shot-level frame selection (base frame, merge order, drops) before the merge (GCam's own behaviour)
     bool gcam84_frame_selection = true;
@@ -77,6 +77,35 @@ struct Config {
     bool gcam84_stress = false;
     float gcam84_stress_p = 0.2f;       // corrupted tile fraction (GCam flag object, vaddr 0x5ccbf90)
     float gcam84_stress_sigma = 1.0f;   // vector noise sigma in gray px (GCam flag object, vaddr 0x5ccbfe8)
+    // GCam's 2x digital zoom: the centre crop of the sensor (2016 x 1512 of 4032 x 3024), as GCam 8.4 computes it.
+    // scale <= 1.5 (12MP): merged on its raw grid -> 3 MP (Google's real zoom2x); scale > 1.5 (48MP): merged onto the 2x
+    // grid -> 12 MP (Google's Run with the 7 size patches, gcam84_sabre.exe --mode zoom2x_2xgrid).
+    bool gcam84_zoom2x = false;
+    // JPEG at the 12MP setting (scale <= 1.5): finished at the merge size, then GCam 8.4's ResampleRAISR2020 x2 (1x: 12 ->
+    // 48 MP; 2x zoom: 3 -> 12 MP = GCam 8.4's own 2x shot). Ignored at 48MP; the DNG is not affected.
+    bool gcam84_raisr = false;
+    // Global pre-alignment before SABRE's alignment (NOT Google's algorithm; outputs stamped "+ global prealign").
+    bool gcam84_prealign = false;
+    // Capture OIS state (Swift): -1 not applicable (imported DNGs), 0 off, 1 requested and supported (burst taken as
+    // bracketed captures with lens stabilisation), 2 requested but not supported by the camera / format.
+    int gcam84_ois = -1;
+    int gcam84_ois_active_frames = 0, gcam84_ois_frames = 0;
+    // Merge-kernel parameters (SABRE params p0 / p1 / p4 / p5); < 0 = GCam's per-shot value (bit-exact default path).
+    float gcam84_k_detail = -1.f, gcam84_k_denoise = -1.f, gcam84_k_stretch = -1.f, gcam84_k_shrink = -1.f;
+    // "Wronski merge" (NOT Google's): only SABRE's merge + normalise are replaced by the Wronski et al. kernel regression of
+    // the app's commit 88759c3 (core/gcam84/wronski); GCam's frame selection, alignment (+ prealign), robustness masks,
+    // resolve, DNG and finishing are unchanged. Its kernel: k_detail / k_denoise / k_stretch / k_shrink FIXED (no SNR
+    // auto-tune; 88759c3's own SNR lerp still sets D_th / D_tr). The SABRE kernel overrides above do not reach its output.
+    bool gcam84_wronski = false;
+    float gcam84_wronski_k_detail = 0.17f, gcam84_wronski_k_denoise = 1.0f, gcam84_wronski_k_stretch = 3.0f,
+          gcam84_wronski_k_shrink = 1.0f;
+    // Alignment tile size: 0 = GCam's SNR curve (exact path; 16 in daylight, 32 / 64 in low light), else forced 16 / 32 / 64.
+    int gcam84_align_tile = 0;
+    // JPEG look in the GCam 8.4 finishing (NOT GCam; 1 = GCam's own finishing byte for byte; JPEG only):
+    float gcam84_look_saturation = 1.f;   // 0 .. 2, U / V of the 3D colour LUT about neutral
+    float gcam84_look_contrast = 1.f;     // 0.5 .. 1.5, S-curve on Y through mid-grey
+    float gcam84_nr_luma = 1.f;           // 0 .. 3, x LumaDenoise noise variances
+    float gcam84_nr_chroma = 1.f;         // 0 .. 3, x ChromaDenoise noise variances
     std::string gcam84_lib_path;   // the user-imported libgcastartup.so (8.4.167 arm64, md5-checked; read at run time)
     std::string gcam84_alu_path;   // Resources: gcam84/sabre84_alu.bin (GPU-model tables, zlib-packed)
 };

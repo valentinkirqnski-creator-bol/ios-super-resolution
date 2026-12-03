@@ -39,6 +39,11 @@ c "$SB/sabre84_io.cpp" sabre84_io
 c "$SB/sabre84_engine.cpp" sabre84_engine -mno-avx
 c "$HERE/shim_kernels.cpp" shim_kernels -mno-avx
 c "$HERE/shim_device.cpp" shim_device -mno-avx
+# the Wronski merge (core/gcam84/wronski) + its Metal kernels through msl_shim (EngineOptions::wronski, --wronski)
+python -I "$ROOT/tools/gcam84_wronski/gen_metal_src.py" --check
+c "$ROOT/core/gcam84/wronski/wr84_merge.cpp" wr84_merge -mno-avx
+c "$ROOT/tools/gcam84_wronski/wr84_shim_kernels.cpp" wr84_shim_kernels -mno-avx
+c "$ROOT/tools/gcam84_wronski/wr84_shim_device.cpp" wr84_shim_device -mno-avx
 $CXX -static -mno-avx "$HERE/sabre84_pc.cpp" $objs "$LIBRAW_LIB" -lws2_32 -lpsapi -o "$OUT/sabre84_pc.exe"
 echo "built $OUT/sabre84_pc.exe"
 # JPEG path end to end: the engine + the GCam 8.4 finishing port (core/gcam84/finish, its own flags; CPU)

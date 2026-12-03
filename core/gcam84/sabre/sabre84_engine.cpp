@@ -3,6 +3,8 @@
 #include "sabre84_engine.h"
 
 #include <algorithm>
+#include <memory>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -93,17 +95,160 @@ void parallel_rows(int n, const std::function<void(int)> &body) {
     for (auto &x : th) x.join();
 }
 
-// the frames in merge order, moved out of the caller's vector and moved back at the end (keep_frames: a second run)
+// ---- global pre-alignment (NOT Google's; EngineOptions::prealign)
+// Robust global fit (affine, or similarity) to GCam's own tile flow of one alternate frame. Tile fx's vector was chosen on the window
+// [S fx - tdx, S fx - tdx + tile) of the level-0 gray (absolute coordinates; tdx = jitter - shift, tile = min(2S, cap)),
+// i.e. it measures the displacement at that window's centre. Coordinates of the model: guide pixels of the view
+// (q = absolute gray - g0). Iteratively trimmed least squares (3 sigma of the median residual, clamped to [0.25, thr_cap]).
+PrealignModel84 fit_similarity84(const gcam84::Flow &f, const gcam84::AlignParams &prm, int jx, int jy, int gx0, int gy0,
+                                 int GW, int GH, bool affine, double thr_cap) {
+    PrealignModel84 m;
+    const gcam84::TileField &F = f.field;
+    const int S = prm.flow_stride, cap = prm.tile_size, tile = std::min(2 * S, cap), shift = (cap - tile) / 2;
+    const double half = (tile - 1) * 0.5, cx = GW * 0.5, cy = GH * 0.5;
+    std::vector<double> px, py, qx, qy;   // p = window centre - image centre; q = p + displacement
+    for (int ty = F.y0 + 2; ty < F.y0 + F.h - 2; ++ty)
+        for (int tx = F.x0 + 2; tx < F.x0 + F.w - 2; ++tx) {
+            const double X = (double)(S * tx - (jx - shift)) + half - gx0, Y = (double)(S * ty - (jy - shift)) + half - gy0;
+            if (X < 8 || Y < 8 || X > GW - 9 || Y > GH - 9) continue;
+            const double dx = F.at(0, tx, ty), dy = F.at(1, tx, ty);
+            if (!std::isfinite(dx) || !std::isfinite(dy)) continue;
+            px.push_back(X - cx); py.push_back(Y - cy);
+            qx.push_back(X - cx + dx); qy.push_back(Y - cy + dy);
+        }
+    const size_t n = px.size();
+    m.tiles = (int)n;
+    if (n < 30) return m;
+    std::vector<char> in(n, 1);
+    std::vector<double> e(n);
+    double a = 1, b = 0, tx = 0, ty = 0;
+    if (affine) {   // general 2x3 affine (handles the keystone / shear part of a hand rotation about the other axes)
+        double A6[6] = {1, 0, 0, 0, 1, 0};
+        for (int it = 0; it < 8; ++it) {
+            double M[3][3] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, bx[3] = {0, 0, 0}, by[3] = {0, 0, 0};
+            int ni0 = 0;
+            for (size_t i = 0; i < n; ++i)
+                if (in[i]) {
+                    const double v[3] = {px[i], py[i], 1.0};
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) M[r][c] += v[r] * v[c];
+                        bx[r] += v[r] * qx[i];
+                        by[r] += v[r] * qy[i];
+                    }
+                    ++ni0;
+                }
+            if (ni0 < 30) return m;
+            // 3x3 solve (Cramer)
+            const double det = M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
+                               M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+            if (!(std::fabs(det) > 0)) return m;
+            auto solve = [&](const double *rhs, double *x) {
+                for (int k = 0; k < 3; ++k) {
+                    double T[3][3];
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c) T[r][c] = c == k ? rhs[r] : M[r][c];
+                    x[k] = (T[0][0] * (T[1][1] * T[2][2] - T[1][2] * T[2][1]) - T[0][1] * (T[1][0] * T[2][2] - T[1][2] * T[2][0]) +
+                            T[0][2] * (T[1][0] * T[2][1] - T[1][1] * T[2][0])) / det;
+                }
+            };
+            solve(bx, A6);
+            solve(by, A6 + 3);
+            for (size_t i = 0; i < n; ++i) {
+                const double ex = A6[0] * px[i] + A6[1] * py[i] + A6[2] - qx[i], ey = A6[3] * px[i] + A6[4] * py[i] + A6[5] - qy[i];
+                e[i] = std::sqrt(ex * ex + ey * ey);
+            }
+            std::vector<double> s(e);
+            std::nth_element(s.begin(), s.begin() + (ptrdiff_t)(n / 2), s.end());
+            const double thr = std::max(0.25, std::min(thr_cap, 3.0 * 1.4826 * s[n / 2]));
+            int ni = 0;
+            double ss = 0;
+            for (size_t i = 0; i < n; ++i) { in[i] = e[i] < thr; if (in[i]) { ++ni; ss += e[i] * e[i]; } }
+            m.inliers = ni;
+            m.rms = ni ? std::sqrt(ss / ni) : 0.0;
+        }
+        const double det2 = A6[0] * A6[4] - A6[1] * A6[3];
+        m.scale = det2 > 0 ? std::sqrt(det2) : 0.0;
+        m.rot_deg = std::atan2(A6[3] - A6[1], A6[0] + A6[4]) * 180.0 / 3.14159265358979323846;
+        m.tx = A6[2]; m.ty = A6[5];
+        if (m.inliers < std::max(30, (int)(0.25 * (double)n)) || std::fabs(m.rot_deg) > 10.0 || m.scale < 0.9 || m.scale > 1.1) return m;
+        // alt(q) = c + A (q - c) + t
+        m.m[0] = A6[0]; m.m[1] = A6[1]; m.m[2] = cx + A6[2] - (A6[0] * cx + A6[1] * cy);
+        m.m[3] = A6[3]; m.m[4] = A6[4]; m.m[5] = cy + A6[5] - (A6[3] * cx + A6[4] * cy);
+        m.on = true;
+        return m;
+    }
+    for (int it = 0; it < 8; ++it) {
+        double sw = 0, mpx = 0, mpy = 0, mqx = 0, mqy = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (in[i]) { sw += 1; mpx += px[i]; mpy += py[i]; mqx += qx[i]; mqy += qy[i]; }
+        if (sw < 30) return m;
+        mpx /= sw; mpy /= sw; mqx /= sw; mqy /= sw;
+        double num_a = 0, num_b = 0, den = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (in[i]) {
+                const double Px = px[i] - mpx, Py = py[i] - mpy, Qx = qx[i] - mqx, Qy = qy[i] - mqy;
+                num_a += Px * Qx + Py * Qy;
+                num_b += Px * Qy - Py * Qx;
+                den += Px * Px + Py * Py;
+            }
+        if (!(den > 0)) return m;
+        a = num_a / den; b = num_b / den;
+        tx = mqx - (a * mpx - b * mpy); ty = mqy - (b * mpx + a * mpy);
+        for (size_t i = 0; i < n; ++i) {
+            const double ex = a * px[i] - b * py[i] + tx - qx[i], ey = b * px[i] + a * py[i] + ty - qy[i];
+            e[i] = std::sqrt(ex * ex + ey * ey);
+        }
+        std::vector<double> s(e);
+        std::nth_element(s.begin(), s.begin() + (ptrdiff_t)(n / 2), s.end());
+        const double thr = std::max(0.25, std::min(thr_cap, 3.0 * 1.4826 * s[n / 2]));
+        int ni = 0;
+        double ss = 0;
+        for (size_t i = 0; i < n; ++i) { in[i] = e[i] < thr; if (in[i]) { ++ni; ss += e[i] * e[i]; } }
+        m.inliers = ni;
+        m.rms = ni ? std::sqrt(ss / ni) : 0.0;
+    }
+    const double sc = std::sqrt(a * a + b * b), rot = std::atan2(b, a) * 180.0 / 3.14159265358979323846;
+    m.scale = sc; m.rot_deg = rot; m.tx = tx; m.ty = ty;
+    if (m.inliers < std::max(30, (int)(0.25 * (double)n)) || std::fabs(rot) > 10.0 || sc < 0.9 || sc > 1.1) return m;
+    // alt(q) = c + A (q - c) + t  ->  A q + (c + t - A c)
+    m.m[0] = a; m.m[1] = -b; m.m[2] = cx + tx - (a * cx - b * cy);
+    m.m[3] = b; m.m[4] = a;  m.m[5] = cy + ty - (b * cx + a * cy);
+    m.on = true;
+    return m;
+}
+
+// the frames in merge order, moved out of the caller's vector and moved back at the end (keep_frames: a second run).
+// A cropped view (zoom modes) keeps the full frame aside when the caller wants the frames back (keep_frames), so the
+// second run crops the full frame again, not the crop.
 struct OrderedFrames {
     std::vector<RawFrame> &src;
     std::vector<int> order;
     std::vector<RawFrame> v;
+    std::vector<std::vector<uint16_t>> full;   // keep_frames + crop: the uncropped pixels
+    std::vector<int> full_w, full_h;
     explicit OrderedFrames(std::vector<RawFrame> &s) : src(s) {}
     void take(const std::vector<int> &o) {
         order = o;
         for (int i : o) v.push_back(std::move(src[(size_t)i]));
     }
+    // crop frame k to (cx0, cy0, cw, ch); keep = keep its full pixels for the caller
+    void crop(size_t k, int cx0, int cy0, int cw, int ch, bool keep) {
+        RawFrame &f = v[k];
+        std::vector<uint16_t> c((size_t)cw * ch);
+        for (int y = 0; y < ch; ++y) std::memcpy(&c[(size_t)y * cw], &f.px[(size_t)(y + cy0) * f.w + cx0], (size_t)cw * 2);
+        if (keep) {
+            if (full.size() < v.size()) { full.resize(v.size()); full_w.assign(v.size(), 0); full_h.assign(v.size(), 0); }
+            full[k].swap(f.px);
+            full_w[k] = f.w;
+            full_h[k] = f.h;
+        }
+        f.px.swap(c);
+        f.w = cw;
+        f.h = ch;
+    }
     ~OrderedFrames() {
+        for (size_t i = 0; i < v.size(); ++i)
+            if (i < full.size() && full_w[i] > 0) { v[i].px.swap(full[i]); v[i].w = full_w[i]; v[i].h = full_h[i]; }
         for (size_t i = 0; i < order.size() && i < v.size(); ++i) src[(size_t)order[i]] = std::move(v[i]);
     }
 };
@@ -135,7 +280,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     const double t0 = now_s();
     res = EngineResult();
     auto progress = [&](const std::string &s, float f) { if (opt.progress) opt.progress(s, f); };
-    const char *mode_name = opt.mode == Mode::Full2x ? "2x" : "1x";
+    const char *mode_name = mode_name84(opt.mode);
     std::vector<SbBuf84> owned;   // released at the end
     // ---- diagnostics (EngineResult::diag) and the empty-output guard's counters
     size_t dg_total = 0, dg_max = 0;
@@ -166,14 +311,29 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                       (double)res.rob.unb_offset, (double)res.rob.fvs_green, (double)res.rob.fvs_rgb, (double)res.rob.green_ratio,
                       (double)res.rob.dilate_bias, (double)res.rob.dilate_div, (double)res.rob.noise_mult);
         d += b;
+        std::snprintf(b, sizeof b, "  merge kernel %s: k_detail %.6g k_denoise %.6g k_stretch %.6g k_shrink %.6g (GCam %.6g / %.6g / %.6g / %.6g)\n",
+                      opt.kern.is_default() ? "GCam" : "OVERRIDDEN", (double)res.k_used[0], (double)res.k_used[1],
+                      (double)res.k_used[2], (double)res.k_used[3], (double)res.k_gcam[0], (double)res.k_gcam[1],
+                      (double)res.k_gcam[2], (double)res.k_gcam[3]);
+        d += b;
+        if (opt.prealign) {
+            d += "  global pre-alignment (NOT Google's):";
+            for (size_t k = 1; k < res.prealign.size(); ++k) {
+                const PrealignModel84 &m = res.prealign[k];
+                std::snprintf(b, sizeof b, " f%zu %s rot %.3f deg scale %.5f t (%.2f, %.2f) inliers %d/%d rms %.3f;", k,
+                              m.on ? "on" : "OFF", m.rot_deg, m.scale, m.tx, m.ty, m.inliers, m.tiles, m.rms);
+                d += b;
+            }
+            d += "\n";
+        }
         const std::string inf = dev.info();
         d += "  device: " + (inf.empty() ? std::string(dev.name()) : inf) + "\n";
         std::snprintf(b, sizeof b, "  device buffers: %.1f MB allocated (peak %.1f MB), largest %.1f MB, ALU blob %.1f MB (file %.2f MB)\n",
                       dg_total / 1048576.0, dev.peak_bytes() / 1048576.0, dg_max / 1048576.0, res.alu_bytes / 1048576.0,
                       res.alu_file_bytes / 1048576.0);
         d += b;
-        std::snprintf(b, sizeof b, "  merge: %d bands, pixels with a zero weight sum %lld (first row %d)\n", dg_bands, dg_zero_w,
-                      dg_first_zero_w);
+        std::snprintf(b, sizeof b, "  merge: %d bands, pixels with a zero weight sum %lld (first row %d); mean fraction of frames merged %.4f\n",
+                      dg_bands, dg_zero_w, dg_first_zero_w, res.accum_mean_fraction);
         d += b;
         std::snprintf(b, sizeof b,
                       "  normalised: %lld colour values, zeros %.4f%%, non-finite %lld, max %.4g, all-zero bands %d (first row %d)\n",
@@ -187,6 +347,18 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         std::snprintf(b, sizeof b, "  GPU self-check: %lld of %lld texels differ%s%s\n", res.verify_mismatch, res.verify_checked,
                       res.verify_first.empty() ? "" : "; first: ", res.verify_first.substr(0, 200).c_str());
         d += b;
+        if (res.wronski) {
+            std::snprintf(b, sizeof b,
+                          "  merge: Wronski (88759c3) on %s: k_detail %.4g k_denoise %.4g k_stretch %.4g k_shrink %.4g, GAT alpha %.6g "
+                          "beta %.6g, brightness %.6g sigma %.6g SNR %.4g -> D_th %.6g D_tr %.6g; self-check %lld of %lld differ; "
+                          "pixels with a zero channel weight %lld\n",
+                          res.wronski_device.c_str(), (double)opt.wronski_prm.k_detail, (double)opt.wronski_prm.k_denoise,
+                          (double)opt.wronski_prm.k_stretch, (double)opt.wronski_prm.k_shrink, (double)res.wronski_d.alpha,
+                          (double)res.wronski_d.beta, (double)res.wronski_d.brightness, (double)res.wronski_d.sigma,
+                          (double)res.wronski_d.snr, (double)res.wronski_d.D_th, (double)res.wronski_d.D_tr, res.wronski_mismatch,
+                          res.wronski_checked, res.wronski_den0);
+            d += b;
+        }
         if (!dg_notes.empty()) d += "  notes: " + dg_notes + "\n";
         d += "  " + verdict + "\n";
         return d;
@@ -237,7 +409,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     }
     const int SW = frames_in[0].w, SH = frames_in[0].h;
     const int bayer = bayer_enum(frames_in[0]);
-    const double zoom = 1.0;   // 1x and full2x: the full frame
+    const double zoom = mode_is_zoom(opt.mode) ? 2.0 : 1.0;   // 1x and full2x: the full frame; zoom modes: GCam's 2x crop
     int cx0, cy0, cw, ch;
     mode_crop84(SW, SH, zoom, cx0, cy0, cw, ch);
     // ------------------------------------------------------------ shot-level frame selection (before Run)
@@ -276,14 +448,9 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     OrderedFrames ofr(frames_in);   // moves the frames back into frames_in at the end
     ofr.take(order);
     std::vector<RawFrame> &frames = ofr.v;
-    for (auto &f : frames) {   // crop to the view (1x / full2x: only a sensor that is not a multiple of 4 is cropped)
-        if (cw == f.w && ch == f.h) continue;
-        std::vector<uint16_t> c((size_t)cw * ch);
-        for (int y = 0; y < ch; ++y) std::memcpy(&c[(size_t)y * cw], &f.px[(size_t)(y + cy0) * f.w + cx0], (size_t)cw * 2);
-        f.px.swap(c);
-        f.w = cw;
-        f.h = ch;
-    }
+    for (size_t k = 0; k < frames.size(); ++k)   // crop to the view (zoom: the centre crop; 1x / full2x: only a sensor
+        if (cw != frames[k].w || ch != frames[k].h)   // that is not a multiple of 4)
+            ofr.crop(k, cx0, cy0, cw, ch, opt.keep_frames);
     res.frame_order = order;
     res.base_index = order[0];
     const int NF = (int)frames.size();
@@ -297,7 +464,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     if (mo.alignment_override != 0) return fail("MergeOptions alignment override (+0x64) is not reproduced");
     // ------------------------------------------------------------ shot setup
     progress("SABRE 8.4: shot setup", 0.02f);
-    const int OS = opt.mode == Mode::Full2x ? 2 : 1;   // output grid scale (full2x: rects A / B and the merge framebuffer in 2x px)
+    const int OS = mode_out_scale(opt.mode);   // output grid scale (2x grid: rects A / B and the merge framebuffer in 2x px)
     Shot84 s = setup_shot84(frames, SW, SH, cx0, cy0, bayer, &mo, OS);
     if (LIB.bad) return fail("libgcastartup.so: " + LIB.bad_what);
     const int W = s.W, H = s.H, GW = s.GW, GH = s.GH, QW = GW / 2, QH = GH / 2;
@@ -305,8 +472,26 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     const int tw = s.layout.tw, th = s.layout.th;
     res.W = W; res.H = H; res.GW = GW; res.GH = GH; res.QW = QW; res.QH = QH; res.OW = OW; res.OH = OH; res.frames = NF;
     res.sensor_w = SW; res.sensor_h = SH; res.crop_x0 = cx0; res.crop_y0 = cy0; res.bayer = bayer;
+    // alignment tile size: GCam's SNR curve (auto), or forced 16 / 32 / 64 (the aligner's whole schedule and the final regrid
+    // follow from it exactly as GCam's AlignBurst derives them from AlignOptions+0x08; the merge tile stays the MergeOptions one)
+    res.align_tile_gcam = s.align_tile;
+    if (opt.align_tile == 16 || opt.align_tile == 32 || opt.align_tile == 64) {
+        s.align_tile = opt.align_tile;
+        dg_notes += "alignment tile size forced to " + std::to_string(opt.align_tile) + " (GCam's curve: " +
+                    std::to_string(res.align_tile_gcam) + "); ";
+    }
     res.msl = s.msl; res.snr = s.snr; res.align_tile = s.align_tile; res.merge_tile = s.merge_tile;
     for (int i = 0; i < 4; ++i) { res.rectA[i] = s.rectA[i]; res.rectB[i] = s.rectB[i]; res.wb[i] = s.wb[i]; }
+    // merge-kernel parameters: GCam's per-shot p0 / p1 / p4 / p5, optionally overridden (only the guide pass reads them)
+    {
+        static const int kp[4] = {0, 1, 4, 5};
+        const float ov[4] = {opt.kern.k_detail, opt.kern.k_denoise, opt.kern.k_stretch, opt.kern.k_shrink};
+        for (int i = 0; i < 4; ++i) {
+            res.k_gcam[i] = s.p[kp[i]];
+            if (ov[i] > 0.0f) s.p[kp[i]] = ov[i];
+            res.k_used[i] = s.p[kp[i]];
+        }
+    }
     // kFilterVarianceScale (green-only, RGB) of the non-REJECTION_ONLY rejection shader, parsed from the shader text in
     // the library ("kFilterVarianceScale = green_only ? <g> : <rgb>;", second occurrence)
     float k_green = 0, k_rgb = 0;
@@ -467,9 +652,23 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         fso[2] = (float)s.jx[(size_t)k] * (1.0f / (float)GW);
         fso[3] = (float)s.jy[(size_t)k] * (1.0f / (float)GH);
     };
+    // the pre-alignment model of frame k as the kernels' per-pixel displacement in texture units (u = (q + 0.5) / GW):
+    // d_u = (m0 - 1) u + m1 (GH / GW) v + (m2 - 0.5 (m0 - 1) - 0.5 m1) / GW, d_v likewise; false = GCam's exact path
+    auto pre_of = [&](int k, float *pre) -> bool {
+        if (!opt.prealign || k <= 0 || (size_t)k >= res.prealign.size() || !res.prealign[(size_t)k].on) return false;
+        const double *M = res.prealign[(size_t)k].m, gw = GW, gh = GH;
+        pre[0] = (float)(M[0] - 1.0);
+        pre[1] = (float)(M[1] * gh / gw);
+        pre[2] = (float)((M[2] - 0.5 * (M[0] - 1.0) - 0.5 * M[1]) / gw);
+        pre[3] = (float)(M[3] * gw / gh);
+        pre[4] = (float)(M[4] - 1.0);
+        pre[5] = (float)((M[5] - 0.5 * M[3] - 0.5 * (M[4] - 1.0)) / gh);
+        return true;
+    };
     auto reject_params = [&](int k) {
         Sb84RejectP R;
         std::memset(&R, 0, sizeof R);
+        R.pre_on = pre_of(k, R.pre) ? 1 : 0;
         for (int i = 0; i < 4; ++i) { R.ts[i] = gts[i]; R.nsb[i] = nsb[i]; R.border[i] = b15[i]; }
         fso_of(k, R.fso);
         R.unb_scale[0] = R.unb_scale[1] = 1.0f;
@@ -516,8 +715,10 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     } catch (...) {
         return fail("alignment (base pyramid) failed");
     }
-    struct AlignOut { std::vector<uint16_t> tex; std::string err; bool done = false; };
+    struct AlignOut { std::vector<uint16_t> tex; std::string err; bool done = false; PrealignModel84 pre; };
     std::vector<AlignOut> aout((size_t)NF);
+    res.prealign.assign(opt.prealign ? (size_t)NF : 0, PrealignModel84());
+    const int g_x0 = araw[0].x0 / 2, g_y0 = araw[0].y0 / 2;   // absolute gray coordinate of guide pixel (0, 0)
     std::mutex amu;
     std::condition_variable acv;
     std::atomic<int> anext{1};
@@ -529,10 +730,39 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                 for (int k; !align_stop && (k = anext.fetch_add(1)) < NF;) {
                     std::vector<uint16_t> tex;
                     std::string err;
+                    PrealignModel84 pm;
                     try {
                         gcam84::Flow f = gcam84::align_frame(bp, araw[(size_t)k], prm);
+                        if (opt.prealign) {   // NOT Google's: similarity from GCam's tile flow, then the residual alignment
+                            pm = fit_similarity84(f, prm, s.jx[(size_t)k], s.jy[(size_t)k], g_x0, g_y0, GW, GH, opt.prealign_affine,
+                                                  opt.prealign_thr_cap);
+                            if (pm.on) {
+                                const double *M = pm.m, gx = g_x0, gy = g_y0;   // view guide px -> absolute gray px
+                                const double w[6] = {M[0], M[1], M[2] + gx - (M[0] * gx + M[1] * gy),
+                                                     M[3], M[4], M[5] + gy - (M[3] * gx + M[4] * gy)};
+                                f = gcam84::align_frame(bp, araw[(size_t)k], prm, w);
+                            }
+                        }
                         if (opt.flow_hook) opt.flow_hook(k, f);   // GCam's alignment-corruption hook (cpu/stress84.h) when set
                         tex = gcam84::to_flow_texture(f, 1.0f / (float)GW, 1.0f / (float)GH, true);
+                        if (pm.on && opt.prealign_keep_prior) {
+                            // GCam's motion prior / unblocker gate (plane 2: the 3x3 range of the median flow) from the
+                            // TOTAL flow (residual + the model at each tile's window centre), so robustness decides as
+                            // GCam would on this frame; only the geometry of the fetches changes
+                            gcam84::Flow ft = f;
+                            gcam84::TileField &F = ft.field;
+                            const int S = prm.flow_stride, cap = prm.tile_size, tl = std::min(2 * S, cap), sh = (cap - tl) / 2;
+                            const double half = (tl - 1) * 0.5;
+                            for (int ty = F.y0; ty < F.y0 + F.h; ++ty)
+                                for (int tx = F.x0; tx < F.x0 + F.w; ++tx) {
+                                    const double X = (double)(S * tx - (s.jx[(size_t)k] - sh)) + half - g_x0;
+                                    const double Y = (double)(S * ty - (s.jy[(size_t)k] - sh)) + half - g_y0;
+                                    F.at(0, tx, ty) += (float)(pm.m[0] * X + pm.m[1] * Y + pm.m[2] - X);
+                                    F.at(1, tx, ty) += (float)(pm.m[3] * X + pm.m[4] * Y + pm.m[5] - Y);
+                                }
+                            const std::vector<uint16_t> tt = gcam84::to_flow_texture(ft, 1.0f / (float)GW, 1.0f / (float)GH, true);
+                            for (size_t i = 2; i < tex.size() && i < tt.size(); i += 4) tex[i] = tt[i];
+                        }
                     } catch (const std::exception &e) {
                         err = std::string("alignment: ") + e.what();
                     } catch (...) {
@@ -542,6 +772,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                         std::lock_guard<std::mutex> lk(amu);
                         aout[(size_t)k].tex.swap(tex);
                         aout[(size_t)k].err = err;
+                        aout[(size_t)k].pre = pm;
                         aout[(size_t)k].done = true;
                     }
                     acv.notify_all();
@@ -607,6 +838,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
             std::unique_lock<std::mutex> lk(amu);
             acv.wait(lk, [&] { return aout[(size_t)k].done; });
             if (!aout[(size_t)k].err.empty()) { const std::string e = aout[(size_t)k].err; lk.unlock(); return fail(e); }
+            if (opt.prealign) res.prealign[(size_t)k] = aout[(size_t)k].pre;
         }
         std::vector<uint16_t> fl;
         fl.swap(aout[(size_t)k].tex);
@@ -628,7 +860,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                 opt.on_mask("rej", k, rj, GW, GH);
                 opt.on_mask("dil", k, dl, QW, QH);
             }
-            if (opt.save_masks) {   // post84.py: u8(255 - rejection), u8(dilated)
+            if (opt.save_masks && !opt.masks_accum_only) {   // post84.py: u8(255 - rejection), u8(dilated)
                 std::vector<uint8_t> w(gpx);
                 for (size_t i = 0; i < gpx; ++i) w[i] = (uint8_t)(255 - rj[i]);
                 const std::string a = mask_name("frame" + std::to_string(k) + "_rejection_weight.png");
@@ -642,15 +874,21 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     bp = gcam84::BasePyramid();   // the aligner's base pyramid is not needed any more
     std::vector<AlignOut>().swap(aout);
     if (opt.on_mask) opt.on_mask("accum", NF - 1, (const uint8_t *)b_accum.cpu, QW, QH);
-    if (opt.save_masks) {   // post84.py: frac = a / 255 * weight_scale / (N - 1) in float32, u8(rint(clip(frac) * 255))
+    {   // post84.py: frac = a / 255 * weight_scale / (N - 1) in float32, u8(rint(clip(frac) * 255))
         const uint8_t *a = (const uint8_t *)b_accum.cpu;
         std::vector<uint8_t> m(qpx);
+        double fsum = 0.0;
         for (size_t i = 0; i < qpx; ++i) {
             const float f = (((float)a[i] / 255.0f) * RV.weight_scale) / (float)(NF - 1);
-            m[i] = u8r(std::min(1.0f, std::max(0.0f, f)) * 255.0f);
+            const float fc = std::min(1.0f, std::max(0.0f, f));
+            fsum += fc;
+            m[i] = u8r(fc * 255.0f);
         }
-        const std::string f = mask_name("fraction_of_frames_merged.png");
-        if (write_png_gray8(f, m.data(), QW, QH)) res.mask_files.push_back(f);
+        res.accum_mean_fraction = qpx ? fsum / (double)qpx : 0.0;
+        if (opt.save_masks) {
+            const std::string f = mask_name("fraction_of_frames_merged.png");
+            if (write_png_gray8(f, m.data(), QW, QH)) res.mask_files.push_back(f);
+        }
     }
     // ------------------------------------------------------------ merge + normalise (bands) + resolve + outputs
     std::vector<Sb84MergeP> MP((size_t)NF);
@@ -662,6 +900,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         P.cov_rg[0] = s.p[8]; P.cov_rg[1] = s.p[9] - s.p[8]; P.cov_rg[2] = s.p[10]; P.cov_rg[3] = s.p[11] - s.p[10];
         P.cov_b[0] = s.p[12]; P.cov_b[1] = s.p[13] - s.p[12];
         P.frame_w = k ? 1.0f : 0.0f;
+        P.pre_on = pre_of(k, P.pre) ? 1 : 0;
         P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.QW = QW; P.QH = QH; P.tw = tw; P.th = th;
         P.type_off_x = (bayer == 1 || bayer == 4) ? 1 : 0;
         P.type_off_y = (bayer == 1 || bayer == 3) ? 1 : 0;
@@ -697,8 +936,66 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         dev.release(*b);
     }
     const int BR = std::max(16, std::min(opt.band_rows, OH));
-    SbBuf84 b_acc = alloc((size_t)OW * BR * 12), b_norm = alloc((size_t)OW * BR * 8);
-    if (!b_acc || !b_norm) return fail("out of GPU memory (merge bands)");
+    // ---- Wronski merge (EngineOptions::wronski): kernel covariance of every frame, then the bands below
+    std::unique_ptr<wr84::Device84> wdev;
+    wr84::Setup wsu;
+    std::vector<SbBuf84> b_wcov;
+    SbBuf84 b_wnd;
+    if (opt.wronski) {
+        progress("Wronski merge: kernels", 0.58f);
+        wr84::ShotIn wi;
+        wi.W = W; wi.H = H; wi.OW = OW; wi.OH = OH; wi.scale = OS; wi.bayer = bayer; wi.tw = tw; wi.th = th; wi.QW = QW; wi.QH = QH;
+        wi.noise_s = (float)res.base.noise_s; wi.noise_o = (float)res.base.noise_o;
+        for (int i = 0; i < 4; ++i) wi.site[i] = s.site[i];
+        for (int k = 0; k < NF; ++k) {
+            std::array<float, 4> g, bl, f;
+            std::array<float, 6> pr;
+            for (int i = 0; i < 4; ++i) { g[(size_t)i] = MP[(size_t)k].gains[i]; bl[(size_t)i] = MP[(size_t)k].blt[i]; f[(size_t)i] = MP[(size_t)k].fso[i]; }
+            for (int i = 0; i < 6; ++i) pr[(size_t)i] = MP[(size_t)k].pre[i];
+            wi.gains.push_back(g); wi.blt.push_back(bl); wi.fso.push_back(f); wi.pre.push_back(pr);
+            wi.pre_on.push_back(MP[(size_t)k].pre_on);
+        }
+        wi.a_scale = NP.a_scale; wi.a_bias = NP.a_bias;
+        std::string why;
+        if (!wr84::make_setup(wi, opt.wronski_prm, (const uint16_t *)b_raw[0].cpu, wsu, &why)) return fail(why);
+        res.wronski = true;
+        res.wronski_d = wsu.d;
+        if (opt.wronski_device) wdev = opt.wronski_device(&why);
+        if (!wdev) {
+            if (opt.wronski_device) dg_notes += "Wronski merge: no GPU device (" + why.substr(0, 200) + "), ran on the CPU; ";
+            wdev = wr84::make_cpu_device();
+        }
+        res.wronski_device = wdev->name();
+        // SABRE's kernel covariance textures feed only its merge: released for the Wronski covariance
+        for (int k = 0; k < NF; ++k) {
+            SbBuf84 &b = b_cov[(size_t)k];
+            for (auto it = owned.begin(); it != owned.end(); ++it)
+                if (it->handle == b.handle && it->cpu == b.cpu) { owned.erase(it); break; }
+            dg_total -= b.bytes;
+            dev.release(b);
+        }
+        for (int k = 0; k < NF; ++k) {
+            b_wcov.push_back(alloc(wr84::cov_bytes(W, H)));
+            if (!b_wcov.back()) return fail("out of GPU memory (Wronski kernel covariance)");
+            wdev->cov(wsu.cov[(size_t)k], b_raw[(size_t)k], b_wcov.back());
+        }
+        wdev->commit();
+        if (!wdev->wait(&why)) return fail("Wronski merge (kernel covariance): " + why);
+        if (VS > 0)   // self-check: sampled covariance entries on the CPU
+            for (int k = 0; k < NF; ++k)
+                for (long long i = (k * 53) % VS; i < (long long)GW * GH; i += VS) {
+                    float c3[3];
+                    wr84_cov_pixel((const sb84_u16 *)b_raw[(size_t)k].cpu, wsu.cov[(size_t)k], (int)(i / GW), (int)(i % GW), c3);
+                    for (int c = 0; c < 3; ++c) {
+                        ++res.wronski_checked;
+                        if (std::memcmp(&c3[c], (const float *)b_wcov[(size_t)k].cpu + i * 3 + c, 4) != 0) ++res.wronski_mismatch;
+                    }
+                }
+        b_wnd = alloc(wr84::nd_bytes(OW, BR));
+        if (!b_wnd) return fail("out of GPU memory (Wronski merge band)");
+    }
+    SbBuf84 b_acc = opt.wronski ? SbBuf84() : alloc((size_t)OW * BR * 12), b_norm = alloc((size_t)OW * BR * 8);
+    if ((!opt.wronski && !b_acc) || !b_norm) return fail("out of GPU memory (merge bands)");
     int PW = 0, PH = 0;
     dng_preview_size(OW, OH, opt.preview_max_side, PW, PH);
     AdobeDngWriter dng;
@@ -747,6 +1044,13 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     for (int y0 = 0; y0 < OH; y0 += BR) {
         const int rows = std::min(BR, OH - y0);
         progress("SABRE 8.4: merge", 0.6f + 0.36f * (float)y0 / (float)OH);
+        if (opt.wronski) {   // the Wronski merge writes the same normalised RGBA16F rows
+            std::string why;
+            if (!wr84::merge_band(*wdev, wsu, y0, rows, b_alu, b_raw, b_wcov, b_flow, b_dil, b_accum, b_tox, b_toy, b_wnd, b_norm, &why)) {
+                dng.abort();
+                return fail("Wronski merge: " + why);
+            }
+        } else {
         std::memset(b_acc.cpu, 0, (size_t)OW * rows * 12);
         for (int k = 0; k < NF; ++k) {
             Sb84MergeP P = MP[(size_t)k];
@@ -762,7 +1066,52 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         dev.commit();
         std::string why;
         if (!dev.wait(&why)) { dng.abort(); return fail("GPU: " + why); }
+        }
         const uint16_t *nb = (const uint16_t *)b_norm.cpu;
+        if (opt.wronski) {   // empty-output guard (a pixel whose three weight sums are all 0) + diagnostics
+            const float *wd = (const float *)b_wnd.cpu;
+            const size_t np = (size_t)OW * rows;
+            long long zn = 0;
+            for (size_t i = 0; i < np; ++i) {
+                const float *a = wd + i * 6;
+                const uint16_t *v = nb + i * 4;
+                const int z = (a[3] > 0.0f ? 0 : 1) + (a[4] > 0.0f ? 0 : 1) + (a[5] > 0.0f ? 0 : 1);
+                if (z) ++res.wronski_den0;
+                if (z == 3) {
+                    if (dg_first_zero_w < 0) dg_first_zero_w = y0 + (int)(i / (size_t)OW);
+                    ++dg_zero_w;
+                }
+                for (int c = 0; c < 3; ++c) {
+                    const uint16_t h = (uint16_t)(v[c] & 0x7fff);
+                    if (h == 0) ++zn;
+                    else if (h >= 0x7c00) ++dg_norm_nonfinite;
+                    else dg_norm_max = std::max(dg_norm_max, half_bits_to_float(h));
+                }
+            }
+            dg_norm_zero += zn;
+            dg_norm_n += (long long)np * 3;
+            ++dg_bands;
+            if (zn == (long long)np * 3) {
+                if (dg_first_empty < 0) dg_first_empty = y0;
+                ++dg_empty_bands;
+            }
+            if (VS > 0)   // self-check: every frame's contribution + normalise of sample texels, on the CPU
+                for (long long i = (y0 * 7) % VS; i < (long long)np; i += VS) {
+                    const int x = (int)(i % OW), yy = y0 + (int)(i / OW);
+                    float a6[6] = {0, 0, 0, 0, 0, 0};
+                    for (int k = 1; k < NF; ++k)
+                        wr84_comp_pixel(alu_c, (const sb84_u16 *)b_raw[(size_t)k].cpu, (const float *)b_wcov[(size_t)k].cpu,
+                                        (const sb84_u16 *)b_flow[(size_t)k].cpu, (const sb84_u8 *)b_dil[(size_t)k].cpu, wsu.merge[(size_t)k], yy,
+                                        x, tox[(size_t)x], toy[(size_t)yy], a6);
+                    wr84_ref_pixel((const sb84_u16 *)b_raw[0].cpu, (const float *)b_wcov[0].cpu, wsu.merge[0], yy, x, a6);
+                    sb84_u32 o4[4];
+                    wr84_norm_pixel(alu_c, wsu.norm, (const sb84_u8 *)b_accum.cpu, tox[(size_t)x], toy[(size_t)yy], a6, o4);
+                    for (int c = 0; c < 4; ++c) {
+                        ++res.wronski_checked;
+                        if (nb[i * 4 + c] != o4[c]) ++res.wronski_mismatch;
+                    }
+                }
+        } else {
         {   // empty-output guard + diagnostics
             const uint16_t *ac = (const uint16_t *)b_acc.cpu;
             const size_t np = (size_t)OW * rows;
@@ -801,6 +1150,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                 for (int c = 0; c < 4; ++c) vcheck("merge+normalise", NF - 1, (long long)yy * OW + x, nb[i * 4 + c], o4[c]);
             }
         }
+        }   // SABRE merge guard + self-check
         if (opt.on_norm) opt.on_norm(y0, rows, nb);
         nrows.insert(nrows.end(), nb, nb + (size_t)OW * rows * 4);
         nr_y1 = y0 + rows;
@@ -832,7 +1182,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         return fail(b);
     }
     if (opt.on_mask) opt.on_mask("count", NF - 1, (const uint8_t *)merge_count.data(), MCW * 2, MCH);
-    if (opt.save_masks) {   // post84.py: merge-count map / (256 N), u8(rint(clip * 255))
+    if (opt.save_masks && !opt.masks_accum_only) {   // post84.py: merge-count map / (256 N), u8(rint(clip * 255))
         std::vector<uint8_t> m((size_t)MCW * MCH);
         const float den = (float)(256.0 * NF);
         for (size_t i = 0; i < m.size(); ++i) m[i] = u8r(std::min(1.0f, std::max(0.0f, (float)merge_count[i] / den)) * 255.0f);

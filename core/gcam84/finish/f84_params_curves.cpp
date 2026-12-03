@@ -589,7 +589,8 @@ void colour_look(const LookConsts& K, float r, float g, float b, const float p[2
 }
 }  // namespace
 
-bool params_lut3d(const Lib& lib, const uint8_t* frp, std::vector<int16_t>& lut, std::string& err) {
+bool params_lut3d(const Lib& lib, const uint8_t* frp, std::vector<int16_t>& lut, std::string& err, float look_saturation,
+                  float look_contrast) {
     LookConsts K = look_consts(lib);
     K.p064 = [&] { uint32_t u = (uint32_t)lib.mov_seq({0x2b82210, 0x2b82220}); float f; std::memcpy(&f, &u, 4); return f; }();
     float p[2], q[2];
@@ -618,6 +619,16 @@ bool params_lut3d(const Lib& lib, const uint8_t* frp, std::vector<int16_t>& lut,
                     v = v <= 1.0f ? (lo <= v ? v : lo) : 1.0f;
                     yuv[i] = v;
                 }
+                // FuzeFrame JPEG look (NOT GCam; 1.0 = GCam's LUT, untouched): contrast = an S-curve on Y through
+                // mid-grey (0.46, sRGB 18 %) with slope `contrast` there and fixed ends 0 / 1 (no clipping, no
+                // brightness shift at mid-grey); saturation = U and V scaled about neutral.
+                if (look_contrast != 1.0f) {
+                    const double p = 0.46, y = yuv[0], c = look_contrast;
+                    const double o = y < p ? p * std::pow(y / p, c) : 1.0 - (1.0 - p) * std::pow((1.0 - y) / (1.0 - p), c);
+                    yuv[0] = (float)std::min(1.0, std::max(0.0, o));
+                }
+                if (look_saturation != 1.0f)
+                    for (int i = 1; i < 3; i++) yuv[i] = std::min(1.0f, std::max(-1.0f, yuv[i] * look_saturation));
                 for (int i = 0; i < 3; i++)
                     lut[(((size_t)i * 25 + k2) * 25 + k1) * 25 + k0] = (int16_t)fcvtas(yuv[i] * scale);
             }

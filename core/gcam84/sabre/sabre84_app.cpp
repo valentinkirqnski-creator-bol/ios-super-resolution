@@ -12,6 +12,7 @@
 #include "sabre84_finish_glue.h"
 #if defined(__APPLE__)
 #include "sabre84_metal.h"
+#include "../wronski/wr84_metal.h"
 #endif
 
 namespace hhsr {
@@ -60,6 +61,64 @@ void put32(std::vector<uint8_t> &b, uint32_t v) { put16(b, v & 0xffff); put16(b,
 // Diagnostics of the last run (gcam84_last_run_diag)
 std::string g_last_diag;
 bool g_last_guard = false;
+// Files of the last run, the stress test's robustness-OFF preview, GCam's kernel values of the last run
+std::vector<Gcam84Output> g_last_outputs;
+Image g_last_preview_off;
+float g_last_k[4] = {0, 0, 0, 0};
+bool g_last_k_ok = false;
+int g_last_align_tile = 0;
+
+std::string fmt_g(double v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.4g", v);
+    return b;
+}
+// mode label for the provenance / diagnostics
+const char *mode_label(sabre84::Mode m) {
+    switch (m) {
+    case sabre84::Mode::Full2x: return "2x (48 MP grid)";
+    case sabre84::Mode::Zoom2x: return "2x zoom (3 MP, GCam's crop)";
+    case sabre84::Mode::Zoom2x2xGrid: return "2x zoom (12 MP, GCam's crop on the 2x grid)";
+    default: return "1x";
+    }
+}
+// ", OIS ..." for the provenance (empty for imported DNGs)
+std::string ois_text(const Config &cfg) {
+    switch (cfg.gcam84_ois) {
+    case 0: return ", OIS off";
+    case 1: return ", OIS on (lens stabilisation active on " + std::to_string(cfg.gcam84_ois_active_frames) + "/" +
+                   std::to_string(cfg.gcam84_ois_frames) + " frames)";
+    case 2: return ", OIS requested but not supported";
+    default: return "";
+    }
+}
+// ", merge kernel ..." when any value is overridden (GCam's own values stay unnamed: they are per shot)
+std::string kernel_text(const Config &cfg) {
+    const float v[4] = {cfg.gcam84_k_detail, cfg.gcam84_k_denoise, cfg.gcam84_k_stretch, cfg.gcam84_k_shrink};
+    static const char *n[4] = {"k_detail", "k_denoise", "k_stretch", "k_shrink"};
+    std::string s;
+    for (int i = 0; i < 4; ++i)
+        if (v[i] > 0.0f) s += std::string(s.empty() ? "" : " ") + n[i] + " " + fmt_g(v[i]);
+    if (cfg.gcam84_align_tile == 16 || cfg.gcam84_align_tile == 32 || cfg.gcam84_align_tile == 64)
+        s += std::string(s.empty() ? "" : " ") + "alignment tile " + std::to_string(cfg.gcam84_align_tile);
+    return s.empty() ? s : ", tuning overridden: " + s;
+}
+// ", merge: Wronski (88759c3) ..." when the Wronski merge replaces SABRE's (Config::gcam84_wronski)
+std::string merge_text(const Config &cfg) {
+    if (!cfg.gcam84_wronski) return "";
+    return ", merge: Wronski (88759c3) k_detail " + fmt_g(cfg.gcam84_wronski_k_detail) + " k_denoise " +
+           fmt_g(cfg.gcam84_wronski_k_denoise) + " k_stretch " + fmt_g(cfg.gcam84_wronski_k_stretch) + " k_shrink " +
+           fmt_g(cfg.gcam84_wronski_k_shrink);
+}
+// ", JPEG look ..." when any look value differs from GCam's (1)
+std::string look_text(const Config &cfg) {
+    if (cfg.gcam84_look_saturation == 1.0f && cfg.gcam84_look_contrast == 1.0f && cfg.gcam84_nr_luma == 1.0f &&
+        cfg.gcam84_nr_chroma == 1.0f)
+        return "";
+    return ", JPEG look modified: saturation x" + fmt_g(cfg.gcam84_look_saturation) + " contrast x" +
+           fmt_g(cfg.gcam84_look_contrast) + " luma NR x" + fmt_g(cfg.gcam84_nr_luma) + " chroma NR x" +
+           fmt_g(cfg.gcam84_nr_chroma);
+}
 
 // Provenance in the finished JPEG: an APP1 Exif segment (IFD0: Orientation if known, Software = the provenance string)
 // and a COM segment with the provenance string + the run's diagnostics (capped at 60000 bytes), inserted after the
@@ -110,6 +169,8 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
     if (finish_error) finish_error->clear();
     g_last_diag.clear();
     g_last_guard = false;
+    g_last_outputs.clear();
+    g_last_preview_off = Image();
     auto fail = [&](const std::string &m) {
         if (why) *why = m;
         return Image();
@@ -122,12 +183,31 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
     sabre84::EngineOptions o;
     o.lib_path = cfg.gcam84_lib_path;
     o.alu_path = cfg.gcam84_alu_path;
-    o.mode = cfg.scale > 1.5f ? sabre84::Mode::Full2x : sabre84::Mode::X1;
+    const bool grid2x = cfg.scale > 1.5f;
+    o.mode = cfg.gcam84_zoom2x ? (grid2x ? sabre84::Mode::Zoom2x2xGrid : sabre84::Mode::Zoom2x)
+                               : (grid2x ? sabre84::Mode::Full2x : sabre84::Mode::X1);
     o.frame_selection = cfg.gcam84_frame_selection;
-    // provenance: IFD0 Software of the DNG (and EXIF Software / COM of the JPEG)
-    const std::string provenance = "FuzeFrame GCam 8.4 SABRE replica (" + build_id() + "), mode " +
-                                   (o.mode == sabre84::Mode::X1 ? "1x" : "2x");
+    o.prealign = cfg.gcam84_prealign;
+    o.kern.k_detail = cfg.gcam84_k_detail;
+    o.kern.k_denoise = cfg.gcam84_k_denoise;
+    o.kern.k_stretch = cfg.gcam84_k_stretch;
+    o.kern.k_shrink = cfg.gcam84_k_shrink;
+    o.align_tile = cfg.gcam84_align_tile;
+    o.wronski = cfg.gcam84_wronski;
+    o.wronski_prm.k_detail = cfg.gcam84_wronski_k_detail;
+    o.wronski_prm.k_denoise = cfg.gcam84_wronski_k_denoise;
+    o.wronski_prm.k_stretch = cfg.gcam84_wronski_k_stretch;
+    o.wronski_prm.k_shrink = cfg.gcam84_wronski_k_shrink;
+    o.wronski_device = [](std::string *why) { return wr84::make_metal_device(why); };   // CPU device if it fails (noted)
+    const bool raisr = cfg.gcam84_raisr && sabre84::raisr_allowed(o.mode);
+    // provenance: IFD0 Software of the DNG (and EXIF Software / COM of the JPEG, which add RAISR / the look)
+    const std::string provenance = "FuzeFrame GCam 8.4 SABRE replica (" + build_id() + "), mode " + mode_label(o.mode) +
+                                   (o.prealign ? ", + global prealign (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg);
+    const std::string jpeg_extra = std::string(raisr ? ", RAISR2020 x2" : "") + look_text(cfg);
     o.software = provenance;
+    g_last_diag += "run: mode " + std::string(mode_label(o.mode)) + (raisr ? ", JPEG + RAISR2020 x2" : "") +
+                   (o.prealign ? ", global pre-alignment ON (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg) +
+                   look_text(cfg) + "\n";
     o.rob.enabled = cfg.gcam84_robustness;
     o.rob.mult_rgb = cfg.gcam84_rob_mult_rgb;
     o.rob.mult_green = cfg.gcam84_rob_mult_green;
@@ -149,6 +229,7 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
     o.keep_rgb = cfg.gcam84_sabre_jpeg;
     o.keep_base_raw = cfg.gcam84_sabre_jpeg;   // the finishing's AE reads the selected base frame's raw
     o.save_masks = cfg.gcam84_sabre_save_mask;
+    o.masks_accum_only = true;   // the app saves one mask: GCam's accumulated mask (fraction of frames merged)
     o.mask_dir = dir_of(dng_path);
     o.mask_tag = base_of(stem_of(dng_path));
     // "Robustness stress test" (Config::gcam84_stress): GCam 8.4's own alignment-corruption hook (cpu/stress84.h).
@@ -169,7 +250,8 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
     }
     // the merge -> GCam 8.4 finishing -> <stem of out_dng>.gcam84.jpg (no fallback: on failure the reason goes to
     // *finish_error and the caller keeps the SABRE DNG)
-    auto finish_to_jpeg = [&](const sabre84::EngineResult &r, const std::string &out_dng, const std::string &software) {
+    auto finish_to_jpeg = [&](const sabre84::EngineResult &r, const std::string &out_dng, const std::string &software,
+                              const std::string &label) {
         // the selected base frame's IFD0 tags (DNG input) or the capture's
         const std::vector<sabre84::DngTag> tags =
             !capture_tags.empty() || (size_t)r.base_index >= paths.size() ? capture_tags : sabre84::dng_tags_from_source(paths[(size_t)r.base_index]);
@@ -178,7 +260,12 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
         std::string ferr;
         f84::FinishStats st;
         if (progress) progress("GCam 8.4 finishing", stress ? 0.45f : 0.94f);
-        bool ok = sabre84::fill_finish_meta(r, o.mode, tags, meta, &ferr) && sabre84::finish_jpeg(r, meta, cfg.gcam84_lib_path, jpeg, &ferr, &st);
+        bool ok = sabre84::fill_finish_meta(r, o.mode, tags, meta, &ferr, raisr);
+        meta.look_saturation = cfg.gcam84_look_saturation;
+        meta.look_contrast = cfg.gcam84_look_contrast;
+        meta.nr_luma = cfg.gcam84_nr_luma;
+        meta.nr_chroma = cfg.gcam84_nr_chroma;
+        ok = ok && sabre84::finish_jpeg(r, meta, cfg.gcam84_lib_path, jpeg, &ferr, &st);
         g_last_diag += "finishing of " + base_of(out_dng) + ": " + std::string(ok ? "ok" : "FAILED: " + ferr) +
                        (st.note.empty() ? "" : " (" + st.note + ")") + "\n";
         if (ok) {
@@ -188,6 +275,7 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
             ok = f && std::fwrite(jpeg.data(), 1, jpeg.size(), f) == jpeg.size();
             if (f) ok = (std::fclose(f) == 0) && ok;
             if (!ok) std::remove(jp.c_str());
+            else g_last_outputs.push_back({jp, "jpeg", label});
         }
         if (!ok) {
             if (ferr.empty()) ferr = "could not write the JPEG";
@@ -220,9 +308,20 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
         if (progress) progress(line, p1);
         return true;   // the device (GPU buffers) is released here: the finishing has the memory
     };
+    auto to_image = [](const sabre84::EngineResult &er) {
+        Image im(er.PH, er.PW, 3);
+        for (size_t i = 0; i < im.data.size() && i < er.preview.size(); ++i) im.data[i] = (float)er.preview[i] / 255.0f;
+        return im;
+    };
+    const std::string label_on = stress ? "robustness ON" : "";
     sabre84::EngineResult r;
     if (!engine_run(o, 0.02f, stress ? 0.44f : 0.92f, stress ? " (robustness on)" : "", r)) return Image();
-    if (cfg.gcam84_sabre_jpeg) finish_to_jpeg(r, o.dng_path, o.software);
+    for (int i = 0; i < 4; ++i) g_last_k[i] = r.k_gcam[i];
+    g_last_align_tile = r.align_tile_gcam;
+    g_last_k_ok = true;
+    g_last_outputs.push_back({o.dng_path, "dng", label_on});
+    for (const std::string &mf : r.mask_files) g_last_outputs.push_back({mf, "mask", "fraction of frames merged"});
+    if (cfg.gcam84_sabre_jpeg) finish_to_jpeg(r, o.dng_path, o.software + jpeg_extra, label_on);
     std::vector<uint16_t>().swap(r.rgb);
     std::vector<uint16_t>().swap(r.base.px);
     if (stress) {
@@ -234,18 +333,40 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
         o2.software = provenance + stress_txt + ", robustness OFF";
         sabre84::EngineResult r2;
         if (!engine_run(o2, 0.48f, 0.92f, " (robustness off)", r2)) return Image();
-        if (cfg.gcam84_sabre_jpeg) finish_to_jpeg(r2, o2.dng_path, o2.software);
+        g_last_outputs.push_back({o2.dng_path, "dng", "robustness OFF"});
+        // the OFF run's JPEG is finished too (both results are the point of the test)
+        if (cfg.gcam84_sabre_jpeg) finish_to_jpeg(r2, o2.dng_path, o2.software + jpeg_extra, "robustness OFF");
+        g_last_preview_off = to_image(r2);
         std::printf("GCam 8.4 SABRE stress test (p %.4g, sigma %.4g): robustness ON + OFF written\n", (double)cfg.gcam84_stress_p,
                     (double)cfg.gcam84_stress_sigma);
     }
-    Image preview(r.PH, r.PW, 3);   // the robustness-ON run's (the main output's)
-    for (size_t i = 0; i < preview.data.size() && i < r.preview.size(); ++i) preview.data[i] = (float)r.preview[i] / 255.0f;
+    Image preview = to_image(r);   // the robustness-ON run's (the main output's)
     if (progress) progress("Done", 1.0f);
     return preview;
 #endif
 }
 
 }  // namespace
+
+std::vector<Gcam84Output> gcam84_last_outputs() {
+    std::vector<Gcam84Output> v;
+    v.swap(g_last_outputs);
+    return v;
+}
+
+Image gcam84_last_preview_off() {
+    Image im;
+    std::swap(im, g_last_preview_off);
+    return im;
+}
+
+bool gcam84_last_kernel_values(float gcam[4]) {
+    if (!g_last_k_ok) return false;
+    for (int i = 0; i < 4; ++i) gcam[i] = g_last_k[i];
+    return true;
+}
+
+int gcam84_last_align_tile() { return g_last_k_ok ? g_last_align_tile : 0; }
 
 std::string gcam84_last_run_diag(bool *guard_fired) {   // returns and clears (never reported twice)
     if (guard_fired) *guard_fired = g_last_guard;
@@ -260,6 +381,8 @@ Image process_burst_gcam84_sabre_paths(const std::vector<std::string> &paths, co
     // the burst in the given order (= file order of the reference), first 8 frames, decoded like the reference
     g_last_diag.clear();
     g_last_guard = false;
+    g_last_outputs.clear();
+    g_last_preview_off = Image();
     const size_t n = std::min<size_t>(paths.size(), 8);
     if (n < 2) { if (why) *why = "needs at least 2 frames"; return Image(); }
     if (missing_resource(cfg, why)) return Image();
@@ -277,6 +400,8 @@ Image process_burst_gcam84_sabre_capture(const std::vector<Gcam84CaptureFrame> &
                                          std::string *why, std::string *finish_error) {
     g_last_diag.clear();
     g_last_guard = false;
+    g_last_outputs.clear();
+    g_last_preview_off = Image();
     const size_t n = std::min<size_t>(in.size(), 8);
     if (n < 2) { if (why) *why = "needs at least 2 frames"; return Image(); }
     if (missing_resource(cfg, why)) return Image();

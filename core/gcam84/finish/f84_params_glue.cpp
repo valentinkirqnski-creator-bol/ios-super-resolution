@@ -118,6 +118,13 @@ bool fill_front_params(const Lib& lib, const uint8_t* b, const ShotMeta& meta, c
     std::memcpy(fp.chroma_read, sp.chroma_read, sizeof fp.chroma_read);
     std::memcpy(fp.chroma_strength, sp.chroma_x5, sizeof fp.chroma_strength);
     fp.chroma_dec = 0;
+    // FuzeFrame noise-reduction controls (not GCam; 1 = untouched): the denoisers' noise variances scaled together
+    if (meta.nr_luma != 1.0f)
+        for (int i = 0; i < 8; ++i) { fp.luma_shot[i] *= meta.nr_luma; fp.luma_read[i] *= meta.nr_luma; }
+    if (meta.nr_chroma != 1.0f) {
+        fp.chroma_shot *= meta.nr_chroma;
+        for (int c = 0; c < 3; ++c) fp.chroma_read[c] *= meta.nr_chroma;
+    }
     std::memcpy(fp.yuv2rgb, sp.yuv2rgb, sizeof fp.yuv2rgb);
     std::memcpy(fp.cm_lo, sp.cm_min, sizeof fp.cm_lo);
     std::memcpy(fp.cm_hi, sp.cm_max, sizeof fp.cm_hi);
@@ -152,7 +159,7 @@ bool fill_back_params(const Lib& lib, const uint8_t* b, const ShotMeta& meta, co
     if (!derive_fusion_params(lib, b, st.stray_factor, st.fusion, err)) return false;
     st.hdr_ratio = st.fusion.hdr_ratio;
     params_static_luts(lib, st.lut_s6, st.global_curve);
-    if (!params_lut3d(lib, b, st.lut3d, err)) return false;
+    if (!params_lut3d(lib, b, st.lut3d, err, meta.look_saturation, meta.look_contrast)) return false;
     // lcf map (BuildLcfLerpMap in FinishRaw): size from the image aspect, 255 everywhere without faces
     {
         const int mx = std::max(sp.merge_w, sp.merge_h);

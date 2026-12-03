@@ -17,15 +17,49 @@
 #include "cpu/rawio.h"
 #include "sabre84_device.h"
 #include "sabre84_io.h"
+#include "../wronski/wr84_merge.h"
 
 namespace sabre84 {
 
 // X1 = sabre84 --mode 1x (the full frame merged on its raw grid, 12 MP on a 12 MP sensor).
-// Full2x = the full frame merged onto the 2x output grid (2 W x 2 H, 48 MP); out-scale S = 2 everywhere the output
-// grid enters (merge / normalise fragment coordinates, resolve, merge-count map). PROVISIONAL until the reference's
-// full-frame 2x-grid mode exists (README.md).
-enum class Mode { X1, Full2x };
+// Full2x = sabre84 --mode full2x: the full frame merged onto the 2x output grid (2 W x 2 H, 48 MP); out-scale S = 2
+// everywhere the output grid enters (merge / normalise fragment coordinates, resolve, merge-count map) = Google's Run
+// with gcam84_sabre.exe's 7 size patches.
+// Zoom2x = sabre84 --mode zoom2x: GCam 8.4's own 2x digital zoom, the centre crop (sensor / 2: 2016 x 1512 of 4032 x 3024,
+// mode_crop84) merged on its raw grid (3 MP) -- Google's code unpatched; the crop also drives frame selection.
+// Zoom2x2xGrid = sabre84 --mode zoom2x_2xgrid: the same crop merged onto the 2x output grid (12 MP) = Google's Run with
+// the 7 size patches (gcam84_sabre.exe --mode zoom2x_2xgrid --grid-patches all).
+enum class Mode { X1, Full2x, Zoom2x, Zoom2x2xGrid };
+inline bool mode_is_zoom(Mode m) { return m == Mode::Zoom2x || m == Mode::Zoom2x2xGrid; }
+inline int mode_out_scale(Mode m) { return (m == Mode::Full2x || m == Mode::Zoom2x2xGrid) ? 2 : 1; }
+inline const char *mode_name84(Mode m) {
+    return m == Mode::Full2x ? "2x" : m == Mode::Zoom2x ? "zoom2x" : m == Mode::Zoom2x2xGrid ? "zoom2x_2xgrid" : "1x";
+}
 struct DebugView84;
+
+// Merge-kernel parameters (SABRE params block p0 k_detail, p1 k_denoise, p4 k_stretch, p5 k_shrink; per shot from the
+// library's tuning: p0 / p1 are SNR curves over sqrt(N / 12) x SNR, p4 / p5 constants). They enter only the guide pass
+// (covariance_parameters1 / 2). Every value < 0 = GCam's own per-shot value (bit-exact default path).
+struct KernelTuning84 {
+    float k_detail = -1, k_denoise = -1, k_stretch = -1, k_shrink = -1;
+    bool is_default() const { return k_detail < 0 && k_denoise < 0 && k_stretch < 0 && k_shrink < 0; }
+};
+
+// "Global pre-alignment" (NOT Google's algorithm; EngineOptions::prealign): per alternate frame a robust global model
+// (6-DOF affine by default, or a similarity: rotation, scale, translation) is fitted to GCam's own tile flow (trimmed
+// least squares, inlier threshold <= 2 guide px); the alternate frame's GRAY image (the aligner's half-res luma, never
+// the Bayer CFA) is resampled through it and GCam's aligner runs again on that, so its tiles find only the residual
+// (equivalent to seeding every tile with the model's flow, with the search centred there at every pyramid level); the
+// rejection and merge fetches then sample at model(x, y) + residual tile flow per output pixel (the guide pass has no
+// flow fetch). GCam's motion prior / unblocker gate (flow plane 2) is taken from the total flow by default, so the
+// robustness decisions stay GCam's. Off = GCam's exact path (the kernels' pre_on branch is not taken).
+struct PrealignModel84 {
+    bool on = false;
+    double m[6] = {1, 0, 0, 0, 1, 0};   // alt = (m0 x + m1 y + m2, m3 x + m4 y + m5), guide-pixel coordinates of the view
+    double rot_deg = 0, scale = 1, tx = 0, ty = 0;
+    int inliers = 0, tiles = 0;
+    double rms = 0;                     // inlier residual RMS (guide px)
+};
 
 // Robustness controls (Settings). Every value < 0 = GCam's own value for this shot (bit-exact default path).
 // README.md "Robustness controls" lists GCam's value and where it comes from.
@@ -61,6 +95,21 @@ struct RobustnessValues84 {
 
 struct EngineOptions {
     RobustnessTuning84 rob;
+    KernelTuning84 kern;           // merge-kernel overrides (default: GCam's per-shot values)
+    bool prealign = false;         // global pre-alignment (NOT Google's; off = the exact path)
+    // "Wronski merge" (NOT Google's): ONLY the merge + normalise passes are replaced by the Wronski et al. kernel
+    // regression of the app's commit 88759c3 (core/gcam84/wronski, bit-identical to 88759c3's merge.cpp / kernels.cpp on
+    // the same inputs); GCam's frame selection, alignment (+ prealign), robustness, resolve, merge-count map, DNG and
+    // finishing are unchanged. It reads GCam's flow textures and dilated weights (wr84_shared.h). Off = the exact path.
+    bool wronski = false;
+    wr84::Params wronski_prm;      // k_detail 0.17, k_denoise 1, k_stretch 3, k_shrink 1 fixed; D_th / D_tr 88759c3's SNR lerp
+    // its device: Metal (sabre84_app.cpp: wr84::make_metal_device) / the msl_shim (PC); empty or nullptr = the CPU device
+    std::function<std::unique_ptr<wr84::Device84>(std::string *why)> wronski_device;
+    int align_tile = 0;            // alignment tile size: 0 = GCam's SNR curve (exact path), else forced 16 / 32 / 64
+    bool prealign_affine = true;   // pre-alignment model: true = 6-DOF affine (default: fits hand-rotation keystone better),
+                                   //   false = similarity (rotation, scale, translation)
+    double prealign_thr_cap = 2.0; // cap of the fit's inlier threshold (guide px): the model follows the dominant motion
+    bool prealign_keep_prior = true; // pre-alignment: GCam's motion prior / unblocker gate from the total flow (as GCam sees it)
     std::string lib_path;          // libgcastartup.so 8.4.167 arm64 (md5-checked): Google's tuning data, read at run time
     std::string alu_path;          // sabre84_alu.bin (the measured GPU model tables)
     Mode mode = Mode::X1;
@@ -82,6 +131,7 @@ struct EngineOptions {
     bool keep_base_raw = false;    // keep the selected base frame's raw (rect A) in EngineResult::base_raw (finishing AE)
     bool save_masks = false;       // <mask_dir>/<mask_tag>_gcam84emu_frame<k>_rejection_weight.png, ..._dilated_weight.png,
     std::string mask_dir, mask_tag;//   _fraction_of_frames_merged.png, _merge_count_map.png (post84.py encodings)
+    bool masks_accum_only = false; // with save_masks: only _fraction_of_frames_merged.png (GCam's accumulated mask; the app)
     // called once after frame selection / crop (frames[0] = the selected base frame, pixels still on the host)
     std::function<void(const RawFrame &base, int base_file_index)> on_selected;
     // taps for the PC tests: masks ("rej" GW x GH / "dil" QW x QH per frame k, "accum" final QW x QH, "count" the
@@ -124,6 +174,7 @@ struct EngineResult {
     float msl = 0, snr = 0;
     float wb[4] = {1, 1, 1, 1};    // AwbInfo gains of the base frame (R, Gr, Gb, B) = float(1 / AsShotNeutral)
     int align_tile = 0, merge_tile = 0;
+    int align_tile_gcam = 0;       // GCam's own alignment tile size for this shot (= align_tile unless forced)
     float weight_scale = 0;
     int black = 0, white = 0;      // output levels (gray_scale x DNG black / white; 12-bit: 2112 / 16380)
     std::vector<int> frame_order;  // file indices in merge order (base first)
@@ -131,12 +182,22 @@ struct EngineResult {
     bool gcam_would_use_sabre = true;
     std::string merge_options;     // MergeOptions description (mopt84 describe84)
     RobustnessValues84 rob;        // the robustness values used
+    float k_gcam[4] = {0, 0, 0, 0};   // GCam's per-shot k_detail, k_denoise, k_stretch, k_shrink (p0, p1, p4, p5)
+    float k_used[4] = {0, 0, 0, 0};   // the values the guide pass used (= k_gcam unless overridden)
+    std::vector<PrealignModel84> prealign;   // per merge-order frame (index 0 = base: identity) when EngineOptions::prealign
+    double accum_mean_fraction = 0;  // mean of the accumulated mask as fraction of frames merged (post84.py encoding)
     RawFrame base;                 // the selected base frame's metadata (+ its rect-A raw when keep_base_raw)
     std::vector<uint16_t> rgb;     // OW x OH x 3 when keep_rgb
     std::vector<uint8_t> preview;  // PW x PH x 3 sRGB-ish thumbnail (the DNG preview)
     int PW = 0, PH = 0;
     std::vector<std::string> mask_files;
     long long verify_checked = 0, verify_mismatch = 0;   // GPU self-check (texel values compared / differing)
+    // Wronski merge (EngineOptions::wronski): derived values, its device, its own self-check (the GPU's precise exp may
+    // differ from the CPU's libm exp by an ulp, so a few differing fp16 codes are expected on the phone; 0 on the PC)
+    bool wronski = false;
+    wr84::Derived wronski_d;
+    std::string wronski_device;
+    long long wronski_checked = 0, wronski_mismatch = 0, wronski_den0 = 0;
     std::string verify_first;
     double seconds = 0;
     size_t device_peak = 0, alu_bytes = 0, alu_file_bytes = 0;

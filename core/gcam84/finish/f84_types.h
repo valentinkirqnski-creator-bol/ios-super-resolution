@@ -33,6 +33,12 @@ struct ShotMeta {
     // ---- output
     int final_w = 0, final_h = 0;               // 0 = no upscale (finish at merge size); else ResampleRAISR2020
     int jpeg_quality = 95;
+    // ---- FuzeFrame JPEG look (NOT GCam; every value 1 = GCam's finishing byte for byte)
+    float look_saturation = 1.0f;   // U / V of the 3D colour LUT scaled about neutral (0 = grey, 2 = double)
+    float look_contrast = 1.0f;     // S-curve on the LUT's Y through mid-grey, slope at mid-grey (0.5 .. 1.5)
+    float nr_luma = 1.0f;           // x LumaDenoise's shot / read noise variances (0 = off)
+    float nr_chroma = 1.0f;         // x ChromaDenoise's shot / read noise variances (0 = off)
+    bool look_is_default() const { return look_saturation == 1.0f && look_contrast == 1.0f && nr_luma == 1.0f && nr_chroma == 1.0f; }
 };
 
 }  // namespace f84

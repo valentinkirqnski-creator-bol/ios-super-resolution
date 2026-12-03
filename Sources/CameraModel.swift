@@ -79,16 +79,45 @@ enum OutputResolutionMode: String, CaseIterable, Identifiable {
         case .super48mp: return 2.0
         }
     }
+
+    /// Output size with GCam's 2x digital zoom (the engine's centre crop, a quarter of the sensor): the 12MP pill
+    /// merges the crop on its native grid (3 MP), the 48MP pill on the 2x grid (12 MP).
+    var zoom2xLabel: String {
+        switch self {
+        case .native12mp: return "3MP"
+        case .super48mp: return "12MP"
+        }
+    }
+}
+
+/// One of the stress test's two merged results, for the in-app ON / OFF comparison.
+struct StressPreview: Identifiable {
+    let id: Int
+    let label: String
+    let image: UIImage
 }
 
 /// Settings of the app's only engine: our reproduction of Google Camera 8.4.167's SABRE merge (core/gcam84/sabre) and
-/// its GCam 8.4 finishing (core/gcam84/finish). 1x = 12 MP merge (JPEG: GCam 8.4 finishing, then RAISR2020 2x to
-/// 48 MP), 2x = the full frame merged on the 2x grid (48 MP; JPEG: GCam 8.4 finishing at 48 MP, no upscale). GCam's own
+/// its GCam 8.4 finishing (core/gcam84/finish). 1x = 12 MP merge (JPEG: GCam 8.4 finishing at
+/// 12 MP, no upscale; optional RAISR x2 to 48 MP), 2x = the full frame merged on the 2x grid (48 MP; JPEG: GCam 8.4
+/// finishing at 48 MP, no upscale). The 2x lens button is GCam's 2x digital zoom (engine centre crop): 3 MP at 12MP,
+/// 12 MP at 48MP (optional RAISR x2: 3 -> 12 MP JPEG, as GCam does for a real 2x shot). GCam's own
 /// frame selection and a real shot's MergeOptions are always on. Saved presets from older builds decode fine: unknown
 /// keys (the GCam 8.4 settings) are ignored.
 struct TuningParams: Equatable, Codable {
-    /// GCam-style masks (per-frame rejection / dilated weight, fraction of frames merged, merge count) beside the output.
+    /// Saves ONE mask PNG beside the output: GCam's accumulated robustness mask over all frames, i.e. the fraction of
+    /// frames merged per pixel (<stem>_gcam84emu_fraction_of_frames_merged.png; white = every frame merged). The engine
+    /// lists it in SRBridge.gcam84LastOutputs (kind "mask").
     var gcam84_sabre_save_mask: Bool = false
+    /// 12MP pill only: GCam 8.4's own ResampleRAISR2020 x2 after the finishing (1x: 12 -> 48 MP JPEG; 2x zoom:
+    /// 3 -> 12 MP JPEG, what GCam does for a real 2x shot). JPEG only; the DNG is unaffected. Sent as "gcam84_raisr".
+    var gcam84_raisr: Bool = false
+    /// NOT Google: a global rotation + scale + translation per frame against the base frame before SABRE's tile
+    /// alignment (outputs stamped "+ global prealign"). Off = Google's exact path. Sent as "gcam84_prealign".
+    var gcam84_prealign: Bool = false
+    /// Capture the burst as RAW brackets with lens stabilization (OIS) on, where the camera supports it
+    /// (AVCapturePhotoOutput.isLensStabilizationDuringBracketedCaptureSupported). Sent as "gcam84_ois" (+ frame counts).
+    var gcam84_burst_ois: Bool = false
     /// Robustness on (exact GCam) / off (no rejection: every frame merges with weight 1).
     var gcam84_robustness: Bool = true
     /// Robustness tuning, defaults = GCam 8.4.167 (constants read from the library, or x1 multipliers of per-shot
@@ -124,6 +153,54 @@ struct TuningParams: Equatable, Codable {
         gcam84_rob_dilate_div = 2.0
         gcam84_rob_noise_mult = 1.0
         gcam84_rob_wscale_mult = 1.0
+        gcam84_k_detail_override = false
+        gcam84_k_denoise_override = false
+        gcam84_k_stretch_override = false
+        gcam84_k_shrink_override = false
+        gcam84_align_tile = 0
+    }
+    /// Merge kernel: GCam derives k_detail / k_denoise per shot from an SNR curve (k_stretch 3, k_shrink 1.5 are
+    /// constants). Each value is GCam's own ("auto", sent as -1) unless its override is on; the Float is the override
+    /// value (kept while the override is off so turning it back on restores it).
+    var gcam84_k_detail_override: Bool = false
+    var gcam84_k_detail: Float = 0.3
+    var gcam84_k_denoise_override: Bool = false
+    var gcam84_k_denoise: Float = 3.0
+    var gcam84_k_stretch_override: Bool = false
+    var gcam84_k_stretch: Float = 3.0
+    var gcam84_k_shrink_override: Bool = false
+    var gcam84_k_shrink: Float = 1.5
+    /// Alignment tile size: 0 = GCam auto (SNR curve: 16 in daylight, 32 / 64 in low light), else 16 / 32 / 64.
+    var gcam84_align_tile: Int = 0
+    /// "Wronski merge" (not Google's): SABRE's merge is replaced by the Wronski et al. kernel regression of commit
+    /// 88759c3; GCam's frame selection, alignment and robustness masks feed it unchanged. Fixed kernel values (no SNR
+    /// auto-tune of the k's). Sent as "gcam84_wronski" + "gcam84_wronski_k_*"; outputs stamped "merge: Wronski (88759c3)".
+    var gcam84_wronski: Bool = false
+    var gcam84_wronski_k_detail: Float = 0.17
+    var gcam84_wronski_k_denoise: Float = 1.0
+    var gcam84_wronski_k_stretch: Float = 3.0
+    var gcam84_wronski_k_shrink: Float = 1.0
+    mutating func resetGcam84Wronski() {
+        gcam84_wronski_k_detail = 0.17
+        gcam84_wronski_k_denoise = 1.0
+        gcam84_wronski_k_stretch = 3.0
+        gcam84_wronski_k_shrink = 1.0
+    }
+    /// JPEG look (FuzeFrame controls on GCam 8.4's finishing, JPEG only): 1.0 = GCam (byte-identical JPEG).
+    var gcam84_look_saturation: Float = 1.0
+    var gcam84_look_contrast: Float = 1.0
+    var gcam84_nr_luma: Float = 1.0
+    var gcam84_nr_chroma: Float = 1.0
+    mutating func resetGcam84Look() {
+        gcam84_look_saturation = 1.0
+        gcam84_look_contrast = 1.0
+        gcam84_nr_luma = 1.0
+        gcam84_nr_chroma = 1.0
+    }
+    /// The JPEG look is GCam 8.4's own (every value 1.0).
+    var gcam84LookIsDefault: Bool {
+        let values: [Float] = [gcam84_look_saturation, gcam84_look_contrast, gcam84_nr_luma, gcam84_nr_chroma]
+        return values == [1.0, 1.0, 1.0, 1.0]
     }
     /// "Robustness stress test": Google Camera 8.4's own alignment-corruption debug hook (inlined at the start of
     /// ConvertAlignment), reproduced exactly (core/gcam84/sabre/cpu/stress84.h). p = fraction of tiles whose vector
@@ -136,12 +213,14 @@ struct TuningParams: Equatable, Codable {
         gcam84_stress_p = 0.2
         gcam84_stress_sigma = 1.0
     }
-    /// "Exact" status: robustness on and every tuning value at GCam 8.4's default.
+    /// "Exact" status: robustness on, every tuning value at GCam 8.4's default, no merge-kernel override and the
+    /// alignment tile on GCam auto.
     var gcam84RobustnessIsDefault: Bool {
         // arrays, not one long && chain (keeps the Swift type checker fast)
         let values: [Float] = [gcam84_rob_mult_rgb, gcam84_rob_mult_green, gcam84_rob_green_ratio, gcam84_rob_boost, gcam84_rob_boost_var, gcam84_rob_motion_factor, gcam84_rob_unb_factor, gcam84_rob_unb_scale, gcam84_rob_unb_offset, gcam84_rob_fvs_green, gcam84_rob_fvs_rgb, gcam84_rob_dilate_bias, gcam84_rob_dilate_div, gcam84_rob_noise_mult, gcam84_rob_wscale_mult]
         let defaults: [Float] = [0.07, 0.35, 3.0, 6.0, 25.0, 0.0001, 0.0001, 0.2, 0.45, 0.211665, 0.0898866, 0.2, 2.0, 1.0, 1.0]
-        return gcam84_robustness && values == defaults
+        let overrides: [Bool] = [gcam84_k_detail_override, gcam84_k_denoise_override, gcam84_k_stretch_override, gcam84_k_shrink_override]
+        return gcam84_robustness && values == defaults && !overrides.contains(true) && gcam84_align_tile == 0
     }
 
     /// App defaults.
@@ -154,6 +233,12 @@ struct TuningParams: Equatable, Codable {
         case gcam84_rob_unb_offset, gcam84_rob_fvs_green, gcam84_rob_fvs_rgb, gcam84_rob_dilate_bias
         case gcam84_rob_dilate_div, gcam84_rob_noise_mult, gcam84_rob_wscale_mult
         case gcam84_stress, gcam84_stress_p, gcam84_stress_sigma
+        case gcam84_raisr, gcam84_prealign, gcam84_burst_ois
+        case gcam84_k_detail_override, gcam84_k_detail, gcam84_k_denoise_override, gcam84_k_denoise
+        case gcam84_k_stretch_override, gcam84_k_stretch, gcam84_k_shrink_override, gcam84_k_shrink
+        case gcam84_align_tile
+        case gcam84_wronski, gcam84_wronski_k_detail, gcam84_wronski_k_denoise, gcam84_wronski_k_stretch, gcam84_wronski_k_shrink
+        case gcam84_look_saturation, gcam84_look_contrast, gcam84_nr_luma, gcam84_nr_chroma
     }
 
     init() {}
@@ -180,6 +265,28 @@ struct TuningParams: Equatable, Codable {
         gcam84_stress = try c.decodeIfPresent(Bool.self, forKey: .gcam84_stress) ?? gcam84_stress
         gcam84_stress_p = try c.decodeIfPresent(Float.self, forKey: .gcam84_stress_p) ?? gcam84_stress_p
         gcam84_stress_sigma = try c.decodeIfPresent(Float.self, forKey: .gcam84_stress_sigma) ?? gcam84_stress_sigma
+        gcam84_raisr = try c.decodeIfPresent(Bool.self, forKey: .gcam84_raisr) ?? gcam84_raisr
+        gcam84_prealign = try c.decodeIfPresent(Bool.self, forKey: .gcam84_prealign) ?? gcam84_prealign
+        gcam84_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .gcam84_burst_ois) ?? gcam84_burst_ois
+        gcam84_k_detail_override = try c.decodeIfPresent(Bool.self, forKey: .gcam84_k_detail_override) ?? gcam84_k_detail_override
+        gcam84_k_detail = try c.decodeIfPresent(Float.self, forKey: .gcam84_k_detail) ?? gcam84_k_detail
+        gcam84_k_denoise_override = try c.decodeIfPresent(Bool.self, forKey: .gcam84_k_denoise_override) ?? gcam84_k_denoise_override
+        gcam84_k_denoise = try c.decodeIfPresent(Float.self, forKey: .gcam84_k_denoise) ?? gcam84_k_denoise
+        gcam84_k_stretch_override = try c.decodeIfPresent(Bool.self, forKey: .gcam84_k_stretch_override) ?? gcam84_k_stretch_override
+        gcam84_k_stretch = try c.decodeIfPresent(Float.self, forKey: .gcam84_k_stretch) ?? gcam84_k_stretch
+        gcam84_k_shrink_override = try c.decodeIfPresent(Bool.self, forKey: .gcam84_k_shrink_override) ?? gcam84_k_shrink_override
+        gcam84_k_shrink = try c.decodeIfPresent(Float.self, forKey: .gcam84_k_shrink) ?? gcam84_k_shrink
+        gcam84_align_tile = try c.decodeIfPresent(Int.self, forKey: .gcam84_align_tile) ?? gcam84_align_tile
+        if ![0, 16, 32, 64].contains(gcam84_align_tile) { gcam84_align_tile = 0 }
+        gcam84_wronski = try c.decodeIfPresent(Bool.self, forKey: .gcam84_wronski) ?? gcam84_wronski
+        gcam84_wronski_k_detail = try c.decodeIfPresent(Float.self, forKey: .gcam84_wronski_k_detail) ?? gcam84_wronski_k_detail
+        gcam84_wronski_k_denoise = try c.decodeIfPresent(Float.self, forKey: .gcam84_wronski_k_denoise) ?? gcam84_wronski_k_denoise
+        gcam84_wronski_k_stretch = try c.decodeIfPresent(Float.self, forKey: .gcam84_wronski_k_stretch) ?? gcam84_wronski_k_stretch
+        gcam84_wronski_k_shrink = try c.decodeIfPresent(Float.self, forKey: .gcam84_wronski_k_shrink) ?? gcam84_wronski_k_shrink
+        gcam84_look_saturation = try c.decodeIfPresent(Float.self, forKey: .gcam84_look_saturation) ?? gcam84_look_saturation
+        gcam84_look_contrast = try c.decodeIfPresent(Float.self, forKey: .gcam84_look_contrast) ?? gcam84_look_contrast
+        gcam84_nr_luma = try c.decodeIfPresent(Float.self, forKey: .gcam84_nr_luma) ?? gcam84_nr_luma
+        gcam84_nr_chroma = try c.decodeIfPresent(Float.self, forKey: .gcam84_nr_chroma) ?? gcam84_nr_chroma
     }
 }
 
@@ -197,6 +304,16 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var noiseDiagText = ""
     @Published var progress: Float = 0
     @Published var lastThumbnail: UIImage?
+    /// Stress test: both merged results of the last shot (robustness ON first, then OFF) for the in-app comparison;
+    /// empty after a normal shot.
+    @Published var lastStressPreviews: [StressPreview] = []
+    /// Whether the active camera / format can keep OIS on during a bracketed capture
+    /// (AVCapturePhotoOutput.isLensStabilizationDuringBracketedCaptureSupported), for the OIS setting.
+    @Published var oisBracketSupported = false
+    /// GCam's own merge-kernel values of the last successful shot (k_detail, k_denoise, k_stretch, k_shrink; empty
+    /// before any run) and its own alignment tile (0 = unknown), shown next to the overrides in Settings.
+    @Published var lastGcamKernelValues: [Float] = []
+    @Published var lastGcamAlignTile: Int = 0
     /// Frames captured so far / burst length (0...1), for the viewfinder capture ring.
     @Published var captureFraction: Double = 0
     /// Small preview of this burst's first frame (from the RAW capture's embedded
@@ -488,6 +605,14 @@ final class CameraModel: NSObject, ObservableObject {
     private var capturesProcessed = 0
     /// First frame's embedded preview, held until the last frame arrives.
     private var pendingBurstPreview: UIImage?
+    /// OIS during burst, per burst (set on sessionQueue when the burst starts): the state sent to the engine as
+    /// "gcam84_ois" (0 off, 1 requested + supported, 2 requested but not supported / ZSL ring frames), whether the
+    /// frames are requested as OIS brackets, whether the burst came from the ZSL ring, and the frames whose photo
+    /// reported lens stabilization active.
+    private var burstOISState = 0
+    private var burstOISBrackets = false
+    private var burstOISFromZSL = false
+    private var oisActiveFrames = 0
     private static let thumbCIContext = CIContext()
     private var capturedRawFrames: [[String: Any]] = []
     private var capturedDNGs: [URL] = []
@@ -962,6 +1087,7 @@ final class CameraModel: NSObject, ObservableObject {
         applyDefaultDeviceModes()
 
         session.commitConfiguration()
+        publishOISSupport()
         startPreviewIfNeeded()
         ensureReadyBurstDir()
         DispatchQueue.main.async {
@@ -1004,6 +1130,7 @@ final class CameraModel: NSObject, ObservableObject {
         applyDefaultDeviceModes()
 
         session.commitConfiguration()
+        publishOISSupport()
         ensureReadyBurstDir()
         DispatchQueue.main.async {
             self.applyShutter()
@@ -1019,6 +1146,13 @@ final class CameraModel: NSObject, ObservableObject {
                 self.statusText = ""
             }
         }
+    }
+
+    /// Call on sessionQueue after the inputs changed: whether this camera / format keeps OIS on in a bracketed
+    /// capture (the only way iOS lets an app request lens stabilization explicitly), for the Settings line.
+    private func publishOISSupport() {
+        let supported = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+        DispatchQueue.main.async { self.oisBracketSupported = supported }
     }
 
     private func refreshExposureRange() {
@@ -1324,6 +1458,21 @@ final class CameraModel: NSObject, ObservableObject {
         return max(1, zoomFactor / nativeZoom(cameraSelection))
     }
 
+    /// The "2x" lens button = GCam's 2x digital zoom on the wide camera (the engine's centre crop, Config
+    /// gcam84_zoom2x). Offered only where 2x is served by the wide lens: on a device whose telephoto is itself ~2x,
+    /// magnification 2 belongs to the telephoto (lensFor), and its own chip already covers it.
+    var zoom2xAvailable: Bool {
+        guard availableCameras.contains(.wide) else { return false }
+        if availableCameras.contains(.telephoto) && telephotoNativeZoom <= 2.05 { return false }
+        return true
+    }
+
+    /// The shot will use GCam's 2x zoom: the wide camera at crop zoom 2 (the 2x button, or a pinch onto 2x).
+    /// Never the telephoto or the ultra-wide.
+    var zoom2xActive: Bool {
+        cameraSelection == .wide && abs(cropZoom - 2) < 0.02
+    }
+
     func setZoom(_ requested: CGFloat, animated: Bool = false) {
         guard !isBusy else { return }
         let z = min(maxZoom, max(minZoom, requested))
@@ -1444,6 +1593,8 @@ final class CameraModel: NSObject, ObservableObject {
         let total = frameCount
         let lens = zoomFactor < 1 ? String(format: "%.1fx", Double(zoomFactor))
                                   : String(format: "%gx", Double((zoomFactor * 10).rounded() / 10))
+        // Read on the main thread (published state); the session queue only sees this copy.
+        let oisWanted = tuningParams.gcam84_burst_ois
         isBusy = true
         isCapturing = true
         isProcessing = false
@@ -1504,6 +1655,12 @@ final class CameraModel: NSObject, ObservableObject {
                 self.readyBurstDir = nil
                 self.capturedRawFrames = takeRaw
                 self.capturedDNGs = takeDNG
+                // The ring frames were single captures taken before the shutter: OIS cannot be requested per
+                // bracket for them, so a requested OIS is reported as not applied (state 2), never as active.
+                self.burstOISState = oisWanted ? 2 : 0
+                self.burstOISBrackets = false
+                self.burstOISFromZSL = true
+                self.oisActiveFrames = 0
                 DispatchQueue.main.async {
                     self.zslBufferReady = readyLeft
                     self.statusText = "ZSL \(n) frames · \(lens)"
@@ -1539,6 +1696,12 @@ final class CameraModel: NSObject, ObservableObject {
             self.capturesRequested = 0
             self.capturesProcessed = 0
             self.pendingBurstPreview = nil
+            // OIS during burst: brackets only where the camera / format keeps lens stabilization on in a bracket.
+            let oisSupported = self.photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+            self.burstOISState = oisWanted ? (oisSupported ? 1 : 2) : 0
+            self.burstOISBrackets = oisWanted && oisSupported
+            self.burstOISFromZSL = false
+            self.oisActiveFrames = 0
             self.captureKind = .burst
             self.zslCapturing = false
 
@@ -1702,6 +1865,34 @@ final class CameraModel: NSObject, ObservableObject {
             return false
         }
         cachedRawPixelFormat = rawFormat
+        // OIS during burst (ported from 3e6ff52). iOS only lets an app turn lens stabilization on explicitly for a
+        // BRACKETED capture, so the burst's frames are taken as RAW brackets of up to maxBracketedCapturePhotoCount,
+        // each element at exactly the device's current (burst-locked) exposure and ISO, with
+        // isLensStabilizationEnabled. Every photo still arrives through didFinishProcessingPhoto (its
+        // lensStabilizationStatus is counted there) and the next bracket starts from didFinishCaptureFor, as for
+        // single frames. Never for the ZSL ring (burstOISBrackets is false for it).
+        if !isZSL && burstOISBrackets && photoOutput.isLensStabilizationDuringBracketedCaptureSupported {
+            let maxN = max(1, photoOutput.maxBracketedCapturePhotoCount)
+            let n = max(1, min(maxN, currentBurstTotal - capturesRequested))
+            var items: [AVCaptureBracketedStillImageSettings] = []
+            for _ in 0..<n {
+                items.append(AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                    exposureDuration: AVCaptureDevice.currentExposureDuration,
+                    iso: AVCaptureDevice.currentISO))
+            }
+            let bracket = AVCapturePhotoBracketSettings(rawPixelFormatType: rawFormat,
+                                                        processedFormat: nil,
+                                                        bracketedSettings: items)
+            bracket.isLensStabilizationEnabled = true
+            bracket.flashMode = .off
+            bracket.photoQualityPrioritization = .speed
+            bracket.isAutoStillImageStabilizationEnabled = false
+            applyRawCaptureLimits(to: bracket)
+            applyShutterSoundSuppression(to: bracket)
+            capturesRequested += n
+            photoOutput.capturePhoto(with: bracket, delegate: self)
+            return true
+        }
         let firstOfBurst = !isZSL && capturesRequested == 0
         if !isZSL { capturesRequested += 1 }
         let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
@@ -1845,17 +2036,34 @@ final class CameraModel: NSObject, ObservableObject {
         }
         // Documents debug DNGs: no centre-crop, to match the full-frame Python run.
         let cropZoomForCapture: Float = usingDocDNGs ? 1 : Float(max(1, activeCropZoom))
+        // GCam's 2x digital zoom: the wide camera at crop zoom 2 (the 2x button, or a pinch onto 2x). The engine
+        // crops the sensor centre (Config gcam84_zoom2x) and the 12MP / 48MP pill picks the grid: 3 MP / 12 MP out.
+        // Never for the telephoto / ultra-wide, and never for imported DNGs (picked files have nothing to do with
+        // the lens on screen; they are always merged full frame).
+        let zoom2x = !usingDocDNGs && activeCameraSelection == .wide && abs(activeCropZoom - 2) < 0.02
         // The output-resolution choice only means anything when nothing is
-        // cropped away; any zoom is realised as crop-then-2x, which is what the
-        // 2x lens button always did and is now what every magnification does.
+        // cropped away; any other zoom is realised as crop-then-2x, which is what
+        // the 2x lens button always did and is what every other magnification does.
         // Imports honour the 12MP / 48MP choice too (they used to be forced to 48MP).
-        let useSelectedOutputScale = cropZoomForCapture <= 1.0001
+        let useSelectedOutputScale = zoom2x || cropZoomForCapture <= 1.0001
         let algorithmScale: Float = useSelectedOutputScale
             ? outputResolutionMode.algorithmScale
             : 2.0
-        let outputName = algorithmScale <= 1.01 ? "handheld_sr_x1.dng" : "handheld_sr_x2.dng"
+        let scaleTag = algorithmScale <= 1.01 ? "x1" : "x2"
+        let namePrefix: String = zoom2x ? "handheld_sr_zoom2x_" : "handheld_sr_"
+        let outputName = namePrefix + scaleTag + ".dng"
         let outURL = (burstDir ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent(outputName)
+        // RAISR x2 after the finishing: only with the 12MP pill (the engine ignores it at 48 MP anyway).
+        let raisr = tuningParams.gcam84_raisr && outputResolutionMode == .native12mp && algorithmScale <= 1.01
+        // OIS state of this burst for the engine (provenance + diagnostics): -1 for imports.
+        let oisState = usingDocDNGs ? -1 : burstOISState
+        let oisFrames = usingDocDNGs ? 0 : max(rawFrames.count, paths.count)
+        let oisActive = usingDocDNGs ? 0 : min(oisActiveFrames, oisFrames)
+        let oisNote = Self.oisSummary(state: oisState, active: oisActive, frames: oisFrames,
+                                      fromZSL: burstOISFromZSL)
+        // Names in Photos: FuzeFrame_<yyyyMMdd_HHmmss>[_zoom2x][_robustness_ON|_OFF].<ext>
+        let fileStem = "FuzeFrame_" + Self.fileTimestamp() + (zoom2x ? "_zoom2x" : "")
 
         DispatchQueue.main.async {
             self.isCapturing = false
@@ -1868,7 +2076,7 @@ final class CameraModel: NSObject, ObservableObject {
         // GCam 8.4 SABRE is the only engine: no engine selection, no fallback. A robustness value equal to its GCam
         // default goes over as -1 (= GCam's own value, bit-exact path).
         let tp = tuningParams
-        let tuningDict: [String: NSNumber] = [
+        var tuningDict: [String: NSNumber] = [
             "gcam84_sabre_save_mask": NSNumber(value: tp.gcam84_sabre_save_mask),
             "gcam84_sabre_jpeg": NSNumber(value: exportFormat == .jpg),
             "gcam84_robustness": NSNumber(value: tp.gcam84_robustness),
@@ -1891,6 +2099,29 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam84_stress_p": NSNumber(value: tp.gcam84_stress_p),
             "gcam84_stress_sigma": NSNumber(value: tp.gcam84_stress_sigma)
         ]
+        // Separate assignments rather than more literal entries (keeps the type checker fast).
+        tuningDict["gcam84_zoom2x"] = NSNumber(value: zoom2x)
+        tuningDict["gcam84_raisr"] = NSNumber(value: raisr)
+        tuningDict["gcam84_prealign"] = NSNumber(value: tp.gcam84_prealign)
+        tuningDict["gcam84_ois"] = NSNumber(value: oisState)
+        tuningDict["gcam84_ois_active_frames"] = NSNumber(value: oisActive)
+        tuningDict["gcam84_ois_frames"] = NSNumber(value: oisFrames)
+        // Merge kernel overrides (-1 = GCam auto), alignment tile (0 = GCam auto), JPEG look (1 = GCam, always sent).
+        tuningDict["gcam84_k_detail"] = NSNumber(value: tp.gcam84_k_detail_override ? tp.gcam84_k_detail : Float(-1))
+        tuningDict["gcam84_k_denoise"] = NSNumber(value: tp.gcam84_k_denoise_override ? tp.gcam84_k_denoise : Float(-1))
+        tuningDict["gcam84_k_stretch"] = NSNumber(value: tp.gcam84_k_stretch_override ? tp.gcam84_k_stretch : Float(-1))
+        tuningDict["gcam84_k_shrink"] = NSNumber(value: tp.gcam84_k_shrink_override ? tp.gcam84_k_shrink : Float(-1))
+        tuningDict["gcam84_align_tile"] = NSNumber(value: tp.gcam84_align_tile)
+        // Wronski merge (commit 88759c3's kernel regression instead of SABRE's merge) and its fixed kernel values
+        tuningDict["gcam84_wronski"] = NSNumber(value: tp.gcam84_wronski)
+        tuningDict["gcam84_wronski_k_detail"] = NSNumber(value: tp.gcam84_wronski_k_detail)
+        tuningDict["gcam84_wronski_k_denoise"] = NSNumber(value: tp.gcam84_wronski_k_denoise)
+        tuningDict["gcam84_wronski_k_stretch"] = NSNumber(value: tp.gcam84_wronski_k_stretch)
+        tuningDict["gcam84_wronski_k_shrink"] = NSNumber(value: tp.gcam84_wronski_k_shrink)
+        tuningDict["gcam84_look_saturation"] = NSNumber(value: tp.gcam84_look_saturation)
+        tuningDict["gcam84_look_contrast"] = NSNumber(value: tp.gcam84_look_contrast)
+        tuningDict["gcam84_nr_luma"] = NSNumber(value: tp.gcam84_nr_luma)
+        tuningDict["gcam84_nr_chroma"] = NSNumber(value: tp.gcam84_nr_chroma)
 
         var preview: UIImage?
         let inputURLs = capturedDNGs
@@ -1935,33 +2166,40 @@ final class CameraModel: NSObject, ObservableObject {
             try? FileManager.default.removeItem(atPath: p)
         }
 
-        let modeLabel = algorithmScale <= 1.01 ? "1x" : "2x"
+        // What the engine wrote (read right after the run): the results by label and the mask PNG.
+        let outputs = SRBridge.gcam84LastOutputs()
+        let offPreview = SRBridge.gcam84LastStressOffPreview()
+        // GCam's own kernel values / alignment tile of this shot, for the Settings rows.
+        let kernelValues: [Float] = (SRBridge.gcam84LastKernelValues() ?? []).map { $0.floatValue }
+        let alignTile = SRBridge.gcam84LastAlignTile()
+        DispatchQueue.main.async {
+            if kernelValues.count == 4 { self.lastGcamKernelValues = kernelValues }
+            if alignTile > 0 { self.lastGcamAlignTile = alignTile }
+        }
+        var modeLabel: String
+        if zoom2x {
+            modeLabel = algorithmScale <= 1.01 ? "2x zoom, 3 MP" : "2x zoom, 12 MP"
+        } else {
+            modeLabel = algorithmScale <= 1.01 ? "1x" : "2x"
+        }
+        if raisr && exportFormat == .jpg { modeLabel += " + RAISR" }
+        if tp.gcam84_prealign { modeLabel += " + global prealign" }
+        if tp.gcam84_wronski { modeLabel += " + Wronski merge" }
         if ok {
-            let base = outURL.deletingPathExtension().path
-            let stem = outURL.deletingPathExtension().lastPathComponent
-            // GCam-style mask PNGs <stem>_gcam84emu_*.png (core/gcam84/sabre/sabre84_app.h)
+            var results = Self.engineResults(from: outputs)
+            if results.isEmpty {
+                // An engine that did not list its files: the documented names beside outURL.
+                results = Self.legacyEngineResults(outURL: outURL, stress: tp.gcam84_stress)
+            }
             var maskURLs: [URL] = []
-            if tp.gcam84_sabre_save_mask {
-                let dir = outURL.deletingLastPathComponent()
-                // <stem>_gcam84emu_*.png, or with the stress test <stem>_stress_robustON_gcam84emu_*.png
-                let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-                for n in names.sorted() where n.hasPrefix(stem + "_") && n.contains("_gcam84emu_") && n.hasSuffix(".png") {
-                    maskURLs.append(dir.appendingPathComponent(n))
-                }
+            for o in outputs where o["kind"] == "mask" {
+                if let p = o["path"], !p.isEmpty { maskURLs.append(URL(fileURLWithPath: p)) }
             }
-            // Stress test: the engine wrote <stem>_stress_robustON.dng (the main asset) and
-            // <stem>_stress_robustOFF.dng (an extra asset) instead of <stem>.dng
-            var mainURL = outURL
-            var extraDNGs: [URL] = []
-            if tp.gcam84_stress {
-                let onURL = URL(fileURLWithPath: base + "_stress_robustON.dng")
-                let offURL = URL(fileURLWithPath: base + "_stress_robustOFF.dng")
-                if FileManager.default.fileExists(atPath: onURL.path) { mainURL = onURL }
-                if FileManager.default.fileExists(atPath: offURL.path) { extraDNGs.append(offURL) }
-            }
-            saveToPhotos(url: mainURL, masks: maskURLs, extraDNGs: extraDNGs, preview: preview, modeLabel: modeLabel,
-                         finishError: SRBridge.gcam84LastFinishError(), reportName: SRBridge.gcam84LastReportName(),
-                         burstDir: burstDir)
+            let job = PhotosSaveJob(results: results, masks: maskURLs, onPreview: preview, offPreview: offPreview,
+                                    modeLabel: modeLabel, fileStem: fileStem, isStress: tp.gcam84_stress,
+                                    oisSummary: oisNote, finishError: SRBridge.gcam84LastFinishError(),
+                                    reportName: SRBridge.gcam84LastReportName())
+            saveToPhotos(job, burstDir: burstDir)
         } else {
             // No fallback engine: nothing is saved, the reason is shown (the full text is in the report file).
             removeBurstDir(burstDir)
@@ -1991,16 +2229,143 @@ final class CameraModel: NSObject, ObservableObject {
         return " (details: Files > On My iPhone > FuzeFrame > " + name + ")"
     }
 
-    /// GCam 8.4 SABRE JPEG output: <stem>.gcam84.jpg written by the engine through the GCam 8.4 finishing port
-    /// (core/gcam84/finish), moved to a temporary file for Photos. nil when the finishing did not write it.
-    private static func gcam84SabreJPEG(forDNG dngURL: URL) -> URL? {
-        let stem = dngURL.deletingPathExtension().path
+    /// One merged result the engine wrote, by its label ("" = a normal shot, "robustness ON" / "robustness OFF" = the
+    /// stress test's two runs): its DNG and, in JPEG mode, its finished JPEG (<stem>.gcam84.jpg).
+    private struct EngineResult {
+        let label: String
+        var dng: URL?
+        var jpeg: URL?
+    }
+
+    /// Everything saveToPhotos needs about one finished burst.
+    private struct PhotosSaveJob {
+        let results: [EngineResult]
+        let masks: [URL]
+        let onPreview: UIImage?
+        let offPreview: UIImage?
+        let modeLabel: String
+        let fileStem: String
+        let isStress: Bool
+        let oisSummary: String
+        let finishError: String
+        let reportName: String
+    }
+
+    /// One file going to Photos as its own asset, with its original file name there.
+    private struct PhotosItem {
+        let url: URL
+        let isDNG: Bool
+        let isTemp: Bool
+        let filename: String
+        let label: String
+    }
+
+    /// SRBridge.gcam84LastOutputs grouped by label (the DNG and the JPEG of the same run), in the engine's save
+    /// order, robustness ON before OFF.
+    private static func engineResults(from outputs: [[String: String]]) -> [EngineResult] {
+        var results: [EngineResult] = []
+        for o in outputs {
+            guard let path = o["path"], !path.isEmpty else { continue }
+            let kind = o["kind"] ?? ""
+            guard kind == "dng" || kind == "jpeg" else { continue }
+            let label = o["label"] ?? ""
+            let url = URL(fileURLWithPath: path)
+            var idx = results.firstIndex(where: { $0.label == label }) ?? -1
+            if idx < 0 {
+                results.append(EngineResult(label: label, dng: nil, jpeg: nil))
+                idx = results.count - 1
+            }
+            if kind == "dng" {
+                results[idx].dng = url
+            } else {
+                results[idx].jpeg = url
+            }
+        }
+        let first = results.filter { $0.label != "robustness OFF" }
+        let off = results.filter { $0.label == "robustness OFF" }
+        return first + off
+    }
+
+    /// The documented output names beside outURL (sabre84_app.h), for an engine that did not list its files.
+    private static func legacyEngineResults(outURL: URL, stress: Bool) -> [EngineResult] {
+        let base = outURL.deletingPathExtension().path
+        var out: [EngineResult] = []
+        if stress {
+            if let r = existingResult(stem: base + "_stress_robustON", label: "robustness ON") { out.append(r) }
+            if let r = existingResult(stem: base + "_stress_robustOFF", label: "robustness OFF") { out.append(r) }
+            if !out.isEmpty { return out }
+        }
+        if let r = existingResult(stem: base, label: "") { out.append(r) }
+        return out
+    }
+
+    /// <stem>.dng / <stem>.gcam84.jpg if either exists.
+    private static func existingResult(stem: String, label: String) -> EngineResult? {
         let fm = FileManager.default
-        let finished = URL(fileURLWithPath: stem + ".gcam84.jpg")
-        guard fm.fileExists(atPath: finished.path) else { return nil }
-        let outURL = fm.temporaryDirectory.appendingPathComponent("fuzeframe_\(UUID().uuidString).jpg")
-        if (try? fm.moveItem(at: finished, to: outURL)) != nil { return outURL }
+        let dng = URL(fileURLWithPath: stem + ".dng")
+        let jpg = URL(fileURLWithPath: stem + ".gcam84.jpg")
+        let hasDNG = fm.fileExists(atPath: dng.path)
+        let hasJPG = fm.fileExists(atPath: jpg.path)
+        if !hasDNG && !hasJPG { return nil }
+        return EngineResult(label: label, dng: hasDNG ? dng : nil, jpeg: hasJPG ? jpg : nil)
+    }
+
+    /// "_robustness_ON" / "_robustness_OFF" for a stress result's file name, "" for a normal shot.
+    private static func filenameSuffix(_ label: String) -> String {
+        if label.isEmpty { return "" }
+        return "_" + label.replacingOccurrences(of: " ", with: "_")
+    }
+
+    /// yyyyMMdd_HHmmss (local time), for the file names in Photos.
+    private static func fileTimestamp() -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        return df.string(from: Date())
+    }
+
+    /// The status line's OIS note for a burst ("" when OIS was not requested, or for imports).
+    private static func oisSummary(state: Int, active: Int, frames: Int, fromZSL: Bool) -> String {
+        switch state {
+        case 1:
+            return "OIS active on \(active)/\(frames) frames"
+        case 2:
+            return fromZSL ? "OIS not applied (ZSL frames are single captures)"
+                           : "OIS during burst not supported on this camera/format"
+        default:
+            return ""
+        }
+    }
+
+    /// A JPEG the engine wrote (<stem>.gcam84.jpg), moved to a temporary file with a plain .jpg extension for
+    /// Photos. nil when it does not exist or cannot be moved.
+    private static func movedToTempJPEG(_ url: URL) -> URL? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        let tmp = fm.temporaryDirectory.appendingPathComponent("fuzeframe_\(UUID().uuidString).jpg")
+        if (try? fm.moveItem(at: url, to: tmp)) != nil { return tmp }
         return nil
+    }
+
+    /// "Saved robustness ON + robustness OFF (JPG) · 2x ..." / "Saved GCam 8.4 SABRE replica DNG (1x)", plus the
+    /// mask, the OIS note and any JPEG-finishing fallback.
+    private static func savedMessage(job: PhotosSaveJob, items: [PhotosItem], masks: Int, notes: [String]) -> String {
+        let hasDNG = items.contains { $0.isDNG }
+        let hasJPG = items.contains { !$0.isDNG }
+        let format = (hasDNG && hasJPG) ? "JPG + DNG" : (hasDNG ? "DNG" : "JPG")
+        var message: String
+        if job.isStress {
+            let labels: [String] = items.map { $0.label.isEmpty ? "output" : $0.label }
+            message = "Saved " + labels.joined(separator: " + ") + " (" + format + ") \u{00B7} " + job.modeLabel
+            if items.count < 2 { message += " (only one of the two stress results was written)" }
+        } else {
+            message = "Saved GCam 8.4 SABRE replica " + format + " (" + job.modeLabel + ")"
+        }
+        if masks > 0 { message += " + robustness mask" }
+        if !job.oisSummary.isEmpty { message += " \u{00B7} " + job.oisSummary }
+        for n in notes { message += " \u{2014} " + n }
+        if !notes.isEmpty { message += reportHint(job.reportName) }
+        return message
     }
 
     /// Downscaled thumbnail of an on-disk image, decoded straight to `maxSide`
@@ -2016,16 +2381,18 @@ final class CameraModel: NSObject, ObservableObject {
         return UIImage(cgImage: cg)
     }
 
-    /// Saves the SABRE output to Photos: the main asset (the SABRE DNG, or in JPEG mode the GCam 8.4 finishing JPEG;
-    /// if the finishing failed, the SABRE DNG and the reason), each mask PNG as its own asset, and the stress test's
-    /// robustness-OFF output as an extra asset.
-    private func saveToPhotos(url: URL, masks: [URL], extraDNGs: [URL], preview: UIImage?, modeLabel: String,
-                              finishError: String, reportName: String, burstDir: URL?) {
+    /// Saves the burst to Photos in the chosen format, every file as its own asset with a clear original file name:
+    /// a normal shot FuzeFrame_<yyyyMMdd_HHmmss>[_zoom2x].dng / .jpg; with the stress test BOTH merged results,
+    /// ..._robustness_ON.<ext> and ..._robustness_OFF.<ext> (JPG: each run's finished JPEG, or that run's DNG if its
+    /// finishing failed); the robustness mask ..._robustness_mask.png. Publishes the thumbnail (the robustness-ON
+    /// result) and, after a stress shot, both previews for the in-app ON / OFF comparison.
+    private func saveToPhotos(_ job: PhotosSaveJob, burstDir: URL?) {
         let format = exportFormat
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
-                    self.lastThumbnail = preview
+                    self.lastThumbnail = job.onPreview
+                    self.lastStressPreviews = []
                     self.finish(success: false,
                                 message: "Grant Photos access to save captures")
                 }
@@ -2034,86 +2401,89 @@ final class CameraModel: NSObject, ObservableObject {
                 return
             }
 
-            var saveURL = url
-            var savedIsDNG = true
-            var tempJPEG: URL?
-            // In-app thumbnail: the engine's preview (= the DNG's embedded preview), or decoded back from the JPEG
-            // that is actually saved.
-            var thumb: UIImage? = preview
-            var note = ""
-            if format == .jpg {
-                if let jpg = Self.gcam84SabreJPEG(forDNG: url) {
-                    saveURL = jpg
-                    savedIsDNG = false
-                    tempJPEG = jpg
-                    thumb = Self.thumbnailImage(fromFile: jpg, maxSide: 1600) ?? preview
-                } else {
-                    let reason = finishError.isEmpty ? "no JPEG was written" : Self.shortReason(finishError)
-                    note = " \u{2014} JPEG finishing failed (" + reason + "); saved the SABRE DNG instead"
-                        + Self.reportHint(reportName)
+            let fm = FileManager.default
+            var items: [PhotosItem] = []
+            var previews: [StressPreview] = []
+            var notes: [String] = []
+            var firstThumb: UIImage? = job.onPreview
+            for r in job.results {
+                // In-app thumbnail: the engine's preview of that run (= its DNG's embedded preview), or decoded back
+                // from the JPEG that is actually saved.
+                let enginePreview: UIImage? = (r.label == "robustness OFF") ? job.offPreview : job.onPreview
+                var thumb: UIImage? = enginePreview
+                var item: PhotosItem?
+                let name = job.fileStem + Self.filenameSuffix(r.label)
+                if format == .jpg, let jpg = r.jpeg, let tmp = Self.movedToTempJPEG(jpg) {
+                    thumb = Self.thumbnailImage(fromFile: tmp, maxSide: 1600) ?? enginePreview
+                    item = PhotosItem(url: tmp, isDNG: false, isTemp: true, filename: name + ".jpg", label: r.label)
+                } else if let dng = r.dng, fm.fileExists(atPath: dng.path) {
+                    item = PhotosItem(url: dng, isDNG: true, isTemp: false, filename: name + ".dng", label: r.label)
+                    if format == .jpg {
+                        let who = r.label.isEmpty ? "" : r.label + ": "
+                        let reason = job.finishError.isEmpty ? "no JPEG was written" : Self.shortReason(job.finishError)
+                        notes.append(who + "JPEG finishing failed (" + reason + "); saved the SABRE DNG instead")
+                    }
                 }
+                guard let saved = item else { continue }
+                items.append(saved)
+                if items.count == 1 { firstThumb = thumb }
+                if job.isStress, let t = thumb {
+                    previews.append(StressPreview(id: previews.count, label: r.label, image: t))
+                }
+            }
+            guard !items.isEmpty else {
+                DispatchQueue.main.async {
+                    self.finish(success: false,
+                                message: "GCam 8.4 SABRE ran but no output file was found" + Self.reportHint(job.reportName))
+                }
+                self.removeBurstDir(burstDir)
+                self.burstDir = nil
+                return
             }
 
-            // Mask PNGs: copied to temporary files, each saved as its own asset.
-            var maskFiles: [URL] = []
-            for mask in masks where FileManager.default.fileExists(atPath: mask.path) {
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("\(mask.deletingPathExtension().lastPathComponent)_\(UUID().uuidString).png")
-                if (try? FileManager.default.copyItem(at: mask, to: tmp)) != nil { maskFiles.append(tmp) }
+            // The mask PNG (GCam's accumulated robustness mask): copied to a temporary file, its own asset.
+            var maskItems: [PhotosItem] = []
+            for mask in job.masks where fm.fileExists(atPath: mask.path) {
+                let tmp = fm.temporaryDirectory.appendingPathComponent("fuzeframe_mask_\(UUID().uuidString).png")
+                guard (try? fm.copyItem(at: mask, to: tmp)) != nil else { continue }
+                let n = maskItems.isEmpty ? "" : "_\(maskItems.count + 1)"
+                maskItems.append(PhotosItem(url: tmp, isDNG: false, isTemp: true,
+                                            filename: job.fileStem + "_robustness_mask" + n + ".png", label: "mask"))
             }
-            // Stress test robustness-OFF output: its JPEG in JPEG mode (if the finishing wrote it), else its DNG.
-            var extraFiles: [(url: URL, isDNG: Bool)] = []
-            for dng in extraDNGs where FileManager.default.fileExists(atPath: dng.path) {
-                if format == .jpg, let jpg = Self.gcam84SabreJPEG(forDNG: dng) {
-                    extraFiles.append((jpg, false))
-                } else {
-                    extraFiles.append((dng, true))
-                }
-            }
-            let label = savedIsDNG ? "DNG" : "JPG"
+
+            let saveItems = items
+            let saveMasks = maskItems
+            let saveNotes = notes
+            let finalThumb = firstThumb
+            let finalPreviews = previews
             PHPhotoLibrary.shared().performChanges({
-                let req = PHAssetCreationRequest.forAsset()
-                let opts = PHAssetResourceCreationOptions()
-                // Move rather than copy: these are our own temporary files and the burst directory is deleted
-                // right after.
-                opts.shouldMoveFile = true
-                if savedIsDNG {
-                    opts.uniformTypeIdentifier = "com.adobe.raw-image"
+                for it in saveItems {
+                    // A fresh request and options per file: each is its own asset. Move rather than copy: these are
+                    // our own temporary / burst-directory files, deleted right after anyway.
+                    let opts = PHAssetResourceCreationOptions()
+                    opts.shouldMoveFile = true
+                    opts.originalFilename = it.filename
+                    opts.uniformTypeIdentifier = it.isDNG ? "com.adobe.raw-image" : "public.jpeg"
+                    let req = PHAssetCreationRequest.forAsset()
+                    req.addResource(with: .photo, fileURL: it.url, options: opts)
                 }
-                req.addResource(with: .photo, fileURL: saveURL, options: opts)
-                for maskFile in maskFiles {
-                    // A fresh request and options per mask: each mask is its own asset, and a PNG must not carry
-                    // the DNG's raw-image type identifier.
+                for m in saveMasks {
                     let mopts = PHAssetResourceCreationOptions()
                     mopts.shouldMoveFile = false
+                    mopts.originalFilename = m.filename
                     let mreq = PHAssetCreationRequest.forAsset()
-                    mreq.addResource(with: .photo, fileURL: maskFile, options: mopts)
-                }
-                for extra in extraFiles {
-                    // Its own asset and options, as for the masks; a DNG keeps the RAW type identifier.
-                    let eopts = PHAssetResourceCreationOptions()
-                    eopts.shouldMoveFile = true
-                    if extra.isDNG { eopts.uniformTypeIdentifier = "com.adobe.raw-image" }
-                    let ereq = PHAssetCreationRequest.forAsset()
-                    ereq.addResource(with: .photo, fileURL: extra.url, options: eopts)
+                    mreq.addResource(with: .photo, fileURL: m.url, options: mopts)
                 }
             }, completionHandler: { success, _ in
-                for maskFile in maskFiles { try? FileManager.default.removeItem(at: maskFile) }
-                for extra in extraFiles where !extra.isDNG { try? FileManager.default.removeItem(at: extra.url) }
-                if let tempJPEG { try? FileManager.default.removeItem(at: tempJPEG) }
+                for it in saveItems where it.isTemp { try? FileManager.default.removeItem(at: it.url) }
+                for m in saveMasks { try? FileManager.default.removeItem(at: m.url) }
                 var message = "Could not save to Photos"
                 if success {
-                    message = "Saved GCam 8.4 SABRE replica \(label) (\(modeLabel))"
-                    if !maskFiles.isEmpty {
-                        message += " + \(maskFiles.count) robustness mask" + (maskFiles.count == 1 ? "" : "s")
-                    }
-                    if !extraFiles.isEmpty {
-                        message += " + robustness-off output"
-                    }
-                    message += note
+                    message = Self.savedMessage(job: job, items: saveItems, masks: saveMasks.count, notes: saveNotes)
                 }
                 DispatchQueue.main.async {
-                    self.lastThumbnail = thumb
+                    self.lastThumbnail = finalThumb
+                    self.lastStressPreviews = success ? finalPreviews : []
                     self.finish(success: success, message: message)
                 }
                 self.removeBurstDir(burstDir)
@@ -2227,6 +2597,9 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             }
         }
         capturesProcessed += 1
+        // OIS during burst: what the camera reports for this photo (AVCapturePhoto.lensStabilizationStatus; .active
+        // only for a bracket element that was really stabilized).
+        if burstOISBrackets && photo.lensStabilizationStatus == .active { oisActiveFrames += 1 }
         let frac = Double(capturesProcessed) / Double(max(1, currentBurstTotal))
         let previewNow = capturesProcessed == currentBurstTotal ? pendingBurstPreview : nil
         DispatchQueue.main.async {

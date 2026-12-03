@@ -38,7 +38,8 @@ void mat9(const std::vector<DngTag> &tags, uint16_t first, uint16_t second, doub
 }
 }  // namespace
 
-bool fill_finish_meta(const EngineResult &res, Mode mode, const std::vector<DngTag> &tags, f84::ShotMeta &m, std::string *why) {
+bool fill_finish_meta(const EngineResult &res, Mode mode, const std::vector<DngTag> &tags, f84::ShotMeta &m, std::string *why,
+                      bool raisr) {
     m = f84::ShotMeta();
     const RawFrame &b = res.base;
     if (res.bayer < 1 || res.bayer > 4) { if (why) *why = "unsupported CFA pattern"; return false; }
@@ -65,8 +66,11 @@ bool fill_finish_meta(const EngineResult &res, Mode mode, const std::vector<DngT
     m.merge_h = res.OH;
     m.merge_black = res.black;
     m.merge_white = res.white;
-    m.final_w = mode == Mode::X1 ? 2 * res.OW : 0;   // 1x: RAISR 2x after the finishing; 2x: none
-    m.final_h = mode == Mode::X1 ? 2 * res.OH : 0;
+    // Every mode is finished at its merge size; RAISR2020 x2 afterwards only on request in the raw-grid modes
+    // (1x: 12 -> 48 MP; zoom2x: 3 -> 12 MP, which is GCam 8.4's own 2x shot).
+    const bool up = raisr && raisr_allowed(mode);
+    m.final_w = up ? 2 * res.OW : 0;
+    m.final_h = up ? 2 * res.OH : 0;
     m.jpeg_quality = 95;
     return true;
 }

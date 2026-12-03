@@ -97,7 +97,7 @@ Processing: the app's only engine is our reproduction of Google Camera 8.4.167's
 SABRE (`core/gcam84/sabre`, README there: frame selection, real MergeOptions,
 alignment, robustness, merge on Metal, resolve) with its GCam 8.4 finishing
 (`core/gcam84/finish`: AE, ProcessRaw, RAISR2020, JPEG encoder). 1x = 12 MP merge
-(JPEG: finishing, then RAISR2020 2x to 48 MP); 2x = the full frame merged on the
+(JPEG: finished at 12 MP); 2x = the full frame merged on the
 2x grid (48 MP; JPEG finished at 48 MP). Google's library (libgcastartup.so) is
 never bundled: the user imports it in Settings (the .so, the APK or the .apkm).
 If the engine cannot run for a shot, nothing is saved and the reason is shown (a

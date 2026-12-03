@@ -1,7 +1,7 @@
 // sabre84_pc - the app's SABRE 8.4 engine (core/gcam84/sabre) on the PC with the Metal kernels run through the msl_shim
 // (ShimDevice84): the PC mirror that proves bit-identity with the reference program sabre84.exe
 // (C:/Users/valen/gcam84_repro/sabre/build/sabre84.exe, frame selection ON, real MergeOptions).
-// usage: sabre84_pc --burst DIR --mode 1x|2x --alu sabre84_alu.bin [--lib libgcastartup.so] [--ref REFDIR TAG]
+// usage: sabre84_pc --burst DIR --mode 1x|2x|zoom2x|zoom2x_2xgrid --alu sabre84_alu.bin [--lib libgcastartup.so] [--ref REFDIR TAG]
 //                   [--out DIR] [--masks] [--dng FILE] [--band ROWS] [--frames N] [--no-select] [--no-robustness]
 //                   [--set name=value] [--broken-merge Y0] [--diag] [--verify N]
 //   --ref REFDIR TAG  compare with sabre84.exe's outputs in REFDIR (sabre84.exe --burst DIR --mode 1x --out REFDIR, tag
@@ -9,7 +9,15 @@
 //                     strips), our DNG's pixels (--dng) and our mask PNGs (--masks --out) file by file against
 //                     REFDIR/TAG_sabre84_<mask>.png. Exit code 3 on any difference.
 //   --ref-infix X     the reference files are REFDIR/TAG_X_... (default sabre84; gcam84emu = Google's run by gcam84_sabre.exe)
-//   --masks           writes the mask PNGs into --out (tag "app": app_gcam84emu_frame<k>_rejection_weight.png, ...)
+//   --masks           writes the full mask PNG set into --out (tag "app": app_gcam84emu_frame<k>_rejection_weight.png, ...)
+//   --masks-app       only the mask the app writes (app_gcam84emu_fraction_of_frames_merged.png)
+//   --align-tile T    force the alignment tile size 16 / 32 / 64 (default: GCam's SNR curve)
+//   --prealign        global pre-alignment (NOT Google's; core/gcam84/sabre/sabre84_engine.h PrealignModel84)
+//   --wronski [KD,KN,KST,KSH]  merge = the Wronski kernel regression of 88759c3 (core/gcam84/wronski; NOT Google's), its
+//                     Metal kernels through msl_shim; k_detail, k_denoise, k_stretch, k_shrink (default 0.17,1,3,1)
+//   --self K          every frame = a copy of DNG file K (the reference-geometry self-merge for the shift metric)
+//   --green-npy F     the output's green plane (u16, OH x OW) as .npy (shift metric without a DNG on disk)
+//   --set k_detail=V  (also k_denoise, k_stretch, k_shrink) merge-kernel overrides
 //   --set name=value  robustness tuning (sabre84_engine.h RobustnessTuning84 field names)
 //   --broken-merge Y0 the shim drops the merge of the band starting at output row Y0 (the empty-output guard test)
 //   --stress P SIGMA  GCam 8.4's own alignment-corruption debug hook (core/gcam84/sabre/cpu/stress84.h), wired through
@@ -28,11 +36,14 @@
 #include <vector>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #include <psapi.h>
 
 #include "../../core/gcam84/sabre/cpu/stress84.h"
 #include "../../core/gcam84/sabre/sabre84_engine.h"
 #include "shim_device.h"
+#include "../gcam84_wronski/wr84_shim_device.h"
 
 namespace {
 // minimal .npy (v1.0) writer
@@ -42,12 +53,15 @@ bool save_npy(const std::string &path, const char *descr, const std::vector<size
     h += "), }";
     while ((10 + h.size() + 1) % 64) h += ' ';
     h += '\n';
-    FILE *f = std::fopen(path.c_str(), "wb");
+    const bool to_stdout = path == "-";   // "-": binary to stdout, after every text line (no file on disk)
+    if (to_stdout) { std::fflush(stdout); _setmode(_fileno(stdout), _O_BINARY); }
+    FILE *f = to_stdout ? stdout : std::fopen(path.c_str(), "wb");
     if (!f) return false;
     const unsigned char pre[8] = {0x93, 'N', 'U', 'M', 'P', 'Y', 1, 0};
     const uint16_t hl = (uint16_t)h.size();
     bool ok = std::fwrite(pre, 1, 8, f) == 8 && std::fwrite(&hl, 2, 1, f) == 1 && std::fwrite(h.data(), 1, h.size(), f) == h.size() &&
               std::fwrite(data, 1, bytes, f) == bytes;
+    if (to_stdout) return std::fflush(f) == 0 && ok;
     return std::fclose(f) == 0 && ok;
 }
 // the 3-sample LinearRaw SubIFD of an Adobe-layout DNG (ours or sabre84.exe's): row y at row_off(y)
@@ -122,7 +136,15 @@ int main(int argc, char **argv) {
     std::string burst, out, mode = "1x", dng, ref, ref_tag, ref_infix = "sabre84";
     std::string lib = "C:/Users/valen/AppData/Local/Temp/claude/b742f57fdf29e2e2/75d997e5-7f0e-41b3-bcd6-cbef711f0996/scratchpad/gcam84_sabre_run/apk/lib/libgcastartup.so";
     std::string alu;
-    bool masks = false, select = true, diag = false;
+    bool masks = false, masks_app = false, select = true, diag = false, prealign = false;
+    bool wronski = false;
+    wr84::Params wprm;
+    int self_k = -1, align_tile = 0, hash_w = 0;
+    bool pre_affine = true;
+    double pre_cap = 2.0;
+    bool pre_resid_prior = false;
+    std::string green_npy;
+    sabre84::KernelTuning84 kern;
     sabre84::RobustnessTuning84 rob;
     int band = 256, frames = 8, broken = -1, verify = 4099;
     bool stress = false;
@@ -140,6 +162,20 @@ int main(int argc, char **argv) {
         else if (a == "--ref") { ref = next(); ref_tag = next(); }
         else if (a == "--ref-infix") ref_infix = next();   // gcam84emu: Google's outputs (gcam84_sabre.exe), default sabre84
         else if (a == "--masks") masks = true;
+        else if (a == "--masks-app") { masks = true; masks_app = true; }
+        else if (a == "--prealign") prealign = true;
+        else if (a == "--wronski") {
+            wronski = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-')
+                std::sscanf(next().c_str(), "%f,%f,%f,%f", &wprm.k_detail, &wprm.k_denoise, &wprm.k_stretch, &wprm.k_shrink);
+        }
+        else if (a == "--prealign-affine") { prealign = true; pre_affine = true; }
+        else if (a == "--prealign-sim") { prealign = true; pre_affine = false; }
+        else if (a == "--prealign-cap") pre_cap = std::atof(next().c_str());
+        else if (a == "--prealign-resid-prior") { prealign = true; pre_resid_prior = true; }
+        else if (a == "--align-tile") align_tile = std::atoi(next().c_str());
+        else if (a == "--self") self_k = std::atoi(next().c_str());
+        else if (a == "--green-npy") green_npy = next();
         else if (a == "--no-select") select = false;
         else if (a == "--no-robustness") rob.enabled = false;
         else if (a == "--diag") diag = true;
@@ -159,7 +195,8 @@ int main(int argc, char **argv) {
                 {"boost_var", &rob.boost_var}, {"motion_factor", &rob.motion_factor}, {"unb_factor", &rob.unb_factor},
                 {"unb_scale", &rob.unb_scale}, {"unb_offset", &rob.unb_offset}, {"fvs_green", &rob.fvs_green}, {"fvs_rgb", &rob.fvs_rgb},
                 {"green_ratio", &rob.green_ratio}, {"dilate_bias", &rob.dilate_bias}, {"dilate_div", &rob.dilate_div},
-                {"noise_mult", &rob.noise_mult}, {"wscale_mult", &rob.wscale_mult}};
+                {"noise_mult", &rob.noise_mult}, {"wscale_mult", &rob.wscale_mult},
+                {"k_detail", &kern.k_detail}, {"k_denoise", &kern.k_denoise}, {"k_stretch", &kern.k_stretch}, {"k_shrink", &kern.k_shrink}};
             if (!m.count(k)) { std::fprintf(stderr, "unknown --set %s\n", k.c_str()); return 2; }
             *m[k] = v;
         }
@@ -173,10 +210,23 @@ int main(int argc, char **argv) {
     std::vector<std::string> files;
     std::string why;
     if (!sabre84::read_burst_dir(burst, frames, fr, files, &why)) { std::fprintf(stderr, "%s\n", why.c_str()); return 1; }
+    if (self_k >= 0 && self_k < (int)fr.size())   // self-merge: the base frame copied into every slot (same metadata)
+        for (size_t k = 0; k < fr.size(); ++k) if ((int)k != self_k) fr[k] = fr[(size_t)self_k];
     sabre84::EngineOptions o;
     o.lib_path = lib;
     o.alu_path = alu;
-    o.mode = mode == "2x" ? sabre84::Mode::Full2x : sabre84::Mode::X1;
+    o.mode = mode == "2x" || mode == "full2x" ? sabre84::Mode::Full2x : mode == "zoom2x" ? sabre84::Mode::Zoom2x
+             : mode == "zoom2x_2xgrid" ? sabre84::Mode::Zoom2x2xGrid : sabre84::Mode::X1;
+    o.prealign = prealign;
+    o.wronski = wronski;
+    o.wronski_prm = wprm;
+    o.wronski_device = [](std::string *) { return wr84::make_shim_device(); };
+    o.align_tile = align_tile;
+    o.prealign_affine = pre_affine;
+    o.prealign_thr_cap = pre_cap;
+    o.prealign_keep_prior = !pre_resid_prior;
+    o.kern = kern;
+    o.masks_accum_only = masks_app;
     o.max_frames = frames;
     o.frame_selection = select;
     o.dng_path = dng;
@@ -215,11 +265,45 @@ int main(int argc, char **argv) {
         o.on_rgb = [&](int y0, int rows, const uint16_t *px) {
             std::vector<uint16_t> r;
             Stat &s = st["image (rect A u16)"];
-            if (refdng.W != (int)(o.mode == sabre84::Mode::Full2x ? 2 : 1) * fr[0].w || !refdng.rows(y0, rows, r)) {
+            const int vw = sabre84::mode_is_zoom(o.mode) ? (int)std::nearbyint((double)fr[0].w / 2.0 / 4.0) * 4 : fr[0].w;
+            if (refdng.W != sabre84::mode_out_scale(o.mode) * vw || !refdng.rows(y0, rows, r)) {
                 s.diff += (unsigned long long)rows * refdng.W * 3;
                 return;
             }
             for (size_t i = 0; i < r.size(); ++i) s.add(px[i], r[i]);
+        };
+    }
+    std::vector<uint16_t> green;
+    int green_w = 0;
+    if (!green_npy.empty()) {
+        auto prev = o.on_rgb;
+        o.on_debug = [&](const sabre84::DebugView84 &v) { green_w = v.OW; };   // called before the merge
+        o.on_rgb = [&, prev](int y0, int rows, const uint16_t *px) {
+            if (prev) prev(y0, rows, px);
+            (void)y0;
+            for (size_t i = 0; i < (size_t)rows * (size_t)green_w; ++i) green.push_back(px[3 * i + 1]);
+        };
+    }
+    // FNV-1a 64 of the image (output order) and of the masks (per frame rejection + dilated, accumulated, merge-count)
+    // = sabre84.exe --hash-only (no outputs on disk needed for the bit-identity check)
+    unsigned long long h_img = 1469598103934665603ULL, h_msk = 1469598103934665603ULL;
+    auto fnv = [](unsigned long long h, const void *p, size_t n) {
+        const unsigned char *b = (const unsigned char *)p;
+        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
+        return h;
+    };
+    {
+        auto prev_rgb = o.on_rgb;
+        o.on_rgb = [&, prev_rgb](int y0, int rows, const uint16_t *px) {
+            if (prev_rgb) prev_rgb(y0, rows, px);
+            h_img = fnv(h_img, px, (size_t)rows * (size_t)(green_w > 0 ? green_w : hash_w) * 6);
+        };
+        auto prev_dbg = o.on_debug;
+        o.on_debug = [&, prev_dbg](const sabre84::DebugView84 &v) { hash_w = v.OW; if (prev_dbg) prev_dbg(v); };
+        auto prev_mask = o.on_mask;
+        o.on_mask = [&, prev_mask](const char *kind, int k, const uint8_t *px, int w, int h) {
+            if (prev_mask) prev_mask(kind, k, px, w, h);
+            h_msk = fnv(h_msk, px, (size_t)w * (size_t)h);   // "count": w is in bytes already (2 x MCW)
         };
     }
     sabre84::ShimDevice84 dev;
@@ -242,6 +326,10 @@ int main(int argc, char **argv) {
                 pmc.PeakPagefileUsage / 1048576.0, pmc.PeakWorkingSetSize / 1048576.0);
     std::printf("  GPU self-check (C++ build vs kernels): %lld texel values compared, %lld differing%s%s\n", r.verify_checked,
                 r.verify_mismatch, r.verify_first.empty() ? "" : ", first: ", r.verify_first.c_str());
+    if (r.wronski)
+        std::printf("  merge: Wronski (88759c3) on %s, SNR %.4g D_th %.6g D_tr %.6g; self-check %lld of %lld differing; pixels with a "
+                    "zero channel weight %lld\n", r.wronski_device.c_str(), (double)r.wronski_d.snr, (double)r.wronski_d.D_th,
+                    (double)r.wronski_d.D_tr, r.wronski_mismatch, r.wronski_checked, r.wronski_den0);
     if (hook) {
         std::printf("  stress hook RNG state at frame entry:");
         for (int k = 1; k < r.frames; ++k) {
@@ -251,6 +339,15 @@ int main(int argc, char **argv) {
         std::printf("\n");
     }
     int rc = r.verify_mismatch ? 4 : 0;
+    std::printf("HASH image %016llx masks %016llx (%dx%d, base file %d)\n", h_img, h_msk, r.OW, r.OH, r.base_index);
+    std::printf("  mode %s; mean fraction of frames merged %.4f; merge kernel k_detail %.6g k_denoise %.6g k_stretch %.6g k_shrink %.6g "
+                "(GCam %.6g %.6g %.6g %.6g)\n", sabre84::mode_name84(o.mode), r.accum_mean_fraction, r.k_used[0], r.k_used[1],
+                r.k_used[2], r.k_used[3], r.k_gcam[0], r.k_gcam[1], r.k_gcam[2], r.k_gcam[3]);
+    for (size_t k = 1; k < r.prealign.size(); ++k) {
+        const sabre84::PrealignModel84 &m = r.prealign[k];
+        std::printf("  prealign f%zu: %s rot %.4f deg scale %.6f t (%.3f, %.3f) inliers %d/%d rms %.3f px\n", k, m.on ? "on" : "OFF",
+                    m.rot_deg, m.scale, m.tx, m.ty, m.inliers, m.tiles, m.rms);
+    }
     if (!ref.empty() && !dng.empty()) {   // our DNG's pixels vs the reference DNG's
         DngPixels a, b;
         Stat &s = st["DNG pixels"];
@@ -283,5 +380,7 @@ int main(int argc, char **argv) {
                     kv.second.maxd, kv.second.diff == 0 && kv.second.n > 0 ? "BIT-IDENTICAL" : "DIFFERENT");
         if (kv.second.diff || !kv.second.n) rc = 3;
     }
+    if (!green_npy.empty() && green_w > 0)   // last: "-" streams it to stdout after every text line
+        save_npy(green_npy, "<u2", {green.size() / (size_t)green_w, (size_t)green_w}, green.data(), green.size() * 2);
     return rc;
 }

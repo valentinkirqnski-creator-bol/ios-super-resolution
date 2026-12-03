@@ -10,8 +10,29 @@ the documentation of the algorithm; this file lists what differs in the app copy
 ## Use in the app
 `core/gcam84/sabre/sabre84_finish_glue.cpp` fills `f84::ShotMeta` from the engine's result (the base frame GCam's
 frame selection picked: its DNG fields and raw; merge size and SABRE levels) and calls `f84::finish84_to_jpeg`:
-* 1x: the 12 MP merge (4032 x 3024) is finished at merge size, then ResampleRAISR2020 x2 -> 8064 x 6048 JPEG;
-* 2x: the 48 MP full-frame 2x-grid merge (8064 x 6048) is finished as is (no upscale).
+* every mode is finished at its merge size: 1x 4032 x 3024, 48MP 8064 x 6048, 2x zoom 2016 x 1512 (12MP setting) or
+  4032 x 3024 (48MP setting, the crop on the 2x grid);
+* optional (Settings "RAISR upscale", 12MP setting only): ResampleRAISR2020 x2 after the finishing (1x -> 8064 x 6048;
+  2x zoom -> 4032 x 3024, which is what GCam 8.4 does for a real 2x shot).
+
+## JPEG look controls (FuzeFrame, NOT GCam; `ShotMeta::look_saturation / look_contrast / nr_luma / nr_chroma`)
+Every value 1 = GCam's own finishing, byte for byte (the code paths are skipped). JPEG only; the DNG is not affected.
+* Saturation (0 .. 2): U and V of every entry of GCam's 3D colour LUT (Apply3DLut, `params_lut3d`) scaled about neutral
+  before quantisation. Chosen over GCam's own look parameters (FRP+0xc4 / +0xc8) because those act on selected hue
+  ranges only (p[0] weights the a3 / green-yellow lobe, p[1] the blue lobe); the LUT's U / V is a global chroma scale
+  at zero run-time cost.
+* Contrast (0.5 .. 1.5): an S-curve on the LUT's Y through mid-grey (0.46, sRGB 18 %), slope = the value there, ends
+  fixed at 0 / 1 (no clipping, mid-grey unchanged). GCam's own "contrast" term in the LUT (0x2b821cc, FRP+0xd0 / +0xd4)
+  scales each pixel's channel spread about (min + max) / 2, i.e. colourfulness, not tonal contrast, so it was not used.
+* Noise reduction (0 .. 3, luma and chroma separately): LumaDenoise's shot / read noise variances (x3 / x4, all levels)
+  and ChromaDenoise's shot / read variances (s0 / x4) multiplied by the value (0 = denoisers see no noise = off).
+Checks (app JPEG path, burst12 1x; scratchpad g84feat/look_eval.py, crops in g84feat/look/): all four at 1 = Google's
+JPEG byte for byte (49737c3f...; 1x + RAISR 974ccc3f..., 2x d45f35bb..., zoom modes as in the sabre README). Mean
+chroma 11.19 / 22.34 / 33.01 at saturation 0.5 / 1 / 1.5 (luma unchanged); luma p5-p95 spread 147.0 / 180.8 / 205.3 at
+contrast 0.7 / 1 / 1.3 (chroma unchanged); flat-patch noise std (200 flat 32 x 32 blocks chosen on the low-pass image)
+luma / chroma: GCam 0.233 / 0.053, NR 0 0.531 / 0.107, luma NR 0 0.519 / 0.056, chroma NR 0 0.256 / 0.107, NR 3
+0.235 / 0.053 (on this base-ISO daylight burst GCam's denoisers already leave no measurable noise at 8 bits, so values
+above 1 change little here; their effect needs a noisy shot).
 
 ## Differences from the reference copy (all byte-identical results)
 Snapshot of gcam84_repro/finish/src on 2026-12-03 (after the 48 MP box-filter clamp fix, `MergeMode::kFull2x` and

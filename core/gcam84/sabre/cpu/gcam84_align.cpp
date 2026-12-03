@@ -462,13 +462,32 @@ BasePyramid build_base(const RawFrame &base, const AlignParams &prm) {
 }
 
 // -------------------------------------------------------------- AlignAlt ---
-Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &prm) {
+Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &prm, const double *prewarp) {
     const auto &plan = bp.plan;
     const Gray16 &g0 = bp.gray[0];
     // alt gray over the BASE ROI, with the alt frame's own black levels and gain
     const float scale = (alt.gain * 16384.0f) / (float)(prm.white_level + 1);
     std::vector<Gray16> ag;
     ag.push_back(raw_to_gray(alt, scale, g0.x0, g0.y0, g0.w, g0.h));
+    if (prewarp) {   // FuzeFrame's global pre-alignment (not GCam): resample the GRAY image through the map
+        const Gray16 src = ag[0];
+        Gray16 &dst = ag[0];
+        const double *w = prewarp;
+        for (int y = 0; y < dst.h; ++y)
+            for (int x = 0; x < dst.w; ++x) {
+                const double X = (double)(x + dst.x0), Y = (double)(y + dst.y0);
+                double sx = w[0] * X + w[1] * Y + w[2] - src.x0, sy = w[3] * X + w[4] * Y + w[5] - src.y0;
+                sx = sx < 0 ? 0 : (sx > src.w - 1 ? src.w - 1 : sx);
+                sy = sy < 0 ? 0 : (sy > src.h - 1 ? src.h - 1 : sy);
+                const int ix = std::min((int)sx, src.w - 2 < 0 ? 0 : src.w - 2), iy = std::min((int)sy, src.h - 2 < 0 ? 0 : src.h - 2);
+                const double fx = sx - ix, fy = sy - iy;
+                const int ix1 = std::min(ix + 1, src.w - 1), iy1 = std::min(iy + 1, src.h - 1);
+                auto P = [&](int xx, int yy) { return (double)src.px[(size_t)yy * src.w + xx]; };
+                const double v = (1 - fy) * ((1 - fx) * P(ix, iy) + fx * P(ix1, iy)) + fy * ((1 - fx) * P(ix, iy1) + fx * P(ix1, iy1));
+                const double r = std::floor(v + 0.5);
+                dst.px[(size_t)y * dst.w + x] = (int16_t)(r < -32768 ? -32768 : (r > 32767 ? 32767 : r));
+            }
+    }
     // levels that take part: a level is used when its first entry has a box
     auto level_used = [&](size_t k) {
         const LevelPlan &L = plan[k];

@@ -24,6 +24,11 @@ static std::string g_gcam84_last_why;
 static std::string g_gcam84_last_finish_error;
 // File name of the last report in Documents (<timestamp>_gcam84_error.txt, else _gcam84_diag.txt); empty = none.
 static std::string g_gcam84_last_report;
+// Every file the last run wrote (hhsr::gcam84_last_outputs(), save order); empty when nothing was written.
+static std::vector<Gcam84Output> g_gcam84_last_outputs;
+// Stress test: the robustness-OFF run's preview (hhsr::gcam84_last_preview_off()); empty Image otherwise. Kept as the
+// engine's Image (a C++ value, no ObjC ownership rules) and converted to a UIImage when asked for.
+static Image g_gcam84_last_preview_off;
 
 // The engine's preview (sRGB-encoded RGB, 0..1) as a UIImage.
 static UIImage *UIImageFromPreview(const Image &preview) {
@@ -86,6 +91,30 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         if (tuning[@"gcam84_rob_wscale_mult"]) cfg.gcam84_rob_wscale_mult = tuning[@"gcam84_rob_wscale_mult"].floatValue;
         if (tuning[@"gcam84_stress_p"]) cfg.gcam84_stress_p = tuning[@"gcam84_stress_p"].floatValue;
         if (tuning[@"gcam84_stress_sigma"]) cfg.gcam84_stress_sigma = tuning[@"gcam84_stress_sigma"].floatValue;
+        // GCam's 2x digital zoom (centre crop), RAISR x2 after the finishing (12 MP pill only), the non-Google global
+        // pre-alignment, and the capture's OIS state (recorded in the DNG provenance and the diagnostics)
+        if (tuning[@"gcam84_zoom2x"]) cfg.gcam84_zoom2x = tuning[@"gcam84_zoom2x"].boolValue;
+        if (tuning[@"gcam84_raisr"]) cfg.gcam84_raisr = tuning[@"gcam84_raisr"].boolValue;
+        if (tuning[@"gcam84_prealign"]) cfg.gcam84_prealign = tuning[@"gcam84_prealign"].boolValue;
+        if (tuning[@"gcam84_ois"]) cfg.gcam84_ois = tuning[@"gcam84_ois"].intValue;
+        if (tuning[@"gcam84_ois_active_frames"]) cfg.gcam84_ois_active_frames = tuning[@"gcam84_ois_active_frames"].intValue;
+        if (tuning[@"gcam84_ois_frames"]) cfg.gcam84_ois_frames = tuning[@"gcam84_ois_frames"].intValue;
+        // Merge kernel overrides (-1 = GCam auto), alignment tile (0 = GCam auto), JPEG look (1 = GCam)
+        if (tuning[@"gcam84_k_detail"]) cfg.gcam84_k_detail = tuning[@"gcam84_k_detail"].floatValue;
+        if (tuning[@"gcam84_k_denoise"]) cfg.gcam84_k_denoise = tuning[@"gcam84_k_denoise"].floatValue;
+        if (tuning[@"gcam84_k_stretch"]) cfg.gcam84_k_stretch = tuning[@"gcam84_k_stretch"].floatValue;
+        if (tuning[@"gcam84_k_shrink"]) cfg.gcam84_k_shrink = tuning[@"gcam84_k_shrink"].floatValue;
+        if (tuning[@"gcam84_align_tile"]) cfg.gcam84_align_tile = tuning[@"gcam84_align_tile"].intValue;
+        // Wronski merge (commit 88759c3's kernel regression in place of SABRE's merge; fixed k values)
+        if (tuning[@"gcam84_wronski"]) cfg.gcam84_wronski = tuning[@"gcam84_wronski"].boolValue;
+        if (tuning[@"gcam84_wronski_k_detail"]) cfg.gcam84_wronski_k_detail = tuning[@"gcam84_wronski_k_detail"].floatValue;
+        if (tuning[@"gcam84_wronski_k_denoise"]) cfg.gcam84_wronski_k_denoise = tuning[@"gcam84_wronski_k_denoise"].floatValue;
+        if (tuning[@"gcam84_wronski_k_stretch"]) cfg.gcam84_wronski_k_stretch = tuning[@"gcam84_wronski_k_stretch"].floatValue;
+        if (tuning[@"gcam84_wronski_k_shrink"]) cfg.gcam84_wronski_k_shrink = tuning[@"gcam84_wronski_k_shrink"].floatValue;
+        if (tuning[@"gcam84_look_saturation"]) cfg.gcam84_look_saturation = tuning[@"gcam84_look_saturation"].floatValue;
+        if (tuning[@"gcam84_look_contrast"]) cfg.gcam84_look_contrast = tuning[@"gcam84_look_contrast"].floatValue;
+        if (tuning[@"gcam84_nr_luma"]) cfg.gcam84_nr_luma = tuning[@"gcam84_nr_luma"].floatValue;
+        if (tuning[@"gcam84_nr_chroma"]) cfg.gcam84_nr_chroma = tuning[@"gcam84_nr_chroma"].floatValue;
     }
     // Google's 8.4.167 library the user imported in Settings (md5-checked by the engine; empty = not installed) and
     // the bundled GPU-model tables
@@ -288,6 +317,41 @@ static std::string DescribeDNGs(NSArray<NSString *> *paths) {
     return std::string(s.UTF8String ? s.UTF8String : "");
 }
 
+// The capture's OIS state for the report's "mode:" line (Config::gcam84_ois: -1 n/a, 0 off, 1 on, 2 unsupported).
+static NSString *OisDescription(const Config &cfg) {
+    switch (cfg.gcam84_ois) {
+        case 0: return @"off";
+        case 1:
+            return [NSString stringWithFormat:@"requested, active on %d/%d frames", cfg.gcam84_ois_active_frames,
+                                              cfg.gcam84_ois_frames];
+        case 2: return @"requested but not supported by this camera/format (or ZSL frames)";
+        default: return @"not applicable (imported DNGs)";
+    }
+}
+
+// Merge-kernel overrides, alignment tile and JPEG look for the report's "mode:" line: only the values that differ from
+// GCam auto (-1 / 0) or 1.0; "GCam auto" when none does.
+static NSString *TuningOverridesDescription(const Config &cfg) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (cfg.gcam84_k_detail >= 0.f) [parts addObject:[NSString stringWithFormat:@"k_detail %g", (double)cfg.gcam84_k_detail]];
+    if (cfg.gcam84_k_denoise >= 0.f) [parts addObject:[NSString stringWithFormat:@"k_denoise %g", (double)cfg.gcam84_k_denoise]];
+    if (cfg.gcam84_k_stretch >= 0.f) [parts addObject:[NSString stringWithFormat:@"k_stretch %g", (double)cfg.gcam84_k_stretch]];
+    if (cfg.gcam84_k_shrink >= 0.f) [parts addObject:[NSString stringWithFormat:@"k_shrink %g", (double)cfg.gcam84_k_shrink]];
+    if (cfg.gcam84_align_tile > 0) [parts addObject:[NSString stringWithFormat:@"align tile %d", cfg.gcam84_align_tile]];
+    if (cfg.gcam84_wronski)
+        [parts addObject:[NSString stringWithFormat:@"merge: Wronski (88759c3) k %g / %g / %g / %g", (double)cfg.gcam84_wronski_k_detail,
+                                                    (double)cfg.gcam84_wronski_k_denoise, (double)cfg.gcam84_wronski_k_stretch,
+                                                    (double)cfg.gcam84_wronski_k_shrink]];
+    if (cfg.gcam84_look_saturation != 1.f)
+        [parts addObject:[NSString stringWithFormat:@"saturation %g", (double)cfg.gcam84_look_saturation]];
+    if (cfg.gcam84_look_contrast != 1.f)
+        [parts addObject:[NSString stringWithFormat:@"contrast %g", (double)cfg.gcam84_look_contrast]];
+    if (cfg.gcam84_nr_luma != 1.f) [parts addObject:[NSString stringWithFormat:@"luma NR %g", (double)cfg.gcam84_nr_luma]];
+    if (cfg.gcam84_nr_chroma != 1.f)
+        [parts addObject:[NSString stringWithFormat:@"chroma NR %g", (double)cfg.gcam84_nr_chroma]];
+    return parts.count ? [parts componentsJoinedByString:@", "] : @"GCam auto";
+}
+
 // Report <yyyyMMdd-HHmmss>_gcam84_<kind>.txt in the app's Documents folder (visible in the Files app:
 // UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace): kind "error" = failure report, "diag" = diagnostics
 // written when an empty-output guard fired (the GPU returned zeros). Returns the file name, or "" if not written.
@@ -325,12 +389,18 @@ static std::string WriteReport(const char *kind, const std::string &what, const 
         [t appendFormat:@"GPU: %@\n", gpu ? gpu.name : @"none (MTLCreateSystemDefaultDevice returned nil)"];
         [t appendFormat:@"Google Camera 8.4.167 library (libgcastartup.so): %@\n", libStatus];
         [t appendFormat:@"sabre84_alu.bin: %@\n", alu];
-        [t appendFormat:@"mode: %@, output %@, frame selection %@, robustness %@, stress test %@ (p %g, sigma %g), "
-                        @"save masks %@\n",
-                        cfg.scale > 1.5f ? @"2x (48 MP grid)" : @"1x (12 MP)", cfg.gcam84_sabre_jpeg ? @"JPEG" : @"DNG",
+        [t appendFormat:@"mode: %@, %@, output %@, RAISR %@, global prealign %@, OIS %@, frame selection %@, "
+                        @"robustness %@, stress test %@ (p %g, sigma %g), save masks %@, kernel / tile / look %@\n",
+                        cfg.scale > 1.5f ? @"2x (48 MP grid)" : @"1x (12 MP)",
+                        cfg.gcam84_zoom2x ? (cfg.scale > 1.5f ? @"2x zoom (centre crop, 12 MP out)"
+                                                              : @"2x zoom (centre crop, 3 MP out)")
+                                          : @"1x zoom (full frame)",
+                        cfg.gcam84_sabre_jpeg ? @"JPEG" : @"DNG",
+                        cfg.gcam84_raisr ? (cfg.scale > 1.5f ? @"on (ignored at 48 MP)" : @"on") : @"off",
+                        cfg.gcam84_prealign ? @"on (not Google)" : @"off", OisDescription(cfg),
                         cfg.gcam84_frame_selection ? @"on" : @"off", cfg.gcam84_robustness ? @"on" : @"off",
                         cfg.gcam84_stress ? @"on" : @"off", (double)cfg.gcam84_stress_p, (double)cfg.gcam84_stress_sigma,
-                        cfg.gcam84_sabre_save_mask ? @"on" : @"off"];
+                        cfg.gcam84_sabre_save_mask ? @"on" : @"off", TuningOverridesDescription(cfg)];
         [t appendFormat:@"input: %@\n", StdToNSString(input)];
         [t appendFormat:@"\n%@:\n%@\n", std::strcmp(kind, "diag") == 0 ? @"diagnostics" : @"reason (full)", StdToNSString(why)];
         NSURL *url = [docs URLByAppendingPathComponent:name];
@@ -343,6 +413,10 @@ static std::string WriteReport(const char *kind, const std::string &what, const 
 // the failure report when SABRE or its finishing failed; true = SABRE ran (its DNG exists).
 static bool RecordRun(const Image &preview, const std::string &why, const std::string &finish_error, const Config &cfg,
                       const std::string &input) {
+    // Both engine calls return AND clear their state: read them after every run (also a failed one, so nothing stale
+    // is left for the next burst).
+    g_gcam84_last_outputs = gcam84_last_outputs();
+    g_gcam84_last_preview_off = gcam84_last_preview_off();
     const bool ok = preview.w > 0 && preview.h > 0;
     g_gcam84_last_why = ok ? std::string() : (why.empty() ? std::string("unknown error") : why);
     g_gcam84_last_finish_error = ok ? finish_error : std::string();
@@ -395,6 +469,30 @@ static bool RecordRun(const Image &preview, const std::string &why, const std::s
 
 + (NSString *)gcam84LastFinishError {
     return StdToNSString(g_gcam84_last_finish_error);
+}
+
++ (NSArray<NSDictionary<NSString *, NSString *> *> *)gcam84LastOutputs {
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *out =
+        [NSMutableArray arrayWithCapacity:g_gcam84_last_outputs.size()];
+    for (const Gcam84Output &o : g_gcam84_last_outputs) {
+        if (o.path.empty()) continue;
+        [out addObject:@{@"path": StdToNSString(o.path), @"kind": StdToNSString(o.kind), @"label": StdToNSString(o.label)}];
+    }
+    return out;
+}
+
++ (nullable UIImage *)gcam84LastStressOffPreview {
+    return UIImageFromPreview(g_gcam84_last_preview_off);
+}
+
++ (nullable NSArray<NSNumber *> *)gcam84LastKernelValues {
+    float k[4] = {0.f, 0.f, 0.f, 0.f};
+    if (!gcam84_last_kernel_values(k)) return nil;
+    return @[@(k[0]), @(k[1]), @(k[2]), @(k[3])];
+}
+
++ (NSInteger)gcam84LastAlignTile {
+    return (NSInteger)gcam84_last_align_tile();
 }
 
 + (BOOL)processDNGs:(NSArray<NSString *> *)paths

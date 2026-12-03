@@ -112,6 +112,9 @@ private struct GalleryDetail: View {
     @Environment(\.presentationMode) private var presentationMode
     @State private var image: UIImage?
     @State private var zoom: CGFloat = 1
+    /// The file name the app gave the asset (e.g. FuzeFrame_<time>_robustness_ON.jpg), so the stress test's two
+    /// results can be told apart here.
+    @State private var title = ""
 
     var body: some View {
         NavigationView {
@@ -129,6 +132,7 @@ private struct GalleryDetail: View {
                     ProgressView()
                 }
             }
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -137,6 +141,7 @@ private struct GalleryDetail: View {
             }
         }
         .onAppear {
+            title = PHAssetResource.assetResources(for: asset).first?.originalFilename ?? ""
             let opts = PHImageRequestOptions()
             opts.deliveryMode = .highQualityFormat
             opts.isNetworkAccessAllowed = true

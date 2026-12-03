@@ -116,7 +116,11 @@ struct BasePyramid {
 BasePyramid build_base(const RawFrame &base, const AlignParams &prm);
 
 // Align one alternate frame against the base (GCam: AlignPyramid::AlignAlt).
-Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &prm);
+// prewarp (NOT GCam; FuzeFrame's optional global pre-alignment): when non-null, the alternate frame's level-0 gray image
+// is resampled (bilinear, edge-clamped, rounded to int16) through the affine map X -> (w0 X + w1 Y + w2, w3 X + w4 Y + w5)
+// in absolute gray coordinates before the pyramid is built, so the returned flow is the residual against that map. The
+// Bayer data is never resampled. nullptr = GCam's exact path.
+Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &prm, const double *prewarp = nullptr);
 
 // GCam's ConvertAlignmentHalide: 3x3 median (optional) + normalisation into
 // an RGBA half-float texture (uint16 bit patterns, 4 per texel, row-major).
