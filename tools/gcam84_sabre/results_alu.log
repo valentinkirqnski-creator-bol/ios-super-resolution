@@ -1,0 +1,16 @@
+virtual bitmaps 41.00 MB (335872 pages of 128 B), 120340 distinct pages (14.69 MB) + index 1.28 MB; exp2 up slots 6; inflated blob 17533472 bytes (16.72 MB)
+wrote build/sabre84_alu_ex.raw (17533472 bytes)
+constants: identical
+accumulate rule: 8650752 (a, h) pairs, 0 mismatches
+randomised: fixcoord 0, nearest 0, fp16 bilinear 0, unorm8 0, unorm10 0, gather 0, fp32 LUT 0 of 16000000 mismatches
+exhaustive exp2_dr  mismatches: 0
+exhaustive g_exp2   mismatches: 0
+exhaustive g_sqrt   mismatches: 0
+exhaustive g_rsq    mismatches: 0
+exhaustive g_rcp    mismatches: 0
+exhaustive f2h_rtz  mismatches: 0
+exhaustive f2h_rne  mismatches: 0
+exhaustive unorm8   mismatches: 0
+exhaustive unorm10  mismatches: 0
+all proofs passed
+rc=0

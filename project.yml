@@ -1,7 +1,7 @@
 # XcodeGen spec — generates FuzeFrame.xcodeproj from these sources.
 # Run `xcodegen generate` (CI does this) after `scripts/fetch_libraw.sh`.
-# The app's only processing engine is our GCam 6.3.017 SABRE reproduction (core/gcam63/sabre/README.md) with its
-# GCam 6.3 finishing (core/gcam63/finish/README.md).
+# The app's only processing engine is our GCam 8.4.167 SABRE reproduction (core/gcam84/sabre/README.md) with its
+# GCam 8.4 finishing (core/gcam84/finish/README.md).
 name: FuzeFrame
 options:
   bundleIdPrefix: com.handheldsr
@@ -17,7 +17,7 @@ settings:
     ENABLE_BITCODE: NO
     # Bridge Swift <-> Objective-C++.
     SWIFT_OBJC_BRIDGING_HEADER: "Sources/Bridge/HandheldSR-Bridging-Header.h"
-    # The C++ core (vendored into this repo) + vendored LibRaw headers (core/gcam63/sabre/cpu/rawio.cpp).
+    # The C++ core (vendored into this repo) + vendored LibRaw headers (core/gcam84/sabre/cpu/rawio.cpp).
     HEADER_SEARCH_PATHS:
       - "$(SRCROOT)"
       - "$(SRCROOT)/vendor/LibRaw"
@@ -25,7 +25,7 @@ settings:
     GCC_PREPROCESSOR_DEFINITIONS:
       - "$(inherited)"
       - "LIBRAW_NODLL=1"
-      # Provenance (core/gcam63/sabre/sabre63_app.cpp: DNG Software tag, JPEG EXIF Software): the commit CI builds
+      # Provenance (core/gcam84/sabre/sabre84_app.cpp: DNG Software tag, JPEG EXIF Software): the commit CI builds
       # (GitHub Actions' GITHUB_SHA environment variable, which xcodebuild sees as a build setting). Empty elsewhere ->
       # the compile date is used instead.
       - 'FUZEFRAME_GIT_SHA=\"$(GITHUB_SHA)\"'
@@ -41,43 +41,34 @@ targets:
       # App (Swift) + Objective-C++ bridge.
       - path: Sources
       - path: Resources
-      # GCam 6.3.017 burst alignment (independent reimplementation, used by the SABRE engine's cpu/noise_unb and
-      # cpu/stress). The file carries its own `#pragma clang fp contract(off)`; strict FP like the gcam63 blocks.
-      - path: core
+      # GCam 8.4.167 SABRE, exact (core/gcam84/sabre/README.md): frame selection, real MergeOptions, alignment,
+      # noise LUT, unblocker, guide / rejection / dilate / merge (Metal), resolve, stress hook, library import.
+      # Strict FP: the CPU stages must round like the PC reference (no contraction). The Metal kernels are NOT a
+      # target source: they are compiled at run time with fast math off from sabre84_metal_src.h (generated from
+      # core/gcam84/sabre/gpu/). The GPU-model tables are Resources/gcam84/sabre84_alu.bin (zlib-packed, our data).
+      - path: core/gcam84/sabre
         includes:
-          - "gcam63_align.cpp"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # GCam 6.3.017 SABRE, exact (core/gcam63/sabre/README.md). Strict FP: the CPU
-      # stages must round like the PC reference (no contraction). The Metal kernels are NOT a target source: they are
-      # compiled at run time with fast math off from sabre63_metal_src.h (generated from core/gcam63/sabre/gpu/).
-      - path: core/gcam63/sabre
-        includes:
-          - "sabre63_engine.cpp"
-          - "sabre63_io.cpp"
-          - "sabre63_app.cpp"
-          - "sabre63_finish_glue.cpp"
-          - "sabre63_libimport.cpp"
-          - "sabre63_metal.mm"
-          - "cpu/preproc.cpp"
-          - "cpu/shot.cpp"
+          - "sabre84_engine.cpp"
+          - "sabre84_io.cpp"
+          - "sabre84_app.cpp"
+          - "sabre84_finish_glue.cpp"
+          - "sabre84_libimport.cpp"
+          - "sabre84_metal.mm"
           - "cpu/rawio.cpp"
-          - "cpu/unblocker.cpp"
-          - "cpu/noise_unb.cpp"
-          - "cpu/stress.cpp"
-          - "cpu/resolve_demosaic.cpp"
+          - "cpu/shot84.cpp"
+          - "cpu/mopt84.cpp"
+          - "cpu/select84.cpp"
+          - "cpu/gcam84_align.cpp"
+          - "cpu/unblocker84.cpp"
+          - "cpu/resolve84.cpp"
+          - "cpu/png84.cpp"
+          - "cpu/stress84.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # GCam 6.3.017 finishing (SABRE merge -> JPEG; core/gcam63/finish/README.md). gf63_kernels.metal is compiled at
-      # run time (fast math off) from gf63_kernels_src.h, so it is not a target source either.
-      - path: core/gcam63/finish
+      # GCam 8.4.167 finishing (SABRE merge -> JPEG: AE, ProcessRaw CPU path, RAISR2020, JPEG encoder;
+      # core/gcam84/finish/README.md). C++ on the CPU (row-parallel where the bytes cannot change), strict FP.
+      - path: core/gcam84/finish
         includes:
-          - "gf63_finish.cpp"
-          - "gf63_lib.cpp"
-          - "gf63_params.cpp"
-          - "gf63_tables.cpp"
-          - "gf63_jpeg.cpp"
-          - "gf63_pipeline.cpp"
-          - "gf63_cpu.cpp"
-          - "gf63_metal.mm"
+          - "*.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split

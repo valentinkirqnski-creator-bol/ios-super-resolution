@@ -93,10 +93,15 @@ ios/
   .github/workflows/ios-build.yml
 ```
 
-Processing: the app's only engine is our reproduction of Google Camera 6.3.017's
-SABRE merge (`core/gcam63/sabre`, README there) with its GCam 6.3 finishing
-(`core/gcam63/finish`) and the GCam 6.3 alignment (`core/gcam63_align.*`).
-Google's library is never bundled: the user imports it in Settings. If the
-engine cannot run for a shot, nothing is saved and the reason is shown (a
-report `<timestamp>_gcam63_error.txt` goes to Files > FuzeFrame). Every other
-engine of earlier builds was removed (git tag `pre-sabre-only`).
+Processing: the app's only engine is our reproduction of Google Camera 8.4.167's
+SABRE (`core/gcam84/sabre`, README there: frame selection, real MergeOptions,
+alignment, robustness, merge on Metal, resolve) with its GCam 8.4 finishing
+(`core/gcam84/finish`: AE, ProcessRaw, RAISR2020, JPEG encoder). 1x = 12 MP merge
+(JPEG: finishing, then RAISR2020 2x to 48 MP); 2x = the full frame merged on the
+2x grid (48 MP; JPEG finished at 48 MP). Google's library (libgcastartup.so) is
+never bundled: the user imports it in Settings (the .so, the APK or the .apkm).
+If the engine cannot run for a shot, nothing is saved and the reason is shown (a
+report `<timestamp>_gcam84_error.txt` goes to Files > FuzeFrame). PC mirror and
+tests: `tools/gcam84_sabre`. The GCam 6.3 replica that preceded it is in git
+history (local tag `pre-gcam84`); every other engine of earlier builds was
+removed before that (tag `pre-sabre-only`).

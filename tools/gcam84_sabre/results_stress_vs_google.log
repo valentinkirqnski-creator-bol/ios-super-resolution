@@ -1,0 +1,181 @@
+== burst12_1x_p0.2_s1
+STRESS statics before Run: minstd state 1, normal cached flag 0 value 0.0
+STRESS hook: corrupted fraction p = 0.2, sigma = 1.0
+STRESS hook entry 1 (0x282c530):; minstd state 1, normal cached 0
+STRESS hook entry 2 (0x282c530):; minstd state 658547801, normal cached 0
+STRESS hook entry 3 (0x282c530):; minstd state 507237324, normal cached 0
+STRESS hook entry 4 (0x282c530):; minstd state 312201727, normal cached 0
+STRESS hook entry 5 (0x282c530):; minstd state 495776438, normal cached 0
+STRESS hook entry 6 (0x282c530):; minstd state 1910365843, normal cached 0
+STRESS hook entry 7 (0x282c530):; minstd state 1636792071, normal cached 0
+Run returned after 126.3 s; unimplemented imports []
+STRESS statics after Run: minstd state 1888066357, normal cached flag 0 value 1.0005123615264893
+STRESS flag value overwrites: p 14, sigma 7; hook entries 7
+-- (1) reference sabre84.exe --stress 0.2 1
+flow texture f1 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f2 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f3 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f4 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f5 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f6 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f7 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+MERGED IMAGE (rect A, u16 RGB)     values   36578304  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f1                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f1                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f1                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f2                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f2                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f2                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f3                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f3                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f3                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f4                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f4                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f4                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f5                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f5                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f5                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f6                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f6                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f6                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f7                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f7                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f7                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+merge-count map (out param)        values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+VERDICT: ALL BIT-IDENTICAL
+-- (2) PC mirror sabre84_pc --stress 0.2 1 (robustness ON)
+stress test: GCam's alignment-corruption hook, p 0.200000003 sigma 1
+ok: 8 frames 4032x3024 -> 4032x3024, base file 0, msl 0.0924754292 snr 30.456213 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 29.8 s
+  merge order: 0 1 2 3 4 5 6 7
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 422.1 MB, peak working set 393.6 MB
+  GPU self-check (C++ build vs kernels): 52444 texel values compared, 0 differing
+  stress hook RNG state at frame entry: f1 1 f2 658547801 f3 507237324 f4 312201727 f5 495776438 f6 1910365843 f7 1636792071
+flow texture f1 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f2 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f3 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f4 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f5 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f6 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f7 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+MERGED IMAGE (rect A, u16 RGB)     values   36578304  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f1                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f1                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f2                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f2                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f3                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f3                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f4                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f4                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f5                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f5                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f6                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f6                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f7                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f7                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f7                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+merge-count map (out param)        values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+VERDICT: ALL BIT-IDENTICAL
+-- (3) PC mirror, robustness OFF: same corrupted flows?
+stress test: GCam's alignment-corruption hook, p 0.200000003 sigma 1
+ok: 8 frames 4032x3024 -> 4032x3024, base file 0, msl 0.0924754292 snr 30.456213 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 25.1 s
+  GPU self-check (C++ build vs kernels): 47236 texel values compared, 0 differing
+  stress hook RNG state at frame entry: f1 1 f2 658547801 f3 507237324 f4 312201727 f5 495776438 f6 1910365843 f7 1636792071
+robustness OFF run: 7/7 flow textures byte-identical to the ON run's
+f1: 99.55 % of the u/v values changed; tiles moved > 1 px 25.78 %, > 10 px 0.42 %; max 77.0 px
+f2: 99.33 % of the u/v values changed; tiles moved > 1 px 26.87 %, > 10 px 0.37 %; max 71.4 px
+f3: 99.38 % of the u/v values changed; tiles moved > 1 px 27.40 %, > 10 px 0.67 %; max 69.7 px
+f4: 99.44 % of the u/v values changed; tiles moved > 1 px 27.28 %, > 10 px 0.38 %; max 83.9 px
+f5: 99.17 % of the u/v values changed; tiles moved > 1 px 30.98 %, > 10 px 0.92 %; max 76.7 px
+f6: 98.89 % of the u/v values changed; tiles moved > 1 px 31.81 %, > 10 px 1.26 %; max 71.1 px
+f7: 98.87 % of the u/v values changed; tiles moved > 1 px 34.00 %, > 10 px 1.39 %; max 71.2 px
+== burst12_1x_p0_s2.5
+stress harness in C:/Users/valen/AppData/Local/Temp/claude/b742f57fdf29e2e2/75d997e5-7f0e-41b3-bcd6-cbef711f0996/scratchpad/stress84/work/stressemu
+STRESS statics before Run: minstd state 1, normal cached flag 0 value 0.0
+STRESS hook: corrupted fraction p = 0.0, sigma = 2.5
+STRESS hook entry 1 (0x282c530):; minstd state 1, normal cached 0
+STRESS hook entry 2 (0x282c530):; minstd state 1339633048, normal cached 0
+STRESS hook entry 3 (0x282c530):; minstd state 838795071, normal cached 0
+STRESS hook entry 4 (0x282c530):; minstd state 814465058, normal cached 0
+STRESS hook entry 5 (0x282c530):; minstd state 1132832884, normal cached 0
+STRESS hook entry 6 (0x282c530):; minstd state 819890081, normal cached 0
+STRESS hook entry 7 (0x282c530):; minstd state 465479784, normal cached 0
+Run returned after 127.9 s; unimplemented imports []
+STRESS statics after Run: minstd state 820308283, normal cached flag 0 value -2.1236820220947266
+STRESS flag value overwrites: p 14, sigma 14; hook entries 7
+-- (1) reference sabre84.exe --stress 0 2.5
+flow texture f1 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f2 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f3 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f4 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f5 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f6 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f7 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+MERGED IMAGE (rect A, u16 RGB)     values   36578304  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f1                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f1                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f1                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f2                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f2                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f2                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f3                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f3                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f3                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f4                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f4                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f4                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f5                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f5                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f5                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f6                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f6                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f6                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f7                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f7                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f7                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+merge-count map (out param)        values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+VERDICT: ALL BIT-IDENTICAL
+-- (2) PC mirror sabre84_pc --stress 0 2.5 (robustness ON)
+stress test: GCam's alignment-corruption hook, p 0 sigma 2.5
+ok: 8 frames 4032x3024 -> 4032x3024, base file 0, msl 0.0924754292 snr 30.456213 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 27.1 s
+  merge order: 0 1 2 3 4 5 6 7
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 421.7 MB, peak working set 391.8 MB
+  GPU self-check (C++ build vs kernels): 52444 texel values compared, 0 differing
+  stress hook RNG state at frame entry: f1 1 f2 1339633048 f3 838795071 f4 814465058 f5 1132832884 f6 819890081 f7 465479784
+flow texture f1 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f2 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f3 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f4 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f5 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f6 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+flow texture f7 (fp16 bits)        values     195072  differing        0  max|d| 0      BIT-IDENTICAL
+MERGED IMAGE (rect A, u16 RGB)     values   36578304  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f1                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f1                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f2                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f2                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f3                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f3                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f4                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f4                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f5                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f5                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f6                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f6                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+rejection f7                       values    3048192  differing        0  max|d| 0      BIT-IDENTICAL
+dilate f7                          values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+copy_mask f7                       values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+merge-count map (out param)        values     762048  differing        0  max|d| 0      BIT-IDENTICAL
+VERDICT: ALL BIT-IDENTICAL
+-- (3) PC mirror, robustness OFF: same corrupted flows?
+stress test: GCam's alignment-corruption hook, p 0 sigma 2.5
+ok: 8 frames 4032x3024 -> 4032x3024, base file 0, msl 0.0924754292 snr 30.456213 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 24.1 s
+  GPU self-check (C++ build vs kernels): 47236 texel values compared, 0 differing
+  stress hook RNG state at frame entry: f1 1 f2 1339633048 f3 838795071 f4 814465058 f5 1132832884 f6 819890081 f7 465479784
+robustness OFF run: 7/7 flow textures byte-identical to the ON run's
+f1: 99.76 % of the u/v values changed; tiles moved > 1 px 65.05 %, > 10 px 0.00 %; max 11.2 px
+f2: 99.67 % of the u/v values changed; tiles moved > 1 px 65.36 %, > 10 px 0.00 %; max 8.2 px
+f3: 99.66 % of the u/v values changed; tiles moved > 1 px 66.99 %, > 10 px 0.00 %; max 8.8 px
+f4: 99.69 % of the u/v values changed; tiles moved > 1 px 65.54 %, > 10 px 0.00 %; max 8.3 px
+f5: 99.59 % of the u/v values changed; tiles moved > 1 px 66.72 %, > 10 px 0.00 %; max 10.0 px
+f6: 99.40 % of the u/v values changed; tiles moved > 1 px 67.91 %, > 10 px 0.00 %; max 11.2 px
+f7: 99.35 % of the u/v values changed; tiles moved > 1 px 68.89 %, > 10 px 0.00 %; max 8.4 px

@@ -1,0 +1,16 @@
+Robustness controls, PC mirror (sabre84_pc.exe) on burst12 1x vs sabre84.exe (2026-12-03)
+
+1. Every tuning value set explicitly to GCam's own value (--set mult_rgb=0.07 mult_green=0.35 boost=6 boost_var=25
+   motion_factor=0.0001 unb_factor=0.0001 unb_scale=0.2 unb_offset=0.45 fvs_green=0.211665 fvs_rgb=0.0898866
+   green_ratio=3 dilate_bias=0.2 dilate_div=2 noise_mult=1 wscale_mult=1; the "tuned" code path, every multiplier applied):
+     robustness tuned: cdm 0.0700000003/0.349999994 boost 6/25 motion 9.99999975e-05 (x 9.99999975e-05) unblocker thr
+     9.99999975e-05 (x 9.99999975e-05) scale 0.200000003 offset 0.449999988 fvs 0.211665004/0.0898865983 green ratio 3
+     dilate 0.200000003/2 noise x1
+     GPU self-check: 52444 texel values compared, 0 differing
+     mask PNGs: 16/16 byte-identical to sabre84.exe's
+     image (rect A u16): 36578304 values, 0 differing -> BIT-IDENTICAL
+   (the default path, every value < 0, is the 5-burst matrix: results_vs_sabre84_1x.log)
+
+2. --no-robustness: every rejection weight PNG and dilated weight PNG is 255 everywhere, fraction_of_frames_merged 255
+   everywhere, merge_count_map 32 everywhere (= all 8 frames at full weight in post84.py's encoding);
+   27651012 of 36578304 image values change (max 6281 codes); GPU self-check 47236 compared, 0 differing.

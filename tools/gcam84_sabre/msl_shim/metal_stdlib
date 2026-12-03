@@ -1,0 +1,42 @@
+// Minimal stand-in for <metal_stdlib> (tools/gcam84_sabre only): lets core/gcam84/sabre/gpu/Sabre84Kernels.metal compile
+// as C++ and RUN on the CPU (shim_device.cpp) -- the PC mirror of the Metal path. The kernels use buffers only, so the
+// shim needs just the address-space keywords, a few scalar types, uint2, as_type and the four functions sb84_base.h
+// calls (floor, fabs, fma, precise::sqrt -- exact, or an estimate the integer code fixes up).
+// Strict like Metal where g++ can tell: as_type exists ONLY unqualified (metal::as_type is not valid MSL and does not
+// compile here either); shim_kernels.cpp also poisons `double` while the kernel source is included.
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+#define kernel
+#define device
+#define constant const
+#define thread
+
+namespace metal {
+typedef unsigned int uint;
+typedef unsigned short ushort;
+typedef unsigned char uchar;
+struct uint2 {
+    unsigned x, y;
+    uint2(unsigned a = 0, unsigned b = 0) : x(a), y(b) {}
+};
+inline float floor(float v) { return std::floor(v); }
+inline float fabs(float v) { return std::fabs(v); }
+inline float fma(float a, float b, float c) { return std::fma(a, b, c); }
+namespace precise {
+inline float sqrt(float v) { return std::sqrt(v); }
+}
+}  // namespace metal
+using metal::uint;
+using metal::ushort;
+using metal::uchar;
+using metal::uint2;
+// Metal's as_type is a built-in operator usable unqualified only
+template <typename T, typename F> inline T as_type(F f) {
+    static_assert(sizeof(T) == sizeof(F), "as_type size");
+    T t;
+    std::memcpy(&t, &f, sizeof t);
+    return t;
+}

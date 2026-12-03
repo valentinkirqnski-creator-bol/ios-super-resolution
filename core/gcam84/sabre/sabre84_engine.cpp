@@ -1,0 +1,883 @@
+// sabre84_engine.cpp - see sabre84_engine.h. The orchestration follows the reference's run_frames()
+// (C:/Users/valen/gcam84_repro/sabre/src/sabre84.cpp) step by step; the per-pixel GPU passes run on the SabreDevice84.
+#include "sabre84_engine.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <exception>
+#include <mutex>
+#include <thread>
+
+#include "cpu/lib84.h"
+#include "cpu/mopt84.h"
+#include "cpu/resolve84.h"
+#include "cpu/select84.h"
+#include "cpu/shot84.h"
+#include "cpu/unblocker84.h"
+#include "sabre84_alu.h"
+// Bit-exactness: IEEE float / double, no contraction of a*b+c (PC: -ffp-contract=off; Xcode: these pragmas).
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
+namespace sabre84 {
+
+LibData LIB;   // Google's tuning data (cpu/lib84.h), loaded per run and released as soon as everything is read
+
+namespace {
+
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// gpu::rtz_f / gpu::frag_tc (coord_mode 6, the reference GPU's attribute interpolation), verbatim
+float rtz_f(double v) {
+    float r = (float)v;
+    if (std::fabs((double)r) > std::fabs(v)) r = std::nextafter(r, 0.0f);
+    return r;
+}
+float frag_tc(int x, int n) {
+    const double a = (double)rtz_f(1.0 / (2.0 * (double)n));
+    float i = rtz_f(((double)(x & ~1) + 0.5) * a);
+    if (x & 1) i = rtz_f((double)i + a);
+    return i * 2.0f;
+}
+std::vector<float> tc_table(int n) {
+    std::vector<float> t((size_t)n);
+    for (int x = 0; x < n; ++x) t[(size_t)x] = frag_tc(x, n);
+    return t;
+}
+// a LUT lookup is exact in 64 bits when the non-zero products of two neighbouring texels are within 21 binades
+// (sb84_f32_bilerp); true for every noise LUT (smooth), checked so the GPU never needs the flagged fallback
+bool lut_exact(const std::vector<float> &lut) {
+    auto close = [](float a, float b) {
+        a = std::fabs(a); b = std::fabs(b);
+        if (!std::isfinite(a) || !std::isfinite(b)) return false;
+        if (a == 0.0f || b == 0.0f) return true;
+        int ea, eb;
+        std::frexp(a, &ea);
+        std::frexp(b, &eb);
+        return std::abs(ea - eb) <= 13;   // + 8 bits of weight -> < 21
+    };
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 2; ++r)
+            for (int x = 0; x < 10; ++x) {
+                const float v = lut[(size_t)(r * 10 + x) * 4 + c];
+                if (x + 1 < 10 && !close(v, lut[(size_t)(r * 10 + x + 1) * 4 + c])) return false;
+                if (r == 0 && !close(v, lut[(size_t)(10 + x) * 4 + c])) return false;
+                if (r == 0 && x + 1 < 10 && !close(v, lut[(size_t)(10 + x + 1) * 4 + c])) return false;
+            }
+    return true;
+}
+// fp16 bits -> float (diagnostics only)
+float half_bits_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 0 ? std::ldexp((float)m, -24) : (e == 31 ? HUGE_VALF : std::ldexp((float)(m | 1024), e - 25));
+    return (h & 0x8000) ? -v : v;
+}
+uint8_t u8r(float v) {   // np.clip(np.rint(v), 0, 255) (post84.py)
+    const float r = std::nearbyint(v);
+    return (uint8_t)std::min(255.0f, std::max(0.0f, r));
+}
+void parallel_rows(int n, const std::function<void(int)> &body) {
+    const int nt = std::max(1, std::min(n, (int)std::thread::hardware_concurrency()));
+    std::vector<std::thread> th;
+    for (int t = 0; t < nt; ++t)
+        th.emplace_back([&, t] { for (int i = t; i < n; i += nt) body(i); });
+    for (auto &x : th) x.join();
+}
+
+// the frames in merge order, moved out of the caller's vector and moved back at the end (keep_frames: a second run)
+struct OrderedFrames {
+    std::vector<RawFrame> &src;
+    std::vector<int> order;
+    std::vector<RawFrame> v;
+    explicit OrderedFrames(std::vector<RawFrame> &s) : src(s) {}
+    void take(const std::vector<int> &o) {
+        order = o;
+        for (int i : o) v.push_back(std::move(src[(size_t)i]));
+    }
+    ~OrderedFrames() {
+        for (size_t i = 0; i < order.size() && i < v.size(); ++i) src[(size_t)order[i]] = std::move(v[i]);
+    }
+};
+
+}  // namespace
+
+bool read_burst_dir(const std::string &dir, int max_frames, std::vector<RawFrame> &frames, std::vector<std::string> &files,
+                    std::string *why) {
+    files.clear();
+    DIR *d = opendir(dir.c_str());
+    if (!d) { if (why) *why = "cannot open " + dir; return false; }
+    while (dirent *e = readdir(d)) {
+        std::string n = e->d_name, l = n;
+        std::transform(l.begin(), l.end(), l.begin(), ::tolower);
+        if (l.size() > 4 && l.substr(l.size() - 4) == ".dng") files.push_back(dir + "/" + n);
+    }
+    closedir(d);
+    std::sort(files.begin(), files.end());
+    if ((int)files.size() > max_frames) files.resize((size_t)max_frames);
+    frames.assign(files.size(), RawFrame());
+    for (size_t k = 0; k < files.size(); ++k)
+        if (!read_raw_frame(files[k], frames[k])) { if (why) *why = "cannot read " + files[k]; return false; }
+    if (frames.empty() && why) *why = "no DNG files in " + dir;
+    return !frames.empty();
+}
+
+bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string> &files, const EngineOptions &opt,
+                 SabreDevice84 &dev, EngineResult &res) {
+    const double t0 = now_s();
+    res = EngineResult();
+    auto progress = [&](const std::string &s, float f) { if (opt.progress) opt.progress(s, f); };
+    const char *mode_name = opt.mode == Mode::Full2x ? "2x" : "1x";
+    std::vector<SbBuf84> owned;   // released at the end
+    // ---- diagnostics (EngineResult::diag) and the empty-output guard's counters
+    size_t dg_total = 0, dg_max = 0;
+    long long dg_zero_w = 0, dg_norm_zero = 0, dg_norm_nonfinite = 0, dg_norm_n = 0;
+    long long dg_out_n = 0, dg_out_zero = 0, dg_out_black = 0;
+    int dg_bands = 0, dg_empty_bands = 0, dg_first_empty = -1, dg_first_zero_w = -1;
+    unsigned dg_out_min = 65535, dg_out_max = 0;
+    double dg_out_sum = 0.0;
+    float dg_norm_max = 0.0f;
+    std::string dg_notes;
+    auto make_diag = [&](const std::string &verdict) {
+        std::string d;
+        char b[600];
+        std::snprintf(b, sizeof b, "SABRE 8.4 %s: %d frames %dx%d -> %dx%d, base file %d, order", mode_name, res.frames, res.W, res.H,
+                      res.OW, res.OH, res.base_index);
+        d += b;
+        for (int i : res.frame_order) d += " " + std::to_string(i);
+        std::snprintf(b, sizeof b, "; msl %.6g snr %.4g, align tile %d, merge tile %d, weight scale %.6g, levels %d/%d%s\n",
+                      (double)res.msl, (double)res.snr, res.align_tile, res.merge_tile, (double)res.weight_scale, res.black, res.white,
+                      res.gcam_would_use_sabre ? "" : " (GCam's SABRE gate would fail)");
+        d += b;
+        std::snprintf(b, sizeof b,
+                      "  robustness %s: cdm %.9g/%.9g boost %.9g/%.9g motion %.9g (x %.9g) unblocker thr %.9g (x %.9g) scale %.9g offset %.9g "
+                      "fvs %.9g/%.9g green ratio %.9g dilate %.9g/%.9g noise x%.9g\n",
+                      opt.rob.enabled ? (opt.rob.is_default() ? "GCam" : "tuned") : "OFF", (double)res.rob.mult_rgb,
+                      (double)res.rob.mult_green, (double)res.rob.boost, (double)res.rob.boost_var, (double)res.rob.motion_thresh,
+                      (double)res.rob.motion_factor, (double)res.rob.unb_thresh, (double)res.rob.unb_factor, (double)res.rob.unb_scale,
+                      (double)res.rob.unb_offset, (double)res.rob.fvs_green, (double)res.rob.fvs_rgb, (double)res.rob.green_ratio,
+                      (double)res.rob.dilate_bias, (double)res.rob.dilate_div, (double)res.rob.noise_mult);
+        d += b;
+        const std::string inf = dev.info();
+        d += "  device: " + (inf.empty() ? std::string(dev.name()) : inf) + "\n";
+        std::snprintf(b, sizeof b, "  device buffers: %.1f MB allocated (peak %.1f MB), largest %.1f MB, ALU blob %.1f MB (file %.2f MB)\n",
+                      dg_total / 1048576.0, dev.peak_bytes() / 1048576.0, dg_max / 1048576.0, res.alu_bytes / 1048576.0,
+                      res.alu_file_bytes / 1048576.0);
+        d += b;
+        std::snprintf(b, sizeof b, "  merge: %d bands, pixels with a zero weight sum %lld (first row %d)\n", dg_bands, dg_zero_w,
+                      dg_first_zero_w);
+        d += b;
+        std::snprintf(b, sizeof b,
+                      "  normalised: %lld colour values, zeros %.4f%%, non-finite %lld, max %.4g, all-zero bands %d (first row %d)\n",
+                      dg_norm_n, dg_norm_n ? 100.0 * (double)dg_norm_zero / (double)dg_norm_n : 0.0, dg_norm_nonfinite,
+                      (double)dg_norm_max, dg_empty_bands, dg_first_empty);
+        d += b;
+        std::snprintf(b, sizeof b, "  output u16: %lld values, min %u max %u mean %.2f, zeros %lld, <= black %lld\n", dg_out_n,
+                      dg_out_n ? dg_out_min : 0u, dg_out_max, dg_out_n ? dg_out_sum / (double)dg_out_n : 0.0, dg_out_zero,
+                      dg_out_black);
+        d += b;
+        std::snprintf(b, sizeof b, "  GPU self-check: %lld of %lld texels differ%s%s\n", res.verify_mismatch, res.verify_checked,
+                      res.verify_first.empty() ? "" : "; first: ", res.verify_first.substr(0, 200).c_str());
+        d += b;
+        if (!dg_notes.empty()) d += "  notes: " + dg_notes + "\n";
+        d += "  " + verdict + "\n";
+        return d;
+    };
+    // alignment workers (joined on every exit)
+    std::vector<std::thread> align_threads;
+    std::atomic<bool> align_stop{false};
+    auto join_align = [&]() {
+        align_stop = true;
+        for (auto &t : align_threads) if (t.joinable()) t.join();
+        align_threads.clear();
+    };
+    auto fail = [&](const std::string &m) {
+        join_align();
+        res.diag = make_diag("failed: " + m.substr(0, 400));
+        for (auto &b : owned) dev.release(b);
+        owned.clear();
+        LIB.release();
+        res.ok = false;
+        res.why = m;
+        return false;
+    };
+    auto alloc = [&](size_t bytes) -> SbBuf84 {
+        SbBuf84 b = dev.alloc(bytes);
+        if (b) {
+            owned.push_back(b);
+            dg_total += bytes;
+            dg_max = std::max(dg_max, bytes);
+        }
+        return b;
+    };
+    // ------------------------------------------------------------ inputs
+    if ((int)frames_in.size() > opt.max_frames) frames_in.resize((size_t)opt.max_frames);
+    if (frames_in.size() < 2) return fail("needs at least 2 frames");
+    for (auto &f : frames_in)
+        if (f.w != frames_in[0].w || f.h != frames_in[0].h || f.px.size() != (size_t)f.w * f.h || f.w < 64 || f.h < 64 ||
+            (f.w & 1) || (f.h & 1))
+            return fail("frames differ in size or are not decoded");
+    {
+        std::string why;
+        if (!LIB.load(opt.lib_path, &why)) return fail(why);
+    }
+    AluBlob84 alu_blob;
+    {
+        std::string why;
+        if (!alu_blob.open(opt.alu_path, &why)) return fail(why);
+        res.alu_file_bytes = alu_blob.file_bytes();
+    }
+    const int SW = frames_in[0].w, SH = frames_in[0].h;
+    const int bayer = bayer_enum(frames_in[0]);
+    const double zoom = 1.0;   // 1x and full2x: the full frame
+    int cx0, cy0, cw, ch;
+    mode_crop84(SW, SH, zoom, cx0, cy0, cw, ch);
+    // ------------------------------------------------------------ shot-level frame selection (before Run)
+    progress("SABRE 8.4: frame selection", 0.01f);
+    std::vector<int> order(frames_in.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (int)i;
+    if (opt.frame_selection) {
+        gcam84::select::Tuning st;
+        std::string e2;
+        if (!gcam84::select::load_select84_tuning_mem(LIB.data(), LIB.size(), &st, &e2)) return fail("select84 tuning: " + e2);
+        int min_iso = frames_in[0].iso;
+        for (auto &f : frames_in) min_iso = std::min(min_iso, f.iso);
+        std::vector<gcam84::select::Frame> sf(frames_in.size());
+        for (size_t i = 0; i < frames_in.size(); ++i) {
+            auto &f = sf[i];
+            f.raw = frames_in[i].px.data(); f.width = frames_in[i].w; f.height = frames_in[i].h; f.stride = frames_in[i].w;
+            for (int c = 0; c < 4; ++c) { f.black[c] = frames_in[i].black[c]; f.noise_shot[c] = (float)frames_in[i].noise_s; f.noise_read[c] = (float)frames_in[i].noise_o; }
+            f.exposure_ms = (float)(frames_in[i].exp_s * 1000.0);
+            f.analog_gain = (float)((double)frames_in[i].iso / (double)min_iso);
+            f.digital_gain = 1.0f;
+            f.timestamp_ns = (int64_t)i * 33000000LL + 1000000000LL;
+        }
+        gcam84::select::Shot ss;
+        ss.white_level = frames_in[0].white; ss.bayer = bayer;
+        if (zoom != 1.0) { ss.crop.x0 = cx0; ss.crop.x1 = cx0 + cw; ss.crop.y0 = cy0; ss.crop.y1 = cy0 + ch; }
+        gcam84::select::Result sr = gcam84::select::select84(sf, ss, st);
+        if (sr.base >= 0 && !sr.merge_frames.empty()) order = sr.merge_frames;
+        res.gcam_would_use_sabre = sr.use_sabre;
+        if (!sr.use_sabre) {
+            char b[200];
+            std::snprintf(b, sizeof b, "GCam's SABRE gate fails (%d valid frames < %d): GCam would merge with method %d; merged with "
+                          "SABRE anyway", sr.valid_frames, sr.min_valid_frames, sr.merge_method);
+            dg_notes += b;
+        }
+    }
+    OrderedFrames ofr(frames_in);   // moves the frames back into frames_in at the end
+    ofr.take(order);
+    std::vector<RawFrame> &frames = ofr.v;
+    for (auto &f : frames) {   // crop to the view (1x / full2x: only a sensor that is not a multiple of 4 is cropped)
+        if (cw == f.w && ch == f.h) continue;
+        std::vector<uint16_t> c((size_t)cw * ch);
+        for (int y = 0; y < ch; ++y) std::memcpy(&c[(size_t)y * cw], &f.px[(size_t)(y + cy0) * f.w + cx0], (size_t)cw * 2);
+        f.px.swap(c);
+        f.w = cw;
+        f.h = ch;
+    }
+    res.frame_order = order;
+    res.base_index = order[0];
+    const int NF = (int)frames.size();
+    if (NF < 2) return fail("frame selection left fewer than 2 frames");
+    // ------------------------------------------------------------ MergeOptions (MergeRaw caller): a real shot's
+    const MergeOptions84 mo = real_merge_options84(SW, SH, true, false, (float)zoom);
+    if (LIB.bad) return fail("libgcastartup.so: " + LIB.bad_what);
+    res.merge_options = describe84(mo);
+    if (mo.method != 1) return fail("MergeOptions merge method " + std::to_string(mo.method) + " is not reproduced (only 1, sabre)");
+    if (mo.rect_c_union) return fail("MergeOptions rect-C union (+0x60) is not reproduced");
+    if (mo.alignment_override != 0) return fail("MergeOptions alignment override (+0x64) is not reproduced");
+    // ------------------------------------------------------------ shot setup
+    progress("SABRE 8.4: shot setup", 0.02f);
+    const int OS = opt.mode == Mode::Full2x ? 2 : 1;   // output grid scale (full2x: rects A / B and the merge framebuffer in 2x px)
+    Shot84 s = setup_shot84(frames, SW, SH, cx0, cy0, bayer, &mo, OS);
+    if (LIB.bad) return fail("libgcastartup.so: " + LIB.bad_what);
+    const int W = s.W, H = s.H, GW = s.GW, GH = s.GH, QW = GW / 2, QH = GH / 2;
+    const int OW = s.OW, OH = s.OH;   // merge framebuffer = rect A in output pixels
+    const int tw = s.layout.tw, th = s.layout.th;
+    res.W = W; res.H = H; res.GW = GW; res.GH = GH; res.QW = QW; res.QH = QH; res.OW = OW; res.OH = OH; res.frames = NF;
+    res.sensor_w = SW; res.sensor_h = SH; res.crop_x0 = cx0; res.crop_y0 = cy0; res.bayer = bayer;
+    res.msl = s.msl; res.snr = s.snr; res.align_tile = s.align_tile; res.merge_tile = s.merge_tile;
+    for (int i = 0; i < 4; ++i) { res.rectA[i] = s.rectA[i]; res.rectB[i] = s.rectB[i]; res.wb[i] = s.wb[i]; }
+    // kFilterVarianceScale (green-only, RGB) of the non-REJECTION_ONLY rejection shader, parsed from the shader text in
+    // the library ("kFilterVarianceScale = green_only ? <g> : <rgb>;", second occurrence)
+    float k_green = 0, k_rgb = 0;
+    {
+        const char *key = "kFilterVarianceScale = green_only ? ";
+        const long long p = LIB.find_text(key, 1);
+        char txt[64] = {0};
+        if (p >= 0) {
+            const size_t at = (size_t)p + std::strlen(key);
+            std::memcpy(txt, LIB.data() + at, std::min<size_t>(63, LIB.size() - at));
+        }
+        if (p < 0 || std::sscanf(txt, "%f : %f", &k_green, &k_rgb) != 2) return fail("kFilterVarianceScale not found in the library");
+    }
+    gcam84::ResolveTuning rtun;
+    if (!gcam84::load_resolve_tuning_mem(LIB.data(), LIB.size(), &rtun)) return fail("cannot read the resolve tuning from the library");
+    // ------------------------------------------------------------ robustness values (GCam's, or the tuned ones)
+    const RobustnessTuning84 &T = opt.rob;
+    const float fr2016 = 2016.0f / (float)GW;
+    RobustnessValues84 &RV = res.rob;
+    RV.mult_rgb = T.mult_rgb >= 0.0f ? T.mult_rgb : s.p[14];
+    RV.mult_green = T.mult_green >= 0.0f ? T.mult_green : s.p[15];
+    RV.boost = T.boost >= 0.0f ? T.boost : s.p[16];
+    RV.boost_var = T.boost_var >= 0.0f ? T.boost_var : s.p[17];
+    RV.motion_factor = T.motion_factor >= 0.0f ? T.motion_factor : s.p[18];
+    RV.motion_thresh = fr2016 * RV.motion_factor;
+    RV.unb_factor = T.unb_factor >= 0.0f ? T.unb_factor : 0.0001f;
+    RV.unb_thresh = fr2016 * RV.unb_factor;
+    RV.unb_scale = T.unb_scale >= 0.0f ? T.unb_scale : s.unb_scale;
+    RV.unb_offset = T.unb_offset >= 0.0f ? T.unb_offset : s.unb_offset;
+    RV.fvs_green = T.fvs_green >= 0.0f ? T.fvs_green : k_green;
+    RV.fvs_rgb = T.fvs_rgb >= 0.0f ? T.fvs_rgb : k_rgb;
+    RV.green_ratio = T.green_ratio >= 0.0f ? T.green_ratio : 3.0f;
+    RV.dilate_bias = T.dilate_bias >= 0.0f ? T.dilate_bias : 0.2f;
+    RV.dilate_div = T.dilate_div > 0.0f ? T.dilate_div : 2.0f;
+    RV.noise_mult = T.noise_mult >= 0.0f ? T.noise_mult : 1.0f;
+    RV.weight_scale = T.wscale_mult >= 0.0f ? s.weight_scale * T.wscale_mult : s.weight_scale;
+    res.weight_scale = RV.weight_scale;
+    const float inv_div = T.dilate_div > 0.0f ? 1.0f / T.dilate_div : 0.5f;   // GCam: r / 2.0f == r * 0.5f
+    // ------------------------------------------------------------ base frame: metadata (+ raw), finishing callback, tags
+    {
+        RawFrame &b = frames[0];
+        res.base.w = b.w; res.base.h = b.h; res.base.white = b.white; res.base.exp_s = b.exp_s; res.base.iso = b.iso;
+        res.base.noise_s = b.noise_s; res.base.noise_o = b.noise_o;
+        for (int i = 0; i < 4; ++i) res.base.black[i] = b.black[i];
+        for (int i = 0; i < 3; ++i) res.base.neutral[i] = b.neutral[i];
+        for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) res.base.cfa[i][j] = b.cfa[i][j];
+        if (opt.keep_base_raw) res.base.px = b.px;   // rect A = the whole view
+        if (opt.on_selected) opt.on_selected(b, order[0]);
+    }
+    std::vector<DngTag> dng_tags = opt.dng_tags;
+    if (dng_tags.empty() && (size_t)order[0] < files.size()) dng_tags = dng_tags_from_source(files[(size_t)order[0]]);
+    // ------------------------------------------------------------ CPU stages: noise LUTs, unblocker, resolve parameters
+    std::vector<std::vector<float>> luts((size_t)NF);
+    for (int k = 0; k < NF; ++k) {
+        luts[(size_t)k] = noise_lut84(s, k);
+        if (T.noise_mult >= 0.0f)
+            for (float &v : luts[(size_t)k]) v = v * T.noise_mult;
+        if (!lut_exact(luts[(size_t)k])) return fail("noise LUT outside the exact texture-filter model");
+    }
+    std::vector<uint8_t> unb;
+    int uw = 0, uh = 0;
+    {
+        float S4[4], O4[4];
+        for (int c = 0; c < 4; ++c) { S4[c] = (float)frames[0].noise_s; O4[c] = (float)frames[0].noise_o; }
+        const Unblocker84Params up = unblocker84_params_from_dng((Cfa84)bayer, frames[0].black, frames[0].white, S4, O4, 8,
+                                                                 RV.unb_scale, RV.unb_offset);
+        unblocker84(frames[0].px.data(), W, H, W, up, unb, uw, uh);
+    }
+    gcam84::ResolveParams rp;
+    {
+        gcam84::ResolveShot rs;
+        rs.bayer = bayer; rs.white_level = s.white; rs.gray_scale = std::max(0x4000 / (s.white + 1), 1); rs.num_frames = NF;
+        for (int c = 0; c < 4; ++c) { rs.wb_gains_rggb[c] = s.wb[c]; rs.black_levels_bayer[c] = frames[0].black[c]; }
+        rs.snr = s.snr;
+        rs.safe_gain = 1.0f;
+        if (!gcam84::resolve_params_from_shot(rs, rtun, &rp)) return fail("resolve parameters");
+        res.black = (int)std::lround(rp.final_black[1]);
+        res.white = rp.white;
+    }
+    if (LIB.bad) return fail("libgcastartup.so: " + LIB.bad_what);
+    LIB.release();   // every value is read: the 99 MB library is not needed any more
+    // ------------------------------------------------------------ device buffers
+    SbBuf84 b_alu = alloc(alu_blob.raw_bytes());
+    if (!b_alu) return fail("out of GPU memory (ALU tables)");
+    {
+        std::string why;
+        if (!alu_blob.inflate_into(b_alu.cpu, b_alu.bytes, &why)) return fail(why);
+        res.alu_bytes = alu_blob.raw_bytes();
+    }
+    const std::vector<float> tgx = tc_table(GW), tgy = tc_table(GH), tqx = tc_table(QW), tqy = tc_table(QH), tox = tc_table(OW),
+                             toy = tc_table(OH);
+    SbBuf84 b_tgx = alloc(tgx.size() * 4), b_tgy = alloc(tgy.size() * 4), b_tqx = alloc(tqx.size() * 4), b_tqy = alloc(tqy.size() * 4);
+    SbBuf84 b_tox = alloc(tox.size() * 4), b_toy = alloc(toy.size() * 4), b_unb = alloc((size_t)std::max(1, uw * uh));
+    const size_t gpx = (size_t)GW * GH, qpx = (size_t)QW * QH;
+    SbBuf84 b_guide0 = alloc(gpx * 8), b_baseref = alloc(gpx * 8), b_alt = alloc(gpx * 8), b_rej = alloc(gpx), b_accum = alloc(qpx);
+    if (!b_tgx || !b_tgy || !b_tqx || !b_tqy || !b_tox || !b_toy || !b_unb || !b_guide0 || !b_baseref || !b_alt || !b_rej || !b_accum)
+        return fail("out of GPU memory");
+    std::memcpy(b_tgx.cpu, tgx.data(), tgx.size() * 4);
+    std::memcpy(b_tgy.cpu, tgy.data(), tgy.size() * 4);
+    std::memcpy(b_tqx.cpu, tqx.data(), tqx.size() * 4);
+    std::memcpy(b_tqy.cpu, tqy.data(), tqy.size() * 4);
+    std::memcpy(b_tox.cpu, tox.data(), tox.size() * 4);
+    std::memcpy(b_toy.cpu, toy.data(), toy.size() * 4);
+    if (uw * uh > 0) std::memcpy(b_unb.cpu, unb.data(), (size_t)uw * uh);
+    std::vector<uint8_t>().swap(unb);
+    std::vector<SbBuf84> b_raw((size_t)NF), b_cov((size_t)NF), b_dil((size_t)NF), b_flow((size_t)NF), b_lut((size_t)NF);
+    for (int k = 0; k < NF; ++k) {
+        b_raw[(size_t)k] = alloc((size_t)W * H * 2);
+        b_cov[(size_t)k] = alloc(gpx * 4);
+        b_lut[(size_t)k] = alloc(80 * 4);
+        if (k > 0) {
+            b_dil[(size_t)k] = alloc(qpx);
+            b_flow[(size_t)k] = alloc((size_t)tw * th * 8);
+        }
+        if (!b_raw[(size_t)k] || !b_cov[(size_t)k] || !b_lut[(size_t)k] || (k > 0 && (!b_dil[(size_t)k] || !b_flow[(size_t)k])))
+            return fail("out of GPU memory");
+        std::memcpy(b_lut[(size_t)k].cpu, luts[(size_t)k].data(), 80 * 4);
+        // the frame moves to its device buffer (host-visible: the aligner reads it there)
+        std::memcpy(b_raw[(size_t)k].cpu, frames[(size_t)k].px.data(), (size_t)W * H * 2);
+        if (!opt.keep_frames) std::vector<uint16_t>().swap(frames[(size_t)k].px);
+    }
+    const sb84_u8 *alu_c = (const sb84_u8 *)b_alu.cpu;
+    // ------------------------------------------------------------ uniforms (sabre84.cpp)
+    const float gts[4] = {(float)GW, (float)GH, 1.0f / (float)GW, 1.0f / (float)GH};
+    const int swz = bayer == 2 ? 1 : (bayer == 3 ? 2 : (bayer == 4 ? 3 : 0));
+    const bool g01swap = bayer == 2 || bayer == 4;
+    // frame_border_padded (guide 2.5, rejection / merge 1.5 raw px) from the INPUT size, also in full2x: GCam's full2x run
+    // with the 7th size patch (0x2812ba0: s0 / s2 = rect-A size / out_scale; ground truth gcam84_google_sabre/burst12_full2x)
+    const float b15[4] = {1.5f / (float)W, 1.5f / (float)H, 1.0f - 1.5f / (float)W, 1.0f - 1.5f / (float)H};
+    const float nsb[4] = {9.0f / 10.0f, 1.0f / 2.0f, 0.5f / 10.0f, 0.5f / 2.0f};
+    const float L_ = (float)s.flow_stride;
+    auto guide_params = [&](int k) {
+        Sb84GuideP P;
+        std::memset(&P, 0, sizeof P);
+        const float b25[4] = {2.5f / (float)W, 2.5f / (float)H, 1.0f - 2.5f / (float)W, 1.0f - 2.5f / (float)H};
+        const float *p = s.p;
+        const float c1[4] = {1.0f / (p[0] / p[5]), 1.0f / (p[0] * p[4]), p[2], 1.0f / p[0]};
+        const float c2[4] = {1.0f / (p[0] * p[1]), 1.0f / p[3], 0, 0};
+        const float a = 1.0f / (p[9] - p[8]), bb = 1.0f / (p[13] - p[12]);
+        const float rgf[4] = {a * -p[8], a, (1.0f / (p[11] - p[10])) * -p[10], 1.0f / (p[11] - p[10])};
+        for (int i = 0; i < 4; ++i) {
+            P.ts[i] = gts[i]; P.gains[i] = s.gains[(size_t)k][(size_t)i]; P.blt[i] = s.blt[(size_t)k][(size_t)i];
+            P.border[i] = b25[i]; P.nsb[i] = nsb[i]; P.cov1[i] = c1[i]; P.cov2[i] = c2[i]; P.cov_rg_f[i] = rgf[i];
+        }
+        P.cov_b_f[0] = bb * -p[12];
+        P.cov_b_f[1] = bb;
+        P.clip = s.clip[(size_t)k];
+        P.force_rgb = s.force_rgb ? 1.0f : 0.0f;
+        P.green_ratio = RV.green_ratio;
+        P.W = W; P.H = H; P.GW = GW; P.GH = GH;
+        P.swz = swz;
+        P.g01swap = g01swap ? 1 : 0;
+        return P;
+    };
+    auto fso_of = [&](int k, float *fso) {
+        fso[0] = (float)GW / (L_ * (float)tw);
+        fso[1] = (float)GH / (L_ * (float)th);
+        fso[2] = (float)s.jx[(size_t)k] * (1.0f / (float)GW);
+        fso[3] = (float)s.jy[(size_t)k] * (1.0f / (float)GH);
+    };
+    auto reject_params = [&](int k) {
+        Sb84RejectP R;
+        std::memset(&R, 0, sizeof R);
+        for (int i = 0; i < 4; ++i) { R.ts[i] = gts[i]; R.nsb[i] = nsb[i]; R.border[i] = b15[i]; }
+        fso_of(k, R.fso);
+        R.unb_scale[0] = R.unb_scale[1] = 1.0f;
+        R.unb_thresh = RV.unb_thresh;
+        R.boost = RV.boost; R.boost_var = RV.boost_var; R.motion_thresh = RV.motion_thresh;
+        R.cdm[0] = RV.mult_rgb; R.cdm[1] = RV.mult_green;
+        R.k_green = RV.fvs_green; R.k_rgb = RV.fvs_rgb;
+        R.W = W; R.H = H; R.GW = GW; R.GH = GH; R.tw = tw; R.th = th; R.uw = uw; R.uh = uh;
+        return R;
+    };
+    Sb84BaseRefP BP;
+    std::memset(&BP, 0, sizeof BP);
+    for (int i = 0; i < 4; ++i) BP.ts[i] = gts[i];
+    BP.GW = GW; BP.GH = GH;
+    Sb84DilateP DP;
+    std::memset(&DP, 0, sizeof DP);
+    for (int i = 0; i < 4; ++i) DP.ts[i] = gts[i];
+    DP.bias = RV.dilate_bias; DP.inv_div = inv_div; DP.GW = GW; DP.GH = GH; DP.QW = QW; DP.QH = QH;
+    Sb84AccumP AP;
+    AP.scale = RV.weight_scale; AP.QW = QW; AP.QH = QH;
+    // ------------------------------------------------------------ guide 0 + base reference filter (GPU)
+    progress("SABRE 8.4: guides", 0.05f);
+    dev.guide(guide_params(0), b_alu, b_raw[0], b_lut[0], b_tgx, b_tgy, b_guide0, b_cov[0]);
+    dev.baseref(BP, b_alu, b_guide0, b_tgx, b_tgy, b_baseref);
+    dev.commit();
+    // ------------------------------------------------------------ alignment of every alternate frame (CPU workers)
+    gcam84::AlignParams prm;
+    prm.tile_size = s.align_tile; prm.flow_stride = s.flow_stride; prm.white_level = s.white;
+    prm.out_w = tw; prm.out_h = th; prm.out_x0 = 0; prm.out_y0 = 0;
+    std::vector<gcam84::RawFrame> araw((size_t)NF);
+    for (int i = 0; i < NF; ++i) {
+        gcam84::RawFrame &r = araw[(size_t)i];
+        r.data = (const uint16_t *)b_raw[(size_t)i].cpu; r.width = W; r.height = H; r.stride = W;
+        r.x0 = -2 * s.layout.ox; r.y0 = -2 * s.layout.oy;   // raw buffer min GCam hands to AlignBurst
+        for (int c = 0; c < 4; ++c) r.black[c] = frames[(size_t)i].black[c];
+        r.gain = s.X[0] / s.X[(size_t)i];
+        r.grid_offset_x = s.jx[(size_t)i]; r.grid_offset_y = s.jy[(size_t)i];
+    }
+    gcam84::BasePyramid bp;
+    try {
+        bp = gcam84::build_base(araw[0], prm);
+    } catch (const std::exception &e) {
+        return fail(std::string("alignment (base pyramid): ") + e.what());
+    } catch (...) {
+        return fail("alignment (base pyramid) failed");
+    }
+    struct AlignOut { std::vector<uint16_t> tex; std::string err; bool done = false; };
+    std::vector<AlignOut> aout((size_t)NF);
+    std::mutex amu;
+    std::condition_variable acv;
+    std::atomic<int> anext{1};
+    {
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const int nthreads = std::max(1, std::min(NF - 1, opt.align_threads > 0 ? opt.align_threads : (int)std::min(hw, 4u)));
+        for (int t = 0; t < nthreads; ++t)
+            align_threads.emplace_back([&] {
+                for (int k; !align_stop && (k = anext.fetch_add(1)) < NF;) {
+                    std::vector<uint16_t> tex;
+                    std::string err;
+                    try {
+                        gcam84::Flow f = gcam84::align_frame(bp, araw[(size_t)k], prm);
+                        if (opt.flow_hook) opt.flow_hook(k, f);   // GCam's alignment-corruption hook (cpu/stress84.h) when set
+                        tex = gcam84::to_flow_texture(f, 1.0f / (float)GW, 1.0f / (float)GH, true);
+                    } catch (const std::exception &e) {
+                        err = std::string("alignment: ") + e.what();
+                    } catch (...) {
+                        err = "alignment failed";
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(amu);
+                        aout[(size_t)k].tex.swap(tex);
+                        aout[(size_t)k].err = err;
+                        aout[(size_t)k].done = true;
+                    }
+                    acv.notify_all();
+                }
+            });
+    }
+    // ------------------------------------------------------------ per-frame robustness (GPU)
+    const int VS = opt.verify_stride;
+    auto vcheck = [&](const char *what, int k, long long idx, uint32_t gpu, uint32_t cpu) {
+        ++res.verify_checked;
+        if (gpu == cpu) return;
+        if (res.verify_mismatch++ == 0)
+            res.verify_first = std::string(what) + " frame " + std::to_string(k) + " texel " + std::to_string(idx) + ": GPU " +
+                               std::to_string(gpu) + " CPU " + std::to_string(cpu);
+    };
+    std::vector<uint8_t> accum_ref(VS > 0 ? qpx : 0, 0);   // the self-check's own accumulated mask (sampled texels)
+    auto verify_frame = [&](int k) {   // guide k (+ base reference filter for k = 0), rejection, dilate, accumulate of frame k
+        if (VS <= 0) return;
+        const Sb84GuideP G = guide_params(k);
+        const sb84_u16 *gk = (const sb84_u16 *)(k == 0 ? b_guide0.cpu : b_alt.cpu);
+        for (long long i = (k * 131) % VS; i < (long long)gpx; i += VS) {
+            const int x = (int)(i % GW), y = (int)(i / GW);
+            sb84_u32 g4[4], cc = 0;
+            sb84_guide_pixel(alu_c, G, (const sb84_u16 *)b_raw[(size_t)k].cpu, (const float *)b_lut[(size_t)k].cpu, tgx[(size_t)x],
+                             tgy[(size_t)y], g4, cc);
+            for (int c = 0; c < 4; ++c) vcheck("guide", k, i, gk[i * 4 + c], g4[c]);
+            vcheck("covariance", k, i, ((const uint32_t *)b_cov[(size_t)k].cpu)[i], cc);
+            if (k == 0) {
+                sb84_u32 o4[4];
+                sb84_baseref_pixel(alu_c, BP, gk, tgx[(size_t)x], tgy[(size_t)y], o4);
+                for (int c = 0; c < 4; ++c) vcheck("base reference", 0, i, ((const sb84_u16 *)b_baseref.cpu)[i * 4 + c], o4[c]);
+            } else if (T.enabled) {
+                const Sb84RejectP R = reject_params(k);
+                vcheck("rejection", k, i, ((const uint8_t *)b_rej.cpu)[i],
+                       sb84_reject_pixel(alu_c, R, (const sb84_u16 *)b_baseref.cpu, gk, (const sb84_u16 *)b_flow[(size_t)k].cpu,
+                                         (const sb84_u8 *)b_unb.cpu, (const float *)b_lut[(size_t)k].cpu, tgx[(size_t)x], tgy[(size_t)y]));
+            }
+        }
+        if (k == 0) return;
+        for (long long i = (k * 37) % VS; i < (long long)qpx; i += VS) {
+            const int x = (int)(i % QW), y = (int)(i / QW);
+            vcheck("dilate", k, i, ((const uint8_t *)b_dil[(size_t)k].cpu)[i],
+                   sb84_dilate_pixel(alu_c, DP, (const sb84_u8 *)b_rej.cpu, tqx[(size_t)x], tqy[(size_t)y]));
+        }
+        // accumulated mask: the sampled texels replayed frame by frame from the GPU's dilated weights
+        for (long long i = 17 % VS; i < (long long)qpx; i += VS) {
+            const int x = (int)(i % QW), y = (int)(i / QW);
+            accum_ref[(size_t)i] = (uint8_t)sb84_accum_pixel(alu_c, AP, (const sb84_u8 *)b_dil[(size_t)k].cpu, tqx[(size_t)x],
+                                                             tqy[(size_t)y], accum_ref[(size_t)i]);
+            vcheck("accumulated mask", k, i, ((const uint8_t *)b_accum.cpu)[i], accum_ref[(size_t)i]);
+        }
+    };
+    const bool want_masks = opt.save_masks || (bool)opt.on_mask;
+    auto mask_name = [&](const std::string &suffix) { return opt.mask_dir + "/" + opt.mask_tag + "_gcam84emu_" + suffix; };
+    {
+        std::string why;
+        if (!dev.wait(&why)) return fail("GPU: " + why);
+    }
+    verify_frame(0);
+    for (int k = 1; k < NF; ++k) {
+        progress("SABRE 8.4: frame " + std::to_string(k), 0.06f + 0.5f * (float)(k - 1) / (float)(NF - 1));
+        {   // the frame's flow from the alignment workers
+            std::unique_lock<std::mutex> lk(amu);
+            acv.wait(lk, [&] { return aout[(size_t)k].done; });
+            if (!aout[(size_t)k].err.empty()) { const std::string e = aout[(size_t)k].err; lk.unlock(); return fail(e); }
+        }
+        std::vector<uint16_t> fl;
+        fl.swap(aout[(size_t)k].tex);
+        if (fl.size() != (size_t)tw * th * 4) return fail("alignment output size");
+        if (opt.on_flow) opt.on_flow(k, fl.data(), fl.size());
+        std::memcpy(b_flow[(size_t)k].cpu, fl.data(), fl.size() * 2);
+        dev.guide(guide_params(k), b_alu, b_raw[(size_t)k], b_lut[(size_t)k], b_tgx, b_tgy, b_alt, b_cov[(size_t)k]);
+        if (T.enabled) dev.reject(reject_params(k), b_alu, b_baseref, b_alt, b_flow[(size_t)k], b_unb, b_lut[(size_t)k], b_tgx, b_tgy, b_rej);
+        else std::memset(b_rej.cpu, 0, gpx);   // robustness off: rejection 0 everywhere (nothing on the GPU reads it yet)
+        dev.dilate(DP, b_alu, b_rej, b_tqx, b_tqy, b_dil[(size_t)k]);
+        dev.accum(AP, b_alu, b_dil[(size_t)k], b_tqx, b_tqy, b_accum);
+        dev.commit();
+        std::string why;
+        if (!dev.wait(&why)) return fail("GPU: " + why);   // rej / alt are reused by the next frame
+        verify_frame(k);
+        if (want_masks) {
+            const uint8_t *rj = (const uint8_t *)b_rej.cpu, *dl = (const uint8_t *)b_dil[(size_t)k].cpu;
+            if (opt.on_mask) {
+                opt.on_mask("rej", k, rj, GW, GH);
+                opt.on_mask("dil", k, dl, QW, QH);
+            }
+            if (opt.save_masks) {   // post84.py: u8(255 - rejection), u8(dilated)
+                std::vector<uint8_t> w(gpx);
+                for (size_t i = 0; i < gpx; ++i) w[i] = (uint8_t)(255 - rj[i]);
+                const std::string a = mask_name("frame" + std::to_string(k) + "_rejection_weight.png");
+                const std::string b = mask_name("frame" + std::to_string(k) + "_dilated_weight.png");
+                if (write_png_gray8(a, w.data(), GW, GH)) res.mask_files.push_back(a);
+                if (write_png_gray8(b, dl, QW, QH)) res.mask_files.push_back(b);
+            }
+        }
+    }
+    join_align();
+    bp = gcam84::BasePyramid();   // the aligner's base pyramid is not needed any more
+    std::vector<AlignOut>().swap(aout);
+    if (opt.on_mask) opt.on_mask("accum", NF - 1, (const uint8_t *)b_accum.cpu, QW, QH);
+    if (opt.save_masks) {   // post84.py: frac = a / 255 * weight_scale / (N - 1) in float32, u8(rint(clip(frac) * 255))
+        const uint8_t *a = (const uint8_t *)b_accum.cpu;
+        std::vector<uint8_t> m(qpx);
+        for (size_t i = 0; i < qpx; ++i) {
+            const float f = (((float)a[i] / 255.0f) * RV.weight_scale) / (float)(NF - 1);
+            m[i] = u8r(std::min(1.0f, std::max(0.0f, f)) * 255.0f);
+        }
+        const std::string f = mask_name("fraction_of_frames_merged.png");
+        if (write_png_gray8(f, m.data(), QW, QH)) res.mask_files.push_back(f);
+    }
+    // ------------------------------------------------------------ merge + normalise (bands) + resolve + outputs
+    std::vector<Sb84MergeP> MP((size_t)NF);
+    for (int k = 0; k < NF; ++k) {
+        Sb84MergeP &P = MP[(size_t)k];
+        std::memset(&P, 0, sizeof P);
+        for (int i = 0; i < 4; ++i) { P.ts[i] = gts[i]; P.gains[i] = s.gains[(size_t)k][(size_t)i]; P.blt[i] = s.blt[(size_t)k][(size_t)i]; P.border[i] = b15[i]; }
+        fso_of(k, P.fso);
+        P.cov_rg[0] = s.p[8]; P.cov_rg[1] = s.p[9] - s.p[8]; P.cov_rg[2] = s.p[10]; P.cov_rg[3] = s.p[11] - s.p[10];
+        P.cov_b[0] = s.p[12]; P.cov_b[1] = s.p[13] - s.p[12];
+        P.frame_w = k ? 1.0f : 0.0f;
+        P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.QW = QW; P.QH = QH; P.tw = tw; P.th = th;
+        P.type_off_x = (bayer == 1 || bayer == 4) ? 1 : 0;
+        P.type_off_y = (bayer == 1 || bayer == 3) ? 1 : 0;
+        P.OW = OW;
+        P.is_base = k == 0 ? 1 : 0;
+    }
+    Sb84NormP NP;
+    std::memset(&NP, 0, sizeof NP);
+    NP.a_scale = RV.weight_scale / (float)NF;
+    NP.a_bias = 1.0f / (float)NF;
+    NP.OW = OW; NP.QW = QW; NP.QH = QH;
+    if (opt.on_debug) {
+        DebugView84 v;
+        v.NF = NF; v.W = W; v.H = H; v.GW = GW; v.GH = GH; v.QW = QW; v.QH = QH; v.OW = OW; v.OH = OH;
+        v.alu = alu_c;
+        for (int k = 0; k < NF; ++k) {
+            v.raw.push_back((const uint16_t *)b_raw[(size_t)k].cpu);
+            v.flow.push_back(k ? (const uint16_t *)b_flow[(size_t)k].cpu : nullptr);
+            v.cov.push_back((const uint32_t *)b_cov[(size_t)k].cpu);
+            v.dil.push_back(k ? (const uint8_t *)b_dil[(size_t)k].cpu : nullptr);
+        }
+        v.accum = (const uint8_t *)b_accum.cpu;
+        v.tox = tox.data(); v.toy = toy.data();
+        v.mp = MP;
+        v.np = NP;
+        opt.on_debug(v);
+    }
+    // the guides are not needed by the merge: freed before its band buffers are allocated
+    for (SbBuf84 *b : {&b_guide0, &b_baseref, &b_alt, &b_rej, &b_unb}) {
+        for (auto it = owned.begin(); it != owned.end(); ++it)
+            if (it->handle == b->handle && it->cpu == b->cpu) { owned.erase(it); break; }
+        dg_total -= b->bytes;
+        dev.release(*b);
+    }
+    const int BR = std::max(16, std::min(opt.band_rows, OH));
+    SbBuf84 b_acc = alloc((size_t)OW * BR * 12), b_norm = alloc((size_t)OW * BR * 8);
+    if (!b_acc || !b_norm) return fail("out of GPU memory (merge bands)");
+    int PW = 0, PH = 0;
+    dng_preview_size(OW, OH, opt.preview_max_side, PW, PH);
+    AdobeDngWriter dng;
+    if (!opt.dng_path.empty() && !dng.open(opt.dng_path, OW, OH, PW, PH, dng_tags, res.black, res.white, opt.software))
+        return fail("cannot open " + opt.dng_path);
+    if (opt.keep_rgb) res.rgb.assign((size_t)OW * OH * 3, 0);
+    std::vector<float> plin((size_t)PW * PH * 3, 0.0f);
+    const float pv_range = (float)(res.white - res.black), pv_g[3] = {s.wb[0], s.wb[1], s.wb[3]};
+    // merge-count map (DecimateMergeMaskHalide) of the normalised texture: MCW x MCH, 256 per merged frame
+    const int MCW = OW / 4, MCH = OH / 4;
+    std::vector<uint16_t> merge_count((size_t)MCW * MCH, 0);
+    int mc_done = 0;
+    // rolling host copy of the normalised rows [nr_y0, nr_y1); rows [done, ...) still to resolve
+    std::vector<uint16_t> nrows;
+    int nr_y0 = 0, nr_y1 = 0, done = 0;
+    std::vector<uint16_t> out16;
+    auto resolve_until = [&](int y_end) -> bool {
+        if (done >= y_end) return true;
+        const int y1 = y_end, rows = y1 - done;
+        out16.assign((size_t)rows * OW * 3, 0);
+        gcam84::resolve84_rows(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, rp, done, y1, out16.data(), 3, (ptrdiff_t)OW * 3, 0);
+        for (const uint16_t v : out16) {   // diagnostics + guard (no value above black = empty)
+            dg_out_min = std::min<unsigned>(dg_out_min, v);
+            dg_out_max = std::max<unsigned>(dg_out_max, v);
+            dg_out_sum += v;
+            dg_out_zero += v == 0;
+            dg_out_black += (int)v <= res.black;
+        }
+        dg_out_n += (long long)out16.size();
+        if (!opt.dng_path.empty() && !dng.write_rows(out16.data(), rows)) return false;
+        if (opt.keep_rgb) std::memcpy(&res.rgb[(size_t)done * OW * 3], out16.data(), out16.size() * 2);
+        if (opt.on_rgb) opt.on_rgb(done, rows, out16.data());
+        for (int py = 0; py < PH; ++py) {   // preview samples (nearest)
+            const int y = std::min(OH - 1, (int)(((double)py + 0.5) * OH / PH));
+            if (y < done || y >= y1) continue;
+            for (int px = 0; px < PW; ++px) {
+                const int x = std::min(OW - 1, (int)(((double)px + 0.5) * OW / PW));
+                const uint16_t *v = &out16[((size_t)(y - done) * OW + x) * 3];
+                for (int c = 0; c < 3; ++c)
+                    plin[((size_t)py * PW + px) * 3 + c] = std::max(0.0f, ((float)v[c] - (float)res.black) / pv_range) * pv_g[c];
+            }
+        }
+        done = y1;
+        return true;
+    };
+    for (int y0 = 0; y0 < OH; y0 += BR) {
+        const int rows = std::min(BR, OH - y0);
+        progress("SABRE 8.4: merge", 0.6f + 0.36f * (float)y0 / (float)OH);
+        std::memset(b_acc.cpu, 0, (size_t)OW * rows * 12);
+        for (int k = 0; k < NF; ++k) {
+            Sb84MergeP P = MP[(size_t)k];
+            P.y0 = y0;
+            P.rows = rows;
+            dev.merge(P, b_alu, b_raw[(size_t)k], b_cov[(size_t)k], k ? b_dil[(size_t)k] : b_accum, k ? b_flow[(size_t)k] : b_lut[0],
+                      b_tox, b_toy, b_acc);
+        }
+        Sb84NormP N = NP;
+        N.y0 = y0;
+        N.rows = rows;
+        dev.norm(N, b_alu, b_accum, b_tox, b_toy, b_acc, b_norm);
+        dev.commit();
+        std::string why;
+        if (!dev.wait(&why)) { dng.abort(); return fail("GPU: " + why); }
+        const uint16_t *nb = (const uint16_t *)b_norm.cpu;
+        {   // empty-output guard + diagnostics
+            const uint16_t *ac = (const uint16_t *)b_acc.cpu;
+            const size_t np = (size_t)OW * rows;
+            long long zn = 0;
+            for (size_t i = 0; i < np; ++i) {
+                const uint16_t *a = ac + i * 6, *v = nb + i * 4;
+                if (!(a[3] & 0x7fff) || !(a[4] & 0x7fff) || !(a[5] & 0x7fff)) {
+                    if (dg_first_zero_w < 0) dg_first_zero_w = y0 + (int)(i / (size_t)OW);
+                    ++dg_zero_w;
+                }
+                for (int c = 0; c < 3; ++c) {
+                    const uint16_t h = (uint16_t)(v[c] & 0x7fff);
+                    if (h == 0) ++zn;
+                    else if (h >= 0x7c00) ++dg_norm_nonfinite;
+                    else dg_norm_max = std::max(dg_norm_max, half_bits_to_float(h));
+                }
+            }
+            dg_norm_zero += zn;
+            dg_norm_n += (long long)np * 3;
+            ++dg_bands;
+            if (zn == (long long)np * 3) {
+                if (dg_first_empty < 0) dg_first_empty = y0;
+                ++dg_empty_bands;
+            }
+        }
+        if (VS > 0) {   // merge of every frame + normalise, on sample texels of the band
+            const long long n = (long long)OW * rows;
+            for (long long i = (y0 * 7) % VS; i < n; i += VS) {
+                const int x = (int)(i % OW), yy = y0 + (int)(i / OW);
+                sb84_u32 a6[6] = {0, 0, 0, 0, 0, 0}, o4[4];
+                for (int k = 0; k < NF; ++k)
+                    sb84_merge_pixel(alu_c, MP[(size_t)k], (const sb84_u16 *)b_raw[(size_t)k].cpu, (const sb84_u32 *)b_cov[(size_t)k].cpu,
+                                     (const sb84_u8 *)(k ? b_dil[(size_t)k].cpu : b_accum.cpu),
+                                     (const sb84_u16 *)(k ? b_flow[(size_t)k].cpu : b_lut[0].cpu), tox[(size_t)x], toy[(size_t)yy], a6);
+                sb84_norm_pixel(alu_c, NP, (const sb84_u8 *)b_accum.cpu, tox[(size_t)x], toy[(size_t)yy], a6, o4);
+                for (int c = 0; c < 4; ++c) vcheck("merge+normalise", NF - 1, (long long)yy * OW + x, nb[i * 4 + c], o4[c]);
+            }
+        }
+        if (opt.on_norm) opt.on_norm(y0, rows, nb);
+        nrows.insert(nrows.end(), nb, nb + (size_t)OW * rows * 4);
+        nr_y1 = y0 + rows;
+        {   // merge-count rows whose source rows (4 i, 4 i + 2) are here
+            int i1 = mc_done;
+            while (i1 < MCH && (4 * i1 + 2 < nr_y1 || nr_y1 >= OH)) ++i1;
+            if (i1 > mc_done) {
+                gcam84::decimate_merge_count84_rows(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4,
+                                                    &merge_count[(size_t)mc_done * MCW], MCW, mc_done, i1, MCW);
+                mc_done = i1;
+            }
+        }
+        // resolve what has its 9-row look-ahead (resolve84_rows_needed), drop the rows nothing reads any more
+        const int ready = nr_y1 >= OH ? OH : std::max(done, nr_y1 - 9);
+        if (!resolve_until(ready)) { dng.abort(); return fail("cannot write the DNG"); }
+        const int keep_from = std::max(0, std::min(done - 8, 4 * mc_done));
+        if (keep_from > nr_y0) {
+            nrows.erase(nrows.begin(), nrows.begin() + (ptrdiff_t)((size_t)(keep_from - nr_y0) * OW * 4));
+            nr_y0 = keep_from;
+        }
+    }
+    std::vector<uint16_t>().swap(nrows);
+    if (dg_zero_w > 0 || dg_empty_bands > 0 || (int)dg_out_max <= res.black) {   // the GPU returned zeros: never a black DNG
+        dng.abort();
+        res.empty_output = true;
+        char b[320];
+        std::snprintf(b, sizeof b, "the GPU (%s) returned an empty merge (%lld pixels without merge weight, %d of %d bands all zero, "
+                      "output max %u): nothing was saved", dev.name(), dg_zero_w, dg_empty_bands, dg_bands, dg_out_max);
+        return fail(b);
+    }
+    if (opt.on_mask) opt.on_mask("count", NF - 1, (const uint8_t *)merge_count.data(), MCW * 2, MCH);
+    if (opt.save_masks) {   // post84.py: merge-count map / (256 N), u8(rint(clip * 255))
+        std::vector<uint8_t> m((size_t)MCW * MCH);
+        const float den = (float)(256.0 * NF);
+        for (size_t i = 0; i < m.size(); ++i) m[i] = u8r(std::min(1.0f, std::max(0.0f, (float)merge_count[i] / den)) * 255.0f);
+        const std::string f = mask_name("merge_count_map.png");
+        if (write_png_gray8(f, m.data(), MCW, MCH)) res.mask_files.push_back(f);
+    }
+    // preview: as-shot white balance, 99th-percentile exposure, sRGB curve (post84.py render, simplified)
+    {
+        std::vector<float> lum((size_t)PW * PH);
+        for (size_t i = 0; i < lum.size(); ++i) lum[i] = (plin[3 * i] + plin[3 * i + 1] + plin[3 * i + 2]) / 3.0f;
+        const size_t k99 = lum.empty() ? 0 : (size_t)(0.99 * (double)(lum.size() - 1));
+        if (!lum.empty()) std::nth_element(lum.begin(), lum.begin() + (ptrdiff_t)k99, lum.end());
+        const float sc = lum.empty() ? 1.0f : std::max(lum[k99], 1e-6f);
+        res.preview.resize(plin.size());
+        for (size_t i = 0; i < plin.size(); ++i) {
+            float l = std::min(1.0f, std::max(0.0f, plin[i] / sc * 0.92f));
+            l = l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f;
+            res.preview[i] = (uint8_t)std::min(255.0f, l * 255.0f + 0.5f);
+        }
+        res.PW = PW;
+        res.PH = PH;
+    }
+    if (!opt.dng_path.empty() && !dng.close(res.preview.data())) return fail("cannot finish the DNG");
+    res.device_peak = dev.peak_bytes();
+    res.seconds = now_s() - t0;
+    res.diag = make_diag("guard: ok");
+    for (auto &b : owned) dev.release(b);
+    owned.clear();
+    res.ok = true;
+    progress("SABRE 8.4: done", 1.0f);
+    return true;
+}
+
+bool rect_b_merge(const EngineResult &res, std::vector<uint16_t> &out, int &bw, int &bh, int crop[4]) {
+    if (res.rgb.size() != (size_t)res.OW * res.OH * 3 || res.W <= 0) return false;
+    // the rects are in output pixels already (setup_shot84 scales them by the output scale)
+    const int ax = res.rectA[0] - res.rectB[0], ay = res.rectA[2] - res.rectB[2];
+    bw = res.rectB[1] - res.rectB[0];
+    bh = res.rectB[3] - res.rectB[2];
+    if (ax < 0 || ay < 0 || ax + res.OW > bw || ay + res.OH > bh) return false;
+    out.assign((size_t)bw * bh * 3, 0);
+    for (int y = 0; y < res.OH; ++y)
+        std::memcpy(&out[((size_t)(ay + y) * bw + ax) * 3], &res.rgb[(size_t)y * res.OW * 3], (size_t)res.OW * 3 * 2);
+    crop[0] = ax; crop[1] = ay; crop[2] = ax + res.OW; crop[3] = ay + res.OH;
+    return true;
+}
+
+}  // namespace sabre84

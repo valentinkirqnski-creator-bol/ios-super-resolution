@@ -1,0 +1,548 @@
+// sb84_passes.h - the GPU passes of GCam 8.4.167's SABRE as the reference reproduces them
+// (C:/Users/valen/gcam84_repro/sabre/src/passes84.h and the per-pixel loops of sabre84.cpp, default settings) as
+// dual-language per-pixel functions over plain buffers. Operation order, rounding and every texture / export rule are
+// the reference's; the texture-unit rules come from sb84_gpu_model.h. All four CFA variants of the reference
+// (swizzle / CFA type offset); like the reference, the guide's structure-tensor stencil is the one of BGGR / RGGB.
+//
+// Buffers (all row-major, no padding):
+//   raw     ushort  W x H           the frame's mosaic (DN) on the raw view. GCam's extracted Bayer texture (GW x GH
+//                                   RGBA16F quads (TL, TR, BL, BR) + 1e-4, fp16 toward zero) is a pure function of
+//                                   it and is evaluated where it is read (sb84_ext): no extract pass, no buffer
+//   lut     float   10 x 2 x 4      noise-estimates LUT (RGBA32F; row 0 reference model, row 1 current model)
+//   tcx/y   float   per column/row  the GPU's fragment texture coordinate (gpu::frag_tc), computed on the CPU
+//   guide   ushort  GW x GH x 4     fp16 bits (RGBA16F)            baseref: same
+//   cov     uint    GW x GH         RGB10_A2 codes c0 | c1 << 10 | c2 << 20
+//   flow    ushort  tw x th x 4     fp16 bits
+//   unb     uchar   uw x uh         unblocker (R8)
+//   rej     uchar   GW x GH         rejection R8 (1 - weight)
+//   dil / accum  uchar QW x QH      dilated weight / accumulated mask R8 (quarter resolution)
+//   acc     ushort  6 per output pixel: colour rgb + weights rgb as fp16 bits (the RGBA16F + RG16F targets)
+//   norm    ushort  4 per output pixel: the normalised RGBA16F texture
+#pragma once
+#include "sb84_gpu_model.h"
+
+// ------------------------------------------------------------------ uniforms (float / int only: same layout in MSL and C++)
+struct Sb84GuideP {
+    float ts[4];              // guide W, H, 1/W, 1/H
+    float gains[4], blt[4];   // uniform order R, G (R row), G (B row), B
+    float border[4];          // frame_border_padded (2.5 raw px)
+    float nsb[4];             // noise_texture_scale_bias
+    float cov1[4], cov2[4];   // covariance_parameters1 / 2
+    float cov_rg_f[4];
+    float cov_b_f[2];
+    float clip;               // green_clipping_point
+    float force_rgb;
+    float green_ratio;        // green-only trigger: gvar > green_ratio * gvn (shader constant 3; tunable)
+    int W, H, GW, GH;
+    int swz;                  // extracted-texel swizzle (0 RGGB .xyzw, 1 BGGR .wzyx, 2 GRBG .yxwz, 3 GBRG .zwxy)
+    int g01swap;              // BGGR / GBRG: green_0 = .z, green_1 = .y
+};
+struct Sb84BaseRefP {
+    float ts[4];   // guide W, H, 1/W, 1/H
+    int GW, GH;
+};
+struct Sb84RejectP {
+    float ts[4];              // guide W, H, 1/W, 1/H
+    float fso[4];             // flow_scale_offset
+    float unb_scale[2];
+    float unb_thresh;         // unblocker_reduction_threshold
+    float nsb[4];
+    float border[4];          // frame_border_padded (1.5 raw px)
+    float boost, boost_var, motion_thresh;
+    float cdm[2];             // color_difference_multiplier (rgb, green-only)
+    float k_green, k_rgb;     // kFilterVarianceScale (green-only, rgb)
+    int W, H, GW, GH, tw, th, uw, uh;
+};
+struct Sb84DilateP {
+    float ts[4];              // guide W, H, 1/W, 1/H (the rejection texture)
+    float bias;               // (sum - bias) * inv_div: GCam 0.2, 1 / 2 (tunable)
+    float inv_div;
+    int GW, GH, QW, QH;
+};
+struct Sb84AccumP {
+    float scale;              // accumulated_weight_scale
+    int QW, QH;
+};
+struct Sb84MergeP {
+    float ts[4];              // guide W, H, 1/W, 1/H
+    float fso[4];
+    float gains[4], blt[4];
+    float border[4];          // 1.5 raw px
+    float cov_rg[4], cov_b[2];
+    float frame_w;            // frame_info.w (0 for the base frame)
+    int W, H, GW, GH, QW, QH, tw, th;
+    int type_off_x, type_off_y;   // CFA type offset (RGGB (1,1), GRBG (0,1), GBRG (1,0), BGGR (0,0))
+    int OW, y0, rows;         // output grid width, band start row, band rows
+    int is_base;              // the base frame: zero flow, no frame weight
+};
+struct Sb84NormP {
+    float a_scale, a_bias;
+    int OW, y0, rows, QW, QH;
+};
+
+// float constants of the reference's expressions (checked by make_alu_blob84 against the C++ literals)
+#define SB84_K_1_9 sb84_bitsf(0x3de38e39u)
+#define SB84_K_1_18 sb84_bitsf(0x3d638e39u)
+#define SB84_K_1_3 sb84_bitsf(0x3eaaaaabu)
+#define SB84_K_1_6 sb84_bitsf(0x3e2aaaabu)
+#define SB84_K_1EM4 sb84_bitsf(0x38d1b717u)   // 0.0001f
+#define SB84_K_1EM6 sb84_bitsf(0x358637bdu)   // 1.0e-6f
+#define SB84_K_5EM5 sb84_bitsf(0x3851b717u)   // 0.00005f
+#define SB84_K_1EM7 sb84_bitsf(0x33d6bf95u)   // 0.0000001f
+
+// ------------------------------------------------------------------ texel access (clamp to edge)
+// extracted Bayer texture value of a raw sample (s84::extract_texel): fp16 (toward zero) of v + 1e-4
+inline float sb84_ext(sb84_u32 v) { return sb84_h2f(sb84_f2h((float)v + SB84_K_1EM4, true)); }
+// component comp (0 TL, 1 TR, 2 BL, 3 BR) of extracted texel (tx, ty), clamped to the texture
+inline float sb84_ext_px(SB84_DEV const sb84_u16 *raw, int W, int GW, int GH, int tx, int ty, int comp) {
+    tx = sb84_clampi(tx, 0, GW - 1);
+    ty = sb84_clampi(ty, 0, GH - 1);
+    return sb84_ext((sb84_u32)raw[(sb84_i64)(2 * ty + (comp >> 1)) * W + 2 * tx + (comp & 1)]);
+}
+inline float sb84_h4_px(SB84_DEV const sb84_u16 *t, int w, int h, int x, int y, int c) {
+    return sb84_h2f((sb84_u32)t[((sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)) * 4 + c]);
+}
+inline int sb84_u8_px(SB84_DEV const sb84_u8 *t, int w, int h, int x, int y) {
+    return (int)t[(sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
+}
+inline sb84_u32 sb84_cov_px(SB84_DEV const sb84_u32 *t, int w, int h, int x, int y) {
+    return t[(sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
+}
+// gpu::gather (component 0) of an R8 texture, values as the reference stores them (code / 255.0f):
+// (x0,y1), (x1,y1), (x1,y0), (x0,y0)
+inline void sb84_gather_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int h, float u, float v, SB84_THREAD float *out) {
+    const Sb84Fix fx = sb84_fixcoord(u, w), fy = sb84_fixcoord(v, h);
+    out[0] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0, fy.i0 + 1));
+    out[1] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1));
+    out[2] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0));
+    out[3] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0, fy.i0));
+}
+// bilinear of an RGBA16F texture (4 channels)
+inline void sb84_sample_h4(SB84_DEV const sb84_u16 *t, int w, int h, float u, float v, SB84_THREAD float *out) {
+    const Sb84Fix fx = sb84_fixcoord(u, w), fy = sb84_fixcoord(v, h);
+    const int W0 = (256 - fx.k) * (256 - fy.k), W1 = fx.k * (256 - fy.k), W2 = (256 - fx.k) * fy.k, W3 = fx.k * fy.k;
+    for (int c = 0; c < 4; ++c)
+        out[c] = sb84_f16_bilerp(sb84_h4_px(t, w, h, fx.i0, fy.i0, c), sb84_h4_px(t, w, h, fx.i0 + 1, fy.i0, c),
+                                 sb84_h4_px(t, w, h, fx.i0, fy.i0 + 1, c), sb84_h4_px(t, w, h, fx.i0 + 1, fy.i0 + 1, c), W0, W1, W2, W3);
+}
+// bilinear of an R8 unorm texture
+inline float sb84_sample_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int h, float u, float v) {
+    const Sb84Fix fx = sb84_fixcoord(u, w), fy = sb84_fixcoord(v, h);
+    const sb84_u32 q = sb84_unorm_q(sb84_u8_px(t, w, h, fx.i0, fy.i0), sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0),
+                                    sb84_u8_px(t, w, h, fx.i0, fy.i0 + 1), sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1), fx.k, fy.k, 8);
+    return sb84_alu_f32(alu, SB84_H_UNORM8, q);
+}
+// bilinear of the RGB10_A2 covariance texture (3 channels)
+inline void sb84_sample_cov(sb84_alu_t alu, SB84_DEV const sb84_u32 *t, int w, int h, float u, float v, SB84_THREAD float *out) {
+    const Sb84Fix fx = sb84_fixcoord(u, w), fy = sb84_fixcoord(v, h);
+    const sb84_u32 a = sb84_cov_px(t, w, h, fx.i0, fy.i0), b = sb84_cov_px(t, w, h, fx.i0 + 1, fy.i0);
+    const sb84_u32 c = sb84_cov_px(t, w, h, fx.i0, fy.i0 + 1), d = sb84_cov_px(t, w, h, fx.i0 + 1, fy.i0 + 1);
+    for (int ch = 0; ch < 3; ++ch) {
+        const int s = 10 * ch;
+        const sb84_u32 q = sb84_unorm_q((int)((a >> s) & 1023u), (int)((b >> s) & 1023u), (int)((c >> s) & 1023u),
+                                        (int)((d >> s) & 1023u), fx.k, fy.k, 9);
+        out[ch] = sb84_alu_f32(alu, SB84_H_UNORM10, q);
+    }
+}
+// the 10 x 2 RGBA32F noise LUT (lerp_mode 5)
+inline void sb84_sample_lut(SB84_DEV const float *lut, float u, float v, SB84_THREAD float *out) {
+    const Sb84Fix fx = sb84_fixcoord(u, 10), fy = sb84_fixcoord(v, 2);
+    const int x0 = sb84_clampi(fx.i0, 0, 9), x1 = sb84_clampi(fx.i0 + 1, 0, 9);
+    const int y0 = sb84_clampi(fy.i0, 0, 1), y1 = sb84_clampi(fy.i0 + 1, 0, 1);
+    const int W0 = (256 - fx.k) * (256 - fy.k), W1 = fx.k * (256 - fy.k), W2 = (256 - fx.k) * fy.k, W3 = fx.k * fy.k;
+    bool ovf = false;
+    for (int c = 0; c < 4; ++c)
+        out[c] = sb84_f32_bilerp(lut[(y0 * 10 + x0) * 4 + c], lut[(y0 * 10 + x1) * 4 + c], lut[(y1 * 10 + x0) * 4 + c],
+                                 lut[(y1 * 10 + x1) * 4 + c], W0, W1, W2, W3, ovf);
+}
+
+// ------------------------------------------------------------------ shared pieces of the passes
+inline void sb84_mirror(SB84_THREAD float &u, SB84_THREAD float &v, float b0, float b1, float b2, float b3) {
+    if (u <= b0) u = 2.0f * b0 - u;
+    if (v <= b1) v = 2.0f * b1 - v;
+    if (u > b2) u = 2.0f * b2 - u;
+    if (v > b3) v = 2.0f * b3 - v;
+}
+inline float sb84_dot13(float x, float y, float z) { return ((x + y) + z) * SB84_K_1_3; }
+// B-spline bicubic of |texel| through four bilinear taps (passes84.h bicubic_abs) on an RGBA16F texture
+inline void sb84_bicubic_abs(sb84_alu_t alu, SB84_DEV const sb84_u16 *t, int w, int h, float u, float v, float ts0, float ts1,
+                             float ts2, float ts3, SB84_THREAD float *out) {
+    float g0[2], g1[2], p00[2], p11[2];
+    const float uv[2] = {u, v};
+    const float tsz[2] = {ts0, ts1}, tsi[2] = {ts2, ts3};
+    for (int a = 0; a < 2; ++a) {
+        const float x = sb84_mad(uv[a], tsz[a], 0.5f);
+        const float iuv = sb84_floor(x);
+        const float f = x - iuv;
+        const float s6 = SB84_K_1_6;
+        const float w0 = s6 * sb84_mad(f, sb84_mad(f, -f + 3.0f, -3.0f), 1.0f);
+        const float w1 = s6 * sb84_mad(f * f, sb84_mad(3.0f, f, -6.0f), 4.0f);
+        const float w2 = s6 * sb84_mad(f, sb84_mad(f, sb84_mad(-3.0f, f, 3.0f), 3.0f), 1.0f);
+        const float ff = f * f;
+        const float w3 = s6 * (ff * f);
+        g0[a] = w0 + w1;
+        g1[a] = w2 + w3;
+        const float h0 = -1.0f + sb84_g_div(alu, w1, g0[a]);
+        const float h1 = 1.0f + sb84_g_div(alu, w3, g1[a]);
+        const float a0 = iuv + h0, a1 = iuv + h1;
+        p00[a] = (a0 - 0.5f) * tsi[a];
+        p11[a] = (a1 - 0.5f) * tsi[a];
+    }
+    float s0[4], s1[4], s2[4], s3[4];
+    sb84_sample_h4(t, w, h, p00[0], p00[1], s0);
+    sb84_sample_h4(t, w, h, p11[0], p00[1], s1);
+    sb84_sample_h4(t, w, h, p00[0], p11[1], s2);
+    sb84_sample_h4(t, w, h, p11[0], p11[1], s3);
+    for (int k = 0; k < 4; ++k) {
+        const float top = sb84_mad(g0[0], sb84_fabs(s0[k]), g1[0] * sb84_fabs(s1[k]));
+        const float bot = sb84_mad(g0[0], sb84_fabs(s2[k]), g1[0] * sb84_fabs(s3[k]));
+        out[k] = sb84_mad(g0[1], top, g1[1] * bot);
+    }
+}
+
+// ------------------------------------------------------------------ guide pass (passes84.h guide_pixel)
+// writes the RGBA16F guide (toward zero) and the RGB10_A2 covariance codes of one guide pixel
+inline void sb84_guide_pixel(sb84_alu_t alu, Sb84GuideP P, SB84_DEV const sb84_u16 *raw, SB84_DEV const float *lut, float tcx,
+                             float tcy, SB84_THREAD sb84_u32 *guide_h4, SB84_THREAD sb84_u32 &cov_code) {
+    float u = tcx, v = tcy;
+    sb84_mirror(u, v, P.border[0], P.border[1], P.border[2], P.border[3]);
+    float m0[3] = {0.0f, 0.0f, 0.0f}, m1[3] = {0.0f, 0.0f, 0.0f}, avg[3] = {0.0f, 0.0f, 0.0f};
+    float m0g = 0.0f, m1g = 0.0f, center_green = 0.0f;
+    float g0v[9], g1v[9];
+    const float Wt[3] = {0.25f, 0.5f, 0.25f};
+    for (int y = -1; y <= 1; ++y) {
+        const float py = v + P.ts[3] * (float)y;
+        const int ty = sb84_nearest_index(py, P.GH);
+        float vals[3][4];
+        for (int q = 0; q < 3; ++q) {
+            const float px = u + (q == 0 ? -P.ts[2] : (q == 2 ? P.ts[2] : 0.0f));
+            const int tx = sb84_nearest_index(px, P.GW);
+            float t[4];
+            for (int k = 0; k < 4; ++k) t[k] = (float)(sb84_u32)sb84_ext_px(raw, P.W, P.GW, P.GH, tx, ty, k);   // uvec4(texture())
+            // swizzle of the Bayer variant
+            float s[4];
+            if (P.swz == 1) { s[0] = t[3]; s[1] = t[2]; s[2] = t[1]; s[3] = t[0]; }
+            else if (P.swz == 2) { s[0] = t[1]; s[1] = t[0]; s[2] = t[3]; s[3] = t[2]; }
+            else if (P.swz == 3) { s[0] = t[2]; s[1] = t[3]; s[2] = t[0]; s[3] = t[1]; }
+            else { s[0] = t[0]; s[1] = t[1]; s[2] = t[2]; s[3] = t[3]; }
+            for (int k = 0; k < 4; ++k) vals[q][k] = sb84_mad(s[k], P.gains[k], P.blt[k]);
+        }
+        for (int x = -1; x <= 1; ++x) {
+            float q4[4], lin[4];
+            for (int k = 0; k < 4; ++k) {
+                lin[k] = sb84_max(0.0f, vals[x + 1][k]);
+                q4[k] = sb84_g_sqrt(alu, lin[k]);
+            }
+            const float rgb[3] = {q4[0], 0.5f * (q4[1] + q4[2]), q4[3]};
+            const int idx = (y + 1) * 3 + x + 1;
+            g0v[idx] = P.g01swap ? q4[2] : q4[1];
+            g1v[idx] = P.g01swap ? q4[1] : q4[2];
+            const float w = Wt[x + 1] * Wt[y + 1];
+            for (int c = 0; c < 3; ++c) avg[c] = sb84_mad(rgb[c], w, avg[c]);
+            if (x == 0 && y == 0) center_green = rgb[1];
+            for (int c = 0; c < 3; ++c) m0[c] += rgb[c];
+            // the compiler folds sqrt(v) * sqrt(v) -> v: R / B second moments and the individual greens use the
+            // linear values, the averaged green is squared
+            m1[0] += lin[0];
+            m1[1] = sb84_mad(rgb[1], rgb[1], m1[1]);
+            m1[2] += lin[3];
+            m0g += q4[1] + q4[2];
+            m1g += lin[1] + lin[2];
+        }
+    }
+    float rgbvar[3];
+    for (int c = 0; c < 3; ++c) {
+        m0[c] = m0[c] * SB84_K_1_9;
+        m1[c] = m1[c] * SB84_K_1_9;
+        const float sq = m0[c] * m0[c];
+        rgbvar[c] = sb84_max(0.0f, m1[c] - sq);
+    }
+    m0g = m0g * SB84_K_1_18;
+    m1g = m1g * SB84_K_1_18;
+    const float sqg = m0g * m0g;
+    const float gvar = sb84_max(0.0f, m1g - sqg);
+    const float luma = sb84_mad(avg[2], 0.25f, sb84_mad(avg[1], 0.5f, avg[0] * 0.25f));
+    const float nu = sb84_mad(luma, P.nsb[0], P.nsb[2]);
+    const float nv = sb84_mad(1.0f, P.nsb[1], P.nsb[3]);
+    float ln[4];
+    sb84_sample_lut(lut, nu, nv, ln);
+    const float gvn = 2.0f * ln[1];
+    float rc[3], rvar;
+    if (gvar > P.green_ratio * gvn && P.force_rgb == 0.0f) {
+        rc[0] = avg[0]; rc[1] = center_green; rc[2] = avg[2];
+        rvar = -sb84_max(rgbvar[1], gvar);
+    } else {
+        rc[0] = avg[0]; rc[1] = avg[1]; rc[2] = avg[2];
+        rvar = sb84_dot13(rgbvar[0], rgbvar[1], rgbvar[2]);
+    }
+    if (center_green >= P.clip) { rc[0] = 10000.0f; rc[1] = 10000.0f; rc[2] = 10000.0f; }
+    // structure tensor from the two green planes (16 derivative sites)
+    float st0 = 0.0f, st1 = 0.0f, st2 = 0.0f;
+    for (int y = 0; y < 2; ++y)
+        for (int x = 0; x < 2; ++x) {
+            const float g00 = g0v[y * 3 + x], g01 = g0v[y * 3 + x + 1];
+            const float g10 = g1v[y * 3 + x], g11 = g1v[y * 3 + x + 1];
+            const float g20 = g0v[(y + 1) * 3 + x], g21 = g0v[(y + 1) * 3 + x + 1];
+            const float g30 = g1v[(y + 1) * 3 + x], g31 = g1v[(y + 1) * 3 + x + 1];
+            float dx[4], dy[4];
+            dx[0] = 0.5f * ((g11 - g00) + (g20 - g10)); dy[0] = 0.5f * ((g00 - g10) + (g11 - g20));
+            dx[1] = 0.5f * ((g21 - g11) + (g31 - g20)); dy[1] = 0.5f * ((g21 - g31) + (g11 - g20));
+            dx[2] = 0.5f * (g21 - g00); dy[2] = 0.5f * (g01 - g20);
+            dx[3] = 0.5f * (g31 - g10); dy[3] = 0.5f * (g11 - g30);
+            for (int i = 0; i < 4; ++i) {
+                st0 = sb84_mad(dx[i], dx[i], st0);
+                st1 = sb84_mad(dy[i], dy[i], st1);
+                st2 = sb84_mad(dx[i], dy[i], st2);
+            }
+        }
+    st0 = st0 * 0.0625f; st1 = st1 * 0.0625f; st2 = st2 * 0.0625f;   // / 16.0f (exact)
+    const float nterm = 0.75f;
+    const float c0 = 0.5f * (st0 + st1), c1 = 0.5f * (st1 - st0);
+    const float sxx = c0 + st2, syy = c0 - st2, sxy = c1;
+    const float trace = sxx + syy, diff = sxx - syy;
+    const float sxy4 = 4.0f * sxy;
+    const float sqd = sb84_g_sqrt(alu, sb84_max(sb84_mad(diff, diff, sxy4 * sxy), 0.0f));
+    float e1 = (trace + sqd) * 0.5f;
+    const float e2 = (trace - sqd) * 0.5f;
+    float ev1[2] = {1.0f, 0.0f}, ev2[2] = {0.0f, 1.0f};
+    if (sb84_fabs(sxy) > SB84_K_1EM4) {
+        const float a = sxy, b = e1 - sxx;
+        const float inv = sb84_g_rsq(alu, sb84_mad(b, b, a * a));
+        const float sg = sxy > 0.0f ? 1.0f : (sxy < 0.0f ? -1.0f : 0.0f);
+        ev1[0] = (a * inv) * -sg;
+        ev1[1] = (b * inv) * -sg;
+        ev2[0] = -ev1[1];
+        ev2[1] = ev1[0];
+    } else if (sxx < syy) {
+        ev1[0] = 0.0f; ev1[1] = 1.0f; ev2[0] = 1.0f; ev2[1] = 0.0f;
+    }
+    const float sv1 = sb84_g_sqrt(alu, e1), sv2 = sb84_g_sqrt(alu, sb84_max(e2, 0.0f));
+    const float ncorr = nterm * gvn;
+    e1 = e1 * sb84_g_div(alu, e1, e1 + ncorr);
+    const float sv1d = sb84_g_sqrt(alu, e1);
+    const float coherence = sb84_g_div(alu, sv1 - sv2, (sv1 + sv2) + SB84_K_1EM6);
+    const float strength = sv1d;
+    const float gstd = sb84_g_sqrt(alu, sb84_g_div(alu, gvar * gvar, gvar + gvn));
+    const float dom = sb84_max(strength, gstd) - P.cov1[2];
+    const float blur = sb84_clamp01(1.0f - dom * P.cov2[1]);
+    const float base = P.cov1[3], shr = P.cov1[0], str = P.cov1[1], bls = P.cov2[0];
+    const float tmix = sb84_min(coherence, strength * 5.0f);
+    const float aniso = base + (shr - base) * tmix;
+    const float s1 = aniso + (bls - aniso) * blur;
+    const float m2 = base + (str - base) * coherence;
+    const float s2 = m2 + (bls - m2) * blur;
+    const float l1 = s1 * s1, l2 = s2 * s2;
+    // transpose(R) * diag(l1, l2) * R as the reference GPU's compiler evaluates it (fused where shown)
+    const float p00a = ev1[0] * l1, p00b = ev1[1] * l2;
+    const float rr00 = sb84_fma(p00b, ev1[1], p00a * ev1[0]);
+    const float p11a = ev2[0] * l1, p11b = ev2[1] * l2;
+    const float rr11 = sb84_fma(p11b, ev2[1], p11a * ev2[0]);
+    const float p01 = ev1[1] * l1;
+    const float rr01 = ev1[0] * sb84_fma(ev1[1], l2, -p01);
+    const sb84_u32 c0q = sb84_to_unorm10(sb84_clamp01(sb84_mad(rr00, P.cov_rg_f[1], P.cov_rg_f[0])));
+    const sb84_u32 c1q = sb84_to_unorm10(sb84_clamp01(sb84_mad(rr11, P.cov_rg_f[3], P.cov_rg_f[2])));
+    const sb84_u32 c2q = sb84_to_unorm10(sb84_clamp01(sb84_mad(rr01, P.cov_b_f[1], P.cov_b_f[0])));
+    cov_code = c0q | (c1q << 10) | (c2q << 20);
+    guide_h4[0] = sb84_f2h(rc[0], true);
+    guide_h4[1] = sb84_f2h(rc[1], true);
+    guide_h4[2] = sb84_f2h(rc[2], true);
+    guide_h4[3] = sb84_f2h(rvar, true);
+}
+
+// ------------------------------------------------------------------ base reference filter (passes84.h base_ref_pixel)
+inline void sb84_baseref_pixel(sb84_alu_t alu, Sb84BaseRefP P, SB84_DEV const sb84_u16 *guide0, float tcx, float tcy,
+                               SB84_THREAD sb84_u32 *out_h4) {
+    float out[4], c[4];
+    sb84_bicubic_abs(alu, guide0, P.GW, P.GH, tcx, tcy, P.ts[0], P.ts[1], P.ts[2], P.ts[3], out);
+    sb84_sample_h4(guide0, P.GW, P.GH, tcx, tcy, c);
+    if (c[3] < 0.0f) out[3] = -out[3];
+    for (int i = 0; i < 4; ++i) out_h4[i] = sb84_f2h(out[i], true);
+}
+
+// ------------------------------------------------------------------ rejection (passes84.h rejection_pixel) -> R8 code of 1 - w
+inline sb84_u32 sb84_reject_pixel(sb84_alu_t alu, Sb84RejectP P, SB84_DEV const sb84_u16 *baseref, SB84_DEV const sb84_u16 *alt,
+                                  SB84_DEV const sb84_u16 *flow, SB84_DEV const sb84_u8 *unb, SB84_DEV const float *lut,
+                                  float tcx, float tcy) {
+    const int fxi = sb84_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
+    const int fyi = sb84_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
+    const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
+    const float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]), fl2 = sb84_h2f(flow[fo + 2]);
+    float wu = tcx + fl0, wv = tcy + fl1;
+    sb84_mirror(wu, wv, P.border[0], P.border[1], P.border[2], P.border[3]);
+    float unblocker = sb84_sample_u8(alu, unb, P.uw, P.uh, tcx * P.unb_scale[0], tcy * P.unb_scale[1]);
+    const float lfv = fl2;
+    bool prior = false;
+    if (lfv < P.unb_thresh) unblocker = 0.0f;
+    if (lfv > P.motion_thresh) prior = true;
+    float R[4];
+    sb84_sample_h4(baseref, P.GW, P.GH, tcx, tcy, R);
+    const bool green_only = R[3] < 0.0f;
+    R[3] = sb84_fabs(R[3]);
+    float C[4];
+    sb84_bicubic_abs(alu, alt, P.GW, P.GH, wu, wv, P.ts[0], P.ts[1], P.ts[2], P.ts[3], C);
+    const float luma = green_only ? R[1] : sb84_dot13(R[0], R[1], R[2]);
+    float n0[4], n1[4];
+    const float lu = sb84_mad(luma, P.nsb[0], P.nsb[2]);
+    sb84_sample_lut(lut, lu, sb84_mad(0.0f, P.nsb[1], P.nsb[3]), n0);
+    sb84_sample_lut(lut, lu, sb84_mad(1.0f, P.nsb[1], P.nsb[3]), n1);
+    const float k = green_only ? P.k_green : P.k_rgb;
+    float rn[3], cn[3];
+    for (int c = 0; c < 3; ++c) { rn[c] = n0[c] * k; cn[c] = n1[c] * k; }
+    R[3] = R[3] * k;
+    C[3] = C[3] * k;
+    float pv = sb84_min(R[3], C[3]);
+    const float minv = green_only ? rn[1] : sb84_dot13(rn[0], rn[1], rn[2]);
+    float boost = 1.0f;
+    if (R[3] > P.boost_var * minv && prior) boost = P.boost;
+    float nvar[3];
+    for (int c = 0; c < 3; ++c) nvar[c] = rn[c] + cn[c];
+    pv = pv * 2.0f;
+    float d2[3];
+    for (int c = 0; c < 3; ++c) {
+        const float d = C[c] - R[c];
+        const float dd = d * d;
+        d2[c] = sb84_max(0.0f, dd - nvar[c]);
+        d2[c] = sb84_g_div(alu, d2[c], sb84_max(pv, nvar[c]));
+    }
+    float dist = green_only ? P.cdm[1] * d2[1] : P.cdm[0] * sb84_dot13(d2[0], d2[1], d2[2]);
+    dist = dist * boost;
+    const float w = sb84_g_exp2(alu, sb84_min(-dist, 0.0f));
+    const float weight = sb84_min(1.0f - unblocker, w);
+    return sb84_to_unorm8(1.0f - weight);
+}
+
+// ------------------------------------------------------------------ dilate (passes84.h dilate_pixel), quarter resolution
+// 5 x 5 rejection texels around the output centre; 1 - (sum - 0.2) / 2 -> R8 code
+inline sb84_u32 sb84_dilate_pixel(sb84_alu_t alu, Sb84DilateP P, SB84_DEV const sb84_u8 *rej, float tcx, float tcy) {
+    float r = 0.0f, g[4];
+#define SB84_G(ox, oy) sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(ox, P.ts[2], tcx), sb84_mad(oy, P.ts[3], tcy), g)
+#define SB84_D4 (((g[0] + g[1]) + g[2]) + g[3])
+    SB84_G(-1.5f, -1.5f); r += SB84_D4;
+    SB84_G(0.5f, -1.5f); r += SB84_D4;
+    SB84_G(1.5f, -1.5f); r += g[2]; r += g[1];
+    SB84_G(-1.5f, 0.5f); r += SB84_D4;
+    SB84_G(0.5f, 0.5f); r += SB84_D4;
+    SB84_G(1.5f, 0.5f); r += g[2]; r += g[1];
+    SB84_G(-1.5f, 1.5f); r += g[0]; r += g[1];
+    SB84_G(0.5f, 1.5f); r += g[0]; r += g[1];
+    SB84_G(1.5f, 1.5f); r += g[1];
+#undef SB84_G
+#undef SB84_D4
+    r = r - P.bias;
+    r = r * P.inv_div;   // GCam: r / 2.0f (= r * 0.5f exactly)
+    return sb84_to_unorm8(1.0f - r);
+}
+
+// ------------------------------------------------------------------ accumulate (sabre84.cpp: unorm8 ONE,ONE blend)
+// d = texture(dilated) at the quarter-res fragment, src = d * rcp(scale) exported as fp16 (toward zero), added to the
+// R8 accumulated mask with the reference's rule (sb84_accum_rule)
+inline sb84_u32 sb84_accum_pixel(sb84_alu_t alu, Sb84AccumP P, SB84_DEV const sb84_u8 *dil, float tcx, float tcy, sb84_u32 accum) {
+    const float d = sb84_sample_u8(alu, dil, P.QW, P.QH, tcx, tcy);
+    const float src = sb84_g_div(alu, d, P.scale);
+    return sb84_accum_rule(alu, accum, sb84_f2h(src, true));
+}
+
+// ------------------------------------------------------------------ merge (passes84.h merge_pixel + blend_add16)
+// Kernel weight of tap (i, j) (offsets i - 1, j - 1). The reference GPU's compiler evaluates the cross term of GCam's
+// kernel distance ox*ox*cx + oy*oy*cy + ox*oy*cz*2 per unrolled tap as ox * (oy * cz) when the tap has an x offset,
+// (ox * cz) * oy for the centre column's upper / lower taps, (ox * oy) * cz for the centre tap.
+inline float sb84_kernel_weight(sb84_alu_t alu, int i, int j, float subx, float suby, float cx, float cy, float cz) {
+    const float ox = subx + (float)(i - 1), oy = suby + (float)(j - 1);
+    float cross;
+    if (i != 1) cross = ox * (oy * cz);
+    else if (j != 1) cross = (ox * cz) * oy;
+    else cross = (ox * oy) * cz;
+    const float t1 = (ox * ox) * cx;
+    const float t2 = (oy * oy) * cy;
+    const float kd = (t1 + t2) + cross * 2.0f;
+    return sb84_g_exp2(alu, -0.5f * kd) + SB84_K_5EM5;
+}
+// one frame's contribution to output pixel (tcx, tcy), added to the six fp16 accumulators (blend: source exported to
+// fp16 toward zero, sum toward zero)
+inline void sb84_merge_pixel(sb84_alu_t alu, Sb84MergeP P, SB84_DEV const sb84_u16 *raw, SB84_DEV const sb84_u32 *cov,
+                             SB84_DEV const sb84_u8 *dil, SB84_DEV const sb84_u16 *flow, float tcx, float tcy,
+                             SB84_THREAD sb84_u32 *acc6) {
+    float fw = 1.0f;
+    if (P.frame_w != 0.0f) fw = sb84_sample_u8(alu, dil, P.QW, P.QH, tcx, tcy);
+    float fl0 = 0.0f, fl1 = 0.0f;
+    if (!P.is_base) {   // the base frame's flow texture is GCam's 4 x 4 zero texture
+        const int fxi = sb84_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
+        const int fyi = sb84_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
+        const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
+        fl0 = sb84_h2f(flow[fo]);
+        fl1 = sb84_h2f(flow[fo + 1]);
+    }
+    float su = tcx + fl0, sv = tcy + fl1;
+    sb84_mirror(su, sv, P.border[0], P.border[1], P.border[2], P.border[3]);
+    float cvs[3];
+    sb84_sample_cov(alu, cov, P.GW, P.GH, su, sv, cvs);
+    const float cx = sb84_mad(cvs[0], P.cov_rg[1], P.cov_rg[0]);
+    const float cy = sb84_mad(cvs[1], P.cov_rg[3], P.cov_rg[2]);
+    const float cz = sb84_mad(cvs[2], P.cov_b[1], P.cov_b[0]);
+    const float csx = su * (P.ts[0] * 2.0f), csy = sv * (P.ts[1] * 2.0f);
+    const int px = (int)csx, py = (int)csy;
+    const float subx = (sb84_floor(csx) + 0.5f) - csx, suby = (sb84_floor(csy) + 0.5f) - csy;
+    // 3x3 raw values m[i][j] = pixel (px + i - 1, py + j - 1) read from the extracted texture (texel clamped, the
+    // component by the pixel's position in its quad)
+    float m[3][3], w[3][3];
+    for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 3; ++i) {
+            const int X = px + i - 1, Y = py + j - 1;
+            m[i][j] = sb84_ext_px(raw, P.W, P.GW, P.GH, X >> 1, Y >> 1, ((Y & 1) << 1) | (X & 1));
+        }
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) w[i][j] = sb84_kernel_weight(alu, i, j, subx, suby, cx, cy, cz);
+    const int type = (((py + P.type_off_y) & 1) << 1) + ((px + P.type_off_x) & 1);
+    // gains reorder per type: rgba, grab, barg, abgr
+    int ro[4];
+    if (type == 0) { ro[0] = 0; ro[1] = 1; ro[2] = 2; ro[3] = 3; }
+    else if (type == 1) { ro[0] = 1; ro[1] = 0; ro[2] = 3; ro[3] = 2; }
+    else if (type == 2) { ro[0] = 2; ro[1] = 3; ro[2] = 0; ro[3] = 1; }
+    else { ro[0] = 3; ro[1] = 2; ro[2] = 1; ro[3] = 0; }
+    const float gr[4] = {P.gains[ro[0]], P.gains[ro[1]], P.gains[ro[2]], P.gains[ro[3]]};
+    const float br[4] = {P.blt[ro[0]], P.blt[ro[1]], P.blt[ro[2]], P.blt[ro[3]]};
+    float I[4], Wr[4];
+    {
+        const float a0 = sb84_mad(m[0][0], gr[0], br[0]), a1 = sb84_mad(m[0][2], gr[0], br[0]);
+        const float a2 = sb84_mad(m[2][0], gr[0], br[0]), a3 = sb84_mad(m[2][2], gr[0], br[0]);
+        // the 4-term corner dot product is compiled as a fused chain (the 2-term ones are not)
+        I[0] = sb84_fma(a3, w[2][2], sb84_fma(a2, w[2][0], sb84_fma(a1, w[0][2], a0 * w[0][0])));
+        const float b0 = sb84_mad(m[1][0], gr[1], br[1]), b1 = sb84_mad(m[1][2], gr[1], br[1]);
+        const float pb0 = b0 * w[1][0], pb1 = b1 * w[1][2];
+        I[1] = pb0 + pb1;
+        const float c0 = sb84_mad(m[0][1], gr[2], br[2]), c1 = sb84_mad(m[2][1], gr[2], br[2]);
+        const float pc0 = c0 * w[0][1], pc1 = c1 * w[2][1];
+        I[2] = pc0 + pc1;
+        I[3] = sb84_mad(m[1][1], gr[3], br[3]) * w[1][1];
+        Wr[0] = ((w[0][0] + w[0][2]) + w[2][0]) + w[2][2];
+        Wr[1] = w[1][0] + w[1][2];
+        Wr[2] = w[0][1] + w[2][1];
+        Wr[3] = w[1][1];
+    }
+    const float Is0 = I[ro[0]], Is1 = I[ro[1]], Is2 = I[ro[2]], Is3 = I[ro[3]];
+    const float Ws0 = Wr[ro[0]], Ws1 = Wr[ro[1]], Ws2 = Wr[ro[2]], Ws3 = Wr[ro[3]];
+    float src[6];
+    src[0] = Is0 * fw;
+    src[1] = (Is1 + Is2) * fw;
+    src[2] = Is3 * fw;
+    src[3] = Ws0 * fw;
+    src[4] = (Ws1 + Ws2) * fw;
+    src[5] = Ws3 * fw;
+    for (int i = 0; i < 6; ++i) {
+        const float s = sb84_h2f(sb84_f2h(src[i], true));
+        acc6[i] = sb84_f2h(sb84_h2f(acc6[i]) + s, true);
+    }
+}
+
+// ------------------------------------------------------------------ normalise (sabre84.cpp) -> RGBA16F bits
+inline void sb84_norm_pixel(sb84_alu_t alu, Sb84NormP P, SB84_DEV const sb84_u8 *accum, float tcx, float tcy,
+                            SB84_THREAD const sb84_u32 *acc6, SB84_THREAD sb84_u32 *out4) {
+    const float al = sb84_sample_u8(alu, accum, P.QW, P.QH, tcx, tcy);
+    const float alpha = sb84_mad(al, P.a_scale, P.a_bias);
+    for (int c = 0; c < 3; ++c) {
+        const float wsum = sb84_h2f(acc6[3 + c]);
+        const float inv = sb84_q16(sb84_g_rcp(alu, sb84_max(wsum, SB84_K_1EM7)));
+        out4[c] = sb84_f2h(sb84_h2f(acc6[c]) * inv, true);
+    }
+    out4[3] = sb84_f2h(alpha, true);
+}

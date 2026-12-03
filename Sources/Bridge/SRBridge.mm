@@ -13,17 +13,17 @@
 #include <vector>
 
 #include "core/types.h"
-#include "core/gcam63/sabre/sabre63_app.h"
-#include "core/gcam63/sabre/sabre63_libimport.h"
+#include "core/gcam84/sabre/sabre84_app.h"
+#include "core/gcam84/sabre/sabre84_libimport.h"
 
 using namespace hhsr;
 
-// Why GCam 6.3 SABRE did not run for the last burst (shown by the app); empty = it ran.
-static std::string g_gcam63_last_why;
-// Why the GCam 6.3 finishing (JPEG) failed for the last burst although SABRE ran; empty = JPEG written / not requested.
-static std::string g_gcam63_last_finish_error;
-// File name of the last report in Documents (<timestamp>_gcam63_error.txt, else _gcam63_diag.txt); empty = none.
-static std::string g_gcam63_last_report;
+// Why GCam 8.4 SABRE did not run for the last burst (shown by the app); empty = it ran.
+static std::string g_gcam84_last_why;
+// Why the GCam 8.4 finishing (JPEG) failed for the last burst although SABRE ran; empty = JPEG written / not requested.
+static std::string g_gcam84_last_finish_error;
+// File name of the last report in Documents (<timestamp>_gcam84_error.txt, else _gcam84_diag.txt); empty = none.
+static std::string g_gcam84_last_report;
 
 // The engine's preview (sRGB-encoded RGB, 0..1) as a UIImage.
 static UIImage *UIImageFromPreview(const Image &preview) {
@@ -53,42 +53,46 @@ static UIImage *UIImageFromPreview(const Image &preview) {
     return img;
 }
 
-// Application Support/gcam63/libgcam_jni.so: the user-imported Google Camera 6.3.017 library (never in the bundle).
-static NSString *Gcam63LibraryPath(BOOL create_dir) {
+// Application Support/gcam84/libgcastartup.so: the user-imported Google Camera 8.4.167 library (never in the bundle).
+static NSString *Gcam84LibraryPath(BOOL create_dir) {
     NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
-                     .firstObject URLByAppendingPathComponent:@"gcam63" isDirectory:YES];
+                     .firstObject URLByAppendingPathComponent:@"gcam84" isDirectory:YES];
     if (!dir) return nil;
     if (create_dir) [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return [dir URLByAppendingPathComponent:@"libgcam_jni.so"].path;
+    return [dir URLByAppendingPathComponent:@"libgcastartup.so"].path;
 }
 
 static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Config &cfg) {
     if (tuning) {
-        if (tuning[@"gcam63_sabre_save_mask"]) cfg.gcam63_sabre_save_mask = tuning[@"gcam63_sabre_save_mask"].boolValue;
-        if (tuning[@"gcam63_sabre_jpeg"]) cfg.gcam63_sabre_jpeg = tuning[@"gcam63_sabre_jpeg"].boolValue;
-        if (tuning[@"gcam63_robustness"]) cfg.gcam63_robustness = tuning[@"gcam63_robustness"].boolValue;
-        if (tuning[@"gcam63_rob_mult_rgb"]) cfg.gcam63_rob_mult_rgb = tuning[@"gcam63_rob_mult_rgb"].floatValue;
-        if (tuning[@"gcam63_rob_mult_green"]) cfg.gcam63_rob_mult_green = tuning[@"gcam63_rob_mult_green"].floatValue;
-        if (tuning[@"gcam63_rob_green_ratio"]) cfg.gcam63_rob_green_ratio = tuning[@"gcam63_rob_green_ratio"].floatValue;
-        if (tuning[@"gcam63_rob_boost"]) cfg.gcam63_rob_boost = tuning[@"gcam63_rob_boost"].floatValue;
-        if (tuning[@"gcam63_rob_boost_var"]) cfg.gcam63_rob_boost_var = tuning[@"gcam63_rob_boost_var"].floatValue;
-        if (tuning[@"gcam63_rob_motion_factor"]) cfg.gcam63_rob_motion_factor = tuning[@"gcam63_rob_motion_factor"].floatValue;
-        if (tuning[@"gcam63_rob_unb_factor"]) cfg.gcam63_rob_unb_factor = tuning[@"gcam63_rob_unb_factor"].floatValue;
-        if (tuning[@"gcam63_rob_unb_scale"]) cfg.gcam63_rob_unb_scale = tuning[@"gcam63_rob_unb_scale"].floatValue;
-        if (tuning[@"gcam63_rob_unb_offset"]) cfg.gcam63_rob_unb_offset = tuning[@"gcam63_rob_unb_offset"].floatValue;
-        if (tuning[@"gcam63_rob_dilate_div"]) cfg.gcam63_rob_dilate_div = tuning[@"gcam63_rob_dilate_div"].floatValue;
-        if (tuning[@"gcam63_rob_noise_mult"]) cfg.gcam63_rob_noise_mult = tuning[@"gcam63_rob_noise_mult"].floatValue;
-        if (tuning[@"gcam63_rob_wscale_mult"]) cfg.gcam63_rob_wscale_mult = tuning[@"gcam63_rob_wscale_mult"].floatValue;
-        if (tuning[@"gcam63_stress"]) cfg.gcam63_stress = tuning[@"gcam63_stress"].boolValue;
-        if (tuning[@"gcam63_stress_p"]) cfg.gcam63_stress_p = tuning[@"gcam63_stress_p"].floatValue;
-        if (tuning[@"gcam63_stress_sigma"]) cfg.gcam63_stress_sigma = tuning[@"gcam63_stress_sigma"].floatValue;
+        if (tuning[@"gcam84_sabre_save_mask"]) cfg.gcam84_sabre_save_mask = tuning[@"gcam84_sabre_save_mask"].boolValue;
+        if (tuning[@"gcam84_sabre_jpeg"]) cfg.gcam84_sabre_jpeg = tuning[@"gcam84_sabre_jpeg"].boolValue;
+        if (tuning[@"gcam84_frame_selection"]) cfg.gcam84_frame_selection = tuning[@"gcam84_frame_selection"].boolValue;
+        if (tuning[@"gcam84_robustness"]) cfg.gcam84_robustness = tuning[@"gcam84_robustness"].boolValue;
+        if (tuning[@"gcam84_stress"]) cfg.gcam84_stress = tuning[@"gcam84_stress"].boolValue;
+        if (tuning[@"gcam84_rob_mult_rgb"]) cfg.gcam84_rob_mult_rgb = tuning[@"gcam84_rob_mult_rgb"].floatValue;
+        if (tuning[@"gcam84_rob_mult_green"]) cfg.gcam84_rob_mult_green = tuning[@"gcam84_rob_mult_green"].floatValue;
+        if (tuning[@"gcam84_rob_boost"]) cfg.gcam84_rob_boost = tuning[@"gcam84_rob_boost"].floatValue;
+        if (tuning[@"gcam84_rob_boost_var"]) cfg.gcam84_rob_boost_var = tuning[@"gcam84_rob_boost_var"].floatValue;
+        if (tuning[@"gcam84_rob_motion_factor"]) cfg.gcam84_rob_motion_factor = tuning[@"gcam84_rob_motion_factor"].floatValue;
+        if (tuning[@"gcam84_rob_unb_factor"]) cfg.gcam84_rob_unb_factor = tuning[@"gcam84_rob_unb_factor"].floatValue;
+        if (tuning[@"gcam84_rob_unb_scale"]) cfg.gcam84_rob_unb_scale = tuning[@"gcam84_rob_unb_scale"].floatValue;
+        if (tuning[@"gcam84_rob_unb_offset"]) cfg.gcam84_rob_unb_offset = tuning[@"gcam84_rob_unb_offset"].floatValue;
+        if (tuning[@"gcam84_rob_fvs_green"]) cfg.gcam84_rob_fvs_green = tuning[@"gcam84_rob_fvs_green"].floatValue;
+        if (tuning[@"gcam84_rob_fvs_rgb"]) cfg.gcam84_rob_fvs_rgb = tuning[@"gcam84_rob_fvs_rgb"].floatValue;
+        if (tuning[@"gcam84_rob_green_ratio"]) cfg.gcam84_rob_green_ratio = tuning[@"gcam84_rob_green_ratio"].floatValue;
+        if (tuning[@"gcam84_rob_dilate_bias"]) cfg.gcam84_rob_dilate_bias = tuning[@"gcam84_rob_dilate_bias"].floatValue;
+        if (tuning[@"gcam84_rob_dilate_div"]) cfg.gcam84_rob_dilate_div = tuning[@"gcam84_rob_dilate_div"].floatValue;
+        if (tuning[@"gcam84_rob_noise_mult"]) cfg.gcam84_rob_noise_mult = tuning[@"gcam84_rob_noise_mult"].floatValue;
+        if (tuning[@"gcam84_rob_wscale_mult"]) cfg.gcam84_rob_wscale_mult = tuning[@"gcam84_rob_wscale_mult"].floatValue;
+        if (tuning[@"gcam84_stress_p"]) cfg.gcam84_stress_p = tuning[@"gcam84_stress_p"].floatValue;
+        if (tuning[@"gcam84_stress_sigma"]) cfg.gcam84_stress_sigma = tuning[@"gcam84_stress_sigma"].floatValue;
     }
-    // Google's 6.3.017 library the user imported in Settings (md5-checked by the engine; empty = not installed) and
+    // Google's 8.4.167 library the user imported in Settings (md5-checked by the engine; empty = not installed) and
     // the bundled GPU-model tables
-    NSString *lib = Gcam63LibraryPath(NO);
-    NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre63_alu" ofType:@"bin"];
-    if (lib && [NSFileManager.defaultManager fileExistsAtPath:lib]) cfg.gcam63_lib_path = lib.UTF8String;
-    if (alu) cfg.gcam63_alu_path = alu.UTF8String;
+    NSString *lib = Gcam84LibraryPath(NO);
+    NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre84_alu" ofType:@"bin"];
+    if (lib && [NSFileManager.defaultManager fileExistsAtPath:lib]) cfg.gcam84_lib_path = lib.UTF8String;
+    if (alu) cfg.gcam84_alu_path = alu.UTF8String;
 }
 
 static std::string NSStringToStd(id value) {
@@ -144,7 +148,7 @@ static NSDictionary *EXIFMetadata(NSDictionary *metadata) {
 // The base frame's capture metadata: camera make / model, orientation and colour matrix for the output DNG's IFD0
 // (Config), and what the reference reads from a DNG (AsShotNeutral, NoiseProfile, BlackLevel, WhiteLevel, CFA) for
 // the engine (meta). Returns false with *why when the metadata the engine needs is missing.
-static bool FillBaseFrameMetadata(NSDictionary *frame, Config &cfg, Gcam63CaptureMeta &meta, std::string *why) {
+static bool FillBaseFrameMetadata(NSDictionary *frame, Config &cfg, Gcam84CaptureMeta &meta, std::string *why) {
     NSDictionary *metadata = DictValue(frame, @"metadata");
     NSDictionary *dng = DNGMetadata(metadata);
     NSDictionary *tiff = TIFFMetadata(metadata);
@@ -185,14 +189,14 @@ static bool FillBaseFrameMetadata(NSDictionary *frame, Config &cfg, Gcam63Captur
     return true;
 }
 
-// GCam 6.3 SABRE on captured raw buffers: the reference reads 16-bit samples and the DNG tags (AsShotNeutral,
+// GCam 8.4 SABRE on captured raw buffers: the reference reads 16-bit samples and the DNG tags (AsShotNeutral,
 // NoiseProfile, BlackLevel, WhiteLevel, ExposureTime, ISO); here they come from the capture's own metadata.
-static Image ProcessRawFramesGcam63Sabre(NSArray<NSDictionary<NSString *, id> *> *frames, Config &cfg,
+static Image ProcessRawFramesGcam84Sabre(NSArray<NSDictionary<NSString *, id> *> *frames, Config &cfg,
                                          const std::string &out, const ProgressFn &cb, std::string *why,
                                          std::string *finish_error) {
-    std::vector<Gcam63CaptureFrame> in;
+    std::vector<Gcam84CaptureFrame> in;
     std::vector<NSData *> keep;   // keeps mapped file data alive
-    Gcam63CaptureMeta meta;
+    Gcam84CaptureMeta meta;
     for (NSUInteger k = 0; k < frames.count && k < 8; ++k) {
         NSDictionary *frame = frames[k];
         if (![frame isKindOfClass:NSDictionary.class]) {
@@ -214,7 +218,7 @@ static Image ProcessRawFramesGcam63Sabre(NSArray<NSDictionary<NSString *, id> *>
             return Image();
         }
         keep.push_back(data);
-        Gcam63CaptureFrame f;
+        Gcam84CaptureFrame f;
         f.data = (const uint8_t *)data.bytes;
         f.w = wn.intValue;
         f.h = hn.intValue;
@@ -229,7 +233,7 @@ static Image ProcessRawFramesGcam63Sabre(NSArray<NSDictionary<NSString *, id> *>
         in.push_back(f);
         if (k == 0 && !FillBaseFrameMetadata(frame, cfg, meta, why)) return Image();
     }
-    return process_burst_gcam63_sabre_capture(in, meta, cfg, out, cb, why, finish_error);
+    return process_burst_gcam84_sabre_capture(in, meta, cfg, out, cb, why, finish_error);
 }
 
 static ProgressFn MakeProgress(void (^progress)(NSString *, float)) {
@@ -284,7 +288,7 @@ static std::string DescribeDNGs(NSArray<NSString *> *paths) {
     return std::string(s.UTF8String ? s.UTF8String : "");
 }
 
-// Report <yyyyMMdd-HHmmss>_gcam63_<kind>.txt in the app's Documents folder (visible in the Files app:
+// Report <yyyyMMdd-HHmmss>_gcam84_<kind>.txt in the app's Documents folder (visible in the Files app:
 // UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace): kind "error" = failure report, "diag" = diagnostics
 // written when an empty-output guard fired (the GPU returned zeros). Returns the file name, or "" if not written.
 static std::string WriteReport(const char *kind, const std::string &what, const std::string &why, const Config &cfg,
@@ -296,7 +300,7 @@ static std::string WriteReport(const char *kind, const std::string &what, const 
         df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
         df.dateFormat = @"yyyyMMdd-HHmmss";
         NSDate *now = [NSDate date];
-        NSString *name = [NSString stringWithFormat:@"%@_gcam63_%s.txt", [df stringFromDate:now], kind];
+        NSString *name = [NSString stringWithFormat:@"%@_gcam84_%s.txt", [df stringFromDate:now], kind];
         df.dateFormat = @"yyyy-MM-dd HH:mm:ss ZZZZZ";
 
         struct utsname u;
@@ -304,27 +308,29 @@ static std::string WriteReport(const char *kind, const std::string &what, const 
         uname(&u);
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
         NSDictionary *info = NSBundle.mainBundle.infoDictionary;
-        NSString *libPath = Gcam63LibraryPath(NO);
-        NSString *libStatus = libPath ? StdToNSString(sabre63::gcam_library_status(libPath.UTF8String)) : @"not installed";
+        NSString *libPath = Gcam84LibraryPath(NO);
+        NSString *libStatus = libPath ? StdToNSString(sabre84::gcam84_library_status(libPath.UTF8String)) : @"not installed";
         NSString *alu = @"missing from the app bundle";
-        if (!cfg.gcam63_alu_path.empty()) {
-            NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:StdToNSString(cfg.gcam63_alu_path) error:nil];
+        if (!cfg.gcam84_alu_path.empty()) {
+            NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:StdToNSString(cfg.gcam84_alu_path) error:nil];
             alu = [NSString stringWithFormat:@"%llu bytes", (unsigned long long)[a fileSize]];
         }
         NSMutableString *t = [NSMutableString string];
-        [t appendFormat:@"FuzeFrame - GCam 6.3 SABRE replica %@\n",
+        [t appendFormat:@"FuzeFrame - GCam 8.4 SABRE replica %@\n",
                         std::strcmp(kind, "diag") == 0 ? @"diagnostics (empty-output guard)" : @"failure report"];
         [t appendFormat:@"time: %@\n", [df stringFromDate:now]];
         [t appendFormat:@"what: %@\n", StdToNSString(what)];
         [t appendFormat:@"app: %@ (%@)\n", info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"]];
         [t appendFormat:@"device: %s, %@\n", u.machine, NSProcessInfo.processInfo.operatingSystemVersionString];
         [t appendFormat:@"GPU: %@\n", gpu ? gpu.name : @"none (MTLCreateSystemDefaultDevice returned nil)"];
-        [t appendFormat:@"Google Camera 6.3 library: %@\n", libStatus];
-        [t appendFormat:@"sabre63_alu.bin: %@\n", alu];
-        [t appendFormat:@"mode: %@, output %@, robustness %@, stress test %@, save masks %@\n",
-                        cfg.scale > 1.5f ? @"2x" : @"1x", cfg.gcam63_sabre_jpeg ? @"JPEG" : @"DNG",
-                        cfg.gcam63_robustness ? @"on" : @"off", cfg.gcam63_stress ? @"on" : @"off",
-                        cfg.gcam63_sabre_save_mask ? @"on" : @"off"];
+        [t appendFormat:@"Google Camera 8.4.167 library (libgcastartup.so): %@\n", libStatus];
+        [t appendFormat:@"sabre84_alu.bin: %@\n", alu];
+        [t appendFormat:@"mode: %@, output %@, frame selection %@, robustness %@, stress test %@ (p %g, sigma %g), "
+                        @"save masks %@\n",
+                        cfg.scale > 1.5f ? @"2x (48 MP grid)" : @"1x (12 MP)", cfg.gcam84_sabre_jpeg ? @"JPEG" : @"DNG",
+                        cfg.gcam84_frame_selection ? @"on" : @"off", cfg.gcam84_robustness ? @"on" : @"off",
+                        cfg.gcam84_stress ? @"on" : @"off", (double)cfg.gcam84_stress_p, (double)cfg.gcam84_stress_sigma,
+                        cfg.gcam84_sabre_save_mask ? @"on" : @"off"];
         [t appendFormat:@"input: %@\n", StdToNSString(input)];
         [t appendFormat:@"\n%@:\n%@\n", std::strcmp(kind, "diag") == 0 ? @"diagnostics" : @"reason (full)", StdToNSString(why)];
         NSURL *url = [docs URLByAppendingPathComponent:name];
@@ -333,62 +339,62 @@ static std::string WriteReport(const char *kind, const std::string &what, const 
     }
 }
 
-// Records the outcome of one run for +gcam63LastFailure / +gcam63LastFinishError / +gcam63LastReportName and writes
+// Records the outcome of one run for +gcam84LastFailure / +gcam84LastFinishError / +gcam84LastReportName and writes
 // the failure report when SABRE or its finishing failed; true = SABRE ran (its DNG exists).
 static bool RecordRun(const Image &preview, const std::string &why, const std::string &finish_error, const Config &cfg,
                       const std::string &input) {
     const bool ok = preview.w > 0 && preview.h > 0;
-    g_gcam63_last_why = ok ? std::string() : (why.empty() ? std::string("unknown error") : why);
-    g_gcam63_last_finish_error = ok ? finish_error : std::string();
-    g_gcam63_last_report.clear();
+    g_gcam84_last_why = ok ? std::string() : (why.empty() ? std::string("unknown error") : why);
+    g_gcam84_last_finish_error = ok ? finish_error : std::string();
+    g_gcam84_last_report.clear();
     if (!ok)
-        g_gcam63_last_report = WriteReport("error", "GCam 6.3 SABRE could not run; nothing was saved", g_gcam63_last_why, cfg, input);
+        g_gcam84_last_report = WriteReport("error", "GCam 8.4 SABRE could not run; nothing was saved", g_gcam84_last_why, cfg, input);
     else if (!finish_error.empty())
-        g_gcam63_last_report = WriteReport("error", "GCam 6.3 finishing (JPEG) failed; the SABRE DNG was saved instead",
+        g_gcam84_last_report = WriteReport("error", "GCam 8.4 finishing (JPEG) failed; the SABRE DNG was saved instead",
                                            finish_error, cfg, input);
-    // the GPU returned an empty (all-zero) result somewhere: the diagnostics go to <time>_gcam63_diag.txt as well
+    // the GPU returned an empty (all-zero) result somewhere: the diagnostics go to <time>_gcam84_diag.txt as well
     bool guard = false;
-    const std::string diag = gcam63_last_run_diag(&guard);
+    const std::string diag = gcam84_last_run_diag(&guard);
     if (guard) {
         const std::string what = !ok ? "the GPU returned an empty SABRE merge; nothing was saved"
                                      : "the GPU returned an empty or failed finishing; the JPEG was re-made on the CPU (if it was "
                                        "written, it is correct)";
         const std::string name = WriteReport("diag", what, diag, cfg, input);
-        if (g_gcam63_last_report.empty()) g_gcam63_last_report = name;
+        if (g_gcam84_last_report.empty()) g_gcam84_last_report = name;
     }
     return ok;
 }
 
 @implementation SRBridge
 
-+ (NSString *)importGcam63LibraryFromPath:(NSString *)path {
-    NSString *dst = Gcam63LibraryPath(YES);
++ (NSString *)importGcam84LibraryFromPath:(NSString *)path {
+    NSString *dst = Gcam84LibraryPath(YES);
     if (!dst || path.length == 0) return @"Library: not installed";
     std::string status;
-    const auto r = sabre63::import_gcam_library(path.UTF8String, dst.UTF8String, &status);
-    if (r == sabre63::LibImportResult::Installed) {
+    const auto r = sabre84::import_gcam84_library(path.UTF8String, dst.UTF8String, &status);
+    if (r == sabre84::LibImportResult::Installed) {
         NSURL *u = [NSURL fileURLWithPath:dst];
         [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     }
     return [NSString stringWithFormat:@"Library: %s", status.c_str()];
 }
 
-+ (NSString *)gcam63LibraryStatus {
-    NSString *p = Gcam63LibraryPath(NO);
++ (NSString *)gcam84LibraryStatus {
+    NSString *p = Gcam84LibraryPath(NO);
     if (!p) return @"Library: not installed";
-    return [NSString stringWithFormat:@"Library: %s", sabre63::gcam_library_status(p.UTF8String).c_str()];
+    return [NSString stringWithFormat:@"Library: %s", sabre84::gcam84_library_status(p.UTF8String).c_str()];
 }
 
-+ (NSString *)gcam63LastFailure {
-    return StdToNSString(g_gcam63_last_why);
++ (NSString *)gcam84LastFailure {
+    return StdToNSString(g_gcam84_last_why);
 }
 
-+ (NSString *)gcam63LastReportName {
-    return StdToNSString(g_gcam63_last_report);
++ (NSString *)gcam84LastReportName {
+    return StdToNSString(g_gcam84_last_report);
 }
 
-+ (NSString *)gcam63LastFinishError {
-    return StdToNSString(g_gcam63_last_finish_error);
++ (NSString *)gcam84LastFinishError {
+    return StdToNSString(g_gcam84_last_finish_error);
 }
 
 + (BOOL)processDNGs:(NSArray<NSString *> *)paths
@@ -398,7 +404,7 @@ static bool RecordRun(const Image &preview, const std::string &why, const std::s
            progress:(void (^)(NSString *, float))progress
         previewImage:(UIImage * _Nullable * _Nullable)previewOut {
     if (previewOut) *previewOut = nil;
-    g_gcam63_last_finish_error.clear();
+    g_gcam84_last_finish_error.clear();
     std::vector<std::string> vpaths;
     vpaths.reserve(paths.count);
     for (NSString *p in paths) vpaths.emplace_back(p.UTF8String);
@@ -411,7 +417,7 @@ static bool RecordRun(const Image &preview, const std::string &why, const std::s
     Image preview;
     std::string why, finish_error;
     @autoreleasepool {
-        preview = process_burst_gcam63_sabre_paths(vpaths, cfg, std::string(outPath.UTF8String), cb, &why, &finish_error);
+        preview = process_burst_gcam84_sabre_paths(vpaths, cfg, std::string(outPath.UTF8String), cb, &why, &finish_error);
     }
     if (!RecordRun(preview, why, finish_error, cfg, DescribeDNGs(paths))) return NO;
     if (previewOut) *previewOut = UIImageFromPreview(preview);
@@ -425,7 +431,7 @@ static bool RecordRun(const Image &preview, const std::string &why, const std::s
                 progress:(void (^)(NSString *, float))progress
              previewImage:(UIImage * _Nullable * _Nullable)previewOut {
     if (previewOut) *previewOut = nil;
-    g_gcam63_last_finish_error.clear();
+    g_gcam84_last_finish_error.clear();
     Config cfg;
     cfg.scale = scale;
     ApplyTuningParams(tuning, cfg);
@@ -434,7 +440,7 @@ static bool RecordRun(const Image &preview, const std::string &why, const std::s
     Image preview;
     std::string why, finish_error;
     @autoreleasepool {
-        preview = ProcessRawFramesGcam63Sabre(frames, cfg, std::string(outPath.UTF8String), cb, &why, &finish_error);
+        preview = ProcessRawFramesGcam84Sabre(frames, cfg, std::string(outPath.UTF8String), cb, &why, &finish_error);
     }
     if (!RecordRun(preview, why, finish_error, cfg, DescribeRawFrames(frames))) return NO;
     if (previewOut) *previewOut = UIImageFromPreview(preview);

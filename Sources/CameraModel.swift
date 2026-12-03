@@ -7,7 +7,7 @@ import ImageIO
 import AudioToolbox
 import CoreImage
 
-/// Final save format: the SABRE DNG, or the GCam 6.3 finishing JPEG (the DNG is always written by the engine).
+/// Final save format: the SABRE DNG, or the GCam 8.4 finishing JPEG (the DNG is always written by the engine).
 enum ExportFormat: String, CaseIterable, Identifiable, Codable {
     case dng
     case jpg
@@ -81,94 +81,105 @@ enum OutputResolutionMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// Settings of the app's only engine: our reproduction of Google Camera 6.3.017's SABRE merge (core/gcam63/sabre) and
-/// its GCam 6.3 finishing (core/gcam63/finish). 1x = 12 MP merge (JPEG: GCam finishing, then RAISR 2x to 48 MP),
-/// 2x = merge on the 2x grid (48 MP). Saved presets from older builds decode fine: unknown keys are ignored.
+/// Settings of the app's only engine: our reproduction of Google Camera 8.4.167's SABRE merge (core/gcam84/sabre) and
+/// its GCam 8.4 finishing (core/gcam84/finish). 1x = 12 MP merge (JPEG: GCam 8.4 finishing, then RAISR2020 2x to
+/// 48 MP), 2x = the full frame merged on the 2x grid (48 MP; JPEG: GCam 8.4 finishing at 48 MP, no upscale). GCam's own
+/// frame selection and a real shot's MergeOptions are always on. Saved presets from older builds decode fine: unknown
+/// keys (the GCam 8.4 settings) are ignored.
 struct TuningParams: Equatable, Codable {
-    /// GCam-style masks (per-frame rejection / dilated weight, fraction of frames merged) beside the output.
-    var gcam63_sabre_save_mask: Bool = false
+    /// GCam-style masks (per-frame rejection / dilated weight, fraction of frames merged, merge count) beside the output.
+    var gcam84_sabre_save_mask: Bool = false
     /// Robustness on (exact GCam) / off (no rejection: every frame merges with weight 1).
-    var gcam63_robustness: Bool = true
-    /// Robustness tuning, defaults = GCam 6.3.017 (constants, or x1 multipliers of per-shot values). A value equal to
-    /// its default is sent as -1 = "GCam's own value", so the default path stays bit-exact.
-    var gcam63_rob_mult_rgb: Float = 0.15
-    var gcam63_rob_mult_green: Float = 1.5
-    var gcam63_rob_green_ratio: Float = 3.0
-    var gcam63_rob_boost: Float = 6.0
-    var gcam63_rob_boost_var: Float = 25.0
-    var gcam63_rob_motion_factor: Float = 0.0001
-    var gcam63_rob_unb_factor: Float = 0.0001
-    var gcam63_rob_unb_scale: Float = 0.2
-    var gcam63_rob_unb_offset: Float = 0.45
-    var gcam63_rob_dilate_div: Float = 3.0
-    var gcam63_rob_noise_mult: Float = 1.0
-    var gcam63_rob_wscale_mult: Float = 1.0
-    mutating func resetGcam63RobustnessTuning() {
-        gcam63_rob_mult_rgb = 0.15
-        gcam63_rob_mult_green = 1.5
-        gcam63_rob_green_ratio = 3.0
-        gcam63_rob_boost = 6.0
-        gcam63_rob_boost_var = 25.0
-        gcam63_rob_motion_factor = 0.0001
-        gcam63_rob_unb_factor = 0.0001
-        gcam63_rob_unb_scale = 0.2
-        gcam63_rob_unb_offset = 0.45
-        gcam63_rob_dilate_div = 3.0
-        gcam63_rob_noise_mult = 1.0
-        gcam63_rob_wscale_mult = 1.0
+    var gcam84_robustness: Bool = true
+    /// Robustness tuning, defaults = GCam 8.4.167 (constants read from the library, or x1 multipliers of per-shot
+    /// values). A value equal to its default is sent as -1 = "GCam's own value", so the default path stays bit-exact.
+    var gcam84_rob_mult_rgb: Float = 0.07
+    var gcam84_rob_mult_green: Float = 0.35
+    var gcam84_rob_green_ratio: Float = 3.0
+    var gcam84_rob_boost: Float = 6.0
+    var gcam84_rob_boost_var: Float = 25.0
+    var gcam84_rob_motion_factor: Float = 0.0001
+    var gcam84_rob_unb_factor: Float = 0.0001
+    var gcam84_rob_unb_scale: Float = 0.2
+    var gcam84_rob_unb_offset: Float = 0.45
+    var gcam84_rob_fvs_green: Float = 0.211665
+    var gcam84_rob_fvs_rgb: Float = 0.0898866
+    var gcam84_rob_dilate_bias: Float = 0.2
+    var gcam84_rob_dilate_div: Float = 2.0
+    var gcam84_rob_noise_mult: Float = 1.0
+    var gcam84_rob_wscale_mult: Float = 1.0
+    mutating func resetGcam84RobustnessTuning() {
+        gcam84_rob_mult_rgb = 0.07
+        gcam84_rob_mult_green = 0.35
+        gcam84_rob_green_ratio = 3.0
+        gcam84_rob_boost = 6.0
+        gcam84_rob_boost_var = 25.0
+        gcam84_rob_motion_factor = 0.0001
+        gcam84_rob_unb_factor = 0.0001
+        gcam84_rob_unb_scale = 0.2
+        gcam84_rob_unb_offset = 0.45
+        gcam84_rob_fvs_green = 0.211665
+        gcam84_rob_fvs_rgb = 0.0898866
+        gcam84_rob_dilate_bias = 0.2
+        gcam84_rob_dilate_div = 2.0
+        gcam84_rob_noise_mult = 1.0
+        gcam84_rob_wscale_mult = 1.0
     }
-    /// "Robustness stress test": Google Camera 6.3's own alignment-corruption debug hook (CreateAlignTexture),
-    /// reproduced exactly (core/gcam63/sabre/cpu/stress.h). p = fraction of tiles whose vector gets 64 x N(0,1)
-    /// gray px, sigma = N(0,1) noise in gray px on every vector (Google's two flags, 1:1). SABRE then runs twice on
-    /// the same corrupted flow: <stem>_stress_robustON.dng (robustness on) and <stem>_stress_robustOFF.dng.
-    var gcam63_stress: Bool = false
-    var gcam63_stress_p: Float = 0.2
-    var gcam63_stress_sigma: Float = 1.0
-    mutating func resetGcam63Stress() {
-        gcam63_stress_p = 0.2
-        gcam63_stress_sigma = 1.0
+    /// "Robustness stress test": Google Camera 8.4's own alignment-corruption debug hook (inlined at the start of
+    /// ConvertAlignment), reproduced exactly (core/gcam84/sabre/cpu/stress84.h). p = fraction of tiles whose vector
+    /// gets 64 x N(0,1) gray px, sigma = N(0,1) noise in gray px on every vector (Google's two flags, 1:1). SABRE then
+    /// runs twice on the same corrupted flow: <stem>_stress_robustON.dng (robustness on) and _stress_robustOFF.dng.
+    var gcam84_stress: Bool = false
+    var gcam84_stress_p: Float = 0.2
+    var gcam84_stress_sigma: Float = 1.0
+    mutating func resetGcam84Stress() {
+        gcam84_stress_p = 0.2
+        gcam84_stress_sigma = 1.0
     }
-    var gcam63RobustnessIsDefault: Bool {
+    /// "Exact" status: robustness on and every tuning value at GCam 8.4's default.
+    var gcam84RobustnessIsDefault: Bool {
         // arrays, not one long && chain (keeps the Swift type checker fast)
-        let values: [Float] = [gcam63_rob_mult_rgb, gcam63_rob_mult_green, gcam63_rob_green_ratio, gcam63_rob_boost,
-                               gcam63_rob_boost_var, gcam63_rob_motion_factor, gcam63_rob_unb_factor, gcam63_rob_unb_scale,
-                               gcam63_rob_unb_offset, gcam63_rob_dilate_div, gcam63_rob_noise_mult, gcam63_rob_wscale_mult]
-        let defaults: [Float] = [0.15, 1.5, 3.0, 6.0, 25.0, 0.0001, 0.0001, 0.2, 0.45, 3.0, 1.0, 1.0]
-        return gcam63_robustness && values == defaults
+        let values: [Float] = [gcam84_rob_mult_rgb, gcam84_rob_mult_green, gcam84_rob_green_ratio, gcam84_rob_boost, gcam84_rob_boost_var, gcam84_rob_motion_factor, gcam84_rob_unb_factor, gcam84_rob_unb_scale, gcam84_rob_unb_offset, gcam84_rob_fvs_green, gcam84_rob_fvs_rgb, gcam84_rob_dilate_bias, gcam84_rob_dilate_div, gcam84_rob_noise_mult, gcam84_rob_wscale_mult]
+        let defaults: [Float] = [0.07, 0.35, 3.0, 6.0, 25.0, 0.0001, 0.0001, 0.2, 0.45, 0.211665, 0.0898866, 0.2, 2.0, 1.0, 1.0]
+        return gcam84_robustness && values == defaults
     }
 
     /// App defaults.
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case gcam63_sabre_save_mask, gcam63_robustness
-        case gcam63_rob_mult_rgb, gcam63_rob_mult_green, gcam63_rob_green_ratio, gcam63_rob_boost
-        case gcam63_rob_boost_var, gcam63_rob_motion_factor, gcam63_rob_unb_factor, gcam63_rob_unb_scale
-        case gcam63_rob_unb_offset, gcam63_rob_dilate_div, gcam63_rob_noise_mult, gcam63_rob_wscale_mult
-        case gcam63_stress, gcam63_stress_p, gcam63_stress_sigma
+        case gcam84_sabre_save_mask, gcam84_robustness
+        case gcam84_rob_mult_rgb, gcam84_rob_mult_green, gcam84_rob_green_ratio, gcam84_rob_boost
+        case gcam84_rob_boost_var, gcam84_rob_motion_factor, gcam84_rob_unb_factor, gcam84_rob_unb_scale
+        case gcam84_rob_unb_offset, gcam84_rob_fvs_green, gcam84_rob_fvs_rgb, gcam84_rob_dilate_bias
+        case gcam84_rob_dilate_div, gcam84_rob_noise_mult, gcam84_rob_wscale_mult
+        case gcam84_stress, gcam84_stress_p, gcam84_stress_sigma
     }
 
     init() {}
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        gcam63_sabre_save_mask = try c.decodeIfPresent(Bool.self, forKey: .gcam63_sabre_save_mask) ?? gcam63_sabre_save_mask
-        gcam63_robustness = try c.decodeIfPresent(Bool.self, forKey: .gcam63_robustness) ?? gcam63_robustness
-        gcam63_rob_mult_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_mult_rgb) ?? gcam63_rob_mult_rgb
-        gcam63_rob_mult_green = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_mult_green) ?? gcam63_rob_mult_green
-        gcam63_rob_green_ratio = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_green_ratio) ?? gcam63_rob_green_ratio
-        gcam63_rob_boost = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_boost) ?? gcam63_rob_boost
-        gcam63_rob_boost_var = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_boost_var) ?? gcam63_rob_boost_var
-        gcam63_rob_motion_factor = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_motion_factor) ?? gcam63_rob_motion_factor
-        gcam63_rob_unb_factor = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_unb_factor) ?? gcam63_rob_unb_factor
-        gcam63_rob_unb_scale = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_unb_scale) ?? gcam63_rob_unb_scale
-        gcam63_rob_unb_offset = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_unb_offset) ?? gcam63_rob_unb_offset
-        gcam63_rob_dilate_div = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_dilate_div) ?? gcam63_rob_dilate_div
-        gcam63_rob_noise_mult = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_noise_mult) ?? gcam63_rob_noise_mult
-        gcam63_rob_wscale_mult = try c.decodeIfPresent(Float.self, forKey: .gcam63_rob_wscale_mult) ?? gcam63_rob_wscale_mult
-        gcam63_stress = try c.decodeIfPresent(Bool.self, forKey: .gcam63_stress) ?? gcam63_stress
-        gcam63_stress_p = try c.decodeIfPresent(Float.self, forKey: .gcam63_stress_p) ?? gcam63_stress_p
-        gcam63_stress_sigma = try c.decodeIfPresent(Float.self, forKey: .gcam63_stress_sigma) ?? gcam63_stress_sigma
+        gcam84_sabre_save_mask = try c.decodeIfPresent(Bool.self, forKey: .gcam84_sabre_save_mask) ?? gcam84_sabre_save_mask
+        gcam84_robustness = try c.decodeIfPresent(Bool.self, forKey: .gcam84_robustness) ?? gcam84_robustness
+        gcam84_rob_mult_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_mult_rgb) ?? gcam84_rob_mult_rgb
+        gcam84_rob_mult_green = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_mult_green) ?? gcam84_rob_mult_green
+        gcam84_rob_green_ratio = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_green_ratio) ?? gcam84_rob_green_ratio
+        gcam84_rob_boost = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_boost) ?? gcam84_rob_boost
+        gcam84_rob_boost_var = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_boost_var) ?? gcam84_rob_boost_var
+        gcam84_rob_motion_factor = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_motion_factor) ?? gcam84_rob_motion_factor
+        gcam84_rob_unb_factor = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_unb_factor) ?? gcam84_rob_unb_factor
+        gcam84_rob_unb_scale = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_unb_scale) ?? gcam84_rob_unb_scale
+        gcam84_rob_unb_offset = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_unb_offset) ?? gcam84_rob_unb_offset
+        gcam84_rob_fvs_green = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_fvs_green) ?? gcam84_rob_fvs_green
+        gcam84_rob_fvs_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_fvs_rgb) ?? gcam84_rob_fvs_rgb
+        gcam84_rob_dilate_bias = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_dilate_bias) ?? gcam84_rob_dilate_bias
+        gcam84_rob_dilate_div = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_dilate_div) ?? gcam84_rob_dilate_div
+        gcam84_rob_noise_mult = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_noise_mult) ?? gcam84_rob_noise_mult
+        gcam84_rob_wscale_mult = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_wscale_mult) ?? gcam84_rob_wscale_mult
+        gcam84_stress = try c.decodeIfPresent(Bool.self, forKey: .gcam84_stress) ?? gcam84_stress
+        gcam84_stress_p = try c.decodeIfPresent(Float.self, forKey: .gcam84_stress_p) ?? gcam84_stress_p
+        gcam84_stress_sigma = try c.decodeIfPresent(Float.self, forKey: .gcam84_stress_sigma) ?? gcam84_stress_sigma
     }
 }
 
@@ -1854,28 +1865,31 @@ final class CameraModel: NSObject, ObservableObject {
             self.progress = 0.15
         }
 
-        // GCam 6.3 SABRE is the only engine: no engine selection, no fallback. A robustness value equal to its GCam
+        // GCam 8.4 SABRE is the only engine: no engine selection, no fallback. A robustness value equal to its GCam
         // default goes over as -1 (= GCam's own value, bit-exact path).
         let tp = tuningParams
         let tuningDict: [String: NSNumber] = [
-            "gcam63_sabre_save_mask": NSNumber(value: tp.gcam63_sabre_save_mask),
-            "gcam63_sabre_jpeg": NSNumber(value: exportFormat == .jpg),
-            "gcam63_robustness": NSNumber(value: tp.gcam63_robustness),
-            "gcam63_rob_mult_rgb": Self.gcam63Tuned(tp.gcam63_rob_mult_rgb, 0.15),
-            "gcam63_rob_mult_green": Self.gcam63Tuned(tp.gcam63_rob_mult_green, 1.5),
-            "gcam63_rob_green_ratio": Self.gcam63Tuned(tp.gcam63_rob_green_ratio, 3.0),
-            "gcam63_rob_boost": Self.gcam63Tuned(tp.gcam63_rob_boost, 6.0),
-            "gcam63_rob_boost_var": Self.gcam63Tuned(tp.gcam63_rob_boost_var, 25.0),
-            "gcam63_rob_motion_factor": Self.gcam63Tuned(tp.gcam63_rob_motion_factor, 0.0001),
-            "gcam63_rob_unb_factor": Self.gcam63Tuned(tp.gcam63_rob_unb_factor, 0.0001),
-            "gcam63_rob_unb_scale": Self.gcam63Tuned(tp.gcam63_rob_unb_scale, 0.2),
-            "gcam63_rob_unb_offset": Self.gcam63Tuned(tp.gcam63_rob_unb_offset, 0.45),
-            "gcam63_rob_dilate_div": Self.gcam63Tuned(tp.gcam63_rob_dilate_div, 3.0),
-            "gcam63_rob_noise_mult": Self.gcam63Tuned(tp.gcam63_rob_noise_mult, 1.0),
-            "gcam63_rob_wscale_mult": Self.gcam63Tuned(tp.gcam63_rob_wscale_mult, 1.0),
-            "gcam63_stress": NSNumber(value: tp.gcam63_stress),
-            "gcam63_stress_p": NSNumber(value: tp.gcam63_stress_p),
-            "gcam63_stress_sigma": NSNumber(value: tp.gcam63_stress_sigma)
+            "gcam84_sabre_save_mask": NSNumber(value: tp.gcam84_sabre_save_mask),
+            "gcam84_sabre_jpeg": NSNumber(value: exportFormat == .jpg),
+            "gcam84_robustness": NSNumber(value: tp.gcam84_robustness),
+            "gcam84_rob_mult_rgb": Self.gcam84Tuned(tp.gcam84_rob_mult_rgb, 0.07),
+            "gcam84_rob_mult_green": Self.gcam84Tuned(tp.gcam84_rob_mult_green, 0.35),
+            "gcam84_rob_green_ratio": Self.gcam84Tuned(tp.gcam84_rob_green_ratio, 3.0),
+            "gcam84_rob_boost": Self.gcam84Tuned(tp.gcam84_rob_boost, 6.0),
+            "gcam84_rob_boost_var": Self.gcam84Tuned(tp.gcam84_rob_boost_var, 25.0),
+            "gcam84_rob_motion_factor": Self.gcam84Tuned(tp.gcam84_rob_motion_factor, 0.0001),
+            "gcam84_rob_unb_factor": Self.gcam84Tuned(tp.gcam84_rob_unb_factor, 0.0001),
+            "gcam84_rob_unb_scale": Self.gcam84Tuned(tp.gcam84_rob_unb_scale, 0.2),
+            "gcam84_rob_unb_offset": Self.gcam84Tuned(tp.gcam84_rob_unb_offset, 0.45),
+            "gcam84_rob_fvs_green": Self.gcam84Tuned(tp.gcam84_rob_fvs_green, 0.211665),
+            "gcam84_rob_fvs_rgb": Self.gcam84Tuned(tp.gcam84_rob_fvs_rgb, 0.0898866),
+            "gcam84_rob_dilate_bias": Self.gcam84Tuned(tp.gcam84_rob_dilate_bias, 0.2),
+            "gcam84_rob_dilate_div": Self.gcam84Tuned(tp.gcam84_rob_dilate_div, 2.0),
+            "gcam84_rob_noise_mult": Self.gcam84Tuned(tp.gcam84_rob_noise_mult, 1.0),
+            "gcam84_rob_wscale_mult": Self.gcam84Tuned(tp.gcam84_rob_wscale_mult, 1.0),
+            "gcam84_stress": NSNumber(value: tp.gcam84_stress),
+            "gcam84_stress_p": NSNumber(value: tp.gcam84_stress_p),
+            "gcam84_stress_sigma": NSNumber(value: tp.gcam84_stress_sigma)
         ]
 
         var preview: UIImage?
@@ -1925,13 +1939,13 @@ final class CameraModel: NSObject, ObservableObject {
         if ok {
             let base = outURL.deletingPathExtension().path
             let stem = outURL.deletingPathExtension().lastPathComponent
-            // GCam-style mask PNGs <stem>_gcam63emu_*.png (core/gcam63/sabre/sabre63_app.h)
+            // GCam-style mask PNGs <stem>_gcam84emu_*.png (core/gcam84/sabre/sabre84_app.h)
             var maskURLs: [URL] = []
-            if tp.gcam63_sabre_save_mask {
+            if tp.gcam84_sabre_save_mask {
                 let dir = outURL.deletingLastPathComponent()
-                let prefix = stem + "_gcam63emu_"
+                // <stem>_gcam84emu_*.png, or with the stress test <stem>_stress_robustON_gcam84emu_*.png
                 let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-                for n in names.sorted() where n.hasPrefix(prefix) && n.hasSuffix(".png") {
+                for n in names.sorted() where n.hasPrefix(stem + "_") && n.contains("_gcam84emu_") && n.hasSuffix(".png") {
                     maskURLs.append(dir.appendingPathComponent(n))
                 }
             }
@@ -1939,28 +1953,28 @@ final class CameraModel: NSObject, ObservableObject {
             // <stem>_stress_robustOFF.dng (an extra asset) instead of <stem>.dng
             var mainURL = outURL
             var extraDNGs: [URL] = []
-            if tp.gcam63_stress {
+            if tp.gcam84_stress {
                 let onURL = URL(fileURLWithPath: base + "_stress_robustON.dng")
                 let offURL = URL(fileURLWithPath: base + "_stress_robustOFF.dng")
                 if FileManager.default.fileExists(atPath: onURL.path) { mainURL = onURL }
                 if FileManager.default.fileExists(atPath: offURL.path) { extraDNGs.append(offURL) }
             }
             saveToPhotos(url: mainURL, masks: maskURLs, extraDNGs: extraDNGs, preview: preview, modeLabel: modeLabel,
-                         finishError: SRBridge.gcam63LastFinishError(), reportName: SRBridge.gcam63LastReportName(),
+                         finishError: SRBridge.gcam84LastFinishError(), reportName: SRBridge.gcam84LastReportName(),
                          burstDir: burstDir)
         } else {
             // No fallback engine: nothing is saved, the reason is shown (the full text is in the report file).
             removeBurstDir(burstDir)
             self.burstDir = nil
-            let why = SRBridge.gcam63LastFailure()
-            var message = "GCam 6.3 SABRE could not run: " + Self.shortReason(why.isEmpty ? "unknown error" : why)
-            message += Self.reportHint(SRBridge.gcam63LastReportName())
+            let why = SRBridge.gcam84LastFailure()
+            var message = "GCam 8.4 SABRE could not run: " + Self.shortReason(why.isEmpty ? "unknown error" : why)
+            message += Self.reportHint(SRBridge.gcam84LastReportName())
             finish(success: false, message: message)
         }
     }
 
     /// A robustness-tuning value for the bridge: -1 (= GCam's own value, bit-exact) when it equals its default.
-    private static func gcam63Tuned(_ v: Float, _ gcamDefault: Float) -> NSNumber {
+    private static func gcam84Tuned(_ v: Float, _ gcamDefault: Float) -> NSNumber {
         return NSNumber(value: v == gcamDefault ? Float(-1) : v)
     }
 
@@ -1977,12 +1991,12 @@ final class CameraModel: NSObject, ObservableObject {
         return " (details: Files > On My iPhone > FuzeFrame > " + name + ")"
     }
 
-    /// GCam 6.3 SABRE JPEG output: <stem>.gcam63.jpg written by the engine through the GCam 6.3 finishing port
-    /// (core/gcam63/finish), moved to a temporary file for Photos. nil when the finishing did not write it.
-    private static func gcam63SabreJPEG(forDNG dngURL: URL) -> URL? {
+    /// GCam 8.4 SABRE JPEG output: <stem>.gcam84.jpg written by the engine through the GCam 8.4 finishing port
+    /// (core/gcam84/finish), moved to a temporary file for Photos. nil when the finishing did not write it.
+    private static func gcam84SabreJPEG(forDNG dngURL: URL) -> URL? {
         let stem = dngURL.deletingPathExtension().path
         let fm = FileManager.default
-        let finished = URL(fileURLWithPath: stem + ".gcam63.jpg")
+        let finished = URL(fileURLWithPath: stem + ".gcam84.jpg")
         guard fm.fileExists(atPath: finished.path) else { return nil }
         let outURL = fm.temporaryDirectory.appendingPathComponent("fuzeframe_\(UUID().uuidString).jpg")
         if (try? fm.moveItem(at: finished, to: outURL)) != nil { return outURL }
@@ -2002,7 +2016,7 @@ final class CameraModel: NSObject, ObservableObject {
         return UIImage(cgImage: cg)
     }
 
-    /// Saves the SABRE output to Photos: the main asset (the SABRE DNG, or in JPEG mode the GCam 6.3 finishing JPEG;
+    /// Saves the SABRE output to Photos: the main asset (the SABRE DNG, or in JPEG mode the GCam 8.4 finishing JPEG;
     /// if the finishing failed, the SABRE DNG and the reason), each mask PNG as its own asset, and the stress test's
     /// robustness-OFF output as an extra asset.
     private func saveToPhotos(url: URL, masks: [URL], extraDNGs: [URL], preview: UIImage?, modeLabel: String,
@@ -2028,7 +2042,7 @@ final class CameraModel: NSObject, ObservableObject {
             var thumb: UIImage? = preview
             var note = ""
             if format == .jpg {
-                if let jpg = Self.gcam63SabreJPEG(forDNG: url) {
+                if let jpg = Self.gcam84SabreJPEG(forDNG: url) {
                     saveURL = jpg
                     savedIsDNG = false
                     tempJPEG = jpg
@@ -2050,7 +2064,7 @@ final class CameraModel: NSObject, ObservableObject {
             // Stress test robustness-OFF output: its JPEG in JPEG mode (if the finishing wrote it), else its DNG.
             var extraFiles: [(url: URL, isDNG: Bool)] = []
             for dng in extraDNGs where FileManager.default.fileExists(atPath: dng.path) {
-                if format == .jpg, let jpg = Self.gcam63SabreJPEG(forDNG: dng) {
+                if format == .jpg, let jpg = Self.gcam84SabreJPEG(forDNG: dng) {
                     extraFiles.append((jpg, false))
                 } else {
                     extraFiles.append((dng, true))
@@ -2089,7 +2103,7 @@ final class CameraModel: NSObject, ObservableObject {
                 if let tempJPEG { try? FileManager.default.removeItem(at: tempJPEG) }
                 var message = "Could not save to Photos"
                 if success {
-                    message = "Saved GCam 6.3 SABRE replica \(label) (\(modeLabel))"
+                    message = "Saved GCam 8.4 SABRE replica \(label) (\(modeLabel))"
                     if !maskFiles.isEmpty {
                         message += " + \(maskFiles.count) robustness mask" + (maskFiles.count == 1 ? "" : "s")
                     }

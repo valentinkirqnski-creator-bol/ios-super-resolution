@@ -1,0 +1,14 @@
+# 2026-12-03: app path (sabre84_jpeg_pc: engine with the Metal kernels as C++ + core/gcam84/finish, -pthread) vs the
+# PC reproduction chain sabre84.exe (selection ON, real MergeOptions) -> finish84.exe --base-dng <selected base>
+# --mode 1x --final 8064 6048 (12 MP finishing + RAISR2020 x2). JPEG compared without APP1..APP15/COM segments.
+burst9 1x (base APC_1188.dng): DNG IDENTICAL (3024x4032x3), JPEG BYTE-IDENTICAL (7336206 B without provenance segments, 8064x6048), decoded pixels identical; app path 68 s, reference chain 80 s
+burst12 1x (base APC_1294.dng): DNG IDENTICAL (3024x4032x3), JPEG BYTE-IDENTICAL (8874260 B without provenance segments, 8064x6048), decoded pixels identical; app path 90 s, reference chain 98 s
+burst4 1x (base APC_1408.dng): DNG IDENTICAL (3024x4032x3), JPEG BYTE-IDENTICAL (10113322 B without provenance segments, 8064x6048), decoded pixels identical; app path 106 s, reference chain 105 s
+burst6 1x (base APC_1365.dng): DNG IDENTICAL (3024x4032x3), JPEG BYTE-IDENTICAL (8592380 B without provenance segments, 8064x6048), decoded pixels identical; app path 80 s, reference chain 83 s
+burst11 1x (base APC_1278.dng): DNG IDENTICAL (3024x4032x3), JPEG BYTE-IDENTICAL (10848246 B without provenance segments, 8064x6048), decoded pixels identical; app path 66 s, reference chain 76 s
+    ok: SABRE 4032x3024 ->; finishing 19381 ms (msl 0.1126878  net gain 0.9152897  HDR ratio 4.203794 (x stray factor 1.001086)  exposures 5  SNR 33.732); process peak commit 1846.9 MB, device peak 377.0 MB, 67.7 s
+    ok: SABRE 4032x3024 ->; finishing 28104 ms (msl 0.09247543  net gain 0.8119101  HDR ratio 7.379701 (x stray factor 1.02485)  exposures 7  SNR 30.4562); process peak commit 1845.8 MB, device peak 377.0 MB, 90.2 s
+    ok: SABRE 4032x3024 ->; finishing 27640 ms (msl 0.09096039  net gain 1.275187  HDR ratio 3.763246 (x stray factor 1.062028)  exposures 5  SNR 30.1964); process peak commit 1845.8 MB, device peak 377.0 MB, 105.8 s
+    ok: SABRE 4032x3024 ->; finishing 21474 ms (msl 0.086339  net gain 0.9848042  HDR ratio 5.486846 (x stray factor 1.019283)  exposures 6  SNR 29.3899); process peak commit 1845.8 MB, device peak 377.0 MB, 79.6 s
+    ok: SABRE 4032x3024 ->; finishing 20794 ms (msl 0.0834654  net gain 1.528448  HDR ratio 2.812637 (x stray factor 1.014594)  exposures 4  SNR 28.8771); process peak commit 1846.7 MB, device peak 341.0 MB, 65.8 s
+# 2x: burst12 sabre84 -> finish84 --mode full2x and the app path both = Google's own finished JPEG (9312643 B, md5 d45f35bb148e4e65fecc727a8101bc0c), see results_jpeg.log

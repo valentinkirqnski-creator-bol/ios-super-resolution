@@ -1,0 +1,51 @@
+== burst4_1x (reference: frame selection: base 0, merge order 0 1 2 3 4 5 6 7, dropped 0, method 1, use_sabre 1)
+ok: 8 frames 4032x3024 -> 4032x3024, base file 0, msl 0.0909603909 snr 30.1964226 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 50.4 s
+  merge order: 0 1 2 3 4 5 6 7
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 421.5 MB, peak working set 403.6 MB
+  GPU self-check (C++ build vs kernels): 52444 texel values compared, 0 differing
+  mask PNGs: 16/16 byte-identical to sabre84.exe's
+  DNG pixels           values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+  image (rect A u16)   values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst6_1x (reference: frame selection: base 0, merge order 0 1 2 3 4 5 6 7, dropped 0, method 1, use_sabre 1)
+ok: 8 frames 4032x3024 -> 4032x3024, base file 0, msl 0.0863389969 snr 29.3898716 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 39.9 s
+  merge order: 0 1 2 3 4 5 6 7
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 421.7 MB, peak working set 403.8 MB
+  GPU self-check (C++ build vs kernels): 52444 texel values compared, 0 differing
+  mask PNGs: 16/16 byte-identical to sabre84.exe's
+  DNG pixels           values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+  image (rect A u16)   values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst9_1x (reference: frame selection: base 2, merge order 2 3 4 5 6 7 0 1, dropped 0, method 1, use_sabre 1)
+ok: 8 frames 4032x3024 -> 4032x3024, base file 2, msl 0.112687834 snr 33.7320442 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 42.1 s
+  merge order: 2 3 4 5 6 7 0 1
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 420.6 MB, peak working set 403.9 MB
+  GPU self-check (C++ build vs kernels): 52444 texel values compared, 0 differing
+  mask PNGs: 16/16 byte-identical to sabre84.exe's
+  DNG pixels           values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+  image (rect A u16)   values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst11_1x (reference: frame selection: base 0, merge order 0 1 2 3 4 5 6, dropped 0, method 1, use_sabre 1)
+ok: 7 frames 4032x3024 -> 4032x3024, base file 0, msl 0.0834653974 snr 28.8770618 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 34.1 s
+  merge order: 0 1 2 3 4 5 6
+  memory: device buffers peak 341.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 385.1 MB, peak working set 365.0 MB
+  GPU self-check (C++ build vs kernels): 47608 texel values compared, 0 differing
+  mask PNGs: 14/14 byte-identical to sabre84.exe's
+  DNG pixels           values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+  image (rect A u16)   values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst12_1x (reference: frame selection: base 0, merge order 0 1 2 3 4 5 6 7, dropped 0, method 1, use_sabre 1)
+ok: 8 frames 4032x3024 -> 4032x3024, base file 0, msl 0.0924754292 snr 30.456213 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 93.5 s
+  merge order: 0 1 2 3 4 5 6 7
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 419.6 MB, peak working set 403.7 MB
+  GPU self-check (C++ build vs kernels): 52444 texel values compared, 0 differing
+  mask PNGs: 16/16 byte-identical to sabre84.exe's
+  DNG pixels           values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+  image (rect A u16)   values 36578304  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+
+== band-size invariance: burst11 1x with --band 100 (not a multiple of 64 or 4): image BIT-IDENTICAL (36578304 values),
+   GPU self-check 47612 compared, 0 differing
+== empty-output guard: burst11 1x --broken-merge 768 (the shim drops the merge of the band at row 768): FAILED "the GPU
+   (msl_shim (CPU)) returned an empty merge (1032192 pixels without merge weight, 1 of 12 bands all zero, output max
+   17167): nothing was saved"; the DNG was aborted (no file); self-check: 756 of 47608 texels differ

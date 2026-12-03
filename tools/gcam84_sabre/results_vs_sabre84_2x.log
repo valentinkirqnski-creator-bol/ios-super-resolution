@@ -1,0 +1,66 @@
+== burst12 full2x (2x output grid, 8064 x 6048): sabre84.exe --mode full2x (snapshot 20:16 build) vs sabre84_pc --mode 2x
+---- diagnostics
+SABRE 8.4 2x: 8 frames 4032x3024 -> 8064x6048, base file 0, order 0 1 2 3 4 5 6 7; msl 0.0924754 snr 30.46, align tile 16, merge tile 16, weight scale 15, levels 2112/16380
+  robustness GCam: cdm 0.0700000003/0.349999994 boost 6/25 motion 9.99999975e-05 (x 9.99999975e-05) unblocker thr 9.99999975e-05 (x 9.99999975e-05) scale 0.200000003 offset 0.449999988 fvs 0.211665004/0.0898865983 green ratio 3 dilate 0.200000003/2 noise x1
+  device: msl_shim (CPU)
+  device buffers: 343.7 MB allocated (peak 377.0 MB), largest 23.6 MB, ALU blob 16.7 MB (file 1.60 MB)
+  merge: 24 bands, pixels with a zero weight sum 0 (first row -1)
+  normalised: 146313216 colour values, zeros 0.0000%, non-finite 0, max 1.413, all-zero bands 0 (first row -1)
+  output u16: 146313216 values, min 2099 max 15091 mean 3007.66, zeros 0, <= black 1
+  GPU self-check: 0 of 88144 texels differ
+  guard: ok
+----
+ok: 8 frames 4032x3024 -> 8064x6048, base file 0, msl 0.0924754292 snr 30.456213 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 169.6 s
+  merge order: 0 1 2 3 4 5 6 7
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 431.9 MB, peak working set 434.9 MB
+  GPU self-check (C++ build vs kernels): 88144 texel values compared, 0 differing
+  mask PNGs: 16/16 byte-identical to sabre84.exe's
+  image (rect A u16)   values 146313216  differing 0  max|d| 0  -> BIT-IDENTICAL
+== burst9_2x (reference: frame selection: base 2, merge order 2 3 4 5 6 7 0 1, dropped 0, method 1, use_sabre 1)
+ok: 8 frames 4032x3024 -> 8064x6048, base file 2, msl 0.112687834 snr 33.7320442 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 90.1 s
+  merge order: 2 3 4 5 6 7 0 1
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 432.0 MB, peak working set 434.6 MB
+  GPU self-check (C++ build vs kernels): 88144 texel values compared, 0 differing
+  mask PNGs: 16/16 byte-identical to sabre84.exe's
+  image (rect A u16)   values 146313216  differing 0  max|d| 0  -> BIT-IDENTICAL
+rc=0
+== burst12 full2x vs GOOGLE (gcam84_sabre.exe run with the 7 size patches, C:/Users/valen/rawlens_mfsr/gcam84_google_sabre/burst12_full2x), app engine with frame_border_padded from the input size:
+ok: 8 frames 4032x3024 -> 8064x6048, base file 0, msl 0.0924754292 snr 30.456213 align tile 16 merge tile 16 weight_scale 15 levels 2112/16380, 71.6 s
+  merge order: 0 1 2 3 4 5 6 7
+  memory: device buffers peak 377.0 MB (ALU blob 16.7 MB inflated from a 1.60 MB file); process peak commit 432.0 MB, peak working set 436.3 MB
+  GPU self-check (C++ build vs kernels): 88144 texel values compared, 0 differing
+  mask PNG DIFFERENT: frame1_rejection_weight.png
+  mask PNG DIFFERENT: frame1_dilated_weight.png
+  mask PNG DIFFERENT: frame2_rejection_weight.png
+  mask PNG DIFFERENT: frame2_dilated_weight.png
+  mask PNG DIFFERENT: frame3_rejection_weight.png
+  mask PNG DIFFERENT: frame3_dilated_weight.png
+  mask PNG DIFFERENT: frame4_rejection_weight.png
+  mask PNG DIFFERENT: frame4_dilated_weight.png
+  mask PNG DIFFERENT: frame5_rejection_weight.png
+  mask PNG DIFFERENT: frame5_dilated_weight.png
+  mask PNG DIFFERENT: frame6_rejection_weight.png
+  mask PNG DIFFERENT: frame6_dilated_weight.png
+  mask PNG DIFFERENT: frame7_rejection_weight.png
+  mask PNG DIFFERENT: frame7_dilated_weight.png
+  mask PNG DIFFERENT: fraction_of_frames_merged.png
+  mask PNG DIFFERENT: merge_count_map.png
+  mask PNGs: 0/16 byte-identical to sabre84.exe's
+  image (rect A u16)   values 146313216  differing 0  max|d| 0  -> BIT-IDENTICAL
+fraction_of_frames_merged.png (756, 1008) (756, 1008) PIXEL-IDENTICAL
+frame1_dilated_weight.png (756, 1008) (756, 1008) PIXEL-IDENTICAL
+frame1_rejection_weight.png (1512, 2016) (1512, 2016) PIXEL-IDENTICAL
+frame2_dilated_weight.png (756, 1008) (756, 1008) PIXEL-IDENTICAL
+frame2_rejection_weight.png (1512, 2016) (1512, 2016) PIXEL-IDENTICAL
+frame3_dilated_weight.png (756, 1008) (756, 1008) PIXEL-IDENTICAL
+frame3_rejection_weight.png (1512, 2016) (1512, 2016) PIXEL-IDENTICAL
+frame4_dilated_weight.png (756, 1008) (756, 1008) PIXEL-IDENTICAL
+frame4_rejection_weight.png (1512, 2016) (1512, 2016) PIXEL-IDENTICAL
+frame5_dilated_weight.png (756, 1008) (756, 1008) PIXEL-IDENTICAL
+frame5_rejection_weight.png (1512, 2016) (1512, 2016) PIXEL-IDENTICAL
+frame6_dilated_weight.png (756, 1008) (756, 1008) PIXEL-IDENTICAL
+frame6_rejection_weight.png (1512, 2016) (1512, 2016) PIXEL-IDENTICAL
+frame7_dilated_weight.png (756, 1008) (756, 1008) PIXEL-IDENTICAL
+frame7_rejection_weight.png (1512, 2016) (1512, 2016) PIXEL-IDENTICAL
+merge_count_map.png (1512, 2016) (1512, 2016) PIXEL-IDENTICAL
+mask PNG pixels identical: 16/16

@@ -1,0 +1,16 @@
+JPEG path (sabre84_jpeg_pc.exe = the app's path: engine -> sabre84_finish_glue -> f84::finish84_to_jpeg), burst12,
+built against a COPY of the reference finishing C:/Users/valen/gcam84_repro/finish/src (FIN84=..., same API as
+core/gcam84/finish), 2026-12-03:
+  1x --no-upscale (finished at the 4032x3024 merge size, = the finishing CLI's 1x): 3292683 B, md5 49737c3f08f7b24aa26e3fbf9392032c
+     = BYTE-IDENTICAL to GCam's own JPEG of the reference finishing README (burst12 1x, 3292683 B 49737c3f)
+  1x app path (finishing at 12 MP + RAISR 2x): 8064x6048, 8874260 B; process peak commit 1846 MB (device peak 377 MB)
+  2x app path (48 MP merge finished as is):     8064x6048, 9313651 B; process peak commit 1766 MB (device peak 377 MB)
+  (the peaks are dominated by the reference finishing's CPU buffers; the engine alone: 1x 421 MB, 2x 432 MB commit)
+
+2026-12-03 (later): built against core/gcam84/finish (row-parallel f84_par.h), engine with frame_border_padded from the
+input size (GCam full2x + 7th patch):
+  2x app path: 8064x6048 9312643 B, md5 d45f35bb148e4e65fecc727a8101bc0c = BYTE-IDENTICAL (whole file) to Google's own
+     finished JPEG C:/Users/valen/rawlens_mfsr/gcam84_google_sabre/burst12_full2x/burst12_full2x_gcam84emu_FINISHED.jpg;
+     finishing 16.0 s, process peak commit 1765 MB (engine device peak 377 MB)
+  1x app path (12 MP + RAISR 2x): 8064x6048 8874260 B, md5 974ccc3f6754478446ee6a3ab9aaba52 = GCam's emulated 1x+RAISR
+     result, byte for byte; finishing 10.9 s, process peak commit 1846 MB

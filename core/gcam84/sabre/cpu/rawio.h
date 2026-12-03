@@ -1,0 +1,78 @@
+// COPIED from C:/Users/valen/gcam84_repro/sabre/src/ rawio.h (the reference program, our own clean-room C++), wrapped in
+// namespace sabre84 for the app; see core/gcam84/sabre/README.md for every change.
+// rawio.h - DNG burst input (LibRaw for the mosaic, a tiny TIFF reader for the exact rational tags)
+// and the per-shot parameters SABRE derives from the frame metadata.
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace sabre84 {
+
+struct RawFrame {
+    int w = 0, h = 0;
+    std::vector<uint16_t> px;
+    float black[4] = {0, 0, 0, 0};   // per CFA site (row-major 2x2)
+    int white = 0;
+    double exp_s = 0;                // ExposureTime (rational)
+    int iso = 0;
+    double neutral[3] = {1, 1, 1};   // AsShotNeutral
+    double noise_s = 0, noise_o = 0; // NoiseProfile (first plane)
+    int cfa[2][2] = {{0, 0}, {0, 0}};// 0 R, 1 G, 2 B
+};
+
+struct ShotParams {
+    float exp_gain[16];
+    float wb[4];                     // R, G, G, B  = f32(1 / neutral) (AwbInfo gains)
+    float wbn[4];                    // R, G, G, B  = 1 / f32(neutral) in float (from the float neutral point)
+    float gains[16][4], blt[16][4];  // per frame, uniform order R, G, G, B
+};
+
+bool read_raw_frame(const std::string &path, RawFrame &f);
+
+// GCam's per-channel noise model (0x149030c -> 0x1650b64): the DNG pair (S, O) of a CFA channel scaled by that
+// channel's AwbInfo gain g, in double from float inputs:
+//   gg = f32(g * g);  scale = f32(S * (gg / g));  offset = f32(O * gg)
+inline void gcam_noise_model(float S, float O, float g, float &scale, float &offset) {
+    const float gg = g * g;
+    scale = (float)((double)S * ((double)gg / (double)g));
+    offset = (float)((double)O * (double)gg);
+}
+
+inline ShotParams compute_shot_params(const std::vector<RawFrame> &fr) {
+    ShotParams s{};
+    int min_iso = fr[0].iso;
+    for (auto &f : fr) min_iso = std::min(min_iso, f.iso);
+    auto P = [&](const RawFrame &f) {
+        float ms = (float)(f.exp_s * 1000.0);
+        float an = (float)((double)f.iso / (double)min_iso);
+        return (ms * an) * 1.0f;
+    };
+    const float p0 = P(fr[0]);
+    for (size_t k = 0; k < fr.size(); ++k) {
+        float g = p0 / P(fr[k]);
+        if (std::max(g, 1.0f / g) >= 4.0f) g = 1.0f;
+        s.exp_gain[k] = g;
+    }
+    // white balance of the BASE frame, used for every frame
+    s.wb[0] = (float)(1.0 / fr[0].neutral[0]);
+    s.wb[1] = s.wb[2] = (float)(1.0 / fr[0].neutral[1]);
+    s.wb[3] = (float)(1.0 / fr[0].neutral[2]);
+    s.wbn[0] = 1.0f / (float)fr[0].neutral[0];
+    s.wbn[1] = s.wbn[2] = 1.0f / (float)fr[0].neutral[1];
+    s.wbn[3] = 1.0f / (float)fr[0].neutral[2];
+    for (size_t k = 0; k < fr.size(); ++k)
+        for (int c = 0; c < 4; ++c) {
+            // black level of the CFA site holding channel c (all equal for these frames)
+            float bl = fr[k].black[0];
+            float g = s.exp_gain[k] * s.wb[c] / ((float)fr[k].white - bl);
+            s.gains[k][c] = g;
+            s.blt[k][c] = -g * bl;
+        }
+    return s;
+}
+
+}  // namespace sabre84

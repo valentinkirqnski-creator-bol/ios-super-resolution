@@ -16,9 +16,9 @@ struct CameraView: View {
     /// Manual capture controls (burst length, shutter) shown above the
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
-    // GCam 6.3 SABRE: the user-imported Google Camera 6.3 library (never bundled)
-    @State private var showGcam63LibImporter = false
-    @State private var gcam63LibStatus = SRBridge.gcam63LibraryStatus()
+    // GCam 8.4 SABRE: the user-imported Google Camera 8.4 library (never bundled)
+    @State private var showGcam84LibImporter = false
+    @State private var gcam84LibStatus = SRBridge.gcam84LibraryStatus()
     @State private var showGallery = false
     /// GCam-style chrome: the chevron in the top pill opens the quick panel (frames,
     /// import, format); PRO shows the ISO / shutter bar over the viewfinder.
@@ -1040,7 +1040,7 @@ struct CameraView: View {
 
     /// One robustness-tuning value: slider row + its explanation, as ONE view (keeps every ViewBuilder block well
     /// under SwiftUI's 10-child limit and each expression small for the type checker).
-    private func gcam63TuningRow(_ title: String, _ value: Binding<Float>, _ range: ClosedRange<Float>,
+    private func gcam84TuningRow(_ title: String, _ value: Binding<Float>, _ range: ClosedRange<Float>,
                                  _ fmt: String, _ help: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ispRow(title, value, range, fmt)
@@ -1049,122 +1049,138 @@ struct CameraView: View {
         }
     }
 
-    private var gcam63LibraryOK: Bool {
-        gcam63LibStatus.contains("md5 OK")
+    private var gcam84LibraryOK: Bool {
+        gcam84LibStatus.contains("md5 OK")
     }
 
-    /// GCam 6.3 SABRE: the user-imported Google Camera 6.3 library (never bundled) and what the engine does.
-    private var gcam63LibrarySection: some View {
-        Section(header: Text("GCam 6.3 SABRE")) {
-            Button("Import Google Camera 6.3 library\u{2026}") { showGcam63LibImporter = true }
-                .fileImporter(isPresented: $showGcam63LibImporter,
+    /// GCam 8.4 SABRE: the user-imported Google Camera 8.4 library (never bundled) and what the engine does.
+    private var gcam84LibrarySection: some View {
+        Section(header: Text("GCam 8.4 SABRE")) {
+            Button("Import Google Camera 8.4 library\u{2026}") { showGcam84LibImporter = true }
+                .fileImporter(isPresented: $showGcam84LibImporter,
                               allowedContentTypes: [.data, .item],
                               allowsMultipleSelection: false) { result in
                     guard case .success(let urls) = result, let url = urls.first else { return }
+                    // An .apkm is ~370 MB (base.apk is inflated in memory): import off the main thread.
                     let scoped = url.startAccessingSecurityScopedResource()
-                    gcam63LibStatus = SRBridge.importGcam63Library(fromPath: url.path)
-                    if scoped { url.stopAccessingSecurityScopedResource() }
+                    gcam84LibStatus = "Library: importing\u{2026}"
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let status = SRBridge.importGcam84Library(fromPath: url.path)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        DispatchQueue.main.async { gcam84LibStatus = status }
+                    }
                 }
-            Text(gcam63LibStatus)
+            Text(gcam84LibStatus)
                 .font(.footnote)
-                .foregroundColor(gcam63LibraryOK ? .secondary : .orange)
-            Text("The library is not part of the app: pick libgcam_jni.so (arm64) or the Google Camera 6.3.017 APK once; it is checked (md5) and kept on this device only. Without it no photo can be processed.")
+                .foregroundColor(gcam84LibraryOK ? .secondary : .orange)
+            Text("The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 8.4.167 APK, or the APKMirror .apkm bundle once (the library is taken from base.apk inside it); it is checked (md5 f5e5c600\u{2026}) and kept on this device only. Without it no photo can be processed.")
                 .font(.footnote).foregroundColor(.secondary)
-            Text("Every shot goes through our bit-exact reproduction of Google Camera 6.3.017's SABRE merge (alignment, robustness, unblocker, merge, resolve) on the GPU, with Google's own tuning read from the imported library. 1x merges at 12 MP (JPG: GCam 6.3 finishing, then RAISR 2x to 48 MP); 2x merges on the 2x grid (48 MP). DNG: the merged linear image in the layout Lightroom expects. If it cannot run, nothing is saved and the reason is shown (a report is written to Files > FuzeFrame).")
+            Text("Every shot goes through our bit-exact reproduction of Google Camera 8.4.167's SABRE (GCam's frame selection, alignment, robustness, unblocker, merge, resolve) on the GPU, with Google's own tuning read from the imported library. 1x merges at 12 MP (JPG: GCam 8.4 finishing, then RAISR2020 2x to 48 MP); 2x merges the full frame on the 2x grid (48 MP; JPG: GCam 8.4 finishing at 48 MP). DNG: the merged linear image in the layout Lightroom expects. If it cannot run, nothing is saved and the reason is shown (a report is written to Files > FuzeFrame).")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
 
-    /// Robustness on / off and the twelve GCam values behind it.
-    private var gcam63RobustnessSection: some View {
+    /// Robustness on / off and the fifteen GCam 8.4 values behind it.
+    private var gcam84RobustnessSection: some View {
         Section(header: Text("Robustness")) {
-            Toggle("Robustness", isOn: $cam.tuningParams.gcam63_robustness)
+            Toggle("Robustness", isOn: $cam.tuningParams.gcam84_robustness)
             Text("On: GCam's exact rejection. Off: no rejection, every frame merges with weight 1 everywhere (ghosts show; the masks are all white).")
                 .font(.footnote).foregroundColor(.secondary)
-            DisclosureGroup("GCam 6.3 SABRE: robustness tuning") {
-                Text(cam.tuningParams.gcam63RobustnessIsDefault ? "Exact GCam 6.3" : "Modified (not GCam-exact)")
+            DisclosureGroup("GCam 8.4 SABRE: robustness tuning") {
+                Text(cam.tuningParams.gcam84RobustnessIsDefault ? "Exact (GCam 8.4 defaults)" : "Modified (not GCam-exact)")
                     .font(.footnote)
-                    .foregroundColor(cam.tuningParams.gcam63RobustnessIsDefault ? .secondary : .orange)
-                gcam63TuningRowsA
-                gcam63TuningRowsB
-                Button("Reset to GCam 6.3 defaults") {
-                    cam.tuningParams.resetGcam63RobustnessTuning()
+                    .foregroundColor(cam.tuningParams.gcam84RobustnessIsDefault ? .secondary : .orange)
+                gcam84TuningRowsA
+                gcam84TuningRowsB
+                gcam84TuningRowsC
+                Button("Reset to GCam 8.4 defaults") {
+                    cam.tuningParams.resetGcam84RobustnessTuning()
                 }
             }
         }
     }
 
     @ViewBuilder
-    private var gcam63TuningRowsA: some View {
-        gcam63TuningRow("RGB colour-difference multiplier", $cam.tuningParams.gcam63_rob_mult_rgb, 0.0...1.0, "%.3f",
-                        "Strictness of the colour comparison where all three channels are used (GCam 0.15). Higher = rejects more.")
-        gcam63TuningRow("Green-only colour-difference multiplier", $cam.tuningParams.gcam63_rob_mult_green, 0.0...6.0, "%.2f",
-                        "Strictness of the green comparison in detailed areas (GCam 1.5). Higher = rejects more.")
-        gcam63TuningRow("Green-only trigger (x green noise)", $cam.tuningParams.gcam63_rob_green_ratio, 1.0...10.0, "%.2f",
+    private var gcam84TuningRowsA: some View {
+        gcam84TuningRow("RGB colour-difference multiplier", $cam.tuningParams.gcam84_rob_mult_rgb, 0.0...0.5, "%.3f",
+                        "Strictness of the colour comparison where all three channels are used (GCam 0.07). Higher = rejects more.")
+        gcam84TuningRow("Green-only colour-difference multiplier", $cam.tuningParams.gcam84_rob_mult_green, 0.0...2.0, "%.3f",
+                        "Strictness of the green comparison in detailed areas (GCam 0.35). Higher = rejects more.")
+        gcam84TuningRow("Green-only trigger (x green noise)", $cam.tuningParams.gcam84_rob_green_ratio, 1.0...10.0, "%.2f",
                         "A pixel is compared on green only when its green variance exceeds this many times the noise (GCam 3). Lower = green-only in more areas.")
-        gcam63TuningRow("Motion boost (x)", $cam.tuningParams.gcam63_rob_boost, 1.0...20.0, "%.1f",
+        gcam84TuningRow("Motion boost (x)", $cam.tuningParams.gcam84_rob_boost, 1.0...20.0, "%.1f",
                         "Extra strictness where the flow varies locally on textured areas (GCam 6).")
-        gcam63TuningRow("Motion-boost variance gate (x noise)", $cam.tuningParams.gcam63_rob_boost_var, 1.0...100.0, "%.0f",
+        gcam84TuningRow("Motion-boost variance gate (x noise)", $cam.tuningParams.gcam84_rob_boost_var, 1.0...100.0, "%.0f",
                         "The boost applies only where the local variance exceeds this many times the noise (GCam 25). Lower = boost in more areas.")
-        gcam63TuningRow("Motion threshold factor", $cam.tuningParams.gcam63_rob_motion_factor, 0.0...0.001, "%.5f",
+        gcam84TuningRow("Motion threshold factor", $cam.tuningParams.gcam84_rob_motion_factor, 0.0...0.01, "%.5f",
                         "Local flow variation above (2016 / guide width) x this enables the boost (GCam 0.0001). Lower = more areas boosted.")
     }
 
     @ViewBuilder
-    private var gcam63TuningRowsB: some View {
-        gcam63TuningRow("Unblocker threshold factor", $cam.tuningParams.gcam63_rob_unb_factor, 0.0...0.001, "%.5f",
+    private var gcam84TuningRowsB: some View {
+        gcam84TuningRow("Unblocker threshold factor", $cam.tuningParams.gcam84_rob_unb_factor, 0.0...0.01, "%.5f",
                         "The unblocker acts only where the flow variation exceeds (2016 / guide width) x this (GCam 0.0001).")
-        gcam63TuningRow("Unblocker scale", $cam.tuningParams.gcam63_rob_unb_scale, 0.0...1.0, "%.2f",
+        gcam84TuningRow("Unblocker scale", $cam.tuningParams.gcam84_rob_unb_scale, 0.0...1.0, "%.2f",
                         "How strongly lost fine detail caps the merge (GCam 0.2). Higher = caps more.")
-        gcam63TuningRow("Unblocker offset", $cam.tuningParams.gcam63_rob_unb_offset, 0.0...1.0, "%.2f",
+        gcam84TuningRow("Unblocker offset", $cam.tuningParams.gcam84_rob_unb_offset, 0.0...1.0, "%.2f",
                         "Detail-loss ratio at which the unblocker starts (GCam 0.45). Lower = starts earlier.")
-        gcam63TuningRow("Dilate divisor", $cam.tuningParams.gcam63_rob_dilate_div, 1.0...10.0, "%.2f",
-                        "A frame is fully rejected when its 5x5 rejection sum reaches this (GCam 3). Lower = rejection spreads further; 6 halves it.")
-        gcam63TuningRow("Noise model (x GCam)", $cam.tuningParams.gcam63_rob_noise_mult, 0.25...4.0, "%.2f",
+        gcam84TuningRow("Filter variance scale, green-only", $cam.tuningParams.gcam84_rob_fvs_green, 0.0...1.0, "%.4f",
+                        "Scales the noise and variance terms of the green-only comparison (GCam kFilterVarianceScale 0.211665). Higher = tolerates more difference.")
+        gcam84TuningRow("Filter variance scale, RGB", $cam.tuningParams.gcam84_rob_fvs_rgb, 0.0...1.0, "%.4f",
+                        "Scales the noise and variance terms of the RGB comparison (GCam kFilterVarianceScale 0.0898866). Higher = tolerates more difference.")
+    }
+
+    @ViewBuilder
+    private var gcam84TuningRowsC: some View {
+        gcam84TuningRow("Dilate bias", $cam.tuningParams.gcam84_rob_dilate_bias, 0.0...1.0, "%.2f",
+                        "Dilated weight = 1 - (5x5 rejection sum - bias) / divisor (GCam bias 0.2). Higher = less spread of the rejection.")
+        gcam84TuningRow("Dilate divisor", $cam.tuningParams.gcam84_rob_dilate_div, 1.0...8.0, "%.2f",
+                        "A frame is fully rejected when its 5x5 rejection sum reaches bias + this (GCam 2). Lower = rejection spreads further.")
+        gcam84TuningRow("Noise model (x GCam)", $cam.tuningParams.gcam84_rob_noise_mult, 0.25...4.0, "%.2f",
                         "Scales the noise estimate used by the guide and the rejection (GCam x1). Higher = tolerates more difference (rejects less).")
-        gcam63TuningRow("Accumulated weight scale (x GCam)", $cam.tuningParams.gcam63_rob_wscale_mult, 0.25...4.0, "%.2f",
+        gcam84TuningRow("Accumulated weight scale (x GCam)", $cam.tuningParams.gcam84_rob_wscale_mult, 0.5...2.0, "%.2f",
                         "Scales the frame-count normalisation of the accumulated mask (GCam x1: 15 for 4..15 frames); changes where the demosaic fallback blends in.")
     }
 
     /// Google's alignment-corruption hook, reproduced exactly: merges the shot twice (robustness on / off).
-    private var gcam63StressSection: some View {
+    private var gcam84StressSection: some View {
         Section(header: Text("Robustness stress test")) {
-            Toggle("Robustness stress test (Google's alignment corruption)", isOn: $cam.tuningParams.gcam63_stress)
-            Text("Switches on Google Camera 6.3's own debug hook that corrupts the alignment before the merge (reproduced bit-exactly): a fraction of the tiles is thrown about 64 px off at random and every tile vector gets random noise. The shot is then merged twice with the SAME corrupted alignment: robustness on (_stress_robustON) and robustness off (_stress_robustOFF), so you can see what the rejection catches. Saved masks are the robustness-on run's. Off by default.")
+            Toggle("Robustness stress test (Google's alignment corruption)", isOn: $cam.tuningParams.gcam84_stress)
+            Text("Switches on Google Camera 8.4's own debug hook (at the start of ConvertAlignment) that corrupts the alignment before the merge (reproduced bit-exactly): a fraction of the tiles is thrown about 64 px off at random and every tile vector gets random noise. The shot is then merged twice with the SAME corrupted alignment: robustness on (_stress_robustON) and robustness off (_stress_robustOFF), so you can see what the rejection catches. Saved masks are the robustness-on run's. Off by default.")
                 .font(.footnote).foregroundColor(.secondary)
-            if cam.tuningParams.gcam63_stress {
-                gcam63StressControls
+            if cam.tuningParams.gcam84_stress {
+                gcam84StressControls
             }
         }
     }
 
     @ViewBuilder
-    private var gcam63StressControls: some View {
+    private var gcam84StressControls: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text("Corrupted tile fraction")
                 Spacer()
-                Text(String(format: "%.1f %%", Double(cam.tuningParams.gcam63_stress_p) * 100.0))
+                Text(String(format: "%.1f %%", Double(cam.tuningParams.gcam84_stress_p) * 100.0))
                     .foregroundColor(.secondary)
                     .monospacedDigit()
             }
-            Slider(value: $cam.tuningParams.gcam63_stress_p, in: 0.0...1.0)
+            Slider(value: $cam.tuningParams.gcam84_stress_p, in: 0.0...1.0)
         }
         Text("Google's corrupted-fraction flag: each tile is thrown 64 x N(0,1) px off with this probability (default 20 %).")
             .font(.footnote).foregroundColor(.secondary)
-        ispRow("Vector noise \u{03C3} (px)", $cam.tuningParams.gcam63_stress_sigma, 0.0...8.0, "%.2f")
+        ispRow("Vector noise \u{03C3} (px)", $cam.tuningParams.gcam84_stress_sigma, 0.0...8.0, "%.2f")
         Text("Google's noise flag: N(0,1) times this many pixels added to every tile vector (default 1.0).")
             .font(.footnote).foregroundColor(.secondary)
         Button("Reset stress test to defaults") {
-            cam.tuningParams.resetGcam63Stress()
+            cam.tuningParams.resetGcam84Stress()
         }
     }
 
     /// GCam-style mask PNGs saved to Photos beside the output.
-    private var gcam63MaskSection: some View {
+    private var gcam84MaskSection: some View {
         Section(header: Text("Robustness mask")) {
-            Toggle("Save robustness mask", isOn: $cam.tuningParams.gcam63_sabre_save_mask)
-            Text("Saves GCam-style masks to Photos beside the output: per comparison frame the rejection weight and the dilated weight (white = merged), and the fraction of frames merged.")
+            Toggle("Save robustness mask", isOn: $cam.tuningParams.gcam84_sabre_save_mask)
+            Text("Saves GCam-style masks to Photos beside the output: per comparison frame the rejection weight and the dilated weight (white = merged), the fraction of frames merged and the merge count map.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
@@ -1214,10 +1230,10 @@ struct CameraView: View {
                     Toggle("Shutter Sound", isOn: $cam.shutterSoundEnabled)
                 }
                 unlimitedShootingSection
-                gcam63LibrarySection
-                gcam63RobustnessSection
-                gcam63MaskSection
-                gcam63StressSection
+                gcam84LibrarySection
+                gcam84RobustnessSection
+                gcam84MaskSection
+                gcam84StressSection
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
