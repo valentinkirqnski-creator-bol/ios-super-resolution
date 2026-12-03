@@ -47,7 +47,41 @@ The SABRE engine uses both through `core/gcam63/sabre/sabre63_finish_glue.h` (`p
   `params_note` (provenance: "generated (GCam AE / curves / tables): net gain .., HDR ratio .., haze .., n exposures"
   or "STUB FALLBACK (...)"), `ms_params`, peak bytes of the port's buffers, time.
 * Backend: Metal (`gf63_metal.mm`); if Metal setup fails (device, runtime compile) -> CPU (`gf63_cpu.cpp`).
-  `gcam63_finish_to_jpeg_ex(..., backend = 1, ...)` forces the CPU.
+  `gcam63_finish_to_jpeg_ex(..., backend = 1, ...)` forces the CPU. If the Metal run fails or its output fails the
+  empty-output guard, the whole finishing is re-run on the CPU (see "Empty-output guard").
+
+## Empty-output guard, CPU re-run, diagnostics (2026-12-03)
+Reported on the iPhone 15 Pro: app 2x (48 MP, no RAISR) + JPEG gave an all-black JPEG with no error, while 1x was
+correct and the PC mirror gives GCam's bytes for the same path (burst12 full2x 8841224 B). Cause not found by
+inspection (see the audit below), so the finishing now checks its own output and reports what the GPU did:
+* every stage boundary of the pipeline's dump hook (`yuv_y`, `luma_dn`, `box`, `chroma_dn`, `ccm`, `fusion`, `post`,
+  `guided`, `final_rgb`) is synced and summarised (min / max / mean / % exact zeros / how many of 16 equal segments
+  are entirely 0 -- a region a kernel never wrote reads 0 on Metal). Bit-exactness unaffected (syncs only).
+* guard (`gf63_finish.cpp`): with the merged input's per-row mean signal (crop, every 4th pixel), the output is
+  EMPTY if a 64-row stripe of the final RGB (or of the full-res Y planes `yuv_y` / `luma_dn`) is exact zeros while its
+  input rows have mean signal > 1e-2 (~154 DN above black), or if everything is 0 while the input's mean signal is
+  > 2e-3 (~31 DN). GCam's finishing never maps lit input to exact (0, 0, 0) (AE / tone curve lift; crushed blacks
+  sit far below these levels), and the Y planes are signed and noisy, so real images do not trigger it (burst12 1x /
+  full2x: ok).
+* GPU run failed or EMPTY -> the Metal device is destroyed (frees its buffers), the whole finishing runs again on the
+  CPU device (the same kernel source; bit-identical by construction) -> `Gcam63FinishStats::cpu_fallback`,
+  `guard_fired`, `backend_note`. CPU result EMPTY too -> the call fails ("the finishing produced an empty (black)
+  image ...") and the app keeps the SABRE DNG and says so.
+* `Gcam63FinishStats::diag`: the text above per run + the device line (`Gf63Dev::info`: Metal device name,
+  maxBufferLength, currentAllocatedSize, recommendedMaxWorkingSetSize, dispatch / command-buffer counts, total and
+  longest command-buffer GPU time, every kernel's threadExecutionWidth / maxTotalThreadsPerThreadgroup, and NOTES:
+  allocation failures / > maxBufferLength, unaligned bind offsets, setBytes > 4 KB, failed command buffers), peak and
+  largest buffer. The app puts it into the JPEG's COM segment and, when a guard fired, into
+  Documents/<time>_gcam63_diag.txt (core/gcam63/sabre/README.md "Empty-output guards").
+* PC test: `tools/gcam63_sabre/sabre63_jpeg_pc --broken-finish KERNEL` (the "GPU" = the CPU device dropping every
+  dispatch of KERNEL, via the test-only `gf63_test_primary_dev` hook): `gu_out` / `blf` (full2x) and `r_final` (1x)
+  -> guard fires, the CPU re-run gives GCam's bytes (8841224 / 9185985 B).
+* 48 MP audit (no defect found): every int index / plane offset in the kernels and the orchestration is < 2^31 at
+  8064 x 6048 (largest: the u8 RGB, 146.3 M elements); largest single buffer 146.3 MB, peak 433 MB (full2x; 332 MB
+  1x->RAISR); all bind offsets are multiples of 16; params structs < 4 KB; no ushort / short size fields; no
+  size-dependent code path (the same kernels as 1x). PC runs with every buffer between PAGE_NOACCESS guard pages
+  (once abutting the end, once the start; zero-filled like Metal) and the SABRE engine's buffers likewise: no access
+  outside any buffer, JPEGs byte-identical (1x and full2x).
 * No large locals anywhere on the call path (iOS processing-queue / GCD stacks are 512 KB): tables live in
   std::vector / unique_ptr (the generators' ShotParams ~46 KB is heap-allocated; port_gen.py rewrites the
   reference's 8-16 KB curve locals to vectors).
@@ -206,6 +240,9 @@ in double); Apple's double libm is expected to be correctly rounded for these ar
 `params_note` net gain / HDR ratio / haze of burst12 1x must read 0.884739 / 3.51501 / 18.2557).
 
 ## Not compile-verified (Windows only)
+* 2026-12-03: `gf63_metal.mm`'s diagnostics (`info()`: `dev_.name`, `maxBufferLength`, `currentAllocatedSize`,
+  `recommendedMaxWorkingSetSize` under `@available(iOS 16.0, macOS 10.12, *)`, `GPUStartTime` / `GPUEndTime`, the
+  notes) -- the .cpp side of the guard / CPU re-run is g++-built and PC-tested.
 * `gf63_metal.mm` (Objective-C++ / Metal API; iOS 18 `mathMode` guarded by SDK version) and the runtime MSL compile
   of `gf63_kernels_src.h` (MSL syntax: address spaces, constant-to-thread struct copies, `constant int` array,
   `as_type`, no 64-bit ints, no reserved identifiers like `half`). The PC compiles the same source as C++ only.

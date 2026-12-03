@@ -33,9 +33,33 @@ Beside the output path `<stem>.dng` (`sabre63_app.h`):
 * Provenance (app glue only, sabre63_app.cpp): every DNG's IFD0 Software (0x0131) = "FuzeFrame GCam 6.3 SABRE replica
   (<git short hash from CI's GITHUB_SHA, else the compile date>), mode 1x|2x" (+ the stress-test run); the JPEG
   gets the same string as EXIF Software (APP1 inserted after GCam's JFIF APP0, + Orientation from the DNG tags) and a
-  COM segment; the entropy-coded data stays GCam's byte for byte (checked: pixels identical after decoding).
+  COM segment (provenance string + the run's diagnostics, below; <= 60000 bytes); the entropy-coded data stays GCam's
+  byte for byte (checked: pixels identical after decoding).
 * Failure report: SRBridge.mm writes `<yyyyMMdd-HHmmss>_gcam63_error.txt` to the app's Documents (Files app) with the
-  full `why` (Metal compile log included), device, GPU, library status, ALU blob size, mode and the frames.
+  full `why` (Metal compile log included; for an engine failure also the engine's diagnostics), device, GPU, library
+  status, ALU blob size, mode and the frames.
+
+## Empty-output guards + diagnostics (2026-12-03; the black 2x JPEG on the iPhone 15 Pro)
+* Engine (`run_sabre63`, `EngineResult::empty_output / diag`): after each merge band (on the device's own buffers) it
+  counts output pixels whose fp16 weight sum is 0 in any channel (impossible when the merge ran: the base frame's taps
+  give every channel weight > 0; 0 on burst12 1x / full2x), all-zero colour bands of the normalised texture,
+  non-finite values, and the u16 output's min / max / mean / zeros / <= black. Any zero-weight pixel, any all-zero
+  band or no output value above black (1024) -> the GPU returned zeros: the DNG is aborted and the run FAILS with
+  "the GPU (Metal) returned an empty merge (...): nothing was saved" + the diagnostics (never a black DNG).
+  `diag` (also on success): device line (`SabreDevice::info`: Metal name, maxBufferLength, currentAllocatedSize,
+  recommendedMaxWorkingSetSize, dispatch / command-buffer counts and GPU times, threadgroup limits per kernel, NOTES:
+  allocation failures, failed command buffers, ALU blob copied instead of mapped), device buffer total / largest /
+  ALU blob size, the statistics above and the GPU self-check result.
+* Finishing: its own guard + CPU re-run (core/gcam63/finish/README.md "Empty-output guard").
+* App (`sabre63_app.cpp`): the JPEG's COM = provenance + SABRE diag + finishing diag; `hhsr::gcam63_last_run_diag(&guard)`
+  returns the last run's text and whether a guard fired (finishing CPU re-run, or SABRE's empty merge); SRBridge then
+  also writes `<yyyyMMdd-HHmmss>_gcam63_diag.txt` to Documents (header as the failure report + the diagnostics); its
+  name is `gcam63LastReportName` when no failure report was written. Swift unchanged.
+* To send: Files > On My iPhone > FuzeFrame > `*_gcam63_diag.txt` / `*_gcam63_error.txt`, or the JPEG's comment
+  (`exiftool -Comment x.jpg`; export the unmodified original from Photos -- re-encoded exports may drop it).
+* PC: `sabre63_jpeg_pc --diag` prints both texts; `--broken-merge Y0` drops the merge of the band at row Y0 -> the
+  engine fails with the message above (burst12 1x, Y0 768: 1032192 pixels = one 256-row band without weight, the
+  self-check also reports 756 differing texels; no DNG written).
 * finishing crop: the engine's image is rect A; GCam's merge buffer is rect B (rect A + tile padding; 1x burst12:
   x -24..4056, y -32..3056), whose padding GCam's resolve leaves 0 (checked on Google's run). GCam's finishing reads it
   (1x: the 4032 -> 4096 pad takes the 24 columns right of rect A), so at 1x the app hands it `rect_b_merge()` (zero

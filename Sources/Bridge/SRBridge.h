@@ -43,7 +43,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// File name of the failure report written for the last processed burst (<yyyyMMdd-HHmmss>_gcam63_error.txt in the
 /// app's Documents folder, visible in the Files app), or empty if none was written. Written when SABRE could not run
 /// (the full reason, incl. a Metal compile log, the device, the library status and the frames) or when its JPEG
-/// finishing failed.
+/// finishing failed. When an empty-output guard fired (the GPU returned zeros: the finishing was re-run on the CPU,
+/// or SABRE refused to save a black DNG) a diagnostics file <yyyyMMdd-HHmmss>_gcam63_diag.txt is written as well; its
+/// name is returned here when no failure report was written.
 + (NSString *)gcam63LastReportName;
 
 @end

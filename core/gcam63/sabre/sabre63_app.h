@@ -37,6 +37,13 @@ struct Gcam63CaptureMeta {           // of the base frame (frame 0)
     int cfa[2][2] = {{2, 1}, {1, 0}};// 0 R, 1 G, 2 B
 };
 
+// Diagnostics of the last run (plain text, a few KB: device / limits, buffer sizes, SABRE's merge / output statistics
+// and GPU self-check, the finishing's per-stage statistics and empty-output guard; also appended to the JPEG's COM
+// segment). *guard_fired: an empty-output guard fired in the last run (the GPU returned zeros: the finishing re-ran on
+// the CPU, or SABRE refused to save a black DNG) -- SRBridge then writes Documents/<time>_gcam63_diag.txt.
+// Returns AND clears it (a burst that stops before the engine never reports an older run). One burst at a time.
+std::string gcam63_last_run_diag(bool *guard_fired);
+
 Image process_burst_gcam63_sabre_paths(const std::vector<std::string> &paths, const Config &cfg, const std::string &dng_path,
                                        const ProgressFn &progress, std::string *why, std::string *finish_error);
 Image process_burst_gcam63_sabre_capture(const std::vector<Gcam63CaptureFrame> &frames, const Gcam63CaptureMeta &meta,

@@ -107,6 +107,14 @@ struct EngineResult {
     long long verify_checked = 0, verify_mismatch = 0;   // GPU self-check (texel values compared / differing)
     std::string verify_first;                           // the first mismatch, for the log
     double seconds = 0;
+    // Empty-output guard: the merge must give every output pixel a non-zero weight sum in all three channels (the
+    // base frame's taps alone guarantee it), no band of the normalised texture may be all zero, and the output must
+    // have values above black. If not, the GPU returned zeros: run_sabre63 fails (no DNG) with a clear message and
+    // sets empty_output.
+    bool empty_output = false;
+    // diagnostics (plain text, ~1-2 KB): device info / limits, buffer sizes, statistics of the merge accumulators, the
+    // normalised texture and the u16 output, the GPU self-check, the guard's verdict. Filled on success and failure.
+    std::string diag;
 };
 
 // frames: decoded raw frames (file order, frame 0 = base), all the same size, BGGR (the reference's shader variant).

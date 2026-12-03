@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <thread>
@@ -80,6 +81,13 @@ bool lut_exact(const std::vector<float> &lut) {
     return true;
 }
 
+// fp16 bits -> float (diagnostics only)
+float half_bits_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, m = h & 1023;
+    const float v = e == 0 ? std::ldexp((float)m, -24) : (e == 31 ? HUGE_VALF : std::ldexp((float)(m | 1024), e - 25));
+    return (h & 0x8000) ? -v : v;
+}
+
 }  // namespace
 
 bool read_burst_dir(const std::string &dir, int max_frames, std::vector<RawFrame> &frames, std::vector<std::string> &files,
@@ -106,7 +114,46 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
     res = EngineResult();
     auto progress = [&](const std::string &s, float f) { if (opt.progress) opt.progress(s, f); };
     std::vector<SbBuf> owned;   // released at the end
+    // ---- diagnostics (EngineResult::diag) and the empty-output guard's counters
+    size_t dg_total = 0, dg_max = 0, dg_alu = 0;
+    long long dg_zero_w = 0, dg_norm_zero = 0, dg_norm_nonfinite = 0, dg_norm_n = 0;
+    long long dg_out_n = 0, dg_out_zero = 0, dg_out_black = 0;
+    int dg_bands = 0, dg_empty_bands = 0, dg_first_empty = -1, dg_first_zero_w = -1;
+    unsigned dg_out_min = 65535, dg_out_max = 0;
+    double dg_out_sum = 0.0;
+    float dg_norm_max = 0.0f;
+    auto make_diag = [&](const std::string &verdict) {
+        std::string d;
+        char b[512];
+        std::snprintf(b, sizeof b, "SABRE %s: %d frames %dx%d -> %dx%d, snr %.2f, align tile %d\n",
+                      opt.mode == Mode::Full2x ? "full2x" : "1x", res.frames, res.W, res.H, res.OW, res.OH, (double)res.snr,
+                      res.align_tile);
+        d += b;
+        const std::string inf = dev.info();
+        d += "  device: " + (inf.empty() ? std::string(dev.name()) : inf) + "\n";
+        std::snprintf(b, sizeof b, "  device buffers: %.1f MB (all live until the end), largest %.1f MB, ALU blob %.1f MB\n",
+                      dg_total / 1048576.0, dg_max / 1048576.0, dg_alu / 1048576.0);
+        d += b;
+        std::snprintf(b, sizeof b, "  merge: %d bands, pixels with a zero weight sum %lld (first row %d)\n", dg_bands, dg_zero_w,
+                      dg_first_zero_w);
+        d += b;
+        std::snprintf(b, sizeof b,
+                      "  normalised: %lld colour values, zeros %.4f%%, non-finite %lld, max %.4g, all-zero bands %d (first row %d)\n",
+                      dg_norm_n, dg_norm_n ? 100.0 * (double)dg_norm_zero / (double)dg_norm_n : 0.0, dg_norm_nonfinite,
+                      (double)dg_norm_max, dg_empty_bands, dg_first_empty);
+        d += b;
+        std::snprintf(b, sizeof b, "  output u16: %lld values, min %u max %u mean %.2f, zeros %lld, <= black %lld\n", dg_out_n,
+                      dg_out_n ? dg_out_min : 0u, dg_out_max, dg_out_n ? dg_out_sum / (double)dg_out_n : 0.0, dg_out_zero,
+                      dg_out_black);
+        d += b;
+        std::snprintf(b, sizeof b, "  GPU self-check: %lld of %lld texels differ%s%s\n", res.verify_mismatch, res.verify_checked,
+                      res.verify_first.empty() ? "" : "; first: ", res.verify_first.substr(0, 200).c_str());
+        d += b;
+        d += "  " + verdict + "\n";
+        return d;
+    };
     auto fail = [&](const std::string &m) {
+        res.diag = make_diag("failed: " + m.substr(0, 400));
         for (auto &b : owned) dev.release(b);
         LIB.release();
         res.ok = false;
@@ -115,7 +162,11 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
     };
     auto alloc = [&](size_t bytes) -> SbBuf {
         SbBuf b = dev.alloc(bytes);
-        if (b) owned.push_back(b);
+        if (b) {
+            owned.push_back(b);
+            dg_total += bytes;
+            dg_max = std::max(dg_max, bytes);
+        }
         return b;
     };
     // ------------------------------------------------------------ inputs
@@ -185,6 +236,7 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
     // ------------------------------------------------------------ device buffers
     SbBuf b_alu = dev.wrap(alu_blob.data(), alu_blob.mapped_bytes());
     if (!b_alu) return fail("cannot map the ALU tables");
+    dg_alu = alu_blob.mapped_bytes();
     owned.push_back(b_alu);
     SbBuf b_lut = alloc(40 * 4), b_unb = alloc((size_t)std::max(1, uw * uh));
     const std::vector<float> tgx = tc_table(GW), tgy = tc_table(GH), tox = tc_table(OW), toy = tc_table(OH);
@@ -479,6 +531,14 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
                 resolve_sabre_output_rows(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, &dem[(size_t)(a - d0) * OW * 3], 3,
                                           (ptrdiff_t)OW * 3, q, a, b, &out16[(size_t)(a - d0) * OW * 3], 3, (ptrdiff_t)OW * 3);
             });
+            for (const uint16_t v : out16) {   // diagnostics + guard (no value above black = empty)
+                dg_out_min = std::min<unsigned>(dg_out_min, v);
+                dg_out_max = std::max<unsigned>(dg_out_max, v);
+                dg_out_sum += v;
+                dg_out_zero += v == 0;
+                dg_out_black += v <= 1024;
+            }
+            dg_out_n += (long long)out16.size();
             if (!opt.dng_path.empty() && !dng.write_rows(out16.data(), rows)) return false;
             if (opt.keep_rgb) std::memcpy(&res.rgb[(size_t)done * OW * 3], out16.data(), out16.size() * 2);
             if (opt.on_rgb) opt.on_rgb(done, rows, out16.data());
@@ -518,6 +578,32 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
         // append the band's normalised rows, resolve what has its 9-row lookahead
         const uint16_t *nb = (const uint16_t *)b_norm.cpu;
         if (opt.on_acc) opt.on_acc(y0, rows, (const uint16_t *)b_acc.cpu);
+        {   // empty-output guard + diagnostics: every pixel gets weight from the base frame's taps in all three
+            // channels, so a zero weight sum means the merge did not run there; an all-zero colour band = empty
+            const uint16_t *ac = (const uint16_t *)b_acc.cpu;
+            const size_t np = (size_t)OW * rows;
+            long long zn = 0;
+            for (size_t i = 0; i < np; ++i) {
+                const uint16_t *a = ac + i * 6, *v = nb + i * 4;
+                if (!(a[3] & 0x7fff) || !(a[4] & 0x7fff) || !(a[5] & 0x7fff)) {
+                    if (dg_first_zero_w < 0) dg_first_zero_w = y0 + (int)(i / (size_t)OW);
+                    ++dg_zero_w;
+                }
+                for (int c = 0; c < 3; ++c) {
+                    const uint16_t h = (uint16_t)(v[c] & 0x7fff);
+                    if (h == 0) ++zn;
+                    else if (h >= 0x7c00) ++dg_norm_nonfinite;
+                    else dg_norm_max = std::max(dg_norm_max, half_bits_to_float(h));
+                }
+            }
+            dg_norm_zero += zn;
+            dg_norm_n += (long long)np * 3;
+            ++dg_bands;
+            if (zn == (long long)np * 3) {
+                if (dg_first_empty < 0) dg_first_empty = y0;
+                ++dg_empty_bands;
+            }
+        }
         if (VS > 0) {   // merge of every frame + normalise, on sample texels of the band
             const long long n = (long long)OW * rows;
             for (long long i = (y0 * 7) % VS; i < n; i += VS) {
@@ -549,6 +635,14 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
             nr_y0 = keep_from;
         }
     }
+    if (dg_zero_w > 0 || dg_empty_bands > 0 || dg_out_max <= 1024) {   // the GPU returned zeros: never a black DNG
+        dng.abort();
+        res.empty_output = true;
+        char b[320];
+        std::snprintf(b, sizeof b, "the GPU (%s) returned an empty merge (%lld pixels without merge weight, %d of %d bands all zero, "
+                      "output max %u): nothing was saved", dev.name(), dg_zero_w, dg_empty_bands, dg_bands, dg_out_max);
+        return fail(b);
+    }
     // preview: as-shot white balance, 99th-percentile exposure, sRGB curve (post.py render_preview, simplified)
     {
         std::vector<float> lum((size_t)PW * PH);
@@ -567,10 +661,11 @@ bool run_sabre63(std::vector<RawFrame> &frames, const EngineOptions &opt, SabreD
         res.PH = PH;
     }
     if (!opt.dng_path.empty() && !dng.close(res.preview.data())) return fail("cannot finish the DNG");
+    res.seconds = now_s() - t0;
+    res.diag = make_diag("guard: ok");
     for (auto &b : owned) dev.release(b);
     owned.clear();
     res.ok = true;
-    res.seconds = now_s() - t0;
     progress("SABRE 6.3: done", 1.0f);
     return true;
 }

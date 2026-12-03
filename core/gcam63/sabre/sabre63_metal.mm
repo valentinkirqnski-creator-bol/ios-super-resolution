@@ -13,6 +13,7 @@
 #include "sabre63_metal.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <initializer_list>
 #include <string>
 #include <cstring>
@@ -106,8 +107,16 @@ public:
     const char *name() const override { return "Metal"; }
 
     SbBuf alloc(size_t bytes) override {
-        id<MTLBuffer> b = [dev_ newBufferWithLength:(NSUInteger)std::max<size_t>(bytes, 16) options:MTLResourceStorageModeShared];
-        if (!b) return SbBuf();
+        const size_t n = std::max<size_t>(bytes, 16);
+        if (n > (size_t)dev_.maxBufferLength) {
+            note("buffer of " + std::to_string(n) + " B exceeds maxBufferLength");
+            return SbBuf();
+        }
+        id<MTLBuffer> b = [dev_ newBufferWithLength:(NSUInteger)n options:MTLResourceStorageModeShared];
+        if (!b) {
+            note("newBufferWithLength(" + std::to_string(n) + ") returned nil");
+            return SbBuf();
+        }
         std::memset(b.contents, 0, b.length);   // the engine relies on zero-filled buffers (accumulated mask)
         SbBuf r;
         r.handle = (__bridge_retained void *)b;
@@ -119,8 +128,14 @@ public:
         // the ALU blob is a page-aligned read-only mapping of whole pages (sabre63_alu.h): no copy
         id<MTLBuffer> b = [dev_ newBufferWithBytesNoCopy:const_cast<void *>(data) length:(NSUInteger)bytes
                                                  options:MTLResourceStorageModeShared deallocator:nil];
-        if (!b) b = [dev_ newBufferWithBytes:data length:(NSUInteger)bytes options:MTLResourceStorageModeShared];
-        if (!b) return SbBuf();
+        if (!b) {
+            note("ALU blob: no-copy buffer refused, copied");
+            b = [dev_ newBufferWithBytes:data length:(NSUInteger)bytes options:MTLResourceStorageModeShared];
+        }
+        if (!b) {
+            note("ALU blob: buffer of " + std::to_string(bytes) + " B could not be created");
+            return SbBuf();
+        }
         SbBuf r;
         r.handle = (__bridge_retained void *)b;
         r.cpu = const_cast<void *>(data);
@@ -185,13 +200,42 @@ public:
         bool ok = true;
         for (id<MTLCommandBuffer> c : inflight_) {
             [c waitUntilCompleted];
+            ++cbs_;
+            const double ms = (c.GPUEndTime - c.GPUStartTime) * 1000.0;
+            if (ms > max_cb_ms_) max_cb_ms_ = ms;
+            if (ms > 0.0) gpu_ms_ += ms;
             if (c.status != MTLCommandBufferStatusCompleted) {
                 ok = false;
-                if (why) *why = "Metal command buffer failed (status " + std::to_string((long)c.status) + "): " + ns_error_text(c.error);
+                const std::string e = "Metal command buffer failed (status " + std::to_string((long)c.status) + "): " + ns_error_text(c.error);
+                if (why) *why = e;
+                note(e.substr(0, 300));
             }
         }
         inflight_.clear();
         return ok;
+    }
+    // device + limits, the kernels' SIMD width / max threadgroup size, command-buffer GPU times, oddities
+    std::string info() override {
+        std::string s;
+        @autoreleasepool {
+            s = "Metal " + ns_text(dev_.name) + ", maxBufferLength " + std::to_string((unsigned long long)dev_.maxBufferLength) +
+                " B, currentAllocatedSize " + std::to_string((unsigned long long)dev_.currentAllocatedSize) + " B";
+            if (@available(iOS 16.0, macOS 10.12, *))
+                s += ", recommendedMaxWorkingSetSize " + std::to_string((unsigned long long)dev_.recommendedMaxWorkingSetSize) + " B";
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "; %ld dispatches in %ld command buffers, GPU %.0f ms (longest buffer %.0f ms)", dispatches_,
+                      cbs_, gpu_ms_, max_cb_ms_);
+        s += buf;
+        s += "; threadgroups";
+        id<MTLComputePipelineState> ks[7] = {k_guide_, k_baseref_, k_reject_, k_dilate_, k_accum_, k_merge_, k_norm_};
+        const char *kn[7] = {"guide", "baseref", "reject", "dilate", "accum", "merge", "norm"};
+        for (int i = 0; i < 7; ++i)
+            if (ks[i])
+                s += std::string(" ") + kn[i] + " " + std::to_string((unsigned long)ks[i].threadExecutionWidth) + "/" +
+                     std::to_string((unsigned long)ks[i].maxTotalThreadsPerThreadgroup);
+        if (!notes_.empty()) s += "; NOTES: " + notes_;
+        return s;
     }
 
 private:
@@ -209,8 +253,12 @@ private:
             ++i;
         }
     }
-    static void dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> k, int w, int h) {
+    void note(const std::string &n) {
+        if (notes_.size() < 2000 && notes_.find(n) == std::string::npos) notes_ += (notes_.empty() ? "" : " | ") + n;
+    }
+    void dispatch(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> k, int w, int h) {
         if (w <= 0 || h <= 0) return;
+        ++dispatches_;
         const NSUInteger tw = k.threadExecutionWidth;
         const NSUInteger th = std::max<NSUInteger>(1, k.maxTotalThreadsPerThreadgroup / tw);
         [e dispatchThreads:MTLSizeMake((NSUInteger)w, (NSUInteger)h, 1) threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
@@ -221,6 +269,9 @@ private:
     id<MTLCommandBuffer> cb_ = nil;
     id<MTLComputeCommandEncoder> ce_ = nil;
     std::vector<id<MTLCommandBuffer>> inflight_;
+    std::string notes_;
+    long dispatches_ = 0, cbs_ = 0;
+    double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;
     id<MTLComputePipelineState> k_guide_ = nil, k_baseref_ = nil, k_reject_ = nil, k_dilate_ = nil, k_accum_ = nil,
                                 k_merge_ = nil, k_norm_ = nil;
 };

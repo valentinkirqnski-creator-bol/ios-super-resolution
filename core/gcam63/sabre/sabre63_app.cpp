@@ -55,10 +55,15 @@ int orientation_of(const std::vector<sabre63::DngTag> &tags) {
 void put16(std::vector<uint8_t> &b, uint32_t v) { b.push_back((uint8_t)(v & 0xff)); b.push_back((uint8_t)((v >> 8) & 0xff)); }
 void put32(std::vector<uint8_t> &b, uint32_t v) { put16(b, v & 0xffff); put16(b, v >> 16); }
 
+// Diagnostics of the last run (gcam63_last_run_diag): SABRE's and the finishing's text, and whether a guard fired.
+std::string g_last_diag;
+bool g_last_guard = false;
+
 // Provenance in the finished JPEG: an APP1 Exif segment (IFD0: Orientation if known, Software = the provenance
-// string) and a COM segment with the same string, inserted after the encoder's SOI + JFIF APP0. Pixel data and every
-// other byte of GCam's JPEG stay as they are.
-void add_jpeg_provenance(std::vector<uint8_t> &jpeg, const std::string &software, int orientation) {
+// string) and a COM segment with the provenance string + the run's diagnostics (comment; capped at 60000 bytes),
+// inserted after the encoder's SOI + JFIF APP0. Pixel data and every other byte of GCam's JPEG stay as they are.
+void add_jpeg_provenance(std::vector<uint8_t> &jpeg, const std::string &software, int orientation,
+                         const std::string &comment = std::string()) {
     if (jpeg.size() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) return;
     size_t at = 2;   // after SOI, and after a JFIF APP0 if present
     if (jpeg.size() >= 6 && jpeg[2] == 0xFF && jpeg[3] == 0xE0) at = 4 + (((size_t)jpeg[4] << 8) | jpeg[5]);
@@ -81,10 +86,12 @@ void add_jpeg_provenance(std::vector<uint8_t> &jpeg, const std::string &software
     const uint8_t exif_id[6] = {'E', 'x', 'i', 'f', 0, 0};
     seg.insert(seg.end(), exif_id, exif_id + 6);
     seg.insert(seg.end(), tiff.begin(), tiff.end());
+    std::string com = comment.empty() ? sw : sw + "\n\n" + comment;
+    if (com.size() > 60000) com = com.substr(0, 60000);
     seg.push_back(0xFF); seg.push_back(0xFE);
-    const size_t com_len = 2 + sw.size();
+    const size_t com_len = 2 + com.size();
     seg.push_back((uint8_t)(com_len >> 8)); seg.push_back((uint8_t)(com_len & 0xff));
-    seg.insert(seg.end(), sw.begin(), sw.end());
+    seg.insert(seg.end(), com.begin(), com.end());
     jpeg.insert(jpeg.begin() + (long)at, seg.begin(), seg.end());
 }
 
@@ -99,6 +106,8 @@ bool missing_resource(const Config &cfg, std::string *why) {
 Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::DngTag> &tags, const Config &cfg,
           const std::string &dng_path, const ProgressFn &progress, std::string *why, std::string *finish_error) {
     if (finish_error) finish_error->clear();
+    g_last_diag.clear();
+    g_last_guard = false;
     auto fail = [&](const std::string &m) {
         if (why) *why = m;
         return Image();
@@ -181,8 +190,12 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
         } else {
             ok = sabre63::finish_jpeg(rr, o.mode, meta, cfg.gcam63_lib_path, 0, jpeg, &ferr, &st);
         }
+        // diagnostics: the finishing's text (stage statistics, device, guard) after SABRE's
+        g_last_diag += "finishing of " + base_of(out_dng) + ": " + (ok ? "ok" : "FAILED: " + ferr) +
+                       (st.cpu_fallback ? " (GPU result rejected, CPU re-run)" : "") + "\n" + st.diag;
+        if (st.guard_fired || st.cpu_fallback) g_last_guard = true;
         if (ok) {
-            add_jpeg_provenance(jpeg, software, jpeg_orientation);
+            add_jpeg_provenance(jpeg, software, jpeg_orientation, g_last_diag);
             const std::string jp = stem_of(out_dng) + ".gcam63.jpg";
             FILE *f = std::fopen(jp.c_str(), "wb");
             ok = f && std::fwrite(jpeg.data(), 1, jpeg.size(), f) == jpeg.size();
@@ -198,7 +211,13 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
     };
     o.progress = [&](const std::string &s, float f) { if (progress) progress(s, 0.02f + (stress ? 0.45f : 0.9f) * f); };
     sabre63::EngineResult r;
-    if (!sabre63::run_sabre63(frames, o, *dev, r)) return fail("GCam 6.3 SABRE engine failed: " + (r.why.empty() ? std::string("unknown error") : r.why));
+    if (!sabre63::run_sabre63(frames, o, *dev, r)) {
+        g_last_diag = r.diag;
+        if (r.empty_output) g_last_guard = true;
+        return fail("GCam 6.3 SABRE engine failed: " + (r.why.empty() ? std::string("unknown error") : r.why) +
+                    (r.diag.empty() ? std::string() : "\n\ndiagnostics:\n" + r.diag));
+    }
+    g_last_diag = r.diag;
     char line[256];
     std::snprintf(line, sizeof line, "GCam 6.3 SABRE: %d frames %dx%d -> %dx%d, snr %.2f, %.1f s; GPU self-check %lld/%lld differing",
                   r.frames, r.W, r.H, r.OW, r.OH, r.snr, r.seconds, r.verify_mismatch, r.verify_checked);
@@ -217,7 +236,12 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
         o2.software = provenance + ", stress test, robustness OFF";
         o2.progress = [&](const std::string &s, float f) { if (progress) progress(s + " (robustness off)", 0.48f + 0.45f * f); };
         sabre63::EngineResult r2;
-        if (!sabre63::run_sabre63(frames, o2, *dev, r2)) return fail("stress test, robustness-off run: " + r2.why);
+        if (!sabre63::run_sabre63(frames, o2, *dev, r2)) {
+            g_last_diag += r2.diag;
+            if (r2.empty_output) g_last_guard = true;
+            return fail("stress test, robustness-off run: " + r2.why + (r2.diag.empty() ? std::string() : "\n\ndiagnostics:\n" + r2.diag));
+        }
+        g_last_diag += r2.diag;
         dev.reset();
         std::printf("GCam 6.3 SABRE stress test (p %.4g, sigma %.4g): robustness ON + OFF written\n", (double)o.stress_p,
                     (double)o.stress_sigma);
@@ -232,9 +256,19 @@ Image run(std::vector<sabre63::RawFrame> &frames, const std::vector<sabre63::Dng
 
 }  // namespace
 
+std::string gcam63_last_run_diag(bool *guard_fired) {   // returns and clears (never reported twice)
+    if (guard_fired) *guard_fired = g_last_guard;
+    std::string d;
+    d.swap(g_last_diag);
+    g_last_guard = false;
+    return d;
+}
+
 Image process_burst_gcam63_sabre_paths(const std::vector<std::string> &paths, const Config &cfg, const std::string &dng_path,
                                        const ProgressFn &progress, std::string *why, std::string *finish_error) {
     // the burst in the given order (frame 0 = base), first 8 frames, decoded like the reference (LibRaw + TIFF tags)
+    g_last_diag.clear();   // no stale diagnostics if this burst stops before the engine
+    g_last_guard = false;
     const size_t n = std::min<size_t>(paths.size(), 8);
     if (n < 2) { if (why) *why = "needs at least 2 frames"; return Image(); }
     if (missing_resource(cfg, why)) return Image();
@@ -250,6 +284,8 @@ Image process_burst_gcam63_sabre_paths(const std::vector<std::string> &paths, co
 Image process_burst_gcam63_sabre_capture(const std::vector<Gcam63CaptureFrame> &in, const Gcam63CaptureMeta &meta,
                                          const Config &cfg, const std::string &dng_path, const ProgressFn &progress,
                                          std::string *why, std::string *finish_error) {
+    g_last_diag.clear();   // no stale diagnostics if this burst stops before the engine
+    g_last_guard = false;
     const size_t n = std::min<size_t>(in.size(), 8);
     if (n < 2) { if (why) *why = "needs at least 2 frames"; return Image(); }
     if (missing_resource(cfg, why)) return Image();

@@ -65,9 +65,15 @@ public:
                           int nbinds) = 0;
     // wait for everything enqueued; false on a device error
     virtual bool sync(std::string& err) = 0;
-    size_t live_bytes = 0, peak_bytes = 0;
+    // one-line description for the diagnostics (device name, limits, command-buffer timings); "" if nothing to say
+    virtual std::string info() { return std::string(); }
+    size_t live_bytes = 0, peak_bytes = 0, max_alloc = 0;   // max_alloc: the largest single buffer
 protected:
-    void count_alloc(size_t b) { live_bytes += b; if (live_bytes > peak_bytes) peak_bytes = live_bytes; }
+    void count_alloc(size_t b) {
+        live_bytes += b;
+        if (live_bytes > peak_bytes) peak_bytes = live_bytes;
+        if (b > max_alloc) max_alloc = b;
+    }
     void count_free(size_t b) { live_bytes -= b; }
 };
 
@@ -76,3 +82,6 @@ Gf63Dev* gf63_cpu_dev_create();
 #if defined(__APPLE__)
 Gf63Dev* gf63_metal_dev_create(std::string& why);
 #endif
+// TESTS ONLY (PC): when set, gcam63_finish_to_jpeg_ex (backend 0) uses this as its primary ("GPU") device instead of
+// Metal, so the empty-output guard and its CPU re-run can be exercised without a GPU. nullptr in the app.
+extern Gf63Dev* (*gf63_test_primary_dev)(std::string& why);

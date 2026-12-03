@@ -69,8 +69,18 @@ struct Gcam63FinishStats {
     std::string backend_note;           // why the CPU path was taken, if it was
     std::string params_note;            // parameter provenance ("generated" / "STUB fallback: why" / "dir:...")
     size_t peak_bytes = 0;              // peak of the port's own buffers (device + host tables), excl. merged input
+    size_t max_buffer = 0;              // the largest single device buffer
     double ms_total = 0.0;
     double ms_params = 0.0;             // parameter generation (incl. the library read)
+    // Empty-output guard: after the GPU run the final RGB is checked (all zero, or a 64-row stripe of exact zeros
+    // where the merged input has signal). If it fires, the whole finishing is re-run on the CPU device (the same
+    // kernel source, bit-identical by construction) and cpu_fallback is set; if the CPU result is empty too, the
+    // call fails.
+    bool guard_fired = false;
+    bool cpu_fallback = false;
+    // Diagnostics (plain text, a few KB): device info / limits, per-stage statistics (min / max / mean / zeros) of
+    // each stage's main output, buffer sizes, the guard's verdict, and the same for the CPU re-run if there was one.
+    std::string diag;
 };
 
 // FinishImage's AE on the base frame (meta.base_raw + meta's DNG fields), bit-exact port of GCam's
@@ -88,7 +98,8 @@ bool gcam63_finish_to_jpeg(const uint16_t* merged_rgb, int w, int h, const Gcam6
                            int final_w, int final_h, std::vector<uint8_t>& jpeg_out, std::string& err,
                            Gcam63FinishStats* stats = nullptr);
 
-// Same, choosing the backend explicitly (tests): backend 0 = auto (Metal, CPU fallback), 1 = CPU only.
+// Same, choosing the backend explicitly (tests): backend 0 = auto (Metal, CPU fallback: when Metal is unavailable,
+// or when its output fails the empty-output guard), 1 = CPU only.
 bool gcam63_finish_to_jpeg_ex(const uint16_t* merged_rgb, int w, int h, const Gcam63FinishMeta& meta,
                               const char* lib_path, int final_w, int final_h, int backend,
                               std::vector<uint8_t>& jpeg_out, std::string& err, Gcam63FinishStats* stats);

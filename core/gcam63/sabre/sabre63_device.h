@@ -41,6 +41,8 @@ public:
     // submit the enqueued work (non-blocking) / wait for all submitted work; false if the GPU reported an error
     virtual void commit() = 0;
     virtual bool wait(std::string *why) = 0;
+    // one-line description for the diagnostics (device, limits, command-buffer timings, oddities); "" = nothing
+    virtual std::string info() { return std::string(); }
 };
 
 }  // namespace sabre63

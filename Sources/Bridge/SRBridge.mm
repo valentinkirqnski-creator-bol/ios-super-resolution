@@ -22,7 +22,7 @@ using namespace hhsr;
 static std::string g_gcam63_last_why;
 // Why the GCam 6.3 finishing (JPEG) failed for the last burst although SABRE ran; empty = JPEG written / not requested.
 static std::string g_gcam63_last_finish_error;
-// File name of the last failure report in Documents (<timestamp>_gcam63_error.txt); empty = none for the last burst.
+// File name of the last report in Documents (<timestamp>_gcam63_error.txt, else _gcam63_diag.txt); empty = none.
 static std::string g_gcam63_last_report;
 
 // The engine's preview (sRGB-encoded RGB, 0..1) as a UIImage.
@@ -284,10 +284,11 @@ static std::string DescribeDNGs(NSArray<NSString *> *paths) {
     return std::string(s.UTF8String ? s.UTF8String : "");
 }
 
-// Failure report <yyyyMMdd-HHmmss>_gcam63_error.txt in the app's Documents folder (visible in the Files app:
-// UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace). Returns the file name, or "" if it could not be written.
-static std::string WriteFailureReport(const std::string &what, const std::string &why, const Config &cfg,
-                                      const std::string &input) {
+// Report <yyyyMMdd-HHmmss>_gcam63_<kind>.txt in the app's Documents folder (visible in the Files app:
+// UIFileSharingEnabled + LSSupportsOpeningDocumentsInPlace): kind "error" = failure report, "diag" = diagnostics
+// written when an empty-output guard fired (the GPU returned zeros). Returns the file name, or "" if not written.
+static std::string WriteReport(const char *kind, const std::string &what, const std::string &why, const Config &cfg,
+                               const std::string &input) {
     @autoreleasepool {
         NSURL *docs = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
         if (!docs) return std::string();
@@ -295,7 +296,7 @@ static std::string WriteFailureReport(const std::string &what, const std::string
         df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
         df.dateFormat = @"yyyyMMdd-HHmmss";
         NSDate *now = [NSDate date];
-        NSString *name = [NSString stringWithFormat:@"%@_gcam63_error.txt", [df stringFromDate:now]];
+        NSString *name = [NSString stringWithFormat:@"%@_gcam63_%s.txt", [df stringFromDate:now], kind];
         df.dateFormat = @"yyyy-MM-dd HH:mm:ss ZZZZZ";
 
         struct utsname u;
@@ -311,7 +312,8 @@ static std::string WriteFailureReport(const std::string &what, const std::string
             alu = [NSString stringWithFormat:@"%llu bytes", (unsigned long long)[a fileSize]];
         }
         NSMutableString *t = [NSMutableString string];
-        [t appendString:@"FuzeFrame - GCam 6.3 SABRE replica failure report\n"];
+        [t appendFormat:@"FuzeFrame - GCam 6.3 SABRE replica %@\n",
+                        std::strcmp(kind, "diag") == 0 ? @"diagnostics (empty-output guard)" : @"failure report"];
         [t appendFormat:@"time: %@\n", [df stringFromDate:now]];
         [t appendFormat:@"what: %@\n", StdToNSString(what)];
         [t appendFormat:@"app: %@ (%@)\n", info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"]];
@@ -324,7 +326,7 @@ static std::string WriteFailureReport(const std::string &what, const std::string
                         cfg.gcam63_robustness ? @"on" : @"off", cfg.gcam63_stress ? @"on" : @"off",
                         cfg.gcam63_sabre_save_mask ? @"on" : @"off"];
         [t appendFormat:@"input: %@\n", StdToNSString(input)];
-        [t appendFormat:@"\nreason (full):\n%@\n", StdToNSString(why)];
+        [t appendFormat:@"\n%@:\n%@\n", std::strcmp(kind, "diag") == 0 ? @"diagnostics" : @"reason (full)", StdToNSString(why)];
         NSURL *url = [docs URLByAppendingPathComponent:name];
         if (![t writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:nil]) return std::string();
         return std::string(name.UTF8String ? name.UTF8String : "");
@@ -340,10 +342,20 @@ static bool RecordRun(const Image &preview, const std::string &why, const std::s
     g_gcam63_last_finish_error = ok ? finish_error : std::string();
     g_gcam63_last_report.clear();
     if (!ok)
-        g_gcam63_last_report = WriteFailureReport("GCam 6.3 SABRE could not run; nothing was saved", g_gcam63_last_why, cfg, input);
+        g_gcam63_last_report = WriteReport("error", "GCam 6.3 SABRE could not run; nothing was saved", g_gcam63_last_why, cfg, input);
     else if (!finish_error.empty())
-        g_gcam63_last_report = WriteFailureReport("GCam 6.3 finishing (JPEG) failed; the SABRE DNG was saved instead",
-                                                  finish_error, cfg, input);
+        g_gcam63_last_report = WriteReport("error", "GCam 6.3 finishing (JPEG) failed; the SABRE DNG was saved instead",
+                                           finish_error, cfg, input);
+    // the GPU returned an empty (all-zero) result somewhere: the diagnostics go to <time>_gcam63_diag.txt as well
+    bool guard = false;
+    const std::string diag = gcam63_last_run_diag(&guard);
+    if (guard) {
+        const std::string what = !ok ? "the GPU returned an empty SABRE merge; nothing was saved"
+                                     : "the GPU returned an empty or failed finishing; the JPEG was re-made on the CPU (if it was "
+                                       "written, it is correct)";
+        const std::string name = WriteReport("diag", what, diag, cfg, input);
+        if (g_gcam63_last_report.empty()) g_gcam63_last_report = name;
+    }
     return ok;
 }
 

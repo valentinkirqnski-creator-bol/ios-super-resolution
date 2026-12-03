@@ -94,6 +94,9 @@ public:
     ~Gf63CpuDev() override {
         for (auto& kv : bufs_) std::free(kv.second.p);
     }
+    std::string info() override {
+        return "CPU (the Metal kernels compiled as C++, " + std::to_string(std::thread::hardware_concurrency()) + " hardware threads)";
+    }
     void dispatch(Gf63Kernel k, const void* params, size_t, int gw, int gh, const Gf63Bind* b, int nb) override {
         void* a[12] = {nullptr};
         for (int i = 0; i < nb && i < 12; i++) a[i] = (uint8_t*)ptr(b[i].buf) + b[i].offset;
