@@ -21,7 +21,14 @@ crop) and the finishing's AE (the base frame's crop). There is no further margin
 TileLayout margin around it (zoom2x_2xgrid: A = (2016, 6048, 1512, 4536), B = (1968, 6096, 1472, 4576) in 2x px).
 
 Beside the output path (`sabre84_app.h`): `<stem>.dng` (Adobe layout, LinearRaw 3 x 16 bit, levels = gray_scale x
-DNG black / white: 2112 / 16380 for 12-bit input, the SELECTED base frame's colour tags, IFD0 Software = provenance),
+DNG black / white: 2112 / 16380 for 12-bit input, the SELECTED base frame's colour tags INCLUDING its whole camera
+profile -- ProfileHueSatMap 1/2, ProfileLookTable, calibration signature, copyright, tone curve / encodings if present;
+BaselineExposure = the source's own value -- (live capture: Make / Model / ColorMatrix1 (D65) / AsShotNeutral +
+ColorimetricReference 1 as 88759c3), IFD0 Software = provenance, IFD0 preview rendered from those tags:
+`dng_render_preview`, fixed exposure 2^BaselineExposure),
+Wronski merge (`Config::gcam84_wronski`): the merge goes to the DNG through `resolve84_rows_passthrough` (output gain,
+levels, rounding only; 88759c3's style) unless `Config::gcam84_wronski_resolve` ("GCam resolve after Wronski", default
+off) runs GCam's resolve on it,
 mask (`Config::gcam84_sabre_save_mask`): ONE file, GCam's accumulated robustness mask over all frames,
 `<stem>_gcam84emu_fraction_of_frames_merged.png` (post84.py encoding, the reference's own PNG writer: byte-identical to
 sabre84.exe's; `EngineOptions::masks_accum_only`); the PC mirror still writes the full set (`--masks`: per-frame
@@ -223,8 +230,9 @@ Snapshot 2026-12-03 20:20 of C:/Users/valen/gcam84_repro/sabre (src/, select/, r
 for shot84 / mopt84 / unblocker84 / png84 (gcam84 / gcam84::select kept); contraction pragmas; `lib84.h`: md5 check, no
 exit() (flag `bad`, checked), mmap on Apple, `find_text`; `mopt84.cpp`: fail() flags instead of exit(3), range-checked
 reads; `select84.cpp` / `resolve84.cpp`: ELF view over the engine's mapping (`load_*_mem`), resolve band entry points
-(`resolve84_rows`, `resolve84_rows_needed`, `decimate_merge_count84_rows`); `rawio` / `md5.h` = the 6.3 app copies
-(LibRaw on the heap).
+(`resolve84_rows`, `resolve84_rows_needed`, `decimate_merge_count84_rows`) and the APP-only
+`resolve84_rows_passthrough` (blend weight 0, no demosaic: the Wronski merge without GCam's resolve); `rawio` / `md5.h` =
+the 6.3 app copies (LibRaw on the heap).
 
 ## PC mirror (tools/gcam84_sabre)
 `bash tools/gcam84_sabre/build.sh [OUT]` (`ALU=1` also rebuilds and proves the blob). `sabre84_pc.exe --burst DIR --mode

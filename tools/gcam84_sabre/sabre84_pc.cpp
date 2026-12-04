@@ -15,6 +15,8 @@
 //   --prealign        global pre-alignment (NOT Google's; core/gcam84/sabre/sabre84_engine.h PrealignModel84)
 //   --wronski [KD,KN,KST,KSH]  merge = the Wronski kernel regression of 88759c3 (core/gcam84/wronski; NOT Google's), its
 //                     Metal kernels through msl_shim; k_detail, k_denoise, k_stretch, k_shrink (default 0.17,1,3,1)
+//   --wronski-resolve with --wronski: GCam's resolve runs on the Wronski merge (Config::gcam84_wronski_resolve; default
+//                     off = resolve84_rows_passthrough: output gain / levels / rounding only)
 //   --self K          every frame = a copy of DNG file K (the reference-geometry self-merge for the shift metric)
 //   --green-npy F     the output's green plane (u16, OH x OW) as .npy (shift metric without a DNG on disk)
 //   --set k_detail=V  (also k_denoise, k_stretch, k_shrink) merge-kernel overrides
@@ -137,7 +139,7 @@ int main(int argc, char **argv) {
     std::string lib = "C:/Users/valen/AppData/Local/Temp/claude/b742f57fdf29e2e2/75d997e5-7f0e-41b3-bcd6-cbef711f0996/scratchpad/gcam84_sabre_run/apk/lib/libgcastartup.so";
     std::string alu;
     bool masks = false, masks_app = false, select = true, diag = false, prealign = false;
-    bool wronski = false;
+    bool wronski = false, wronski_resolve = false;
     wr84::Params wprm;
     int self_k = -1, align_tile = 0, hash_w = 0;
     bool pre_affine = true;
@@ -169,6 +171,7 @@ int main(int argc, char **argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-')
                 std::sscanf(next().c_str(), "%f,%f,%f,%f", &wprm.k_detail, &wprm.k_denoise, &wprm.k_stretch, &wprm.k_shrink);
         }
+        else if (a == "--wronski-resolve") wronski_resolve = true;
         else if (a == "--prealign-affine") { prealign = true; pre_affine = true; }
         else if (a == "--prealign-sim") { prealign = true; pre_affine = false; }
         else if (a == "--prealign-cap") pre_cap = std::atof(next().c_str());
@@ -219,6 +222,7 @@ int main(int argc, char **argv) {
              : mode == "zoom2x_2xgrid" ? sabre84::Mode::Zoom2x2xGrid : sabre84::Mode::X1;
     o.prealign = prealign;
     o.wronski = wronski;
+    o.wronski_resolve = wronski_resolve;
     o.wronski_prm = wprm;
     o.wronski_device = [](std::string *) { return wr84::make_shim_device(); };
     o.align_tile = align_tile;

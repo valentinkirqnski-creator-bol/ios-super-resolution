@@ -94,11 +94,15 @@ struct Config {
     float gcam84_k_detail = -1.f, gcam84_k_denoise = -1.f, gcam84_k_stretch = -1.f, gcam84_k_shrink = -1.f;
     // "Wronski merge" (NOT Google's): only SABRE's merge + normalise are replaced by the Wronski et al. kernel regression of
     // the app's commit 88759c3 (core/gcam84/wronski); GCam's frame selection, alignment (+ prealign), robustness masks,
-    // resolve, DNG and finishing are unchanged. Its kernel: k_detail / k_denoise / k_stretch / k_shrink FIXED (no SNR
-    // auto-tune; 88759c3's own SNR lerp still sets D_th / D_tr). The SABRE kernel overrides above do not reach its output.
+    // DNG and finishing are unchanged; GCam's resolve only with gcam84_wronski_resolve (below). Its kernel: k_detail /
+    // k_denoise / k_stretch / k_shrink FIXED (no SNR auto-tune; 88759c3's own SNR lerp still sets D_th / D_tr). The SABRE kernel overrides above do not reach its output.
     bool gcam84_wronski = false;
     float gcam84_wronski_k_detail = 0.17f, gcam84_wronski_k_denoise = 1.0f, gcam84_wronski_k_stretch = 3.0f,
           gcam84_wronski_k_shrink = 1.0f;
+    // "GCam resolve after Wronski": false (default) = the Wronski merge goes to the DNG as is (only GCam's output gain,
+    // black / white level and rounding; 88759c3's DNG style); true = GCam's resolve runs on it (re-demosaic blend where
+    // GCam merged few frames + green-imbalance averaging: softer / "denoised").
+    bool gcam84_wronski_resolve = false;
     // Alignment tile size: 0 = GCam's SNR curve (exact path; 16 in daylight, 32 / 64 in low light), else forced 16 / 32 / 64.
     int gcam84_align_tile = 0;
     // JPEG look in the GCam 8.4 finishing (NOT GCam; 1 = GCam's own finishing byte for byte; JPEG only):

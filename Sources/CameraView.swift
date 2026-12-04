@@ -1300,9 +1300,12 @@ struct CameraView: View {
         let on = cam.tuningParams.gcam84_wronski
         return VStack(alignment: .leading, spacing: 6) {
             Toggle("Wronski merge (88759c3, not Google)", isOn: $cam.tuningParams.gcam84_wronski)
-            Text("Replaces only SABRE's merge with the Wronski et al. kernel regression of FuzeFrame commit 88759c3. GCam's frame selection, alignment and robustness masks stay exactly GCam's and feed it; the result goes through GCam's resolve, DNG and finishing as before. Outputs are stamped \"merge: Wronski (88759c3)\". The four kernel values below are fixed (no SNR auto-tune); the SABRE kernel values above do not apply while this is on.")
+            Text("Replaces only SABRE's merge with the Wronski et al. kernel regression of FuzeFrame commit 88759c3. GCam's frame selection, alignment and robustness masks stay exactly GCam's and feed it; the merge goes to the DNG and finishing without GCam's resolve (88759c3's style) unless \"GCam resolve after Wronski\" is on. Outputs are stamped \"merge: Wronski (88759c3)\". The four kernel values below are fixed (no SNR auto-tune); the SABRE kernel values above do not apply while this is on.")
                 .font(.footnote).foregroundColor(.secondary)
             if on {
+                Toggle("GCam resolve after Wronski", isOn: $cam.tuningParams.gcam84_wronski_resolve)
+                Text("Off (default): the Wronski merge is written to the DNG unchanged, as in 88759c3. On: GCam's resolve runs on it (re-demosaics where GCam merged few frames and averages the greens), which looks softer and more denoised.")
+                    .font(.footnote).foregroundColor(.secondary)
                 ispRow("Wronski k_detail", $cam.tuningParams.gcam84_wronski_k_detail, 0.05...1.0, "%.2f")
                 Text("Base kernel size (default 0.17). Larger = softer and less noisy; smaller = sharper but noisier.")
                     .font(.footnote).foregroundColor(.secondary)

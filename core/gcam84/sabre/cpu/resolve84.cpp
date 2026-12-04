@@ -399,6 +399,35 @@ void resolve84_rows(const uint16_t* tex, int tex_y0, int width, int height, ptrd
                       threads);
 }
 
+// APP (not Google): the resolve with the demosaic blend weight forced to 0 and no demosaic (so no green-imbalance step):
+// out = to_u16(final_black[c] + ((merged * final_gain[c]) * range[c])), the same texture pixel (CFA phase offset, edge
+// clamp), the same float operations in the same order and the same rounding as resolve_rows_impl with b = 0
+// (nb * merged = merged, b * dm = 0). For merges whose texture is already a full-colour estimate (the Wronski merge).
+void resolve84_rows_passthrough(const uint16_t* tex, int tex_y0, int width, int height, ptrdiff_t tex_px_stride,
+                                ptrdiff_t tex_row_stride, const ResolveParams& p, int ys, int ye, uint16_t* out,
+                                ptrdiff_t out_px_stride, ptrdiff_t out_row_stride) {
+    if (width <= 0 || height <= 0 || ye <= ys) return;
+    int oy = 0, ox = 0;
+    cfa_offset(p.bayer, oy, ox);
+    const float white = (float)(int16_t)(uint16_t)(uint32_t)p.white;
+    float range[3];
+    for (int c = 0; c < 3; ++c) range[c] = white - p.final_black[c];
+    for (int y = ys; y < ye; ++y) {
+        const int yi = std::min(std::max(y + oy, 0), height - 1);
+        for (int x = 0; x < width; ++x) {
+            const int xi = std::min(std::max(x + ox, 0), width - 1);
+            const uint16_t* px = tex + (ptrdiff_t)(yi - tex_y0) * tex_row_stride + xi * tex_px_stride;
+            for (int c = 0; c < 3; ++c) {
+                float v = half_to_float(px[c]);
+                v = v * p.final_gain[c];
+                v = v * range[c];
+                v = p.final_black[c] + v;
+                out[(ptrdiff_t)(y - ys) * out_row_stride + x * out_px_stride + c] = to_u16(v);
+            }
+        }
+    }
+}
+
 void resolve84_rows_needed(const ResolveParams& p, int height, int ys, int ye, int* r0, int* r1) {
     int oy = 0, ox = 0;
     cfa_offset(p.bayer, oy, ox);

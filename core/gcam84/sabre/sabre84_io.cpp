@@ -3,6 +3,7 @@
 #include "sabre84_io.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <cstring>
 #include <map>
@@ -93,8 +94,16 @@ DngTag dng_tag_srational(uint16_t code, const std::vector<int32_t> &a) {
 }
 
 std::vector<DngTag> dng_tags_from_source(const std::string &path) {
+    // The camera profile is copied WHOLE. An Adobe profile (e.g. the "Adobe Standard" Lightroom embeds in iPhone DNGs)
+    // is ForwardMatrix + ProfileHueSatMap + ProfileLookTable: its forward matrix is deliberately low in saturation and
+    // the hue/sat map carries the saturation (burst12: sat scale mean 1.41 / 1.34, up to 1.85, value scale ~1.2).
+    // Copying the matrices and the ProfileName without the tables rendered the merge pale (HSV saturation 0.195 vs
+    // 0.411 with 88759c3's tags on the same pixels). 50932 / 50942 / 50940 / 51107-51110 belong to the same profile
+    // (calibration signature, copyright, tone curve, map encodings, BaselineExposureOffset, DefaultBlackRender);
+    // a tag the source lacks is simply not written. BaselineExposure (50730) is the source's own value, unchanged.
     static const uint16_t want[] = {271, 272, 274, 50708, 50721, 50722, 50778, 50779, 50964, 50965, 50727, 50728,
-                                    50730, 50731, 50732, 50734, 50936, 50941, 50827};
+                                    50730, 50731, 50732, 50734, 50936, 50941, 50827,
+                                    50937, 50938, 50939, 50981, 50982, 50932, 50942, 50940, 51107, 51108, 51109, 51110};
     std::vector<DngTag> out;
     FILE *f = std::fopen(path.c_str(), "rb");
     if (!f) return out;
@@ -132,6 +141,307 @@ std::vector<DngTag> dng_tags_from_source(const std::string &path) {
         out.push_back(t);
     }
     return out;
+}
+
+namespace {
+const DngTag *find_tag(const std::vector<DngTag> &tags, uint16_t code) {
+    for (const DngTag &t : tags) if (t.code == code) return &t;
+    return nullptr;
+}
+// value i of a numeric tag (SHORT, LONG, SLONG, (S)RATIONAL, FLOAT, DOUBLE; little-endian bytes); NaN if absent
+double tag_num(const DngTag &t, size_t i) {
+    const uint8_t *p = t.data.data();
+    auto u32 = [&](size_t o) { return (uint32_t)p[o] | (uint32_t)p[o + 1] << 8 | (uint32_t)p[o + 2] << 16 | (uint32_t)p[o + 3] << 24; };
+    const size_t n = t.data.size();
+    switch (t.type) {
+    case 3: return 2 * i + 2 <= n ? (double)(p[2 * i] | p[2 * i + 1] << 8) : NAN;
+    case 4: return 4 * i + 4 <= n ? (double)u32(4 * i) : NAN;
+    case 9: return 4 * i + 4 <= n ? (double)(int32_t)u32(4 * i) : NAN;
+    case 5: case 10: {
+        if (8 * i + 8 > n) return NAN;
+        const uint32_t a = u32(8 * i), b = u32(8 * i + 4);
+        if (!b) return NAN;
+        return t.type == 5 ? (double)a / (double)b : (double)(int32_t)a / (double)(int32_t)b;
+    }
+    case 11: { if (4 * i + 4 > n) return NAN; const uint32_t v = u32(4 * i); float f; std::memcpy(&f, &v, 4); return f; }
+    case 12: { if (8 * i + 8 > n) return NAN; double d; std::memcpy(&d, p + 8 * i, 8); return d; }
+    default: return NAN;
+    }
+}
+bool mat3(const std::vector<DngTag> &tags, uint16_t code, double m[9]) {
+    const DngTag *t = find_tag(tags, code);
+    if (!t || t->count < 9) return false;
+    for (int i = 0; i < 9; ++i) if (!std::isfinite(m[i] = tag_num(*t, (size_t)i))) return false;
+    return true;
+}
+void mul3(const double a[9], const double b[9], double o[9]) {
+    double r[9];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) r[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+    std::memcpy(o, r, sizeof r);
+}
+void mulv(const double m[9], const double v[3], double o[3]) {
+    double r[3];
+    for (int i = 0; i < 3; ++i) r[i] = m[i * 3] * v[0] + m[i * 3 + 1] * v[1] + m[i * 3 + 2] * v[2];
+    std::memcpy(o, r, sizeof r);
+}
+bool inv3(const double m[9], double o[9]) {
+    const double a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5], g = m[6], h = m[7], k = m[8];
+    const double det = a * (e * k - f * h) - b * (d * k - f * g) + c * (d * h - e * g);
+    if (!(std::fabs(det) > 1e-12) || !std::isfinite(det)) return false;
+    const double r[9] = {(e * k - f * h) / det, (c * h - b * k) / det, (b * f - c * e) / det,
+                         (f * g - d * k) / det, (a * k - c * g) / det, (c * d - a * f) / det,
+                         (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det};
+    std::memcpy(o, r, sizeof r);
+    return true;
+}
+// EXIF LightSource -> correlated colour temperature (DNG SDK dng_illuminant_data table, the common ones)
+double illuminant_cct(int code) {
+    switch (code) {
+    case 17: return 2856;   // standard light A
+    case 3: case 24: return 3200;   // tungsten / ISO studio tungsten
+    case 18: return 4874;   // standard light B
+    case 19: return 6774;   // standard light C
+    case 20: return 5503;   // D55
+    case 1: case 21: return 6504;   // daylight / D65
+    case 22: return 7504;   // D75
+    case 23: return 5003;   // D50
+    case 2: case 14: return 4230;   // fluorescent / cool white
+    case 12: return 6430;   // daylight fluorescent
+    case 13: return 5040;   // day white fluorescent
+    case 15: return 3450;   // white fluorescent
+    case 4: return 5500;    // flash
+    case 9: return 5500;    // fine weather
+    case 10: return 6500;   // cloudy
+    case 11: return 7500;   // shade
+    default: return 0;
+    }
+}
+// McCamy's CCT from xy (enough to place the white between the two calibration illuminants)
+double xy_cct(double x, double y) {
+    const double n = (x - 0.3320) / (0.1858 - y);
+    return 449.0 * n * n * n + 3525.0 * n * n + 6823.3 * n + 5520.33;
+}
+void bradford(const double src[3], const double dst[3], double o[9]) {
+    static const double B[9] = {0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296};
+    double Bi[9], s[3], d[3];
+    inv3(B, Bi);
+    mulv(B, src, s);
+    mulv(B, dst, d);
+    double D[9] = {d[0] / s[0], 0, 0, 0, d[1] / s[1], 0, 0, 0, d[2] / s[2]};
+    mul3(Bi, D, o);
+    mul3(o, B, o);
+}
+// camera RGB -> XYZ (D50) as a DNG reader builds it (see dng_camera_to_srgb); *w1_out = weight of calibration illuminant 1
+bool camera_to_pcs(const std::vector<DngTag> &tags, const float neutral_in[3], double cam_to_pcs[9], double *w1_out) {
+    double cm1[9], cm2[9], fm1[9], fm2[9];
+    const bool has_cm1 = mat3(tags, 50721, cm1), has_cm2 = mat3(tags, 50722, cm2);
+    const bool has_fm1 = mat3(tags, 50964, fm1), has_fm2 = mat3(tags, 50965, fm2);
+    if (!has_cm1 && !has_cm2) return false;
+    const DngTag *ti1 = find_tag(tags, 50778), *ti2 = find_tag(tags, 50779);
+    const double t1 = ti1 ? illuminant_cct((int)tag_num(*ti1, 0)) : 0, t2 = ti2 ? illuminant_cct((int)tag_num(*ti2, 0)) : 0;
+    // AnalogBalance (applied to the stored pixels already: DNG camera neutral = AB * reference neutral)
+    double ab[3] = {1, 1, 1};
+    if (const DngTag *t = find_tag(tags, 50727))
+        for (int i = 0; i < 3; ++i) { const double v = tag_num(*t, (size_t)i); if (std::isfinite(v) && v > 0) ab[i] = v; }
+    double neu[3];
+    for (int i = 0; i < 3; ++i) {
+        neu[i] = std::isfinite(neutral_in[i]) && neutral_in[i] > 0 ? neutral_in[i] : 1.0;
+    }
+    const double nmax = std::max(neu[0], std::max(neu[1], neu[2]));
+    for (double &v : neu) v /= nmax;
+    // weight of illuminant 1 at the as-shot white (DNG spec: linear in inverse CCT, clamped), found by iteration
+    const bool dual = has_cm1 && has_cm2 && t1 > 0 && t2 > 0 && t1 != t2;
+    double w1 = has_cm1 ? 1.0 : 0.0;
+    auto blend = [&](const double a[9], const double b[9], double w, double o[9]) { for (int i = 0; i < 9; ++i) o[i] = w * a[i] + (1 - w) * b[i]; };
+    double cm[9];
+    blend(has_cm1 ? cm1 : cm2, has_cm2 ? cm2 : cm1, w1, cm);
+    for (int it = 0; dual && it < 30; ++it) {
+        blend(cm1, cm2, w1, cm);
+        double abcm[9] = {ab[0] * cm[0], ab[0] * cm[1], ab[0] * cm[2], ab[1] * cm[3], ab[1] * cm[4], ab[1] * cm[5],
+                          ab[2] * cm[6], ab[2] * cm[7], ab[2] * cm[8]};
+        double inv[9], X[3];
+        if (!inv3(abcm, inv)) return false;
+        mulv(inv, neu, X);
+        const double s = X[0] + X[1] + X[2];
+        if (!(s > 0)) break;
+        const double T = xy_cct(X[0] / s, X[1] / s);
+        const double lo = std::min(t1, t2), hi = std::max(t1, t2);
+        const double Tc = std::min(hi, std::max(lo, T));
+        const double w = (1.0 / Tc - 1.0 / t2) / (1.0 / t1 - 1.0 / t2);
+        if (std::fabs(w - w1) < 1e-7) { w1 = w; break; }
+        w1 = w;
+    }
+    if (dual) blend(cm1, cm2, w1, cm);
+    static const double D50[3] = {0.9642, 1.0, 0.8249};
+    *w1_out = dual ? w1 : 1.0;
+    const bool has_fm = has_fm1 || has_fm2;
+    if (has_fm) {
+        double fm[9];
+        if (has_fm1 && has_fm2 && dual) blend(fm1, fm2, w1, fm);
+        else std::memcpy(fm, has_fm1 ? fm1 : fm2, sizeof fm);
+        // reference neutral = AB^-1 * camera neutral; CameraToPCS = FM * D * AB^-1, D = diag(1 / reference neutral)
+        double D[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+        for (int i = 0; i < 3; ++i) D[i * 4] = 1.0 / (neu[i] / ab[i]) / ab[i];
+        mul3(fm, D, cam_to_pcs);
+    } else {
+        double abcm[9] = {ab[0] * cm[0], ab[0] * cm[1], ab[0] * cm[2], ab[1] * cm[3], ab[1] * cm[4], ab[1] * cm[5],
+                          ab[2] * cm[6], ab[2] * cm[7], ab[2] * cm[8]};
+        double cam_to_xyz[9], white[3], ca[9];
+        if (!inv3(abcm, cam_to_xyz)) return false;
+        mulv(cam_to_xyz, neu, white);
+        if (!(white[1] > 0)) return false;
+        for (double &v : white) v /= white[1];
+        bradford(white, D50, ca);
+        mul3(ca, cam_to_xyz, cam_to_pcs);
+    }
+    // the camera neutral maps to the PCS white at Y = 1 (DNG SDK normalisation)
+    double y[3];
+    mulv(cam_to_pcs, neu, y);
+    if (!(y[1] > 0)) return false;
+    for (int i = 0; i < 9; ++i) {
+        cam_to_pcs[i] /= y[1];
+        if (!std::isfinite(cam_to_pcs[i])) return false;
+    }
+    return true;
+}
+// XYZ (D50) -> linear sRGB (D65), Bradford-adapted; XYZ (D50) -> linear ProPhoto (ROMM) RGB
+const double kXyzD50ToSrgb[9] = {3.1338561, -1.6168667, -0.4906146, -0.9787684, 1.9161415, 0.0334540,
+                                 0.0719453, -0.2289914, 1.4052427};
+const double kXyzD50ToProPhoto[9] = {1.3459433, -0.2556075, -0.0511118, -0.5445989, 1.5081673, 0.0205351,
+                                     0.0, 0.0, 1.2118128};
+
+// DNG hue/sat/value table (ProfileHueSatMap / ProfileLookTable): dims hue x sat x val, entries (hue shift in degrees,
+// sat scale, val scale), value-major then hue then sat (DNG spec 1.6 / SDK RefBaselineHueSatMap)
+struct HsvTable {
+    int hd = 0, sd = 0, vd = 0;
+    std::vector<float> e;   // hd * sd * vd * 3
+    bool srgb_v = false;    // value encoding 1 (sRGB gamma) for the lookup
+    bool ok() const { return hd >= 1 && sd >= 2 && vd >= 1 && e.size() == (size_t)hd * sd * vd * 3; }
+};
+bool load_table(const std::vector<DngTag> &tags, uint16_t dims_code, uint16_t data_code, uint16_t enc_code, HsvTable &t) {
+    const DngTag *d = find_tag(tags, dims_code), *v = find_tag(tags, data_code);
+    if (!d || !v || d->count < 2) return false;
+    t.hd = (int)tag_num(*d, 0);
+    t.sd = (int)tag_num(*d, 1);
+    t.vd = d->count >= 3 ? (int)tag_num(*d, 2) : 1;
+    if (t.hd < 1 || t.sd < 2 || t.vd < 1 || t.hd > 1000 || t.sd > 1000 || t.vd > 1000) return false;
+    const size_t n = (size_t)t.hd * t.sd * t.vd * 3;
+    if (v->count < n) return false;
+    t.e.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        const double x = tag_num(*v, i);
+        if (!std::isfinite(x)) return false;
+        t.e[i] = (float)x;
+    }
+    if (const DngTag *en = find_tag(tags, enc_code)) t.srgb_v = tag_num(*en, 0) == 1.0;
+    return true;
+}
+float srgb_enc(float l) { l = std::min(1.0f, std::max(0.0f, l)); return l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f; }
+void apply_hsv_table(const HsvTable &t, float rgb[3]) {
+    const float r = rgb[0], g = rgb[1], b = rgb[2];
+    const float mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b)), gap = mx - mn;
+    float h = 0, s = 0, v = mx;
+    if (gap > 0 && mx > 0) {
+        if (r == mx) { h = (g - b) / gap; if (h < 0) h += 6; }
+        else if (g == mx) h = 2 + (b - r) / gap;
+        else h = 4 + (r - g) / gap;
+        s = gap / mx;
+    }
+    const float hs = h * ((float)t.hd / 6.0f), ss = s * (float)(t.sd - 1);
+    int h0 = std::min((int)hs, t.hd - 1);
+    const int h1 = h0 >= t.hd - 1 ? 0 : h0 + 1;
+    const int s0 = std::min((int)ss, t.sd - 2);
+    const float hf = hs - (float)h0, sf = ss - (float)s0;
+    int v0 = 0;
+    float vf = 0;
+    if (t.vd > 1) {
+        const float vv = (t.srgb_v ? srgb_enc(v) : std::min(1.0f, std::max(0.0f, v))) * (float)(t.vd - 1);
+        v0 = std::min((int)vv, t.vd - 2);
+        vf = vv - (float)v0;
+    }
+    float acc[3] = {0, 0, 0};
+    for (int dv = 0; dv < (t.vd > 1 ? 2 : 1); ++dv)
+        for (int dh = 0; dh < 2; ++dh)
+            for (int ds = 0; ds < 2; ++ds) {
+                const float wgt = (t.vd > 1 ? (dv ? vf : 1 - vf) : 1.0f) * (dh ? hf : 1 - hf) * (ds ? sf : 1 - sf);
+                const size_t i = (((size_t)(v0 + dv) * t.hd + (size_t)(dh ? h1 : h0)) * t.sd + (size_t)(s0 + ds)) * 3;
+                for (int c = 0; c < 3; ++c) acc[c] += wgt * t.e[i + (size_t)c];
+            }
+    h += acc[0] * (6.0f / 360.0f);
+    s = std::min(1.0f, s * acc[1]);
+    v = std::min(1.0f, v * acc[2]);
+    h = std::fmod(h, 6.0f);
+    if (h < 0) h += 6.0f;
+    const int i = std::min(5, (int)h);
+    const float f = h - (float)i, p = v * (1 - s), q = v * (1 - s * f), u = v * (1 - s * (1 - f));
+    switch (i) {
+    case 0: rgb[0] = v; rgb[1] = u; rgb[2] = p; break;
+    case 1: rgb[0] = q; rgb[1] = v; rgb[2] = p; break;
+    case 2: rgb[0] = p; rgb[1] = v; rgb[2] = u; break;
+    case 3: rgb[0] = p; rgb[1] = q; rgb[2] = v; break;
+    case 4: rgb[0] = u; rgb[1] = p; rgb[2] = v; break;
+    default: rgb[0] = v; rgb[1] = p; rgb[2] = q; break;
+    }
+}
+}  // namespace
+
+bool dng_camera_to_srgb(const std::vector<DngTag> &tags, const float neutral[3], float out[9]) {
+    double pcs[9], w1 = 1, m[9];
+    if (!camera_to_pcs(tags, neutral, pcs, &w1)) return false;
+    mul3(kXyzD50ToSrgb, pcs, m);
+    for (int i = 0; i < 9; ++i) {
+        if (!std::isfinite(m[i])) return false;
+        out[i] = (float)m[i];
+    }
+    return true;
+}
+
+void dng_render_preview(const std::vector<DngTag> &tags, const float neutral[3], const float *cam, size_t n_px, uint8_t *out) {
+    const float ex = std::exp2(dng_baseline_exposure(tags));
+    double pcs[9], w1 = 1;
+    if (!camera_to_pcs(tags, neutral, pcs, &w1)) {   // no colour matrix: white balance only
+        float g[3];
+        for (int c = 0; c < 3; ++c) g[c] = std::isfinite(neutral[c]) && neutral[c] > 0 ? 1.0f / neutral[c] : 1.0f;
+        const float gmin = std::min(g[0], std::min(g[1], g[2]));
+        for (size_t i = 0; i < n_px; ++i)
+            for (int c = 0; c < 3; ++c) out[i * 3 + (size_t)c] = (uint8_t)std::min(255.0f, srgb_enc(cam[i * 3 + (size_t)c] * g[c] / gmin * ex) * 255.0f + 0.5f);
+        return;
+    }
+    // hue/sat map: map 1 and map 2 blended with the matrices' illuminant weight (DNG spec)
+    HsvTable hs1, hs2, look;
+    const bool has1 = load_table(tags, 50937, 50938, 51107, hs1), has2 = load_table(tags, 50937, 50939, 51107, hs2);
+    HsvTable hs = has1 ? hs1 : hs2;
+    if (has1 && has2) for (size_t i = 0; i < hs.e.size(); ++i) hs.e[i] = (float)(w1 * hs1.e[i] + (1 - w1) * hs2.e[i]);
+    const bool has_hs = has1 || has2;
+    const bool has_look = load_table(tags, 50981, 50982, 51108, look);
+    double to_pp[9], pp_to_srgb[9], pp_to_xyz[9];
+    mul3(kXyzD50ToProPhoto, pcs, to_pp);
+    inv3(kXyzD50ToProPhoto, pp_to_xyz);
+    mul3(kXyzD50ToSrgb, pp_to_xyz, pp_to_srgb);
+    for (size_t i = 0; i < n_px; ++i) {
+        const float *c = cam + i * 3;
+        float p[3];
+        for (int r = 0; r < 3; ++r)
+            p[r] = std::max(0.0f, (float)(to_pp[r * 3] * c[0] + to_pp[r * 3 + 1] * c[1] + to_pp[r * 3 + 2] * c[2]));
+        if (has_hs) apply_hsv_table(hs, p);
+        for (float &v : p) v *= ex;   // exposure ramp (BaselineExposure), then the look table on the exposed values
+        if (has_look) {
+            for (float &v : p) v = std::min(1.0f, v);
+            apply_hsv_table(look, p);
+        }
+        for (int r = 0; r < 3; ++r) {
+            const float l = (float)(pp_to_srgb[r * 3] * p[0] + pp_to_srgb[r * 3 + 1] * p[1] + pp_to_srgb[r * 3 + 2] * p[2]);
+            out[i * 3 + (size_t)r] = (uint8_t)std::min(255.0f, srgb_enc(l) * 255.0f + 0.5f);
+        }
+    }
+}
+
+float dng_baseline_exposure(const std::vector<DngTag> &tags) {
+    const DngTag *t = find_tag(tags, 50730);
+    double v = t ? tag_num(*t, 0) : 0.0;
+    if (const DngTag *o = find_tag(tags, 51109)) { const double b = tag_num(*o, 0); if (std::isfinite(b)) v += b; }
+    return std::isfinite(v) ? (float)v : 0.0f;
 }
 
 void dng_preview_size(int W, int H, int max_side, int &PW, int &PH) {

@@ -108,7 +108,7 @@ std::string merge_text(const Config &cfg) {
     if (!cfg.gcam84_wronski) return "";
     return ", merge: Wronski (88759c3) k_detail " + fmt_g(cfg.gcam84_wronski_k_detail) + " k_denoise " +
            fmt_g(cfg.gcam84_wronski_k_denoise) + " k_stretch " + fmt_g(cfg.gcam84_wronski_k_stretch) + " k_shrink " +
-           fmt_g(cfg.gcam84_wronski_k_shrink);
+           fmt_g(cfg.gcam84_wronski_k_shrink) + (cfg.gcam84_wronski_resolve ? ", + GCam resolve" : ", no GCam resolve");
 }
 // ", JPEG look ..." when any look value differs from GCam's (1)
 std::string look_text(const Config &cfg) {
@@ -194,6 +194,7 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
     o.kern.k_shrink = cfg.gcam84_k_shrink;
     o.align_tile = cfg.gcam84_align_tile;
     o.wronski = cfg.gcam84_wronski;
+    o.wronski_resolve = cfg.gcam84_wronski_resolve;   // default false: the Wronski merge itself is the DNG (88759c3's style)
     o.wronski_prm.k_detail = cfg.gcam84_wronski_k_detail;
     o.wronski_prm.k_denoise = cfg.gcam84_wronski_k_denoise;
     o.wronski_prm.k_stretch = cfg.gcam84_wronski_k_stretch;
@@ -443,6 +444,9 @@ Image process_burst_gcam84_sabre_capture(const std::vector<Gcam84CaptureFrame> &
         for (int i = 0; i < 3; ++i) { nn.push_back((uint32_t)std::llround(meta.neutral[i] * 1000000000.0)); nn.push_back(1000000000u); }
         tags.push_back(sabre84::dng_tag_rational(50728, nn));
     }
+    // ColorimetricReference = 1, as 88759c3's DngStreamWriter wrote it (live capture; with DNG input the source DNG's
+    // own colour / profile tags are copied whole instead, sabre84_io.cpp dng_tags_from_source)
+    tags.push_back(sabre84::dng_tag_short(50831, {1}));
     return run(frames, std::vector<std::string>(), tags, cfg, dng_path, progress, why, finish_error);
 }
 

@@ -88,6 +88,12 @@ void resolve84_rows(const uint16_t* tex, int tex_y0, int width, int height, ptrd
                     ptrdiff_t tex_row_stride, const ResolveParams& p, int ys, int ye, uint16_t* out,
                     ptrdiff_t out_px_stride, ptrdiff_t out_row_stride, int threads = 0);
 void resolve84_rows_needed(const ResolveParams& p, int height, int ys, int ye, int* r0, int* r1);
+// APP (not Google): resolve84_rows with the demosaic blend weight forced to 0 -- no re-demosaic, no green-imbalance
+// step; only final gain, black and white level, rounding and the CFA-phase pixel offset (bit-identical to what
+// resolve84_rows gives where its blend weight is 0). Same texture rows needed as resolve84_rows (a subset suffices).
+void resolve84_rows_passthrough(const uint16_t* tex, int tex_y0, int width, int height, ptrdiff_t tex_px_stride,
+                                ptrdiff_t tex_row_stride, const ResolveParams& p, int ys, int ye, uint16_t* out,
+                                ptrdiff_t out_px_stride, ptrdiff_t out_row_stride);
 // decimate_merge_count84 output rows [i0, i1) (texture rows 4 i0 .. 4 (i1 - 1) + 2 clamped must be held), out = row i0
 void decimate_merge_count84_rows(const uint16_t* tex, int tex_y0, int width, int height, ptrdiff_t tex_px_stride,
                                  ptrdiff_t tex_row_stride, uint16_t* out, int out_width, int i0, int i1,

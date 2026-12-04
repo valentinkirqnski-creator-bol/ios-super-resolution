@@ -351,12 +351,13 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
             std::snprintf(b, sizeof b,
                           "  merge: Wronski (88759c3) on %s: k_detail %.4g k_denoise %.4g k_stretch %.4g k_shrink %.4g, GAT alpha %.6g "
                           "beta %.6g, brightness %.6g sigma %.6g SNR %.4g -> D_th %.6g D_tr %.6g; self-check %lld of %lld differ; "
-                          "pixels with a zero channel weight %lld\n",
+                          "pixels with a zero channel weight %lld; %s\n",
                           res.wronski_device.c_str(), (double)opt.wronski_prm.k_detail, (double)opt.wronski_prm.k_denoise,
                           (double)opt.wronski_prm.k_stretch, (double)opt.wronski_prm.k_shrink, (double)res.wronski_d.alpha,
                           (double)res.wronski_d.beta, (double)res.wronski_d.brightness, (double)res.wronski_d.sigma,
                           (double)res.wronski_d.snr, (double)res.wronski_d.D_th, (double)res.wronski_d.D_tr, res.wronski_mismatch,
-                          res.wronski_checked, res.wronski_den0);
+                          res.wronski_checked, res.wronski_den0,
+                          opt.wronski_resolve ? "GCam resolve after Wronski ON" : "GCam resolve after Wronski OFF (pass-through)");
             d += b;
         }
         if (!dg_notes.empty()) d += "  notes: " + dg_notes + "\n";
@@ -1016,7 +1017,11 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         if (done >= y_end) return true;
         const int y1 = y_end, rows = y1 - done;
         out16.assign((size_t)rows * OW * 3, 0);
-        gcam84::resolve84_rows(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, rp, done, y1, out16.data(), 3, (ptrdiff_t)OW * 3, 0);
+        if (opt.wronski && !opt.wronski_resolve)   // Wronski merge without GCam's resolve (EngineOptions::wronski_resolve)
+            gcam84::resolve84_rows_passthrough(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, rp, done, y1, out16.data(), 3,
+                                               (ptrdiff_t)OW * 3);
+        else
+            gcam84::resolve84_rows(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, rp, done, y1, out16.data(), 3, (ptrdiff_t)OW * 3, 0);
         for (const uint16_t v : out16) {   // diagnostics + guard (no value above black = empty)
             dg_out_min = std::min<unsigned>(dg_out_min, v);
             dg_out_max = std::max<unsigned>(dg_out_max, v);
@@ -1035,7 +1040,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                 const int x = std::min(OW - 1, (int)(((double)px + 0.5) * OW / PW));
                 const uint16_t *v = &out16[((size_t)(y - done) * OW + x) * 3];
                 for (int c = 0; c < 3; ++c)
-                    plin[((size_t)py * PW + px) * 3 + c] = std::max(0.0f, ((float)v[c] - (float)res.black) / pv_range) * pv_g[c];
+                    plin[((size_t)py * PW + px) * 3 + c] = std::max(0.0f, ((float)v[c] - (float)res.black) / pv_range);   // camera RGB
             }
         }
         done = y1;
@@ -1189,19 +1194,15 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         const std::string f = mask_name("merge_count_map.png");
         if (write_png_gray8(f, m.data(), MCW, MCH)) res.mask_files.push_back(f);
     }
-    // preview: as-shot white balance, 99th-percentile exposure, sRGB curve (post84.py render, simplified)
+    // preview (DNG IFD0 + the app's thumbnail), rendered from the DNG's own tags as a raw reader applies them
+    // (sabre84_io.h dng_render_preview): camera matrix with the as-shot white (ForwardMatrix interpolated by
+    // AsShotNeutral, or ColorMatrix^-1 + Bradford), the profile's hue/sat map and look table when the tags carry them,
+    // a FIXED exposure of 2^BaselineExposure (no per-image stretch), sRGB. Was: white balance only + a 99th-percentile
+    // stretch (unsaturated, brightened -- "pale").
     {
-        std::vector<float> lum((size_t)PW * PH);
-        for (size_t i = 0; i < lum.size(); ++i) lum[i] = (plin[3 * i] + plin[3 * i + 1] + plin[3 * i + 2]) / 3.0f;
-        const size_t k99 = lum.empty() ? 0 : (size_t)(0.99 * (double)(lum.size() - 1));
-        if (!lum.empty()) std::nth_element(lum.begin(), lum.begin() + (ptrdiff_t)k99, lum.end());
-        const float sc = lum.empty() ? 1.0f : std::max(lum[k99], 1e-6f);
+        const float neutral[3] = {1.0f / pv_g[0], 1.0f / pv_g[1], 1.0f / pv_g[2]};
         res.preview.resize(plin.size());
-        for (size_t i = 0; i < plin.size(); ++i) {
-            float l = std::min(1.0f, std::max(0.0f, plin[i] / sc * 0.92f));
-            l = l <= 0.0031308f ? 12.92f * l : 1.055f * std::pow(l, 1.0f / 2.4f) - 0.055f;
-            res.preview[i] = (uint8_t)std::min(255.0f, l * 255.0f + 0.5f);
-        }
+        dng_render_preview(dng_tags, neutral, plin.data(), plin.size() / 3, res.preview.data());
         res.PW = PW;
         res.PH = PH;
     }

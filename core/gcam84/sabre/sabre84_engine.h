@@ -99,9 +99,14 @@ struct EngineOptions {
     bool prealign = false;         // global pre-alignment (NOT Google's; off = the exact path)
     // "Wronski merge" (NOT Google's): ONLY the merge + normalise passes are replaced by the Wronski et al. kernel
     // regression of the app's commit 88759c3 (core/gcam84/wronski, bit-identical to 88759c3's merge.cpp / kernels.cpp on
-    // the same inputs); GCam's frame selection, alignment (+ prealign), robustness, resolve, merge-count map, DNG and
-    // finishing are unchanged. It reads GCam's flow textures and dilated weights (wr84_shared.h). Off = the exact path.
+    // the same inputs); GCam's frame selection, alignment (+ prealign), robustness, merge-count map, DNG and finishing
+    // are unchanged. It reads GCam's flow textures and dilated weights (wr84_shared.h). Off = the exact path.
     bool wronski = false;
+    // with wronski: false (default) = GCam's resolve is NOT run on the Wronski texture; the rows only get the resolve's
+    // final gain (undo AWB), black / white level, rounding and CFA-phase offset (cpu/resolve84.h
+    // resolve84_rows_passthrough), as 88759c3's DNG is the merge itself. true = GCam's full resolve (re-demosaic of the
+    // merge's own CFA mosaic blended in where GCam merged few frames + green-imbalance averaging; softer, "denoised").
+    bool wronski_resolve = false;
     wr84::Params wronski_prm;      // k_detail 0.17, k_denoise 1, k_stretch 3, k_shrink 1 fixed; D_th / D_tr 88759c3's SNR lerp
     // its device: Metal (sabre84_app.cpp: wr84::make_metal_device) / the msl_shim (PC); empty or nullptr = the CPU device
     std::function<std::unique_ptr<wr84::Device84>(std::string *why)> wronski_device;

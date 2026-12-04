@@ -107,6 +107,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         if (tuning[@"gcam84_align_tile"]) cfg.gcam84_align_tile = tuning[@"gcam84_align_tile"].intValue;
         // Wronski merge (commit 88759c3's kernel regression in place of SABRE's merge; fixed k values)
         if (tuning[@"gcam84_wronski"]) cfg.gcam84_wronski = tuning[@"gcam84_wronski"].boolValue;
+        if (tuning[@"gcam84_wronski_resolve"]) cfg.gcam84_wronski_resolve = tuning[@"gcam84_wronski_resolve"].boolValue;
         if (tuning[@"gcam84_wronski_k_detail"]) cfg.gcam84_wronski_k_detail = tuning[@"gcam84_wronski_k_detail"].floatValue;
         if (tuning[@"gcam84_wronski_k_denoise"]) cfg.gcam84_wronski_k_denoise = tuning[@"gcam84_wronski_k_denoise"].floatValue;
         if (tuning[@"gcam84_wronski_k_stretch"]) cfg.gcam84_wronski_k_stretch = tuning[@"gcam84_wronski_k_stretch"].floatValue;
@@ -342,6 +343,7 @@ static NSString *TuningOverridesDescription(const Config &cfg) {
         [parts addObject:[NSString stringWithFormat:@"merge: Wronski (88759c3) k %g / %g / %g / %g", (double)cfg.gcam84_wronski_k_detail,
                                                     (double)cfg.gcam84_wronski_k_denoise, (double)cfg.gcam84_wronski_k_stretch,
                                                     (double)cfg.gcam84_wronski_k_shrink]];
+    if (cfg.gcam84_wronski && cfg.gcam84_wronski_resolve) [parts addObject:@"GCam resolve after Wronski"];
     if (cfg.gcam84_look_saturation != 1.f)
         [parts addObject:[NSString stringWithFormat:@"saturation %g", (double)cfg.gcam84_look_saturation]];
     if (cfg.gcam84_look_contrast != 1.f)

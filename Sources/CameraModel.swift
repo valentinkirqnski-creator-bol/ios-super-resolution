@@ -180,6 +180,10 @@ struct TuningParams: Equatable, Codable {
     var gcam84_wronski_k_denoise: Float = 1.0
     var gcam84_wronski_k_stretch: Float = 3.0
     var gcam84_wronski_k_shrink: Float = 1.0
+    /// "GCam resolve after Wronski" (default OFF): OFF = the Wronski merge is written to the DNG as is (88759c3's style);
+    /// ON = GCam's resolve (re-demosaic blend where GCam merged few frames + green averaging) runs on it. Sent as
+    /// "gcam84_wronski_resolve".
+    var gcam84_wronski_resolve: Bool = false
     mutating func resetGcam84Wronski() {
         gcam84_wronski_k_detail = 0.17
         gcam84_wronski_k_denoise = 1.0
@@ -238,6 +242,7 @@ struct TuningParams: Equatable, Codable {
         case gcam84_k_stretch_override, gcam84_k_stretch, gcam84_k_shrink_override, gcam84_k_shrink
         case gcam84_align_tile
         case gcam84_wronski, gcam84_wronski_k_detail, gcam84_wronski_k_denoise, gcam84_wronski_k_stretch, gcam84_wronski_k_shrink
+        case gcam84_wronski_resolve
         case gcam84_look_saturation, gcam84_look_contrast, gcam84_nr_luma, gcam84_nr_chroma
     }
 
@@ -283,6 +288,7 @@ struct TuningParams: Equatable, Codable {
         gcam84_wronski_k_denoise = try c.decodeIfPresent(Float.self, forKey: .gcam84_wronski_k_denoise) ?? gcam84_wronski_k_denoise
         gcam84_wronski_k_stretch = try c.decodeIfPresent(Float.self, forKey: .gcam84_wronski_k_stretch) ?? gcam84_wronski_k_stretch
         gcam84_wronski_k_shrink = try c.decodeIfPresent(Float.self, forKey: .gcam84_wronski_k_shrink) ?? gcam84_wronski_k_shrink
+        gcam84_wronski_resolve = try c.decodeIfPresent(Bool.self, forKey: .gcam84_wronski_resolve) ?? gcam84_wronski_resolve
         gcam84_look_saturation = try c.decodeIfPresent(Float.self, forKey: .gcam84_look_saturation) ?? gcam84_look_saturation
         gcam84_look_contrast = try c.decodeIfPresent(Float.self, forKey: .gcam84_look_contrast) ?? gcam84_look_contrast
         gcam84_nr_luma = try c.decodeIfPresent(Float.self, forKey: .gcam84_nr_luma) ?? gcam84_nr_luma
@@ -2118,6 +2124,7 @@ final class CameraModel: NSObject, ObservableObject {
         tuningDict["gcam84_wronski_k_denoise"] = NSNumber(value: tp.gcam84_wronski_k_denoise)
         tuningDict["gcam84_wronski_k_stretch"] = NSNumber(value: tp.gcam84_wronski_k_stretch)
         tuningDict["gcam84_wronski_k_shrink"] = NSNumber(value: tp.gcam84_wronski_k_shrink)
+        tuningDict["gcam84_wronski_resolve"] = NSNumber(value: tp.gcam84_wronski_resolve)
         tuningDict["gcam84_look_saturation"] = NSNumber(value: tp.gcam84_look_saturation)
         tuningDict["gcam84_look_contrast"] = NSNumber(value: tp.gcam84_look_contrast)
         tuningDict["gcam84_nr_luma"] = NSNumber(value: tp.gcam84_nr_luma)
