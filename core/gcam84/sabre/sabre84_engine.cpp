@@ -748,6 +748,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         sh.white = (float)frames[0].white;
         l88.reset(new hhsr88::L88Aligner());
         std::string why;
+        progress("SABRE 8.4: aligning (88759c3) reference", 0.05f);
         if (!l88->set_reference(sh, (const uint16_t *)b_raw[0].cpu, W, &why)) return fail(why);
         const float fsx = (float)GW / (float)(s.flow_stride * tw), fsy = (float)GH / (float)(s.flow_stride * th);
         auto centres = [](int n, int G, float fs, int j, std::vector<float> &out) {
@@ -770,6 +771,8 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     std::mutex amu;
     std::condition_variable acv;
     std::atomic<int> anext{1};
+    int l88_started = 0;   // align88: frames the old aligner has started (guarded by amu; drives the progress line)
+    int l88_shown = 0;     // align88: the count last reported (main thread only)
     {
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         const int nthreads = std::max(1, std::min(NF - 1, opt.align_threads > 0 ? opt.align_threads : (int)std::min(hw, 4u)));
@@ -783,6 +786,11 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                         gcam84::Flow f = gcam84::align_frame(bp, araw[(size_t)k], prm);
                         if (opt.align88) {   // NOT Google's: 88759c3's displacement at each texel's fetch centre
                             std::lock_guard<std::mutex> lk88(l88_mu);   // the old aligner is run one frame at a time
+                            {
+                                std::lock_guard<std::mutex> lk(amu);
+                                ++l88_started;
+                            }
+                            acv.notify_all();
                             std::string why88;
                             if (!l88->align((const uint16_t *)b_raw[(size_t)k].cpu, W, &why88)) throw std::runtime_error(why88);
                             gcam84::TileField &F = f.field;
@@ -901,7 +909,25 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         progress("SABRE 8.4: frame " + std::to_string(k), 0.06f + 0.5f * (float)(k - 1) / (float)(NF - 1));
         {   // the frame's flow from the alignment workers
             std::unique_lock<std::mutex> lk(amu);
-            acv.wait(lk, [&] { return aout[(size_t)k].done; });
+            if (opt.align88) {   // the old aligner runs one frame at a time: say which, so the UI never looks frozen
+                bool waiting = true;   // re-show the line once when this frame has to wait ("frame k" replaced it)
+                while (!aout[(size_t)k].done) {
+                    if (l88_started != l88_shown || waiting) {
+                        waiting = false;
+                        l88_shown = l88_started;
+                        if (l88_shown > 0) {
+                            lk.unlock();
+                            progress("SABRE 8.4: aligning (88759c3) frame " + std::to_string(l88_shown) + "/" + std::to_string(NF - 1),
+                                     0.06f + 0.5f * (float)(l88_shown - 1) / (float)(NF - 1));
+                            lk.lock();
+                        }
+                        continue;
+                    }
+                    acv.wait(lk);
+                }
+            } else {
+                acv.wait(lk, [&] { return aout[(size_t)k].done; });
+            }
             if (!aout[(size_t)k].err.empty()) { const std::string e = aout[(size_t)k].err; lk.unlock(); return fail(e); }
             if (opt.prealign) res.prealign[(size_t)k] = aout[(size_t)k].pre;
         }
@@ -937,6 +963,10 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     }
     join_align();
     bp = gcam84::BasePyramid();   // the aligner's base pyramid is not needed any more
+    if (l88) {   // align88: the old aligner's reference grey / pyramid and (iOS) its GPU buffers, before the merge
+        l88->release();
+        l88.reset();
+    }
     std::vector<AlignOut>().swap(aout);
     if (opt.on_mask) opt.on_mask("accum", NF - 1, (const uint8_t *)b_accum.cpu, QW, QH);
     {   // post84.py: frac = a / 255 * weight_scale / (N - 1) in float32, u8(rint(clip(frac) * 255))

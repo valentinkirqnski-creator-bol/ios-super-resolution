@@ -6,6 +6,9 @@
 #include "l88_snr_tuning.h"
 #include "l88_debug_utils.h"
 #include "l88_prof.h"
+#ifdef __APPLE__
+#include "l88_metal_gpu.h"
+#endif
 #include <algorithm>
 #include <cmath>
 
@@ -62,7 +65,6 @@ struct L88Aligner::Impl {
     FlowField flow;   // raw tile grid
 
     Image load(const uint16_t *px, int stride) const {   // 88759c3 core/raw_io.cpp normalisation
-        Image img(shot.H, shot.W, 1);
         float sb[2][2], sd[2][2], sw[2][2];
         for (int i = 0; i < 2; ++i)
             for (int j = 0; j < 2; ++j) {
@@ -72,6 +74,20 @@ struct L88Aligner::Impl {
                 if (!(sd[i][j] > 0.f) || !std::isfinite(sd[i][j])) { sb[i][j] = 0.f; sd[i][j] = shot.white > 0 ? shot.white : 65535.f; }
                 sw[i][j] = shot.wb_rgb[c] / shot.wb_rgb[1];
             }
+#ifdef __APPLE__
+        {   // on device 88759c3 decoded every captured frame on the GPU (SRBridge.mm -> metal_decode_raw16_to_float, the
+            // same formula in its raw16_to_float_bayer kernel); the CPU loop below is the fallback
+            float fb[4], fd[4], fw[4];
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j) { fb[i * 2 + j] = sb[i][j]; fd[i * 2 + j] = sd[i][j]; fw[i * 2 + j] = sw[i][j]; }
+            Image g;
+            if (metal_decode_raw16_to_float(px, (size_t)stride * (size_t)shot.H * sizeof(uint16_t), shot.H, shot.W,
+                                            stride * (int)sizeof(uint16_t), fb, fd, fw, 0, 0, shot.H, shot.W, -1, true, g) &&
+                g.h == shot.H && g.w == shot.W && g.data.size() == (size_t)shot.H * (size_t)shot.W)
+                return g;
+        }
+#endif
+        Image img(shot.H, shot.W, 1);
         for (int y = 0; y < shot.H; ++y) {
             const uint16_t *row = px + (size_t)y * stride;
             for (int x = 0; x < shot.W; ++x) {
@@ -87,7 +103,19 @@ struct L88Aligner::Impl {
 };
 
 L88Aligner::L88Aligner() : p_(new Impl) {}
-L88Aligner::~L88Aligner() = default;
+L88Aligner::~L88Aligner() { release(); }
+
+void L88Aligner::release() {
+    if (!p_) return;
+    Impl &I = *p_;
+    I.ref_grey = Image();
+    I.ref_pyr = Pyramid();
+    I.flow = FlowField();
+    clear_align_ref_ica_cache();   // the CPU path's reference gradients / Hessians (and, on iOS, the GPU's)
+#ifdef __APPLE__
+    l88_metal_release_burst();
+#endif
+}
 int L88Aligner::tile_size() const { return p_->tile; }
 
 bool L88Aligner::set_reference(const L88Shot &shot, const uint16_t *ref, int stride, std::string *why) {

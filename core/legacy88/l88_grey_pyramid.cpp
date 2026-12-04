@@ -1,12 +1,12 @@
 // Vendored from FuzeFrame commit 88759c3 (core/grey_pyramid.cpp) for the 'Alignment from 88759c3' option of the GCam 8.4 app.
-// Namespace renamed hhsr -> hhsr88; every __APPLE__ / Metal branch compiled out (CPU path only).
+// Namespace renamed hhsr -> hhsr88. The __APPLE__ (Metal / GCD) branches are 88759c3's own, as on device (GPU alignment: l88_metal_gpu.mm).
 #include "l88_stages.h"
 #include "l88_parallel.h"
 #include <complex>
 #include <cmath>
 #include <vector>
 
-#ifdef L88_NEVER
+#ifdef __APPLE__
 #include "l88_metal_gpu.h"
 #endif
 
@@ -232,11 +232,15 @@ void fftshift2d_real(std::vector<f32>& data, int h, int w) {
 // at native (h,w); no power-of-2 padding.
 // On Apple: Metal GPU only (same math). No CPU fallback.
 Image compute_grey_fft(const Image& raw) {
-#ifdef L88_NEVER
+#ifdef __APPLE__
     Image grey = compute_grey_fft_metal(raw);
     if (grey.h > 0 && grey.w > 0) return grey;
-    return Image();
-#else
+    // l88 (8.4 app): 88759c3 returned an empty grey here (its Metal Stockham FFT made a failure unlikely). The vendored
+    // GPU grey is the MPSGraph path only (iOS 16+), so on failure fall back to the CPU FFT below; drop any pinned grey
+    // so align_metal uploads this one.
+    metal_invalidate_sticky_grey();
+#endif
+    {
     const int h = raw.h, w = raw.w;
     if (h <= 0 || w <= 0) return Image();
     std::vector<std::complex<f32>> buf((size_t)h * w);
@@ -264,13 +268,13 @@ Image compute_grey_fft(const Image& raw) {
         for (int x = 0; x < w; ++x)
             grey.at(y, x) = buf[(size_t)y * w + x].real();
     return grey;
-#endif
+    }
 }
 
 Image compute_grey(const Image& raw, bool bayer_mode, GreyMethod method) {
     if (!bayer_mode) return raw;
     if (method == GreyMethod::FFT) return compute_grey_fft(raw);
-#ifdef L88_NEVER
+#ifdef __APPLE__
     // The decimate path is pure CPU and never pins a grey, so align_metal must
     // not find a stale sticky_grey left by an earlier FFT burst. Dimensions
     // would normally differ (half versus full resolution) and spare us, but
@@ -372,7 +376,7 @@ Pyramid build_pyramid(const Image& grey, const std::vector<int>& factors) {
         if (f == 1 && i == 0) {
             cur = grey;
         } else {
-#ifdef L88_NEVER
+#ifdef __APPLE__
             // Same math as downsample_by / Python cuda_downsample.
             Image gpu_out;
             if (downsample_by_metal(cur, f, gpu_out) && gpu_out.h > 0)

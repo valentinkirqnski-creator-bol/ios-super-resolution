@@ -1,5 +1,5 @@
 // Vendored from FuzeFrame commit 88759c3 (core/parallel.h) for the 'Alignment from 88759c3' option of the GCam 8.4 app.
-// Namespace renamed hhsr -> hhsr88; every __APPLE__ / Metal branch compiled out (CPU path only).
+// Namespace renamed hhsr -> hhsr88. The __APPLE__ (Metal / GCD) branches are 88759c3's own, as on device (GPU alignment: l88_metal_gpu.mm).
 #pragma once
 //
 // Row-parallel for loops. On Apple platforms uses GCD (reuses a worker pool);
@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-#ifdef L88_NEVER
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #endif
 
@@ -24,7 +24,7 @@ inline int resolve_threads(int requested) {
 
 inline void parallel_rows(int rows, int num_threads, const std::function<void(int)>& body) {
     if (rows <= 0) return;
-#ifdef L88_NEVER
+#ifdef __APPLE__
     (void)num_threads;
     dispatch_apply((size_t)rows,
                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),

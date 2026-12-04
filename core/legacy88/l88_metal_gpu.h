@@ -1,5 +1,6 @@
 // Vendored from FuzeFrame commit 88759c3 (core/metal_gpu.h) for the 'Alignment from 88759c3' option of the GCam 8.4 app.
-// Namespace renamed hhsr -> hhsr88; every __APPLE__ / Metal branch compiled out (CPU path only).
+// Namespace renamed hhsr -> hhsr88. On Apple, l88_metal_gpu.mm implements the alignment subset of these functions (plus
+// l88_metal_release_burst below); the rest are declared only, as in 88759c3, and never referenced by the vendored code.
 #pragma once
 //
 // Metal GPU backend for grey-FFT, L2 BM, kernel covariance, robustness, and merge.
@@ -388,5 +389,10 @@ void metal_merge_begin_online(int out_h, int out_w, int nch);
 bool metal_merge_map_online(const float** num, const float** den, size_t* nelem);
 void metal_merge_end_online();
 bool metal_merge_flush_online();
+
+// Added for the GCam 8.4 app (not in 88759c3): after a burst is aligned, drop every buffer the GPU alignment keeps
+// between frames (pinned grey + its pool, reference level uploads, reference ICA gradients / Hessians, MPSGraph
+// staging buffers). Compiled pipelines and (frames up to 16 MP) the compiled MPSGraph plan are kept for the next shot.
+void l88_metal_release_burst();
 
 } // namespace hhsr88

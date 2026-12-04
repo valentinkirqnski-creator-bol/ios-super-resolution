@@ -1,5 +1,5 @@
 // Vendored from FuzeFrame commit 88759c3 (core/align.cpp) for the 'Alignment from 88759c3' option of the GCam 8.4 app.
-// Namespace renamed hhsr -> hhsr88; every __APPLE__ / Metal branch compiled out (CPU path only).
+// Namespace renamed hhsr -> hhsr88. The __APPLE__ (Metal / GCD) branches are 88759c3's own, as on device (GPU alignment: l88_metal_gpu.mm).
 #include "l88_stages.h"
 #include "l88_parallel.h"
 #include "l88_debug_utils.h"
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#ifdef L88_NEVER
+#ifdef __APPLE__
 #include "l88_metal_gpu.h"
 #endif
 
@@ -600,7 +600,7 @@ static void block_match_level_L2(const Image& ref, const Image& moving,
     const bool write_ambiguity = cfg.flow_reject_ambiguous_enabled;
     const bool fallback = cfg.align_ambiguous_fallback_enabled;
     const f32 ambiguity_ratio = clamped_ambiguity_ratio(cfg);
-#ifdef L88_NEVER
+#ifdef __APPLE__
     // 460-main direct local L2 search. HHSR_L2_CPU=1 forces CPU direct path.
     if (!env_flag_on("HHSR_L2_CPU") && !env_flag_on("HHSR_ALIGN_CPU")) {
         if (block_match_level_L2_metal(ref, moving, tile_size, search_radius, flow,
@@ -623,7 +623,7 @@ static void block_match_level_L1(const Image& ref, const Image& moving,
     const bool write_ambiguity = cfg.flow_reject_ambiguous_enabled;
     const bool fallback = cfg.align_ambiguous_fallback_enabled;
     const f32 ambiguity_ratio = clamped_ambiguity_ratio(cfg);
-#ifdef L88_NEVER
+#ifdef __APPLE__
     if (!env_flag_on("HHSR_L1_CPU") && !env_flag_on("HHSR_ALIGN_CPU") &&
         block_match_level_L1_metal(ref, moving, tile_size, search_radius, flow,
                                    ambiguity_ratio, write_ambiguity, fallback))
@@ -738,7 +738,7 @@ static void ica_refine_level(const Image& ref, const Image& gradx,
                               FlowField& flow, int tile_size, int n_iter,
                               int num_threads,
                               f32 damp_ratio, f32 max_step) {
-#ifdef L88_NEVER
+#ifdef __APPLE__
     // Metal ica_kernel_8/16 — same math/order as CPU path below / Python ICA.py.
     if (ica_refine_level_metal(ref, gradx, grady, hessian.data, moving, flow,
                                tile_size, n_iter, damp_ratio, max_step))
@@ -1137,7 +1137,7 @@ FlowField block_match_coarse(const Image& ref, const Image& moving, int tile_siz
 
 void clear_align_ref_ica_cache() {
     g_ref_ica_cache = {};
-#ifdef L88_NEVER
+#ifdef __APPLE__
     metal_clear_ref_ica_cache();
 #endif
 }
@@ -2120,7 +2120,7 @@ static void maybe_fb_correct(FlowField& flow, const Image& ref_grey,
         Image comp_padded = pad_image_circular(moving_grey, gts);
         comp_pyr = build_pyramid(comp_padded, cfg.bm_factors);
     }
-#ifdef L88_NEVER
+#ifdef __APPLE__
     // Forward align pinned the comp grey as sticky_grey; the backward moving is the
     // REFERENCE grey, which has the same dimensions, so align_metal would otherwise
     // reuse the pinned comp pixels. Drop it so the backward pass uploads ref_grey.
@@ -2130,7 +2130,7 @@ static void maybe_fb_correct(FlowField& flow, const Image& ref_grey,
     FlowField bwd = align(comp_pyr, moving_grey, ref_grey, cfg, tile_size,
                           -idx, -idy, -irot);
     g_fb_backward_active = false;
-#ifdef L88_NEVER
+#ifdef __APPLE__
     metal_invalidate_sticky_grey();  // leave nothing stale for the next frame's grey
     // The backward align_metal keyed GPU cache entries (ref_level_buffer,
     // prep_level_ica_gpu) on THIS frame's temporary pyramid/grey host pointers.
@@ -2153,7 +2153,7 @@ FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                 f32 initial_dx, f32 initial_dy, f32 initial_rotation_rad) {
     int nlev = (int)ref_pyr.levels.size();
 
-#ifdef L88_NEVER
+#ifdef __APPLE__
     // Default iOS path: Metal alignment. HHSR_ALIGN_CPU=1 forces the C++ path.
     if (!env_flag_on("HHSR_ALIGN_CPU")) {
         FlowField flow_gpu;

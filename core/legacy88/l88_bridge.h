@@ -1,12 +1,14 @@
 // l88_bridge.h - "Alignment from 88759c3": the old app's (commit 88759c3) burst alignment, run on the GCam 8.4 engine's
 // frames, as an option that replaces GCam 8.4's aligner (NOT Google's: outputs are stamped).
 //
-// What runs is 88759c3's own CPU alignment with that app's default settings (Sources/CameraModel.swift TuningParams):
+// What runs is 88759c3's own alignment with that app's default settings (Sources/CameraModel.swift TuningParams):
 // FFT low-pass grey at full resolution (alignment_grey_fft = true), 16 px tiles (alignment_tile_size 16, SNR auto-tune
 // off), candidate flow upsampling, aperture regularisation 0.15, 1-D ambiguity 1.10; every optional extra off (global
 // homography, ISA / global prealign, FB consistency, affine flow, dense / half-tile refine, frame gate). The frames are
 // normalised exactly as 88759c3's loader does: (sensor + 1e-4 - black) / (white - black) * (wb[c] / wb[G]).
-// The Metal twin of that alignment is not used (CPU path only).
+// On iOS it runs where 88759c3 ran it on device: the raw decode, the FFT grey (MPSGraph) and align_metal on the GPU
+// (l88_metal_gpu.mm, l88_mps_fft.mm, l88_kernels.metal), with 88759c3's own CPU / per-level Metal fallbacks. Elsewhere
+// (the PC mirror) the same code's CPU path runs. Not thread-safe: one call at a time (the 8.4 engine holds a mutex).
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -35,6 +37,9 @@ public:
     // 88759c3's merge does: the tile containing the pixel on the raw tile grid (nearest, no interpolation)
     void displacement(float raw_x, float raw_y, float &dx, float &dy) const;
     int tile_size() const;
+    // frees the reference grey / pyramid / flow and (iOS) every GPU buffer the old alignment keeps between frames;
+    // call once the burst is aligned (also done by the destructor). set_reference starts over.
+    void release();
 
 private:
     struct Impl;
