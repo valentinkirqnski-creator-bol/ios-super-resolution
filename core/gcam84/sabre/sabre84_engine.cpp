@@ -313,6 +313,18 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                       (double)res.rob.unb_offset, (double)res.rob.fvs_green, (double)res.rob.fvs_rgb, (double)res.rob.green_ratio,
                       (double)res.rob.dilate_bias, (double)res.rob.dilate_div, (double)res.rob.noise_mult);
         d += b;
+        if (res.alg6) {
+            std::snprintf(b, sizeof b, "  robustness REPLACED by Algorithm 6 (NOT Google's): t %.4g s1 %.4g s2 %.4g Mt %.4g, CPU %.2f s; per frame "
+                          "mean r / strict tiles / warped out:", (double)opt.alg6_prm.t, (double)opt.alg6_prm.s1,
+                          (double)opt.alg6_prm.s2, (double)opt.alg6_prm.Mt, res.alg6_seconds);
+            d += b;
+            for (size_t k = 1; k < res.alg6_frames.size(); ++k) {
+                std::snprintf(b, sizeof b, " [%zu] %.3f/%.3f/%.4f", k, res.alg6_frames[k].mean_r, res.alg6_frames[k].frac_s1,
+                              res.alg6_frames[k].frac_oob);
+                d += b;
+            }
+            d += "\n";
+        }
         std::snprintf(b, sizeof b, "  merge kernel %s: k_detail %.6g k_denoise %.6g k_stretch %.6g k_shrink %.6g (GCam %.6g / %.6g / %.6g / %.6g)\n",
                       opt.kern.is_default() ? "GCam" : "OVERRIDDEN", (double)res.k_used[0], (double)res.k_used[1],
                       (double)res.k_used[2], (double)res.k_used[3], (double)res.k_gcam[0], (double)res.k_gcam[1],
@@ -561,7 +573,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         for (int c = 0; c < 4; ++c) { S4[c] = (float)frames[0].noise_s; O4[c] = (float)frames[0].noise_o; }
         const Unblocker84Params up = unblocker84_params_from_dng((Cfa84)bayer, frames[0].black, frames[0].white, S4, O4, 8,
                                                                  RV.unb_scale, RV.unb_offset);
-        unblocker84(frames[0].px.data(), W, H, W, up, unb, uw, uh);
+        if (!opt.alg6) unblocker84(frames[0].px.data(), W, H, W, up, unb, uw, uh);   // alg6: no SABRE robustness at all
         if (opt.unblocker_off) std::fill(unb.begin(), unb.end(), (uint8_t)0);   // NOT Google's: unblocker disabled
     }
     gcam84::ResolveParams rp;
@@ -602,12 +614,15 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     if (uw * uh > 0) std::memcpy(b_unb.cpu, unb.data(), (size_t)uw * uh);
     std::vector<uint8_t>().swap(unb);
     std::vector<SbBuf84> b_raw((size_t)NF), b_cov((size_t)NF), b_dil((size_t)NF), b_flow((size_t)NF), b_lut((size_t)NF);
+    // the frame weight the merge reads: GCam's dilated weight (QW x QH) or, with alg6, Algorithm 6's r at raw resolution
+    const int DW = opt.alg6 ? W : QW, DH = opt.alg6 ? H : QH;
+    const size_t dpx = (size_t)DW * DH;
     for (int k = 0; k < NF; ++k) {
         b_raw[(size_t)k] = alloc((size_t)W * H * 2);
         b_cov[(size_t)k] = alloc(gpx * 4);
         b_lut[(size_t)k] = alloc(80 * 4);
         if (k > 0) {
-            b_dil[(size_t)k] = alloc(qpx);
+            b_dil[(size_t)k] = alloc(dpx);
             b_flow[(size_t)k] = alloc((size_t)tw * th * 8);
         }
         if (!b_raw[(size_t)k] || !b_cov[(size_t)k] || !b_lut[(size_t)k] || (k > 0 && (!b_dil[(size_t)k] || !b_flow[(size_t)k])))
@@ -692,7 +707,25 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     for (int i = 0; i < 4; ++i) DP.ts[i] = gts[i];
     DP.bias = RV.dilate_bias; DP.inv_div = inv_div; DP.GW = GW; DP.GH = GH; DP.QW = QW; DP.QH = QH;
     Sb84AccumP AP;
-    AP.scale = RV.weight_scale; AP.QW = QW; AP.QH = QH;
+    AP.scale = RV.weight_scale; AP.QW = DW; AP.QH = DH;   // QW / QH of the accumulate's DILATED-weight fetch
+    // ------------------------------------------------------------ Algorithm 6 (NOT Google's): reference guide + noise curves
+    alg6_84::Robustness alg6r;
+    std::vector<float> a6_tcx, a6_tcy;
+    if (opt.alg6) {
+        progress("Algorithm 6 robustness: noise curves", 0.05f);
+        const auto t0 = std::chrono::steady_clock::now();
+        alg6_84::Shot sh;
+        sh.W = W; sh.H = H; sh.swz = swz; sh.tw = tw; sh.th = th;
+        sh.noise_s = (float)frames[0].noise_s; sh.noise_o = (float)frames[0].noise_o;
+        for (int c = 0; c < 4; ++c) sh.wb[c] = s.wb[c];
+        std::string why;
+        if (!alg6r.begin(sh, opt.alg6_prm, (const uint16_t *)b_raw[0].cpu, s.gains[0].data(), s.blt[0].data(), &why)) return fail(why);
+        a6_tcx = tc_table(W);
+        a6_tcy = tc_table(H);
+        res.alg6 = true;
+        res.alg6_frames.assign((size_t)NF, alg6_84::FrameStats());
+        res.alg6_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
     // ------------------------------------------------------------ guide 0 + base reference filter (GPU)
     progress("SABRE 8.4: guides", 0.05f);
     dev.guide(guide_params(0), b_alu, b_raw[0], b_lut[0], b_tgx, b_tgy, b_guide0, b_cov[0]);
@@ -877,14 +910,14 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                 sb84_u32 o4[4];
                 sb84_baseref_pixel(alu_c, BP, gk, tgx[(size_t)x], tgy[(size_t)y], o4);
                 for (int c = 0; c < 4; ++c) vcheck("base reference", 0, i, ((const sb84_u16 *)b_baseref.cpu)[i * 4 + c], o4[c]);
-            } else if (T.enabled) {
+            } else if (T.enabled && !opt.alg6) {
                 const Sb84RejectP R = reject_params(k);
                 vcheck("rejection", k, i, ((const uint8_t *)b_rej.cpu)[i],
                        sb84_reject_pixel(alu_c, R, (const sb84_u16 *)b_baseref.cpu, gk, (const sb84_u16 *)b_flow[(size_t)k].cpu,
                                          (const sb84_u8 *)b_unb.cpu, (const float *)b_lut[(size_t)k].cpu, tgx[(size_t)x], tgy[(size_t)y]));
             }
         }
-        if (k == 0) return;
+        if (k == 0 || opt.alg6) return;   // alg6: no dilate pass; its accumulate runs on the CPU (the same per-pixel code)
         for (long long i = (k * 37) % VS; i < (long long)qpx; i += VS) {
             const int x = (int)(i % QW), y = (int)(i / QW);
             vcheck("dilate", k, i, ((const uint8_t *)b_dil[(size_t)k].cpu)[i],
@@ -937,27 +970,52 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         if (opt.on_flow) opt.on_flow(k, fl.data(), fl.size());
         std::memcpy(b_flow[(size_t)k].cpu, fl.data(), fl.size() * 2);
         dev.guide(guide_params(k), b_alu, b_raw[(size_t)k], b_lut[(size_t)k], b_tgx, b_tgy, b_alt, b_cov[(size_t)k]);
-        if (T.enabled) dev.reject(reject_params(k), b_alu, b_baseref, b_alt, b_flow[(size_t)k], b_unb, b_lut[(size_t)k], b_tgx, b_tgy, b_rej);
-        else std::memset(b_rej.cpu, 0, gpx);   // robustness off: rejection 0 everywhere (nothing on the GPU reads it yet)
-        dev.dilate(DP, b_alu, b_rej, b_tqx, b_tqy, b_dil[(size_t)k]);
-        dev.accum(AP, b_alu, b_dil[(size_t)k], b_tqx, b_tqy, b_accum);
-        dev.commit();
-        std::string why;
-        if (!dev.wait(&why)) return fail("GPU: " + why);   // rej / alt are reused by the next frame
+        if (opt.alg6) {   // NOT Google's: Algorithm 6 on the CPU (the guide pass above still makes the kernel covariance)
+            dev.commit();
+            const auto t0 = std::chrono::steady_clock::now();
+            alg6_84::FrameIn fi;
+            fi.raw = (const uint16_t *)b_raw[(size_t)k].cpu;
+            for (int c = 0; c < 4; ++c) { fi.gains[c] = s.gains[(size_t)k][(size_t)c]; fi.blt[c] = s.blt[(size_t)k][(size_t)c]; }
+            fi.flow = (const uint16_t *)b_flow[(size_t)k].cpu;
+            fso_of(k, fi.fso);
+            fi.pre_on = pre_of(k, fi.pre);
+            fi.tcx = a6_tcx.data(); fi.tcy = a6_tcy.data();
+            std::string why6;
+            if (!alg6r.frame(fi, (uint8_t *)b_dil[(size_t)k].cpu, &res.alg6_frames[(size_t)k], &why6)) return fail(why6);
+            std::string why;
+            if (!dev.wait(&why)) return fail("GPU: " + why);   // the guide pass (b_alt / b_cov) before the next frame
+            // GCam's accumulate pass (the same per-pixel code), here on the CPU: its dispatch is sized by the weight's QW
+            uint8_t *acc = (uint8_t *)b_accum.cpu;
+            const sb84_u8 *dl = (const sb84_u8 *)b_dil[(size_t)k].cpu;
+            for (int y = 0; y < QH; ++y)
+                for (int x = 0; x < QW; ++x) {
+                    const size_t i = (size_t)y * QW + x;
+                    acc[i] = (uint8_t)sb84_accum_pixel(alu_c, AP, dl, tqx[(size_t)x], tqy[(size_t)y], acc[i]);
+                }
+            res.alg6_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        } else {
+            if (T.enabled) dev.reject(reject_params(k), b_alu, b_baseref, b_alt, b_flow[(size_t)k], b_unb, b_lut[(size_t)k], b_tgx, b_tgy, b_rej);
+            else std::memset(b_rej.cpu, 0, gpx);   // robustness off: rejection 0 everywhere (nothing on the GPU reads it yet)
+            dev.dilate(DP, b_alu, b_rej, b_tqx, b_tqy, b_dil[(size_t)k]);
+            dev.accum(AP, b_alu, b_dil[(size_t)k], b_tqx, b_tqy, b_accum);
+            dev.commit();
+            std::string why;
+            if (!dev.wait(&why)) return fail("GPU: " + why);   // rej / alt are reused by the next frame
+        }
         verify_frame(k);
         if (want_masks) {
             const uint8_t *rj = (const uint8_t *)b_rej.cpu, *dl = (const uint8_t *)b_dil[(size_t)k].cpu;
             if (opt.on_mask) {
-                opt.on_mask("rej", k, rj, GW, GH);
-                opt.on_mask("dil", k, dl, QW, QH);
+                if (!opt.alg6) opt.on_mask("rej", k, rj, GW, GH);
+                opt.on_mask("dil", k, dl, DW, DH);
             }
             if (opt.save_masks && !opt.masks_accum_only) {   // post84.py: u8(255 - rejection), u8(dilated)
                 std::vector<uint8_t> w(gpx);
                 for (size_t i = 0; i < gpx; ++i) w[i] = (uint8_t)(255 - rj[i]);
                 const std::string a = mask_name("frame" + std::to_string(k) + "_rejection_weight.png");
                 const std::string b = mask_name("frame" + std::to_string(k) + "_dilated_weight.png");
-                if (write_png_gray8(a, w.data(), GW, GH)) res.mask_files.push_back(a);
-                if (write_png_gray8(b, dl, QW, QH)) res.mask_files.push_back(b);
+                if (!opt.alg6 && write_png_gray8(a, w.data(), GW, GH)) res.mask_files.push_back(a);
+                if (write_png_gray8(b, dl, DW, DH)) res.mask_files.push_back(b);   // alg6: r (raw resolution)
             }
         }
     }
@@ -996,7 +1054,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         P.cov_b[0] = s.p[12]; P.cov_b[1] = s.p[13] - s.p[12];
         P.frame_w = k ? 1.0f : 0.0f;
         P.pre_on = pre_of(k, P.pre) ? 1 : 0;
-        P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.QW = QW; P.QH = QH; P.tw = tw; P.th = th;
+        P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.QW = k ? DW : QW; P.QH = k ? DH : QH; P.tw = tw; P.th = th;   // QW: dil fetch
         P.type_off_x = (bayer == 1 || bayer == 4) ? 1 : 0;
         P.type_off_y = (bayer == 1 || bayer == 3) ? 1 : 0;
         P.OW = OW;
@@ -1024,6 +1082,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         opt.on_debug(v);
     }
     // the guides are not needed by the merge: freed before its band buffers are allocated
+    alg6r.release();
     for (SbBuf84 *b : {&b_guide0, &b_baseref, &b_alt, &b_rej, &b_unb}) {
         for (auto it = owned.begin(); it != owned.end(); ++it)
             if (it->handle == b->handle && it->cpu == b->cpu) { owned.erase(it); break; }
@@ -1053,6 +1112,10 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         wi.a_scale = NP.a_scale; wi.a_bias = NP.a_bias;
         std::string why;
         if (!wr84::make_setup(wi, opt.wronski_prm, (const uint16_t *)b_raw[0].cpu, wsu, &why)) return fail(why);
+        for (int k = 1; k < NF && opt.alg6; ++k) {   // the frame weight it fetches: Algorithm 6's r (raw resolution)
+            wsu.merge[(size_t)k].QW = DW;
+            wsu.merge[(size_t)k].QH = DH;
+        }
         res.wronski = true;
         res.wronski_d = wsu.d;
         if (opt.wronski_device) wdev = opt.wronski_device(&why);

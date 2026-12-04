@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "cpu/alg6_84.h"
 #include "cpu/gcam84_align.h"
 #include "cpu/rawio.h"
 #include "sabre84_device.h"
@@ -104,6 +105,13 @@ struct EngineOptions {
     bool align88 = false;
     // NOT Google's: the unblocker map is all zero (GCam's unblocker never caps a frame's weight). Off = the exact path.
     bool unblocker_off = false;
+    // "Robustness: Algorithm 6" (NOT Google's; cpu/alg6_84.h): the whole SABRE robustness (rejection, unblocker, dilate)
+    // is replaced by the IPOL / Wronski et al. Algorithm 6 ComputeRobustness on the CPU, fed with this engine's frames,
+    // flow and per-frame normalisation (GCam's white balance + exposure equalisation). Its raw-resolution weight r
+    // replaces the dilated frame weight the merge (SABRE's or the Wronski merge) multiplies a frame by; the accumulated
+    // mask (merge-count map / resolve) is GCam's accumulate pass on r. Off = the exact path.
+    bool alg6 = false;
+    alg6_84::Params alg6_prm;      // t 0.12, s1 2, s2 12, Mt 0.8 (88759c3's defaults)
     // "Wronski merge" (NOT Google's): ONLY the merge + normalise passes are replaced by the Wronski et al. kernel
     // regression of the app's commit 88759c3 (core/gcam84/wronski, bit-identical to 88759c3's merge.cpp / kernels.cpp on
     // the same inputs); GCam's frame selection, alignment (+ prealign), robustness, merge-count map, DNG and finishing
@@ -146,7 +154,7 @@ struct EngineOptions {
     bool masks_accum_only = false; // with save_masks: only _fraction_of_frames_merged.png (GCam's accumulated mask; the app)
     // called once after frame selection / crop (frames[0] = the selected base frame, pixels still on the host)
     std::function<void(const RawFrame &base, int base_file_index)> on_selected;
-    // taps for the PC tests: masks ("rej" GW x GH / "dil" QW x QH per frame k, "accum" final QW x QH, "count" the
+    // taps for the PC tests: masks ("rej" GW x GH / "dil" QW x QH (alg6: W x H) per frame k, "accum" final QW x QH, "count" the
     // merge-count map u16 as bytes), normalised RGBA16F rows, output u16 rows (output order), per-frame flow textures
     std::function<void(const char *kind, int k, const uint8_t *px, int w, int h)> on_mask;
     std::function<void(int y0, int rows, const uint16_t *rgba16f)> on_norm;
@@ -208,6 +216,9 @@ struct EngineResult {
     // differ from the CPU's libm exp by an ulp, so a few differing fp16 codes are expected on the phone; 0 on the PC)
     bool wronski = false;
     wr84::Derived wronski_d;
+    bool alg6 = false;             // EngineOptions::alg6 ran
+    double alg6_seconds = 0;       // its CPU time (noise curves + every frame)
+    std::vector<alg6_84::FrameStats> alg6_frames;   // per merge-order frame (index 0 unused)
     std::string wronski_device;
     long long wronski_checked = 0, wronski_mismatch = 0, wronski_den0 = 0;
     std::string verify_first;

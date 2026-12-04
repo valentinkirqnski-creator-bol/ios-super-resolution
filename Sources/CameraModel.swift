@@ -122,6 +122,8 @@ struct TuningParams: Equatable, Codable {
     var gcam84_align88: Bool = false
     /// NOT Google: disable GCam's unblocker. Sent as "gcam84_unblocker_off".
     var gcam84_unblocker_off: Bool = false
+    /// NOT Google: replace SABRE's robustness with Algorithm 6 (IPOL / Wronski). Sent as "gcam84_alg6".
+    var gcam84_alg6: Bool = false
     /// Capture the burst as RAW brackets with lens stabilization (OIS) on, where the camera supports it
     /// (AVCapturePhotoOutput.isLensStabilizationDuringBracketedCaptureSupported). Sent as "gcam84_ois" (+ frame counts).
     var gcam84_burst_ois: Bool = false
@@ -244,7 +246,7 @@ struct TuningParams: Equatable, Codable {
         case gcam84_rob_unb_offset, gcam84_rob_fvs_green, gcam84_rob_fvs_rgb, gcam84_rob_dilate_bias
         case gcam84_rob_dilate_div, gcam84_rob_noise_mult, gcam84_rob_wscale_mult
         case gcam84_stress, gcam84_stress_p, gcam84_stress_sigma
-        case gcam84_raisr, gcam84_prealign, gcam84_burst_ois, gcam84_align88, gcam84_unblocker_off, gcam84_nightsight
+        case gcam84_raisr, gcam84_prealign, gcam84_burst_ois, gcam84_align88, gcam84_unblocker_off, gcam84_nightsight, gcam84_alg6
         case gcam84_k_detail_override, gcam84_k_detail, gcam84_k_denoise_override, gcam84_k_denoise
         case gcam84_k_stretch_override, gcam84_k_stretch, gcam84_k_shrink_override, gcam84_k_shrink
         case gcam84_align_tile
@@ -282,6 +284,7 @@ struct TuningParams: Equatable, Codable {
         gcam84_prealign = try c.decodeIfPresent(Bool.self, forKey: .gcam84_prealign) ?? gcam84_prealign
         gcam84_align88 = try c.decodeIfPresent(Bool.self, forKey: .gcam84_align88) ?? gcam84_align88
         gcam84_unblocker_off = try c.decodeIfPresent(Bool.self, forKey: .gcam84_unblocker_off) ?? gcam84_unblocker_off
+        gcam84_alg6 = try c.decodeIfPresent(Bool.self, forKey: .gcam84_alg6) ?? gcam84_alg6
         gcam84_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .gcam84_burst_ois) ?? gcam84_burst_ois
         gcam84_k_detail_override = try c.decodeIfPresent(Bool.self, forKey: .gcam84_k_detail_override) ?? gcam84_k_detail_override
         gcam84_k_detail = try c.decodeIfPresent(Float.self, forKey: .gcam84_k_detail) ?? gcam84_k_detail
@@ -2122,6 +2125,7 @@ final class CameraModel: NSObject, ObservableObject {
         tuningDict["gcam84_nightsight"] = NSNumber(value: tp.gcam84_nightsight)
         tuningDict["gcam84_align88"] = NSNumber(value: tp.gcam84_align88)
         tuningDict["gcam84_unblocker_off"] = NSNumber(value: tp.gcam84_unblocker_off)
+        tuningDict["gcam84_alg6"] = NSNumber(value: tp.gcam84_alg6)
         tuningDict["gcam84_ois"] = NSNumber(value: oisState)
         tuningDict["gcam84_ois_active_frames"] = NSNumber(value: oisActive)
         tuningDict["gcam84_ois_frames"] = NSNumber(value: oisFrames)
@@ -2205,6 +2209,7 @@ final class CameraModel: NSObject, ObservableObject {
         if raisr && exportFormat == .jpg { modeLabel += " + RAISR" }
         if tp.gcam84_align88 { modeLabel += " + 88759c3 alignment" } else if tp.gcam84_prealign { modeLabel += " + global prealign" }
         if tp.gcam84_unblocker_off { modeLabel += " + unblocker off" }
+        if tp.gcam84_alg6 { modeLabel += " + Alg.6 robustness" }
         if tp.gcam84_wronski { modeLabel += " + Wronski merge" }
         if ok {
             var results = Self.engineResults(from: outputs)

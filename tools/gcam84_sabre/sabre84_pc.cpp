@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
     std::string lib = "C:/Users/valen/AppData/Local/Temp/claude/b742f57fdf29e2e2/75d997e5-7f0e-41b3-bcd6-cbef711f0996/scratchpad/gcam84_sabre_run/apk/lib/libgcastartup.so";
     std::string alu;
     bool masks = false, masks_app = false, select = true, diag = false, prealign = false;
-    bool align88 = false, unblocker_off = false;
+    bool align88 = false, unblocker_off = false, alg6 = false;
     bool wronski = false, wronski_resolve = false;
     wr84::Params wprm;
     int self_k = -1, align_tile = 0, hash_w = 0;
@@ -169,6 +169,7 @@ int main(int argc, char **argv) {
         else if (a == "--prealign") prealign = true;
         else if (a == "--align88") align88 = true;
         else if (a == "--no-unblocker") unblocker_off = true;
+        else if (a == "--alg6") alg6 = true;   // Algorithm 6 robustness (NOT Google's)
         else if (a == "--wronski") {
             wronski = true;
             if (i + 1 < argc && argv[i + 1][0] != '-')
@@ -226,6 +227,7 @@ int main(int argc, char **argv) {
     o.prealign = prealign;
     o.align88 = align88;
     o.unblocker_off = unblocker_off;
+    o.alg6 = alg6;
     o.wronski = wronski;
     o.wronski_resolve = wronski_resolve;
     o.wronski_prm = wprm;

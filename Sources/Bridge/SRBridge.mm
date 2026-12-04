@@ -99,6 +99,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         if (tuning[@"gcam84_prealign"]) cfg.gcam84_prealign = tuning[@"gcam84_prealign"].boolValue;
         if (tuning[@"gcam84_align88"]) cfg.gcam84_align88 = tuning[@"gcam84_align88"].boolValue;
         if (tuning[@"gcam84_unblocker_off"]) cfg.gcam84_unblocker_off = tuning[@"gcam84_unblocker_off"].boolValue;
+        if (tuning[@"gcam84_alg6"]) cfg.gcam84_alg6 = tuning[@"gcam84_alg6"].boolValue;
         if (tuning[@"gcam84_ois"]) cfg.gcam84_ois = tuning[@"gcam84_ois"].intValue;
         if (tuning[@"gcam84_ois_active_frames"]) cfg.gcam84_ois_active_frames = tuning[@"gcam84_ois_active_frames"].intValue;
         if (tuning[@"gcam84_ois_frames"]) cfg.gcam84_ois_frames = tuning[@"gcam84_ois_frames"].intValue;

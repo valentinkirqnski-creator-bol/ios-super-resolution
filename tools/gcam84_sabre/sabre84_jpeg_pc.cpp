@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
     float look[4] = {1, 1, 1, 1};
     std::string rgb8;
     sabre84::KernelTuning84 kern;
-    bool wronski = false;
+    bool wronski = false, alg6 = false;
     wr84::Params wprm;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -54,6 +54,7 @@ int main(int argc, char **argv) {
                 std::sscanf(next().c_str(), "%f,%f,%f,%f", &wprm.k_detail, &wprm.k_denoise, &wprm.k_stretch, &wprm.k_shrink);
         }
         else if (a == "--rgb8") rgb8 = next();
+        else if (a == "--alg6") alg6 = true;   // Algorithm 6 robustness (NOT Google's)
         else if (a == "--look") { for (int q = 0; q < 4; ++q) look[q] = (float)std::atof(next().c_str()); }
         else if (a == "--set") {
             const std::string kv = next();
@@ -83,6 +84,7 @@ int main(int argc, char **argv) {
              : mode == "zoom2x_2xgrid" ? sabre84::Mode::Zoom2x2xGrid : sabre84::Mode::X1;
     o.prealign = prealign;
     o.wronski = wronski;
+    o.alg6 = alg6;
     o.wronski_prm = wprm;
     o.wronski_device = [](std::string *) { return wr84::make_shim_device(); };
     o.kern = kern;

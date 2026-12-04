@@ -32,6 +32,7 @@ c "$SB/cpu/mopt84.cpp" mopt84 -mfma
 c "$SB/cpu/gcam84_align.cpp" gcam84_align -mfma
 c "$SB/cpu/stress84.cpp" stress84
 c "$SB/cpu/unblocker84.cpp" unblocker84 -mfma
+c "$SB/cpu/alg6_84.cpp" alg6_84 -mno-avx
 c "$SB/cpu/resolve84.cpp" resolve84 -mfma
 c "$SB/cpu/select84.cpp" select84 -mfma
 c "$SB/cpu/png84.cpp" png84

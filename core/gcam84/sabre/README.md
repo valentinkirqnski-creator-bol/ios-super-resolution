@@ -174,6 +174,24 @@ keystone not modelled; robustness off: > 0.25 px 20.1 %), affine without the thr
 vs 15.5 % with it), plane 2 from the residual flow (burst12 p99 0.317,
 fraction 0.602: the motion prior stops firing).
 
+## Robustness: Algorithm 6 (NOT Google's; `Config::gcam84_alg6`, `EngineOptions::alg6`, `cpu/alg6_84.{h,cpp}`)
+Replaces SABRE's whole robustness (rejection pass, unblocker, dilate) with Algorithm 6 ComputeRobustness of the IPOL
+handheld burst super-resolution paper (Wronski et al. robustness), on the CPU:
+* guides: half-resolution linear R / mean G / B from each frame's raw with the engine's own per-frame normalisation
+  (`gains`, `blt`: GCam's white balance and exposure equalisation X0 / Xk), not SABRE's sqrt-domain filtered guide;
+* 3x3 local mean / variance; per flow texel s = s1 (2) if the 3x3-texel flow range sqrt(Mx^2 + My^2) > Mt (0.8 raw px)
+  else s2 (12); per RAW pixel the moving frame's mean / variance Dodgson-x2-upsampled and warped by the flow texel the
+  merge fetches (+ the pre-alignment model when on), the reference mean upsampled in place; Monte-Carlo noise curves
+  (88759c3's seeded port of fast_monte_carlo.py) per channel in the guide's units (alpha = G S w, beta = G^2 O w; G = the
+  base frame's WB gain, w = 1/2 for the averaged green); sigma^2 = sum max(sigma_t(mu_p)^2, sigma_p^2), d^2 = sum
+  (d_p^2 / (d_p^2 + d_t(mu_p)^2))^2 d_p^2, R = clamp(s exp(-d^2 / sigma^2) - 0.12, 0, 1); r = 5x5 min at raw resolution.
+* r (W x H u8) replaces the dilated weight: SABRE's merge and the Wronski merge fetch it with the same bilinear 8-bit
+  read (their QW / QH become W / H for k >= 1); GCam's accumulate pass runs on it on the CPU (same per-pixel code), so
+  the merge-count map / resolve / normalise alpha follow it. The guide pass still runs (kernel covariance).
+* burst12 1x (PC): +2.3 s for 7 frames (curves + ~0.3 s / frame); mean fraction of frames merged 0.85 vs SABRE 0.52
+  (per-frame mean weight 0.75-0.93 vs 0.42-0.64): Alg.6 keeps far more of the distant foliage SABRE rejects. Off: JPEG
+  unchanged (md5 49737c3f...).
+
 ## Stress test: GCam 8.4's own alignment-corruption hook (`cpu/stress84.{h,cpp}`, `Config::gcam84_stress / _p / _sigma`)
 GCam 8.4.167 still ships 6.3's debug hook, now inlined at the START of ConvertAlignment (vaddr 0x282c328; Run calls it
 at 0x280e724 once per alternate frame, before the 3x3 median + uv scaling + fp16 texture). Gate: two name-stripped absl
