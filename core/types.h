@@ -78,6 +78,10 @@ struct Image {
     // Raw frames only: exposure from the frame's own metadata, shutter seconds x ISO (0 = unknown). Used to
     // match brightness within a burst (Config::exposure_match_enabled).
     f32 exposure = 0.f;
+    // Raw frames only: the exposure-equalisation gain the burst loader applied to this frame (X0 / Xk; 1 = none).
+    // With GCam robustness on, the comparison row of the GCam noise LUT is built from it (SABRE 8.4: per-frame
+    // noise models, read x r^2, shot x r).
+    f32 exposure_gain = 1.f;
 
     Image() = default;
     Image(int h_, int w_, int c_ = 1) : h(h_), w(w_), c(c_), data((size_t)h_ * w_ * c_, 0.f) {}

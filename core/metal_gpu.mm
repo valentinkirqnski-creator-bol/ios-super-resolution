@@ -3099,7 +3099,7 @@ static id<MTLBuffer> gcam_guide_build_gpu(const Image& raw, const Config& cfg, c
         id<MTLBuffer> b_raw = buf(raw.data.data(), (size_t)raw.h * (size_t)raw.w * sizeof(float));
         id<MTLBuffer> b_g0 = buf(nullptr, gbytes);
         b_out = buf(nullptr, gbytes);
-        const GcamNoiseLut glut = cfg.gcam_sabre_noise_model ? build_gcam_noise_lut(cfg)
+        const GcamNoiseLut glut = cfg.gcam_sabre_noise_model ? build_gcam_noise_lut(cfg, raw.exposure_gain)
                                                              : GcamNoiseLut{};
         id<MTLBuffer> b_glut = buf(glut.v, sizeof(glut.v));
         GcamGuideParamsCPU gp{};
@@ -3213,7 +3213,7 @@ Image compute_robustness_gcam_sabre_metal(const Image& comp_raw, const RefStats&
     // and the guides). Uploaded for the kernel's operator-noise term; a 1-float
     // dummy when the model is off (the kernel never reads it then).
     const bool noise_model = cfg.gcam_sabre_noise_model;
-    GcamNoiseLut nlut = noise_model ? build_gcam_noise_lut(cfg) : GcamNoiseLut{};
+    GcamNoiseLut nlut = noise_model ? build_gcam_noise_lut(cfg, comp_raw.exposure_gain) : GcamNoiseLut{};
     id<MTLBuffer> b_lut = noise_model ? buf(nlut.v, sizeof(nlut.v)) : buf(nullptr, sizeof(float));
     // SABRE Unblocker per tile (host; the comparison raw is on the host here).
     const std::vector<f32> unb = cfg.gcam_unblocker_enabled

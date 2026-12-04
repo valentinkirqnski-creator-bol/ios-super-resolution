@@ -204,7 +204,9 @@ Image compute_guide(const Image& raw, const Config& cfg);
 // guide gate (§6). Built on the host with a fixed seed so the CPU operator and the
 // uploaded GPU copy are identical. Config::gcam_sabre_noise_model gates its use.
 struct GcamNoiseLut { float v[80]; };
-GcamNoiseLut build_gcam_noise_lut(const Config& cfg);
+// cur_gain: the comparison frame's exposure gain r = X0 / Xk (Image::exposure_gain); row 1 = the noise of a frame
+// scaled by r (SABRE 8.4 §1.4: read x r^2, shot x r). 1 = row 1 equals row 0 (the old table, bit for bit).
+GcamNoiseLut build_gcam_noise_lut(const Config& cfg, float cur_gain = 1.f);
 
 // GCam SABRE (§2): the dedicated 4-channel sqrt guide (rgb + signed variance,
 // the sign carrying the green-only flag). half-res, built from the raw CFA. When

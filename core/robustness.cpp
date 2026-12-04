@@ -1673,7 +1673,7 @@ static void gcam_noise_lut(const Config& cfg, f32 luma, f32 out[3]) {
 // individual; the guide reads it x2). Fixed RNG seed so every build -- reference
 // guide, comparison guide, CPU operator, GPU upload -- is bit-identical. Rows 0
 // (reference) and 1 (comparison) are identical here (single ISO/exposure).
-GcamNoiseLut build_gcam_noise_lut(const Config& cfg) {
+GcamNoiseLut build_gcam_noise_lut(const Config& cfg, float cur_gain) {
     GcamNoiseLut lut{};
     constexpr int kTrials = 20000;
     f32 S[3], O[3], g[3];
@@ -1692,10 +1692,12 @@ GcamNoiseLut build_gcam_noise_lut(const Config& cfg) {
     // normal draws each. Return the previous table when the inputs are bit-identical.
     static std::mutex s_lut_mu;
     static bool s_lut_have = false;
-    static f32 s_lut_key[9];
+    const f32 r = (std::isfinite(cur_gain) && cur_gain > 0.f) ? cur_gain : 1.f;
+    static f32 s_lut_key[10];
     static GcamNoiseLut s_lut;
-    f32 key[9];
+    f32 key[10];
     for (int c = 0; c < 3; ++c) { key[c] = S[c]; key[3 + c] = O[c]; key[6 + c] = g[c]; }
+    key[9] = r;
     {
         std::lock_guard<std::mutex> lk(s_lut_mu);
         if (s_lut_have && std::memcmp(key, s_lut_key, sizeof key) == 0) return s_lut;
@@ -1723,7 +1725,36 @@ GcamNoiseLut build_gcam_noise_lut(const Config& cfg) {
             m /= kTrials; m2 /= kTrials;
             const f32 var = (f32)std::max(0.0, m2 - m * m);
             lut.v[(0 * 10 + i) * 4 + c] = var;     // row 0 (reference)
-            lut.v[(1 * 10 + i) * 4 + c] = var;     // row 1 (comparison) -- same ISO
+            lut.v[(1 * 10 + i) * 4 + c] = var;     // row 1 (comparison) -- same ISO (r = 1)
+        }
+    }
+    if (r != 1.f) {
+        // Row 1 = the comparison frame after its exposure gain r (SABRE 8.4 §1.4 current model: read x r^2,
+        // shot x r): the per-channel gain becomes g * r. Same estimator, its own fixed-seed draws.
+        std::mt19937 rng1(12345u);
+        std::normal_distribution<f32> N1(0.f, 1.f);
+        for (int i = 0; i < 10; ++i) {
+            const f32 L = (f32)i / 9.f;
+            const f32 v = L * L;
+            for (int c = 0; c < 3; ++c) {
+                const f32 gr_ = g[c] * r;
+                const f32 p = v / gr_;
+                const f32 sigma = std::sqrt(std::max(0.f, gr_ * gr_ * (S[c] * p + O[c])));
+                double m = 0.0, m2 = 0.0;
+                for (int t = 0; t < kTrials; ++t) {
+                    f32 s;
+                    if (c == 1) {
+                        const f32 a = clampf(v + sigma * N1(rng1), 0.f, 1.f);
+                        const f32 b = clampf(v + sigma * N1(rng1), 0.f, 1.f);
+                        s = 0.5f * (std::sqrt(a) + std::sqrt(b));
+                    } else {
+                        s = std::sqrt(clampf(v + sigma * N1(rng1), 0.f, 1.f));
+                    }
+                    m += s; m2 += (double)s * s;
+                }
+                m /= kTrials; m2 /= kTrials;
+                lut.v[(1 * 10 + i) * 4 + c] = (f32)std::max(0.0, m2 - m * m);
+            }
         }
     }
     {
@@ -1837,7 +1868,7 @@ Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref
     // noise model is on, else the reconstructed affine stand-in. Built once here
     // (fixed seed), outside the pixel loop.
     const bool use_mc = cfg.gcam_sabre_noise_model;
-    const GcamNoiseLut mc_lut = use_mc ? build_gcam_noise_lut(cfg) : GcamNoiseLut{};
+    const GcamNoiseLut mc_lut = use_mc ? build_gcam_noise_lut(cfg, raw.exposure_gain) : GcamNoiseLut{};
     // Per-guide-pixel stats in bands of guide rows (bands independent -> parallel;
     // dispatch_apply on Apple). Each quad's four square roots used to be recomputed by
     // all nine neighbours that read it; now a band first computes them once for its
@@ -1952,7 +1983,7 @@ CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg) {
     };
 
     const bool use_mc = cfg.gcam_sabre_noise_model;
-    const GcamNoiseLut mc_lut = use_mc ? build_gcam_noise_lut(cfg) : GcamNoiseLut{};
+    const GcamNoiseLut mc_lut = use_mc ? build_gcam_noise_lut(cfg, raw.exposure_gain) : GcamNoiseLut{};
     static constexpr f32 W3[3] = {0.25f, 0.5f, 0.25f};
     const f32 LN2 = 0.69314718056f;
     const f32 kprec = LN2 * ((cfg.gcam_cov_scale != 0.f) ? cfg.gcam_cov_scale : 1.f);
@@ -2963,7 +2994,7 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
     // §3/§6: Monte-Carlo noise for the operator when the model is on (built once,
     // fixed seed -> matches the guide's and the GPU's copy). Off -> affine stand-in.
     const bool noise_model = cfg.gcam_sabre_noise_model;
-    const GcamNoiseLut mc_lut = noise_model ? build_gcam_noise_lut(cfg) : GcamNoiseLut{};
+    const GcamNoiseLut mc_lut = noise_model ? build_gcam_noise_lut(cfg, comp_raw.exposure_gain) : GcamNoiseLut{};
     // target grid: merge-output (48MP) > raw (Alg.6) > guide (default).
     // target grid: merge-output (48MP) > raw (Alg.6) > guide (default). merge_res
     // computes R genuinely per OUTPUT pixel (stats sampled inline at guide res, so no

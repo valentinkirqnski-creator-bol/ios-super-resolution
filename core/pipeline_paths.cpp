@@ -1225,6 +1225,33 @@ static Image downsample_box_grey(const Image& g, int D) {
     return out;
 }
 
+// GCam robustness on: the aligner reads exposure-equalised but NOT white-balanced frames, as GCam 8.4's aligner
+// (it gets only X0 / Xk). The loaders white-balance every frame, so the grey is built from a copy with the white
+// balance divided back out. Frames without host pixels (GPU-resident) keep the white-balanced grey.
+static Image alignment_grey(const Image& raw, const Config& work) {
+    const bool sabre = work.robustness_enabled && work.robustness_gcam_enabled;
+    if (!sabre || !work.raw_prewhitened || !work.bayer_mode || raw.c != 1 ||
+        raw.data.size() != (size_t)raw.h * (size_t)raw.w)
+        return compute_grey(raw, work.bayer_mode, work.grey_method);
+    const float wg = work.white_balance[1];
+    float inv[4];
+    for (int s = 0; s < 4; ++s) {
+        int col = (int)work.cfa.p[s / 2][s % 2];
+        if (col < 0) col = 0;
+        if (col > 2) col = 1;
+        const float wc = work.white_balance[col];
+        inv[s] = (std::isfinite(wg) && std::isfinite(wc) && wg > 0.f && wc > 0.f) ? wg / wc : 1.f;
+    }
+    Image u = raw;
+    parallel_rows(u.h, 0, [&](int y) {
+        const float a = inv[(y & 1) * 2], b = inv[(y & 1) * 2 + 1];
+        float* row = u.data.data() + (size_t)y * u.w;
+        for (int x = 0; x + 1 < u.w; x += 2) { row[x] *= a; row[x + 1] *= b; }
+        if (u.w & 1) row[u.w - 1] *= a;
+    });
+    return compute_grey(u, work.bayer_mode, work.grey_method);
+}
+
 static Image compute_mask_nn_consensus(const RawFrameLoaderFn& loader,
                                        const std::vector<int>& comp_indices,
                                        const Image& ref_grey, const Pyramid& ref_pyr,
@@ -1237,7 +1264,7 @@ static Image compute_mask_nn_consensus(const RawFrameLoaderFn& loader,
         const int k = comp_indices[(size_t)pos];
         Image comp = loader(k, work, false, ref_h, ref_w);
         if (comp.h <= 0 || comp.w <= 0) continue;
-        Image comp_grey = compute_grey(comp, work.bayer_mode, work.grey_method);
+        Image comp_grey = alignment_grey(comp, work);
         GlobalWarp gw = estimate_global_warp(ref_grey, comp_grey, comp.h, comp.w, k, work);
         const Image* align_comp = gw.warped ? &gw.warped_grey : &comp_grey;
         FlowField flow = align(ref_pyr, ref_grey, *align_comp, work, tile_size, 0.f, 0.f, 0.f);
@@ -1273,8 +1300,56 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // load (frame 0 first, then the selected reference).
     float exp_ref_med[4] = {0.f, 0.f, 0.f, 0.f}, exp_ref_max[4] = {0.f, 0.f, 0.f, 0.f};
     f32 exp_ref = 0.f;
+    // GCam robustness on: the frames get GCam 8.4 SABRE's per-frame gains (core/gcam84/sabre/cpu/shot84.cpp
+    // gains[k][c] = X0 * WB[c] / Xk / (white - black)): the BASE frame's white balance for every frame and the exact
+    // exposure ratio X0 / Xk (shutter x ISO) -- no clamp, no threshold, no saturation cap, applied whether or not
+    // exposure_match_enabled is set. The gain is kept on the frame (Image::exposure_gain) for its noise row.
+    const bool sabre_gains = cfg.robustness_enabled && cfg.robustness_gcam_enabled;
+    float wb_ref[3] = {0.f, 0.f, 0.f};
     const RawFrameLoaderFn loader = [&](int index, Config& c, bool is_reference, int crop_h, int crop_w) {
         Image im = loader_in(index, c, is_reference, crop_h, crop_w);
+        if (sabre_gains) {
+            if (im.h <= 0) return im;
+            const bool host = im.c == 1 && im.data.size() == (size_t)im.h * (size_t)im.w;
+            if (is_reference) {
+                exp_ref = im.exposure;
+                for (int i = 0; i < 3; ++i) wb_ref[i] = c.white_balance[i];
+                im.exposure_gain = 1.f;
+                return im;
+            }
+            if (!host) return im;   // pixels not on the host (GPU-decoded shell): left as loaded
+            // the base frame's white balance (the loaders white-balance each frame with its OWN as-shot gains)
+            const bool wbr_ok = std::isfinite(wb_ref[1]) && wb_ref[1] > 0.f;
+            const bool wbk_ok = std::isfinite(c.white_balance[1]) && c.white_balance[1] > 0.f;
+            if (c.raw_prewhitened && wbr_ok && wbk_ok) {
+                float fix[4];
+                bool any = false;
+                for (int s = 0; s < 4; ++s) {
+                    int col = (int)c.cfa.p[s / 2][s % 2];
+                    if (col < 0) col = 0;
+                    if (col > 2) col = 1;
+                    const float sr = wb_ref[col] / wb_ref[1], sk = c.white_balance[col] / c.white_balance[1];
+                    fix[s] = (std::isfinite(sr) && std::isfinite(sk) && sr > 0.f && sk > 0.f) ? sr / sk : 1.f;
+                    any = any || fix[s] != 1.f;
+                }
+                if (any)
+                    for (int s = 0; s < 4; ++s)
+                        if (fix[s] != 1.f)
+                            for (int y = s / 2; y < im.h; y += 2)
+                                for (int x = s % 2; x < im.w; x += 2) im.at(y, x, 0) *= fix[s];
+                for (int i = 0; i < 3; ++i) c.white_balance[i] = wb_ref[i];
+            }
+            // the exact exposure ratio X0 / Xk
+            float g = 1.f;
+            if (exp_ref > 0.f && im.exposure > 0.f) g = exp_ref / im.exposure;
+            if (!(std::isfinite(g) && g > 0.f)) g = 1.f;
+            if (g != 1.f) {
+                const float no_cap[4] = {0.f, 0.f, 0.f, 0.f};
+                apply_raw_gain(im, g, no_cap);
+            }
+            im.exposure_gain = g;
+            return im;
+        }
         if (!cfg.exposure_match_enabled || im.h <= 0) return im;
         if (is_reference) {
             exp_ref = im.exposure;
@@ -1505,7 +1580,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                               work.fb_conf_enabled || work.frame_drop_enabled);
 #endif
     // 460-main block matching circular-pads the reference before pyramid construction.
-    Image ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
+    Image ref_grey = alignment_grey(ref, work);
     debug_dump_bin("cpp_ref_grey", ref_grey.data.data(), ref_grey.data.size());
 
     prof_add_cpu("ref:grey(gpu)", prof_now_ms() - t_ref_grey);
@@ -1890,7 +1965,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             } else {
                 Image raw_f = loader(f, work, false, ref_h, ref_w);
                 if (raw_f.h > 0 && raw_f.w > 0) {
-                    Image grey_f = compute_grey(raw_f, work.bayer_mode, work.grey_method);
+                    Image grey_f = alignment_grey(raw_f, work);
                     const int rfh = raw_f.h, rfw = raw_f.w;
                     raw_f = Image();   // free the raw before the (cheap) warp
                     // SAME transform the analyze loop will apply to this frame, so
@@ -2068,7 +2143,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             prof_add_cpu("debug:structure-map", prof_now_ms() - t_sm);
         }
         const double t_comp_grey = prof_now_ms();
-        Image comp_grey = compute_grey(comp, work.bayer_mode, work.grey_method);
+        Image comp_grey = alignment_grey(comp, work);
         prof_add_cpu("comp:grey", prof_now_ms() - t_comp_grey);
         debug_dump_bin("cpp_mov_grey_" + std::to_string(pos),
                        comp_grey.data.data(), comp_grey.data.size());
