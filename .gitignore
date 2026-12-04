@@ -21,3 +21,11 @@ __pycache__/
 tools/rob_refine/refine_dataset
 tools/rob_refine/refine_bench
 tools/rob_nn/rob_dataset
+
+# Google Camera library / APKs / APKM bundles: never in git or the IPA (the user imports the library on the phone;
+# core/gcam84/rob88/rob84_88.h). Resources/gcam84/sabre84_alu.bin is our own measured data and is committed.
+*.so
+*.apk
+*.apkm
+*.apks
+*.xapk

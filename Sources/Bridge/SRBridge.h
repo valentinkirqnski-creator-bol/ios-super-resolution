@@ -70,6 +70,19 @@ NS_ASSUME_NONNULL_BEGIN
 // tuningParams["gyro_prealign_enabled"] is true; see Config::gyro_seed.
 + (void)setGyroSeed:(nullable NSArray<NSNumber *> *)seed;
 
+/// GCam 8.4 robustness ("GCam SABRE Robustness" toggle): Google Camera 8.4.167's libgcastartup.so is never bundled;
+/// the user imports it once (the .so, the GCam 8.4.167 APK or the APKMirror .apkm), it is md5-checked and installed to
+/// Application Support/gcam84 (excluded from backup). Slow for an .apkm (inflated in memory): call off the main thread.
+/// Returns the status line ("Library: installed (md5 OK)", "Library: wrong file (md5 ...)", ...).
++ (NSString *)importGcam84LibraryFromPath:(NSString *)path;
+/// "Library: installed (md5 OK)" / "Library: not installed" / "Library: wrong file (md5 ...)".
++ (NSString *)gcam84LibraryStatus;
+/// The last shot's notice of the GCam 8.4 robustness toggle ("" = none): e.g. the library is not imported and the
+/// photo was processed with the toggle OFF, or a comparison frame could not be processed.
++ (NSString *)gcam84RobustnessNotice;
+/// The last shot's GCam 8.4 robustness diagnostics (device, values used, fraction of frames merged, GPU self-check).
++ (NSString *)gcam84RobustnessDiagnostics;
+
 @end
 
 NS_ASSUME_NONNULL_END

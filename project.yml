@@ -72,6 +72,23 @@ targets:
           - "neural_flow.mm"
           - "robustness_nn.mm"
           - "HHSRKernels.metal"
+      # "GCam SABRE Robustness" toggle = the robustness of our GCam 8.4.167 SABRE replica (core/gcam84/rob88/rob84_88.h):
+      # the replica's shot setup, unblocker and library import (copied from the 8.4 app branch) + the adapter. Strict FP:
+      # the CPU stages must round like the PC reference (no contraction). The 8.4 Metal kernels are NOT a target source:
+      # sabre84_metal.mm compiles sabre84_metal_src.h (generated from core/gcam84/sabre/gpu/) at run time with fast math
+      # off. The GPU-model tables are Resources/gcam84/sabre84_alu.bin (zlib-packed, our data); Google's library is
+      # imported by the user at run time and never bundled.
+      - path: core/gcam84
+        includes:
+          - "rob88/rob84_88.cpp"
+          - "sabre/sabre84_libimport.cpp"
+          - "sabre/sabre84_metal.mm"
+          - "sabre/cpu/shot84.cpp"
+          - "sabre/cpu/mopt84.cpp"
+          - "sabre/cpu/gcam84_align.cpp"
+          - "sabre/cpu/unblocker84.cpp"
+          - "sabre/cpu/png84.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

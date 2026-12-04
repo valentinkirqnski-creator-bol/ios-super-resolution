@@ -1,5 +1,6 @@
 #include "raw_io.h"
 #include "parallel.h"
+#include "gcam84/rob88/rob84_88.h"
 #include <random>
 #include <cmath>
 #include <algorithm>
@@ -417,6 +418,29 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
     });
     cfg.raw_prewhitened = true;
 
+    // GCam 8.4 robustness (Config::robustness_gcam_enabled, core/gcam84/rob88/rob84_88.h): the camera-native samples of
+    // the same window + what the 8.4 reference reads from the DNG (its rawio.cpp: LibRaw's rawdata black / maximum,
+    // AsShotNeutral / NoiseProfile / ExposureTime / ISO from the tags). Cropped below exactly like `img`.
+    std::shared_ptr<RawDN84> dn;
+    if (cfg.robustness_gcam_enabled) {
+        dn = std::make_shared<RawDN84>();
+        dn->w = img.w;
+        dn->h = img.h;
+        dn->px.resize((size_t)img.w * img.h);
+        parallel_rows(img.h, 0, [&](int y) {
+            std::memcpy(&dn->px[(size_t)y * img.w], raw_image + (size_t)(top + y) * stride + left, (size_t)img.w * 2);
+        });
+        const libraw_colordata_t& RC = raw.imgdata.rawdata.color;
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) {
+                const int c = raw.COLOR(i, j);
+                dn->cfa[i][j] = c == 3 ? 1 : c;
+                dn->black[i * 2 + j] = (float)(RC.black + RC.cblack[c]);
+            }
+        dn->white = (int)RC.maximum;
+        rob88::read_dng_tags84(path, *dn);
+    }
+
     if (cfg.input_crop_zoom > 1.f) {
         const float z = cfg.input_crop_zoom;
         // Every extent and offset is forced even. That is not tidiness: an odd
@@ -427,6 +451,14 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
         int cw = (int)((float)img.w / z + 1e-4f) & ~1;
         int y0 = ((img.h - ch) / 2) & ~1;
         int x0 = ((img.w - cw) / 2) & ~1;
+        if (dn && ch > 0 && cw > 0) {
+            std::vector<uint16_t> c((size_t)cw * ch);
+            for (int y = 0; y < ch; ++y)
+                std::memcpy(&c[(size_t)y * cw], &dn->px[(size_t)(y0 + y) * dn->w + x0], (size_t)cw * 2);
+            dn->px.swap(c);
+            dn->w = cw;
+            dn->h = ch;
+        }
         if (ch > 0 && cw > 0) {
             // Single-channel rows are contiguous, so this is a row memcpy
             // rather than a per-pixel copy. Identical bytes either way.
@@ -447,7 +479,15 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
             std::memcpy(&cropped.at(y, 0), &img.at(y, 0), (size_t)mw * sizeof(f32));
         });
         img = std::move(cropped);
+        if (dn) {
+            std::vector<uint16_t> c((size_t)mw * mh);
+            for (int y = 0; y < mh; ++y) std::memcpy(&c[(size_t)y * mw], &dn->px[(size_t)y * dn->w], (size_t)mw * 2);
+            dn->px.swap(c);
+            dn->w = mw;
+            dn->h = mh;
+        }
     }
+    img.dn84 = std::move(dn);
     return img;
 }
 #endif

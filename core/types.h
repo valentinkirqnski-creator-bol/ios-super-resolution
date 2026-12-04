@@ -14,10 +14,30 @@
 #include <string>
 #include <cmath>
 #include <algorithm>
+#include <memory>
 
 namespace hhsr {
 
 using f32 = float;
+
+// Camera-native raw of one frame for the GCam 8.4.167 robustness replica (Config::robustness_gcam_enabled,
+// core/gcam84/rob88/rob84_88.h). GCam's robustness consumes the sensor values and applies its own gains
+// (exposure ratio x WB / (white - black)); the pipeline's Image is pre-whitened, clamped at 0 and exposure-matched,
+// which cannot be inverted exactly (values below black are lost). So the loaders (raw_io.cpp, SRBridge.mm) also keep
+// the 16-bit samples of the same window (same crop as the Image) and the DNG metadata 8.4 reads, only while the
+// toggle is on. Empty / null everywhere else.
+struct RawDN84 {
+    int w = 0, h = 0;                 // = the Image's w, h
+    std::vector<uint16_t> px;         // row-major, w x h, camera DN
+    float black[4] = {0, 0, 0, 0};    // per CFA site (row-major 2x2)
+    int white = 0;
+    double exp_s = 0;                 // ExposureTime (s)
+    int iso = 0;
+    double neutral[3] = {1, 1, 1};    // AsShotNeutral
+    double noise_s = 0, noise_o = 0;  // NoiseProfile (first plane: scale, offset)
+    bool has_neutral = false, has_noise = false;
+    int cfa[2][2] = {{0, 0}, {0, 0}}; // 0 R, 1 G, 2 B
+};
 
 // Row-major image / tensor with an arbitrary number of interleaved channels.
 // Number of feature planes the learned robustness mask consumes
@@ -78,6 +98,8 @@ struct Image {
     // Raw frames only: exposure from the frame's own metadata, shutter seconds x ISO (0 = unknown). Used to
     // match brightness within a burst (Config::exposure_match_enabled).
     f32 exposure = 0.f;
+    // Raw frames only, GCam 8.4 robustness toggle only: the camera-native samples + metadata (RawDN84).
+    std::shared_ptr<const RawDN84> dn84;
 
     Image() = default;
     Image(int h_, int w_, int c_ = 1) : h(h_), w(w_), c(c_), data((size_t)h_ * w_ * c_, 0.f) {}
@@ -1725,7 +1747,25 @@ struct Config {
     //     tunable soft analogue. Applies to the GCam path only.
     // All constants are Pixel-sensor-calibrated in the APK; these defaults are
     // starting values and need on-device A/B. Off by default.
+    //
+    // SINCE fuzeframe-88759c3-sabre84rob: ON = the robustness of our GCam 8.4.167 SABRE replica (guide, base reference
+    // filter, rejection, unblocker, dilate, accumulated mask; bit-exact to Google 8.4 for the same raw + flow;
+    // core/gcam84/rob88/rob84_88.h), fed with this pipeline's alignment and feeding its Wronski merge. Every
+    // gcam_* option below belongs to the older reimplementation and is no longer read on this path (the pipeline
+    // pins the few that change the merge's fetch: raw-res mask, nearest flow). Needs Google's library
+    // (gcam84_lib_path); without it the burst runs with this toggle OFF and says so (rob84_88.h last_notice).
     bool  robustness_gcam_enabled = false;
+    std::string gcam84_lib_path;   // the user-imported libgcastartup.so (GCam 8.4.167 arm64, md5-checked at run time)
+    std::string gcam84_alu_path;   // Resources: gcam84/sabre84_alu.bin (GPU-model tables of the replica, our data)
+    // GCam 8.4 robustness tuning (Settings, "GCam auto" = < 0 = Google's own per-shot value; rob84_88.cpp):
+    // color_difference_multiplier rgb / green-only, motion boost / its variance threshold / motion factor, unblocker
+    // factor / scale / offset, kFilterVarianceScale green / rgb, green-only ratio, dilate bias / divisor, noise-LUT and
+    // accumulated-weight-scale multipliers.
+    float gcam84_rob_mult_rgb = -1.f, gcam84_rob_mult_green = -1.f, gcam84_rob_boost = -1.f, gcam84_rob_boost_var = -1.f;
+    float gcam84_rob_motion_factor = -1.f, gcam84_rob_unb_factor = -1.f, gcam84_rob_unb_scale = -1.f;
+    float gcam84_rob_unb_offset = -1.f, gcam84_rob_fvs_green = -1.f, gcam84_rob_fvs_rgb = -1.f;
+    float gcam84_rob_green_ratio = -1.f, gcam84_rob_dilate_bias = -1.f, gcam84_rob_dilate_div = -1.f;
+    float gcam84_rob_noise_mult = -1.f, gcam84_rob_wscale_mult = -1.f;
     float gcam_mult = 1.0f;        // kDistanceMultiplier (GCam = 1)
     float gcam_thresh = 0.0f;      // kRejectionThreshold, additive inside exp2 (GCam = 0)
     float gcam_boost = 6.0f;       // extra_motion_robustness_boost in irregular+high-detail tiles (GCam = 6)

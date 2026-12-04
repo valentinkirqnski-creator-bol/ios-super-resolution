@@ -298,6 +298,23 @@ struct TuningParams: Equatable, Codable {
     /// over-rejection (vs ~1% baseline); ceiling 58% (subtle sub-pixel band needs
     /// flow/consensus). Runs on the CPU raw-res path; UNVERIFIED on device. Off by default.
     var robustness_gcam_enabled: Bool = false
+    /// Since fuzeframe-88759c3-sabre84rob the toggle above is the robustness of our GCam 8.4.167 SABRE replica
+    /// (core/gcam84/rob88): these are its 15 tuning values, -1 = "GCam auto" (Google's own per-shot value).
+    var gcam84_rob_mult_rgb: Float = -1
+    var gcam84_rob_mult_green: Float = -1
+    var gcam84_rob_boost: Float = -1
+    var gcam84_rob_boost_var: Float = -1
+    var gcam84_rob_motion_factor: Float = -1
+    var gcam84_rob_unb_factor: Float = -1
+    var gcam84_rob_unb_scale: Float = -1
+    var gcam84_rob_unb_offset: Float = -1
+    var gcam84_rob_fvs_green: Float = -1
+    var gcam84_rob_fvs_rgb: Float = -1
+    var gcam84_rob_green_ratio: Float = -1
+    var gcam84_rob_dilate_bias: Float = -1
+    var gcam84_rob_dilate_div: Float = -1
+    var gcam84_rob_noise_mult: Float = -1
+    var gcam84_rob_wscale_mult: Float = -1
     /// GCam-form robustness constants (all A/B-tunable on device; Pixel's own
     /// values are sensor-calibrated and don't transfer, so these are starting
     /// points). mult = overall strictness; thresh = dead-zone width (distance <
@@ -635,6 +652,9 @@ struct TuningParams: Equatable, Codable {
         case feat_metric_refine_enabled
         case decimate_dense_align_enabled
         case robustness_per_channel, robustness_gcam_enabled
+        case gcam84_rob_mult_rgb, gcam84_rob_mult_green, gcam84_rob_boost, gcam84_rob_boost_var, gcam84_rob_motion_factor,
+             gcam84_rob_unb_factor, gcam84_rob_unb_scale, gcam84_rob_unb_offset, gcam84_rob_fvs_green, gcam84_rob_fvs_rgb,
+             gcam84_rob_green_ratio, gcam84_rob_dilate_bias, gcam84_rob_dilate_div, gcam84_rob_noise_mult, gcam84_rob_wscale_mult
         case gcam_mult, gcam_thresh, gcam_boost, gcam_tex_gate, gcam_irr_gate, gcam_green_k, gcam_dilate_soft, gcam_filter_var_scale
         case gcam_sabre_green_factor, gcam_sabre_clip_point, gcam_sabre_k_rgb, gcam_sabre_k_green, gcam_sabre_rob_noise
         case gcam_sabre_mult_rgb, gcam_sabre_mult_green, gcam_sabre_boost, gcam_sabre_boost_var_mult, gcam_sabre_motion_thresh
@@ -788,6 +808,21 @@ struct TuningParams: Equatable, Codable {
         guide_curve = try c.decodeIfPresent(Int.self, forKey: .guide_curve) ?? guide_curve
         robustness_per_channel = try c.decodeIfPresent(Bool.self, forKey: .robustness_per_channel) ?? robustness_per_channel
         robustness_gcam_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_gcam_enabled) ?? robustness_gcam_enabled
+        gcam84_rob_mult_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_mult_rgb) ?? gcam84_rob_mult_rgb
+        gcam84_rob_mult_green = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_mult_green) ?? gcam84_rob_mult_green
+        gcam84_rob_boost = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_boost) ?? gcam84_rob_boost
+        gcam84_rob_boost_var = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_boost_var) ?? gcam84_rob_boost_var
+        gcam84_rob_motion_factor = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_motion_factor) ?? gcam84_rob_motion_factor
+        gcam84_rob_unb_factor = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_unb_factor) ?? gcam84_rob_unb_factor
+        gcam84_rob_unb_scale = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_unb_scale) ?? gcam84_rob_unb_scale
+        gcam84_rob_unb_offset = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_unb_offset) ?? gcam84_rob_unb_offset
+        gcam84_rob_fvs_green = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_fvs_green) ?? gcam84_rob_fvs_green
+        gcam84_rob_fvs_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_fvs_rgb) ?? gcam84_rob_fvs_rgb
+        gcam84_rob_green_ratio = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_green_ratio) ?? gcam84_rob_green_ratio
+        gcam84_rob_dilate_bias = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_dilate_bias) ?? gcam84_rob_dilate_bias
+        gcam84_rob_dilate_div = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_dilate_div) ?? gcam84_rob_dilate_div
+        gcam84_rob_noise_mult = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_noise_mult) ?? gcam84_rob_noise_mult
+        gcam84_rob_wscale_mult = try c.decodeIfPresent(Float.self, forKey: .gcam84_rob_wscale_mult) ?? gcam84_rob_wscale_mult
         gcam_mult = try c.decodeIfPresent(Float.self, forKey: .gcam_mult) ?? gcam_mult
         gcam_thresh = try c.decodeIfPresent(Float.self, forKey: .gcam_thresh) ?? gcam_thresh
         gcam_boost = try c.decodeIfPresent(Float.self, forKey: .gcam_boost) ?? gcam_boost
@@ -2733,6 +2768,21 @@ final class CameraModel: NSObject, ObservableObject {
             "guide_curve": NSNumber(value: tuningParams.guide_curve),
             "robustness_per_channel": NSNumber(value: tuningParams.robustness_per_channel),
             "robustness_gcam_enabled": NSNumber(value: tuningParams.robustness_gcam_enabled),
+            "gcam84_rob_mult_rgb": NSNumber(value: tuningParams.gcam84_rob_mult_rgb),
+            "gcam84_rob_mult_green": NSNumber(value: tuningParams.gcam84_rob_mult_green),
+            "gcam84_rob_boost": NSNumber(value: tuningParams.gcam84_rob_boost),
+            "gcam84_rob_boost_var": NSNumber(value: tuningParams.gcam84_rob_boost_var),
+            "gcam84_rob_motion_factor": NSNumber(value: tuningParams.gcam84_rob_motion_factor),
+            "gcam84_rob_unb_factor": NSNumber(value: tuningParams.gcam84_rob_unb_factor),
+            "gcam84_rob_unb_scale": NSNumber(value: tuningParams.gcam84_rob_unb_scale),
+            "gcam84_rob_unb_offset": NSNumber(value: tuningParams.gcam84_rob_unb_offset),
+            "gcam84_rob_fvs_green": NSNumber(value: tuningParams.gcam84_rob_fvs_green),
+            "gcam84_rob_fvs_rgb": NSNumber(value: tuningParams.gcam84_rob_fvs_rgb),
+            "gcam84_rob_green_ratio": NSNumber(value: tuningParams.gcam84_rob_green_ratio),
+            "gcam84_rob_dilate_bias": NSNumber(value: tuningParams.gcam84_rob_dilate_bias),
+            "gcam84_rob_dilate_div": NSNumber(value: tuningParams.gcam84_rob_dilate_div),
+            "gcam84_rob_noise_mult": NSNumber(value: tuningParams.gcam84_rob_noise_mult),
+            "gcam84_rob_wscale_mult": NSNumber(value: tuningParams.gcam84_rob_wscale_mult),
             "gcam_mult": NSNumber(value: tuningParams.gcam_mult),
             "gcam_thresh": NSNumber(value: tuningParams.gcam_thresh),
             "gcam_boost": NSNumber(value: tuningParams.gcam_boost),
@@ -2894,6 +2944,8 @@ final class CameraModel: NSObject, ObservableObject {
             var maskSuffixes: [String] = []
             if tuningParams.robustness_save_mask {
                 maskSuffixes.append("_robustness.pgm")
+                // GCam 8.4 robustness toggle: GCam's accumulated mask (fraction of frames merged), as the 8.4 app saves it
+                maskSuffixes.append("_gcam84emu_fraction_of_frames_merged.png")
             }
             let base = outURL.deletingPathExtension().path
             var robURLs = maskSuffixes
@@ -3063,7 +3115,8 @@ final class CameraModel: NSObject, ObservableObject {
             var maskJPEGs: [URL] = []
             for rob in robustnessMasks {
                 guard FileManager.default.fileExists(atPath: rob.path),
-                      let img = Self.uiImageFromPGM(url: rob),
+                      let img = rob.pathExtension.lowercased() == "png"
+                          ? UIImage(contentsOfFile: rob.path) : Self.uiImageFromPGM(url: rob),
                       let jpeg = img.jpegData(compressionQuality: 0.92) else { continue }
                 let stem = rob.deletingPathExtension().lastPathComponent
                 let tmp = FileManager.default.temporaryDirectory
@@ -3170,8 +3223,11 @@ final class CameraModel: NSObject, ObservableObject {
             self.progress = success ? 1 : 0
             // On failure show the detailed pipeline error in the status line
             // (the separate noise/diagnostic line was removed from the UI).
-            let base = (!success && !self.lastPipelineError.isEmpty)
+            var base = (!success && !self.lastPipelineError.isEmpty)
                 ? self.lastPipelineError : message
+            // GCam 8.4 robustness toggle: never silently -- e.g. "NOT used: the library is not imported ... toggle OFF"
+            let notice = success ? SRBridge.gcam84RobustnessNotice() : ""
+            if !notice.isEmpty { base += " · " + notice }
             self.statusText = self.oisSummary.isEmpty ? base : base + " · " + self.oisSummary
             self.oisSummary = ""
         }

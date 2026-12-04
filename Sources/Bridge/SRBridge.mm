@@ -18,8 +18,20 @@
 #include "core/finish_hdr.h"
 #include "core/dng_writer.h"
 #include "core/parallel.h"
+#include "core/gcam84/rob88/rob84_88.h"
+#include "core/gcam84/sabre/sabre84_libimport.h"
 
 using namespace hhsr;
+
+// Application Support/gcam84/libgcastartup.so: the user-imported Google Camera 8.4.167 library (never in the repo or
+// the IPA; the GCam 8.4 robustness reads Google's constants from it at run time). Same location as the 8.4 app.
+static NSString *Gcam84LibraryPath(BOOL create_dir) {
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
+                     .firstObject URLByAppendingPathComponent:@"gcam84" isDirectory:YES];
+    if (!dir) return nil;
+    if (create_dir) [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:@"libgcastartup.so"].path;
+}
 
 static UIImage* UIImageFromPreview(const Image& preview) {
     if (preview.h <= 0 || preview.w <= 0 || preview.c < 3) return nil;
@@ -658,6 +670,30 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         cfg.motion_geom_reject_enabled = tuning[@"motion_geom_reject_enabled"].boolValue;
     if (tuning[@"robustness_gcam_enabled"])
         cfg.robustness_gcam_enabled = tuning[@"robustness_gcam_enabled"].boolValue;
+    // GCam 8.4 robustness replica (the toggle above): its 15 tuning values, < 0 = GCam's own (core/gcam84/rob88)
+    if (tuning[@"gcam84_rob_mult_rgb"]) cfg.gcam84_rob_mult_rgb = tuning[@"gcam84_rob_mult_rgb"].floatValue;
+    if (tuning[@"gcam84_rob_mult_green"]) cfg.gcam84_rob_mult_green = tuning[@"gcam84_rob_mult_green"].floatValue;
+    if (tuning[@"gcam84_rob_boost"]) cfg.gcam84_rob_boost = tuning[@"gcam84_rob_boost"].floatValue;
+    if (tuning[@"gcam84_rob_boost_var"]) cfg.gcam84_rob_boost_var = tuning[@"gcam84_rob_boost_var"].floatValue;
+    if (tuning[@"gcam84_rob_motion_factor"]) cfg.gcam84_rob_motion_factor = tuning[@"gcam84_rob_motion_factor"].floatValue;
+    if (tuning[@"gcam84_rob_unb_factor"]) cfg.gcam84_rob_unb_factor = tuning[@"gcam84_rob_unb_factor"].floatValue;
+    if (tuning[@"gcam84_rob_unb_scale"]) cfg.gcam84_rob_unb_scale = tuning[@"gcam84_rob_unb_scale"].floatValue;
+    if (tuning[@"gcam84_rob_unb_offset"]) cfg.gcam84_rob_unb_offset = tuning[@"gcam84_rob_unb_offset"].floatValue;
+    if (tuning[@"gcam84_rob_fvs_green"]) cfg.gcam84_rob_fvs_green = tuning[@"gcam84_rob_fvs_green"].floatValue;
+    if (tuning[@"gcam84_rob_fvs_rgb"]) cfg.gcam84_rob_fvs_rgb = tuning[@"gcam84_rob_fvs_rgb"].floatValue;
+    if (tuning[@"gcam84_rob_green_ratio"]) cfg.gcam84_rob_green_ratio = tuning[@"gcam84_rob_green_ratio"].floatValue;
+    if (tuning[@"gcam84_rob_dilate_bias"]) cfg.gcam84_rob_dilate_bias = tuning[@"gcam84_rob_dilate_bias"].floatValue;
+    if (tuning[@"gcam84_rob_dilate_div"]) cfg.gcam84_rob_dilate_div = tuning[@"gcam84_rob_dilate_div"].floatValue;
+    if (tuning[@"gcam84_rob_noise_mult"]) cfg.gcam84_rob_noise_mult = tuning[@"gcam84_rob_noise_mult"].floatValue;
+    if (tuning[@"gcam84_rob_wscale_mult"]) cfg.gcam84_rob_wscale_mult = tuning[@"gcam84_rob_wscale_mult"].floatValue;
+    {
+        // Google's 8.4.167 library the user imported in Settings (md5-checked by the replica; empty = not imported ->
+        // the toggle falls back to OFF with a notice) and the replica's bundled GPU-model tables
+        NSString *lib = Gcam84LibraryPath(NO);
+        NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre84_alu" ofType:@"bin"];
+        if (lib && [NSFileManager.defaultManager fileExistsAtPath:lib]) cfg.gcam84_lib_path = lib.UTF8String;
+        if (alu) cfg.gcam84_alu_path = alu.UTF8String;
+    }
     if (tuning[@"gcam_mult"])       cfg.gcam_mult = tuning[@"gcam_mult"].floatValue;
     if (tuning[@"gcam_thresh"])     cfg.gcam_thresh = tuning[@"gcam_thresh"].floatValue;
     if (tuning[@"gcam_boost"])      cfg.gcam_boost = tuning[@"gcam_boost"].floatValue;
@@ -996,6 +1032,57 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
     }
 }
 
+// GCam 8.4 robustness (Config::robustness_gcam_enabled, core/gcam84/rob88/rob84_88.h): the 16-bit samples of the
+// window the pipeline image covers, and what the 8.4 reference reads from a DNG -- per-site BlackLevel, WhiteLevel,
+// AsShotNeutral, NoiseProfile (first plane), ExposureTime, ISO -- here from the capture's own metadata (the 8.4 app's
+// FillBaseFrameMetadata / ProcessRawFramesGcam84Sabre, per frame).
+static std::shared_ptr<const RawDN84> CaptureRawDN84(NSDictionary *frame, const uint8_t *base, int bytes_per_row,
+                                                      int y0, int x0, int out_h, int out_w, const Config &cfg) {
+    if (!base || out_h <= 0 || out_w <= 0) return nullptr;
+    auto dn = std::make_shared<RawDN84>();
+    dn->w = out_w;
+    dn->h = out_h;
+    dn->px.resize((size_t)out_w * out_h);
+    for (int y = 0; y < out_h; ++y)
+        std::memcpy(&dn->px[(size_t)y * out_w], base + (size_t)(y0 + y) * (size_t)bytes_per_row + (size_t)x0 * 2u,
+                    (size_t)out_w * 2u);
+    NSDictionary *metadata = DictValue(frame, @"metadata");
+    NSDictionary *dngm = DNGMetadata(metadata);
+    NSDictionary *exif = EXIFMetadata(metadata);
+    // CFA of the window (the crops keep the 2x2 phase: every offset is even)
+    NSArray *cfa = frame[@"cfa"];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) {
+            int c = (int)cfg.cfa.p[i][j];
+            if ([cfa isKindOfClass:NSArray.class] && cfa.count >= 4) c = [cfa[(NSUInteger)(i * 2 + j)] intValue];
+            dn->cfa[i][j] = std::max(0, std::min(2, c));
+        }
+    std::vector<double> n, np, bl, wl, v;
+    CollectNumbers(FirstValueForKeys(dngm, @[@"AsShotNeutral"]), n);
+    CollectNumbers(FirstValueForKeys(dngm, @[@"NoiseProfile"]), np);
+    CollectNumbers(FirstValueForKeys(dngm, @[@"BlackLevel"]), bl);
+    CollectNumbers(FirstValueForKeys(dngm, @[@"WhiteLevel"]), wl);
+    if (n.size() >= 3 && n[0] > 0.0 && n[1] > 0.0 && n[2] > 0.0) {
+        for (int c = 0; c < 3; ++c) dn->neutral[c] = n[(size_t)c];
+        dn->has_neutral = true;
+    }
+    if (np.size() >= 2) {
+        dn->noise_s = np[0];
+        dn->noise_o = np[1];
+        dn->has_noise = true;
+    }
+    for (int s = 0; s < 4; ++s) dn->black[s] = bl.empty() ? 0.f : (float)bl[bl.size() >= 4 ? (size_t)s : 0];
+    double white = wl.empty() ? 65535.0 : wl[0];
+    if (!(white > 0.0) || !std::isfinite(white)) white = 65535.0;
+    dn->white = (int)std::lround(white);
+    CollectNumbers(FirstValueForKeys(exif, @[(__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), v);
+    dn->exp_s = v.empty() ? 0.0 : v[0];
+    v.clear();
+    CollectNumbers(FirstValueForKeys(exif, @[(__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), v);
+    dn->iso = v.empty() ? 0 : (int)std::lround(v[0]);
+    return dn;
+}
+
 // gpu_slot is the burst frame index, so the decode can write straight into that
 // frame's resident slice. It has to be passed rather than read from a global:
 // the comparison prefetch decodes frame N+1 on its own thread while frame N is
@@ -1100,6 +1187,11 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     const int decode_slot = frames_resident ? gpu_slot : -1;
 
     const uint8_t *base = (const uint8_t *)data.bytes;
+    // GCam 8.4 robustness (Config::robustness_gcam_enabled): the camera-native samples of the output window + the
+    // capture's DNG metadata, beside the pre-whitened image (core/gcam84/rob88/rob84_88.h).
+    std::shared_ptr<const RawDN84> dn84;
+    if (cfg.robustness_gcam_enabled)
+        dn84 = CaptureRawDN84(frame, base, bytes_per_row, src_y0, src_x0, out_h, out_w, cfg);
     if (!metal_decode_raw16_to_float(base, (size_t)data.length, h, w, bytes_per_row,
                                      flat_black, flat_denom, flat_wb,
                                      src_y0, src_x0, out_h, out_w,
@@ -1127,6 +1219,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // plane, still needs these.
     if (img.h == out_h && img.w == out_w) {
         img.exposure = frame_exposure;
+        img.dn84 = dn84;
         return img;
     }
 
@@ -1159,10 +1252,41 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         img = std::move(c);
     }
     img.exposure = frame_exposure;
+    img.dn84 = dn84;   // same window: the crops above compose to (src_y0, src_x0, out_h, out_w)
     return img;
 }
 
 @implementation SRBridge
+
++ (NSString *)importGcam84LibraryFromPath:(NSString *)path {
+    NSString *dst = Gcam84LibraryPath(YES);
+    if (!dst || path.length == 0) return @"Library: not installed";
+    std::string status;
+    const auto r = sabre84::import_gcam84_library(path.UTF8String, dst.UTF8String, &status);
+    if (r == sabre84::LibImportResult::Installed) {
+        NSURL *u = [NSURL fileURLWithPath:dst];
+        [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [NSString stringWithFormat:@"Library: %s", status.c_str()];
+}
+
++ (NSString *)gcam84LibraryStatus {
+    NSString *p = Gcam84LibraryPath(NO);
+    if (!p) return @"Library: not installed";
+    return [NSString stringWithFormat:@"Library: %s", sabre84::gcam84_library_status(p.UTF8String).c_str()];
+}
+
++ (NSString *)gcam84RobustnessNotice {
+    const std::string s = rob88::last_notice();
+    NSString *r = s.empty() ? nil : [NSString stringWithUTF8String:s.c_str()];
+    return r ? r : @"";
+}
+
++ (NSString *)gcam84RobustnessDiagnostics {
+    const std::string s = rob88::last_diag();
+    NSString *r = s.empty() ? nil : [NSString stringWithUTF8String:s.c_str()];
+    return r ? r : @"";
+}
 
 + (void)setGyroSeed:(NSArray<NSNumber *> *)seed {
     g_pending_gyro_seed.clear();

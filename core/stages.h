@@ -7,6 +7,9 @@
 #include <vector>
 #include <complex>
 #include <string>
+#include <memory>
+
+namespace rob88 { class Burst84; }   // core/gcam84/rob88/rob84_88.h
 
 namespace hhsr {
 
@@ -184,8 +187,21 @@ struct RefStats {
     // Non-zero when the reference tensor lives on the GPU instead (structure_ref_tensor_metal;
     // gcam_struct then carries only h/w/c): the generation the match kernel checks.
     uint64_t gcam_struct_gpu_gen = 0;
+    // Config::robustness_gcam_enabled (this branch): the GCam 8.4.167 robustness replica's per-burst state (reference
+    // guide / base reference filter / unblocker on the device, accumulated mask), made by gcam84_robustness_begin.
+    // The other members stay empty on that path.
+    std::shared_ptr<rob88::Burst84> gcam84;
 }; // guide resolution [h/2, w/2, ch] for Bayer (means_hires/stds_hires: raw [h, w, ch])
 RefStats init_robustness(const Image& ref_raw, const Config& cfg);
+// GCam 8.4 robustness toggle (Config::robustness_gcam_enabled, core/gcam84/rob88/rob84_88.h).
+// gcam84_robustness_pin: right after `Config work = cfg`. If the toggle is on but Google's library / the ALU tables are
+// not there, the toggle falls back to OFF (work = exactly the toggle-off config) and rob88::last_notice says so;
+// otherwise the few 88759c3 options that change how the merge fetches the mask / flow are pinned to the 8.4 path
+// (raw-resolution mask, nearest tile flow, no 48 MP mask) and the older reimplementation's mask add-ons are off.
+void gcam84_robustness_pin(Config& work, const Config& cfg);
+// After the reference is decoded: begins the 8.4 burst from its raw (Image::dn84). On failure the toggle falls back to
+// OFF (work restored from cfg, notice set) and nullptr is returned. n_frames = the burst size.
+std::shared_ptr<rob88::Burst84> gcam84_robustness_begin(const Image& ref, int n_frames, Config& work, const Config& cfg);
 // Eq. 9 for the raw-resolution robustness path: 2x2 min-reduce to the guide
 // lattice, 5x5 min there (Wronski's 10x10-raw footprint on Wronski's grid),
 // nearest-upsample back to raw. Shared by the CPU path and the Metal host

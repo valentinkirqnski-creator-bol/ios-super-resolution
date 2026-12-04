@@ -22,6 +22,7 @@
 #include "fb_confidence.h"
 #include "burst_consensus.h"
 #include "cref.h"
+#include "gcam84/rob88/rob84_88.h"
 #if defined(__APPLE__)
 #include "metal_gpu.h"
 #include "neural_flow.h"
@@ -1307,6 +1308,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const double t_burst = prof_now_ms();
 
     Config work = cfg;
+    // GCam 8.4 robustness toggle (core/gcam84/rob88/rob84_88.h): falls back to OFF with a notice when Google's library
+    // is not imported; otherwise pins the merge-fetch options of the 8.4 path. Toggle off: nothing changes.
+    gcam84_robustness_pin(work, cfg);
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
@@ -1379,6 +1383,17 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         first_ref = Image();
     }
     if (ref.h <= 0 || ref.w <= 0) return Image();
+    // GCam 8.4 robustness: the burst's reference half (guide 0, base reference filter, unblocker) from the reference's
+    // raw. On failure the toggle falls back to OFF here, before anything toggle-dependent has run (notice set).
+    std::shared_ptr<rob88::Burst84> rob84;
+    if (work.robustness_gcam_enabled) {
+        report("GCam 8.4 robustness: reference", 0.065f);
+        const double t_r84 = prof_now_ms();
+        rob84 = gcam84_robustness_begin(ref, frame_count, work, cfg);
+        prof_add_cpu("ref:gcam84-robustness", prof_now_ms() - t_r84);
+    }
+    ref.dn84.reset();   // the 8.4 burst keeps what it reads later; the reference's DN copy is not needed any more
+    if (!rob88::last_notice().empty() && !work.internal_reference_pass) report(rob88::last_notice(), 0.066f);
 
     // MPSGraph compiles its FFT plan on first use (~1100ms at 12MP), and that
     // landed squarely on the reference grey. Start it here, as soon as the
@@ -1450,7 +1465,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // rewrote a 3MP plane for every comparison frame to produce a value nothing
     // looked at -- and it is the one stage that still needs the mask on the
     // host, so gating it is what lets the mask stay GPU-resident.
-    const bool want_acc_rob = cfg.robustness_save_mask || debug_dumps_enabled();
+    // GCam 8.4 robustness: the saved mask is 8.4's own accumulated mask (rob84), so this sum is not needed.
+    const bool want_acc_rob = (cfg.robustness_save_mask && !work.robustness_gcam_enabled) || debug_dumps_enabled();
     // Same sum, partitioned by which motion prior scored each pixel. Debug only,
     // and only meaningful alongside the combined mask, so it follows the same
     // save flag. Accumulated in the loop for the same reason acc_rob is.
@@ -1735,6 +1751,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         ref_stats = init_robustness(ref, work);
         ref_covs = ref_cov_fut.get();
     }
+    ref_stats.gcam84 = rob84;   // GCam 8.4 robustness: its per-burst state (null when the toggle is off)
     prof_add_cpu("ref:robustness+kernels", prof_now_ms() - t_ref_analyze);
     prof_mark_memory("ref:analyzed");
     if (debug) append_cov_summary(debug_summary, "cov_ref", ref_covs);
@@ -1766,6 +1783,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         if (cache_streamed_comp_raw)
             return load_cached_comp_raw(cache, frame_index, comp);
         comp = loader(frame_index, work, false, ref_h, ref_w);
+        comp.dn84.reset();   // merge-time reload: the GCam 8.4 robustness has already read this frame's DN
         return comp.h > 0 && comp.w > 0;
     };
     if (cache_streamed_comp_raw)
@@ -2416,6 +2434,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                                                   &rob_accept_frac, &rob8);
             covs = cov_fut.get();
         }
+        comp.dn84.reset();   // GCam 8.4 robustness: this frame's DN copy is consumed (no-op when the toggle is off)
         // Consensus refiner (Config::cref_enabled): refine the finished host mask from
         // this frame's warped grey vs the reference and the leave-one-out consensus.
         // It can RAISE the mask, so the row activity is recomputed afterwards (the merge
@@ -3269,7 +3288,20 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     metal_clear_ref_demosaic();
 #endif
     const double t_tail = prof_now_ms();
-    if (work.robustness_save_mask && have_acc_rob) {
+    if (rob84) {
+        // GCam 8.4 robustness: the 8.4 app's mask, the accumulated robustness mask over all frames as the fraction of
+        // frames merged (post84.py encoding, quarter resolution), and the run's values in the diagnostics
+        double frac = 0.0;
+        if (work.robustness_save_mask && !work.internal_reference_pass) {
+            const fs::path dp(dng_path);
+            const std::string mp = (dp.parent_path() / (dp.stem().string() + "_gcam84emu_fraction_of_frames_merged.png")).string();
+            if (rob84->write_fraction_png(mp, &frac)) report("Wrote GCam 8.4 accumulated robustness mask", 0.985f);
+        }
+        if (!work.internal_reference_pass) rob88::set_diag(rob84->diag());
+        if (rob84->verify_mismatch > 0 && !work.internal_reference_pass && rob88::last_notice().empty())
+            rob88::set_notice("GCam 8.4 robustness: the GPU self-check found " + std::to_string(rob84->verify_mismatch) +
+                              " differing texels (" + rob84->verify_first + ")");
+    } else if (work.robustness_save_mask && have_acc_rob) {
         // Save at raw resolution (nearest-upsampled from the guide grid),
         // matching 1.4's full-res mask export. No-op if already raw-res.
         // gcam_sabre_merge_res: the mask is already at the output grid (48MP) --

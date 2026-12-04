@@ -243,6 +243,23 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
 
     // --- GCam / SABRE ---
     if (has("robustness_gcam_enabled")) cfg.robustness_gcam_enabled = bv("robustness_gcam_enabled");
+    // GCam 8.4 robustness replica tuning (< 0 = GCam's own; SRBridge ApplyTuningParams). The library / ALU paths are
+    // strings: set them on the Config directly (desktop: run88 LIB= / ALU=).
+    if (has("gcam84_rob_mult_rgb")) cfg.gcam84_rob_mult_rgb = fv("gcam84_rob_mult_rgb");
+    if (has("gcam84_rob_mult_green")) cfg.gcam84_rob_mult_green = fv("gcam84_rob_mult_green");
+    if (has("gcam84_rob_boost")) cfg.gcam84_rob_boost = fv("gcam84_rob_boost");
+    if (has("gcam84_rob_boost_var")) cfg.gcam84_rob_boost_var = fv("gcam84_rob_boost_var");
+    if (has("gcam84_rob_motion_factor")) cfg.gcam84_rob_motion_factor = fv("gcam84_rob_motion_factor");
+    if (has("gcam84_rob_unb_factor")) cfg.gcam84_rob_unb_factor = fv("gcam84_rob_unb_factor");
+    if (has("gcam84_rob_unb_scale")) cfg.gcam84_rob_unb_scale = fv("gcam84_rob_unb_scale");
+    if (has("gcam84_rob_unb_offset")) cfg.gcam84_rob_unb_offset = fv("gcam84_rob_unb_offset");
+    if (has("gcam84_rob_fvs_green")) cfg.gcam84_rob_fvs_green = fv("gcam84_rob_fvs_green");
+    if (has("gcam84_rob_fvs_rgb")) cfg.gcam84_rob_fvs_rgb = fv("gcam84_rob_fvs_rgb");
+    if (has("gcam84_rob_green_ratio")) cfg.gcam84_rob_green_ratio = fv("gcam84_rob_green_ratio");
+    if (has("gcam84_rob_dilate_bias")) cfg.gcam84_rob_dilate_bias = fv("gcam84_rob_dilate_bias");
+    if (has("gcam84_rob_dilate_div")) cfg.gcam84_rob_dilate_div = fv("gcam84_rob_dilate_div");
+    if (has("gcam84_rob_noise_mult")) cfg.gcam84_rob_noise_mult = fv("gcam84_rob_noise_mult");
+    if (has("gcam84_rob_wscale_mult")) cfg.gcam84_rob_wscale_mult = fv("gcam84_rob_wscale_mult");
     if (has("gcam_mult"))      cfg.gcam_mult = fv("gcam_mult");
     if (has("gcam_thresh"))    cfg.gcam_thresh = fv("gcam_thresh");
     if (has("gcam_boost"))     cfg.gcam_boost = fv("gcam_boost");

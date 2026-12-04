@@ -6,6 +6,7 @@
 #include "pixel4a_noise_curves.h"
 #include "prof.h"
 #include "structure_map.h"
+#include "gcam84/rob88/rob84_88.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -2650,8 +2651,59 @@ static void gcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const 
     }
 }
 
+// ---- GCam 8.4.167 robustness replica (Config::robustness_gcam_enabled; core/gcam84/rob88/rob84_88.h) ----------------
+// The fields of the older GCam reimplementation that change how the MERGE fetches the mask or the flow, pinned to the
+// 8.4 path: R at raw resolution (read by the merge's raw-resolution path; 1:1 per output pixel at 12MP), the tile flow
+// read nearest (8.4's flow texture is NEAREST), no 48 MP mask; the old mask add-ons (its unblocker, structure match,
+// extra N x N minimum) are not part of 8.4's robustness. Restored from cfg on a fallback.
+static void gcam84_pin_fields(Config& w, const Config* from) {
+    w.gcam_sabre_raw_res = from ? from->gcam_sabre_raw_res : true;
+    w.gcam_sabre_merge_res = from ? from->gcam_sabre_merge_res : false;
+    w.gcam_sabre_bilinear_upscale = from ? from->gcam_sabre_bilinear_upscale : false;
+    w.gcam_sabre_flow_bilinear = from ? from->gcam_sabre_flow_bilinear : false;
+    w.gcam_unblocker_enabled = from ? from->gcam_unblocker_enabled : false;
+    w.gcam_structure_match = from ? from->gcam_structure_match : false;
+    w.gcam_sabre_min5x5 = from ? from->gcam_sabre_min5x5 : false;
+}
+
+void gcam84_robustness_pin(Config& work, const Config& cfg) {
+    (void)cfg;
+    if (!work.internal_reference_pass) {
+        rob88::set_notice(std::string());
+        rob88::set_diag(std::string());
+    }
+    if (!work.robustness_gcam_enabled) return;
+    std::string why;
+    if (!rob88::resources_present(work, &why)) {
+        work.robustness_gcam_enabled = false;   // = exactly the toggle-off configuration
+        rob88::set_notice("GCam 8.4 robustness NOT used: " + why +
+                          ". This photo was processed with the GCam SABRE Robustness toggle OFF.");
+        return;
+    }
+    gcam84_pin_fields(work, nullptr);
+}
+
+std::shared_ptr<rob88::Burst84> gcam84_robustness_begin(const Image& ref, int n_frames, Config& work, const Config& cfg) {
+    if (!work.robustness_gcam_enabled) return nullptr;
+    std::string why;
+    std::shared_ptr<rob88::Burst84> b;
+    if (!ref.dn84) why = "the reference frame's raw samples were not kept by the loader";
+    else b = rob88::begin_burst(*ref.dn84, n_frames, work, &why);
+    if (b) return b;
+    // nothing toggle-dependent has run yet (only the reference decode, which kept its DN aside): back to exactly the
+    // toggle-off configuration
+    gcam84_pin_fields(work, &cfg);
+    work.robustness_gcam_enabled = false;
+    rob88::set_notice("GCam 8.4 robustness NOT used: " + why +
+                      ". This photo was processed with the GCam SABRE Robustness toggle OFF.");
+    return nullptr;
+}
+
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
     if (!cfg.robustness_enabled) return RefStats();
+    // GCam 8.4 robustness: its whole per-burst state is the rob88::Burst84 the caller attaches (RefStats::gcam84);
+    // none of the older paths' reference statistics are read.
+    if (cfg.robustness_gcam_enabled) return RefStats();
 #ifdef __APPLE__
     // Metal GPU only — same math as the CPU path below (golden reference).
     RefStats gpu = init_robustness_metal(ref_raw, cfg);
@@ -3797,52 +3849,23 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
     // whenever the GPU twin is unavailable -- it runs the VERIFIED CPU operator,
     // which runs on device too. On an empty return (reference guide not built,
     // e.g. robustness toggled on mid-burst) fall through to the standard paths.
+    //
+    // fuzeframe-88759c3-sabre84rob: the toggle is the GCam 8.4.167 robustness replica (rob84_88.h): this frame's DN
+    // + 88759c3's flow (as 8.4's flow texture) through guide, rejection, dilate and accumulate; R = 8.4's dilated
+    // weight as the SABRE merge fetches it, at raw resolution. The older reimplementation below is no longer reached.
     if (cfg.robustness_gcam_enabled) {
-        // merge-res: produce the 48MP mask straight into the 8-bit out8 (no 48MP fp32
-        // buffer). On success out8 is filled and an empty Image is returned as the
-        // "handled" signal (the caller reads out8, not the Image).
-        const bool want8 = (cfg.gcam_sabre_merge_res && out8 != nullptr);
-        const Image* craw = &comp_raw;
-#ifdef __APPLE__
-        // Capture path: the Bayer frame is decoded straight into the GPU slot, so
-        // comp_raw is a header-only host shell (no pixels). The gcam guide is built
-        // on the host, so pull the resident raw back first. (Import path keeps host
-        // pixels, so the fetch is skipped.)
-        Image comp_host;
-        if (comp_raw.data.size() < (size_t)comp_raw.h * (size_t)comp_raw.w &&
-            metal_fetch_host_raw(comp_host) &&
-            comp_host.h == comp_raw.h && comp_host.w == comp_raw.w)
-            craw = &comp_host;
-        // merge-res uses the CPU operator (below), which writes the keep weight
-        // straight to 8-bit -- no 48MP fp32 mask on GPU or host. The Metal kernel
-        // would allocate a 48MP fp32 buffer (the on-device OOM), so skip it here.
-        if (cfg.gcam_sabre_gpu && !want8) {
-            Image g = compute_robustness_gcam_sabre_metal(*craw, ref_stats, flow,
-                                                          tile_size, cfg, s_select_out);
-            if (g.h > 0 && g.w > 0) {
-                if (cfg.gcam_structure_match)
-                    gcam_structure_match_apply(&g, nullptr, *craw, ref_stats, flow, tile_size, cfg);
-                gcam_hf_reject_apply(&g, nullptr, ref_stats, flow, tile_size, cfg);
-                return g;
-            }
-            // GPU twin unavailable -> fall through to the CPU operator below.
+        const std::shared_ptr<rob88::Burst84>& B = ref_stats.gcam84;
+        std::string why;
+        if (B && comp_raw.dn84) {
+            const std::vector<uint16_t> tex = B->flow_texture_from(flow, tile_size, cfg);
+            if (B->frame(*comp_raw.dn84, tex, 0, 0, &why))
+                return B->weight_raw(comp_raw.h, comp_raw.w, cfg.num_threads);
+        } else {
+            why = !B ? "no GCam 8.4 burst state" : "the comparison frame's raw samples were not kept by the loader";
         }
-#endif
-        Image r = compute_robustness_gcam_sabre(*craw, ref_stats, flow, tile_size,
-                                                cfg, s_select_out, want8 ? out8 : nullptr);
-        if (want8) {
-            if (out8 && !out8->empty()) {
-                if (cfg.gcam_structure_match)
-                    gcam_structure_match_apply(nullptr, out8, *craw, ref_stats, flow, tile_size, cfg);
-                gcam_hf_reject_apply(nullptr, out8, ref_stats, flow, tile_size, cfg);
-                return Image();
-            }
-        } else if (r.h > 0 && r.w > 0) {
-            if (cfg.gcam_structure_match)
-                gcam_structure_match_apply(&r, nullptr, *craw, ref_stats, flow, tile_size, cfg);
-            gcam_hf_reject_apply(&r, nullptr, ref_stats, flow, tile_size, cfg);
-            return r;
-        }
+        // never silently: the frame is not merged (R = 0) and the shot reports why
+        rob88::set_notice("GCam 8.4 robustness failed on a comparison frame (" + why + "): that frame was not merged.");
+        return Image(comp_raw.h, comp_raw.w, 1);
     }
 
     // Learned mask (robustness_nn.h) in place of Eq. 5-9. Tried before both
@@ -4719,6 +4742,8 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     // merge-res: the mask is in *out8 (empty R); learned refinement isn't used with
     // the gcam operator, so return the empty R and let the caller read out8.
     if (out8 && !out8->empty()) return R;
+    // GCam 8.4 robustness: 8.4's dilated weight is the mask, no learned refinement on top
+    if (cfg.robustness_gcam_enabled) return R;
     // The Metal path refines inside its own command buffer -- one kernel over
     // the finished mask, with the guide, the statistics and the flow already in
     // GPU buffers and nothing read back. Doing it again here would apply the

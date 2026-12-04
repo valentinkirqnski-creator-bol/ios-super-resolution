@@ -107,6 +107,7 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
                     const ProgressFn& progress) {
     if (burst.empty()) return Image();
     Config work = cfg;
+    gcam84_robustness_pin(work, cfg);   // GCam 8.4 robustness toggle (rob84_88.h); no-op when off
     // Drives the reference-kernel enlargement; not a tuning knob.
     work.burst_frame_count = (int)burst.size();
     tune_config_snr(burst[0], work);
@@ -124,7 +125,10 @@ Image process_burst(const std::vector<Image>& burst, const Config& cfg,
     Pyramid ref_pyr = build_pyramid(ref_grey_padded, work.bm_factors);
 
     report("Reference: local stats", 0.05f);
+    // GCam 8.4 robustness: needs the reference DN (Image::dn84, kept by the loaders); falls back to OFF otherwise
+    std::shared_ptr<rob88::Burst84> rob84 = gcam84_robustness_begin(ref, n, work, cfg);
     RefStats ref_stats = init_robustness(ref, work);
+    ref_stats.gcam84 = rob84;
     CovField ref_covs = estimate_kernels(ref, work);
 
     // Only the save-mask debug path needs the accumulated robustness now that
@@ -200,6 +204,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
                            int maxPreviewDim) {
     if (burst.empty()) return Image();
     Config work = cfg;
+    gcam84_robustness_pin(work, cfg);   // GCam 8.4 robustness toggle (rob84_88.h); no-op when off
     // Drives the reference-kernel enlargement; not a tuning knob.
     work.burst_frame_count = (int)burst.size();
     tune_config_snr(burst[0], work);
@@ -214,7 +219,10 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
     Image ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
     Image ref_grey_padded = pad_image_circular(ref_grey, work.grey_tile_size(tile_size));
     Pyramid ref_pyr = build_pyramid(ref_grey_padded, work.bm_factors);
+    // GCam 8.4 robustness: needs the reference DN (Image::dn84, kept by the loaders); falls back to OFF otherwise
+    std::shared_ptr<rob88::Burst84> rob84 = gcam84_robustness_begin(ref, n, work, cfg);
     RefStats ref_stats = init_robustness(ref, work);
+    ref_stats.gcam84 = rob84;
     CovField ref_covs = estimate_kernels(ref, work);
 
     // Only the save-mask debug path needs the accumulated robustness now that
