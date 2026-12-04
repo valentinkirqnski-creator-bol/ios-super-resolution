@@ -95,6 +95,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         // pre-alignment, and the capture's OIS state (recorded in the DNG provenance and the diagnostics)
         if (tuning[@"gcam84_zoom2x"]) cfg.gcam84_zoom2x = tuning[@"gcam84_zoom2x"].boolValue;
         if (tuning[@"gcam84_raisr"]) cfg.gcam84_raisr = tuning[@"gcam84_raisr"].boolValue;
+        if (tuning[@"gcam84_nightsight"]) cfg.gcam84_nightsight = tuning[@"gcam84_nightsight"].boolValue;
         if (tuning[@"gcam84_prealign"]) cfg.gcam84_prealign = tuning[@"gcam84_prealign"].boolValue;
         if (tuning[@"gcam84_align88"]) cfg.gcam84_align88 = tuning[@"gcam84_align88"].boolValue;
         if (tuning[@"gcam84_unblocker_off"]) cfg.gcam84_unblocker_off = tuning[@"gcam84_unblocker_off"].boolValue;

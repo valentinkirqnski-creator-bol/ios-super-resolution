@@ -53,3 +53,21 @@ Snapshot of gcam84_repro/finish/src on 2026-12-03 (after the 48 MP box-filter cl
   GCam's own emulated finishing + RAISR2020 (8,874,260 B, md5 974ccc3f...); the per-burst matrix against the
   reference chain (sabre84.exe -> finish84.exe --base-dng) is in core/gcam84/sabre/README.md "Results".
 * Memory (PC, process peak commit, engine + finishing): 1x + RAISR 1.85 GB, 2x 1.77 GB.
+
+## Night Sight finishing (Config::gcam84_nightsight, default ON, JPEG only)
+Copy of gcam84_repro/night/src (2026-12-04): `n84_finish.*` (the Night Sight finishing driver), `n84_awb*` (GCam
+8.4's own white balance, the FFCC "blueline" model: AwbHdrPlusHelper::Run chain - stats, features, DFT filter eval,
+CT/CCM calibration with the golden per-unit reference; the model file and its 4 tables are read from the library's
+file TOC at run time, nothing is copied into source), `n84_opts.h` (the night switches). `f84_ae_run.cpp` and
+`f84_ae_blob.cpp` are now the night-aware variants (ux_mode 4 "see_in_the_dark", relighting off, max HDR ratio 17.94,
+the night exposure adjustment table); with `night_options().night == false` they behave exactly as before.
+`f84_params_curves.cpp` reads the colour-look mode from FRP+0x338 (the AwbInfo method GCam's own code reads) instead
+of +0xd8 - identical for normal shots, required for Night Sight.
+
+`sabre84::finish_jpeg(..., night)`: night = true runs `night84_awb` on the base frame (10-bit view raw >> shift) and
+`night84_to_jpeg` with those gains; if the AWB cannot run on the shot the normal finishing is used and the stats note
+says so. The DNG is never affected. PC: `sabre84_jpeg_pc ... --night`.
+
+Verification (sabre84_jpeg_pc, burst12): 1x `--night` JPEG = Google's own Night Sight JPEG of the same merge byte for
+byte (3,314,730 B, md5 e0258217...; AWB gains R 2.01507 B 1.56349, log scene brightness 2.5112, HDR ratio 12.29);
+without `--night` unchanged (md5 49737c3f...). 2x grid (8064x6048) and 1x + RAISR run with the night finishing.

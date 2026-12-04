@@ -1,3 +1,5 @@
+// NIGHT SIGHT VARIANT (gcam84_repro/night): copy of gcam84_repro/finish/src/f84_ae_blob.cpp; the WB / rgb2rgb /
+// AWB method come from night_options() (GCam AWB) when night_options().night.
 // GCam 8.4: the FinishRawParams blob (0xb10 bytes) as FinishRaw receives it in the oracle harness, rebuilt from the
 // DNG metadata, the base raw and the library.  Our own re-implementation of what FinishImage (0x13b02c8) does before
 // FinishRaw: MeasureMeanSignalLevelNormalized, RunAe (f84_ae_run.cpp), the FinishRawParams builder 0x1fbcce4 (its
@@ -10,6 +12,7 @@
 #include "f84_ae.h"
 #include "f84_ae_internal.h"
 #include "f84_ae_run.h"
+#include "n84_opts.h"
 
 #include <chrono>
 #include <cmath>
@@ -135,6 +138,13 @@ bool build_finish_raw_params(const Lib& lib, const ShotMeta& meta, FinishRawPara
                    (float)(1.0 / meta.as_shot_neutral[1]), (float)(1.0 / meta.as_shot_neutral[2])};
     float ccm[9];
     if (!frame_rgb2rgb(meta, ccm)) { err = "singular colour matrix"; return false; }
+    // NIGHT SIGHT VARIANT: ChooseWbGains (GCam AWB on the base frame) replaces the driver AWB in the base
+    // FrameMetadata (+0x24 gains, +0x34 rgb2rgb, +0x58 AwbInfo method) before AE and FinishRawParams.
+    const NightOptions& nopt = night_options();
+    if (nopt.night) {
+        std::memcpy(wb, nopt.wb, 16);
+        std::memcpy(ccm, nopt.ccm, 36);
+    }
     const RawView& rv = meta.base_raw;
     const float msl = measure_mean_signal_level(rv.data, rv.w, rv.h, rv.stride, meta.bayer, meta.black_level,
                                                 meta.white_level);
@@ -224,7 +234,7 @@ bool build_finish_raw_params(const Lib& lib, const ShotMeta& meta, FinishRawPara
     put<int32_t>(B, M, 0x300, 0);
     for (int c = 0; c < 4; ++c) put<float>(B, M, 0x304 + 4 * c, wb[c]);      // AWB gains R, Gr, Gb, B
     for (int i = 0; i < 9; ++i) put<float>(B, M, 0x314 + 4 * i, ccm[i]);      // AWB rgb2rgb
-    put<int32_t>(B, M, 0x338, 0);
+    put<int32_t>(B, M, 0x338, nopt.night ? nopt.wb_method : 0);                 // AwbInfo method (frame +0x58)
     put<int64_t>(B, M, 0x340, 1000000000);                                    // timestamp (ns)
     {
         float one = 0.0f;

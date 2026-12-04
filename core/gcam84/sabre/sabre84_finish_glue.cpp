@@ -1,6 +1,7 @@
 // sabre84_finish_glue.cpp - see sabre84_finish_glue.h
 #include "sabre84_finish_glue.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace sabre84 {
@@ -76,9 +77,29 @@ bool fill_finish_meta(const EngineResult &res, Mode mode, const std::vector<DngT
 }
 
 bool finish_jpeg(const EngineResult &res, const f84::ShotMeta &meta, const std::string &lib_path, std::vector<uint8_t> &jpeg,
-                 std::string *why, f84::FinishStats *stats) {
+                 std::string *why, f84::FinishStats *stats, bool night) {
     if (res.rgb.size() != (size_t)res.OW * res.OH * 3) { if (why) *why = "no merged image kept"; return false; }
     std::string err;
+    if (night) {
+        f84::NightAwb awb;
+        std::string aerr;
+        if (f84::night84_awb(lib_path, meta, awb, aerr) && awb.ok) {
+            const bool ok = f84::night84_to_jpeg(lib_path, meta, res.rgb.data(), jpeg, err, stats, nullptr, &awb);
+            if (ok && stats) {
+                char b[160];
+                std::snprintf(b, sizeof b, "Night Sight finishing; GCam AWB gains R %.5f B %.5f, log scene brightness %.4f",
+                              (double)awb.gains[0], (double)awb.gains[3], (double)awb.log_scene_brightness);
+                stats->note = stats->note.empty() ? std::string(b) : std::string(b) + "; " + stats->note;
+            }
+            if (!ok && why) *why = err.empty() ? std::string("Night Sight finishing failed") : err;
+            return ok;
+        }
+        const bool ok = f84::finish84_to_jpeg(lib_path, meta, res.rgb.data(), jpeg, err, stats);
+        if (stats) stats->note = "Night Sight AWB unavailable (" + (aerr.empty() ? std::string("no result") : aerr) +
+                                 "): normal finishing" + (stats->note.empty() ? std::string() : "; " + stats->note);
+        if (!ok && why) *why = err.empty() ? std::string("finishing failed") : err;
+        return ok;
+    }
     const bool ok = f84::finish84_to_jpeg(lib_path, meta, res.rgb.data(), jpeg, err, stats);
     if (!ok && why) *why = err.empty() ? std::string("finishing failed") : err;
     return ok;

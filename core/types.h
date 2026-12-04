@@ -84,6 +84,9 @@ struct Config {
     // JPEG at the 12MP setting (scale <= 1.5): finished at the merge size, then GCam 8.4's ResampleRAISR2020 x2 (1x: 12 ->
     // 48 MP; 2x zoom: 3 -> 12 MP = GCam 8.4's own 2x shot). Ignored at 48MP; the DNG is not affected.
     bool gcam84_raisr = false;
+    // JPEG: GCam 8.4's Night Sight finishing (its own FFCC AWB on the base frame + the Night Sight AE / look) instead of
+    // the normal HDR+ finishing. Default on (the user's choice). The DNG is not affected.
+    bool gcam84_nightsight = true;
     // Global pre-alignment before SABRE's alignment (NOT Google's algorithm; outputs stamped "+ global prealign").
     bool gcam84_prealign = false;
     // "Alignment from 88759c3" (NOT Google's): the old app's alignment replaces GCam 8.4's aligner (core/legacy88).

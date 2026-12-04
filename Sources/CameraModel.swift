@@ -112,6 +112,9 @@ struct TuningParams: Equatable, Codable {
     /// 12MP pill only: GCam 8.4's own ResampleRAISR2020 x2 after the finishing (1x: 12 -> 48 MP JPEG; 2x zoom:
     /// 3 -> 12 MP JPEG, what GCam does for a real 2x shot). JPEG only; the DNG is unaffected. Sent as "gcam84_raisr".
     var gcam84_raisr: Bool = false
+    /// JPEG output: GCam 8.4's Night Sight finishing (Google's own FFCC white balance + Night Sight exposure / look) instead
+    /// of the normal HDR+ finishing. Default on. Sent as "gcam84_nightsight".
+    var gcam84_nightsight: Bool = true
     /// NOT Google: a global rotation + scale + translation per frame against the base frame before SABRE's tile
     /// alignment (outputs stamped "+ global prealign"). Off = Google's exact path. Sent as "gcam84_prealign".
     var gcam84_prealign: Bool = false
@@ -241,7 +244,7 @@ struct TuningParams: Equatable, Codable {
         case gcam84_rob_unb_offset, gcam84_rob_fvs_green, gcam84_rob_fvs_rgb, gcam84_rob_dilate_bias
         case gcam84_rob_dilate_div, gcam84_rob_noise_mult, gcam84_rob_wscale_mult
         case gcam84_stress, gcam84_stress_p, gcam84_stress_sigma
-        case gcam84_raisr, gcam84_prealign, gcam84_burst_ois, gcam84_align88, gcam84_unblocker_off
+        case gcam84_raisr, gcam84_prealign, gcam84_burst_ois, gcam84_align88, gcam84_unblocker_off, gcam84_nightsight
         case gcam84_k_detail_override, gcam84_k_detail, gcam84_k_denoise_override, gcam84_k_denoise
         case gcam84_k_stretch_override, gcam84_k_stretch, gcam84_k_shrink_override, gcam84_k_shrink
         case gcam84_align_tile
@@ -275,6 +278,7 @@ struct TuningParams: Equatable, Codable {
         gcam84_stress_p = try c.decodeIfPresent(Float.self, forKey: .gcam84_stress_p) ?? gcam84_stress_p
         gcam84_stress_sigma = try c.decodeIfPresent(Float.self, forKey: .gcam84_stress_sigma) ?? gcam84_stress_sigma
         gcam84_raisr = try c.decodeIfPresent(Bool.self, forKey: .gcam84_raisr) ?? gcam84_raisr
+        gcam84_nightsight = try c.decodeIfPresent(Bool.self, forKey: .gcam84_nightsight) ?? gcam84_nightsight
         gcam84_prealign = try c.decodeIfPresent(Bool.self, forKey: .gcam84_prealign) ?? gcam84_prealign
         gcam84_align88 = try c.decodeIfPresent(Bool.self, forKey: .gcam84_align88) ?? gcam84_align88
         gcam84_unblocker_off = try c.decodeIfPresent(Bool.self, forKey: .gcam84_unblocker_off) ?? gcam84_unblocker_off
@@ -2115,6 +2119,7 @@ final class CameraModel: NSObject, ObservableObject {
         tuningDict["gcam84_zoom2x"] = NSNumber(value: zoom2x)
         tuningDict["gcam84_raisr"] = NSNumber(value: raisr)
         tuningDict["gcam84_prealign"] = NSNumber(value: tp.gcam84_prealign)
+        tuningDict["gcam84_nightsight"] = NSNumber(value: tp.gcam84_nightsight)
         tuningDict["gcam84_align88"] = NSNumber(value: tp.gcam84_align88)
         tuningDict["gcam84_unblocker_off"] = NSNumber(value: tp.gcam84_unblocker_off)
         tuningDict["gcam84_ois"] = NSNumber(value: oisState)

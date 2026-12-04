@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "../finish/f84_finish.h"
+#include "../finish/n84_finish.h"
 #include "sabre84_engine.h"
 
 namespace sabre84 {
@@ -30,8 +31,11 @@ bool fill_finish_meta(const EngineResult &res, Mode mode, const std::vector<DngT
 // raisr is honoured in these modes only (X1, Zoom2x)
 inline bool raisr_allowed(Mode m) { return m == Mode::X1 || m == Mode::Zoom2x; }
 
-// res.rgb -> JPEG bytes (f84::finish84_to_jpeg)
+// res.rgb -> JPEG bytes. night = false: f84::finish84_to_jpeg (GCam 8.4's normal HDR+ finishing). night = true: GCam 8.4's
+// Night Sight finishing (f84::night84_to_jpeg: GCam's own FFCC AWB on the base frame, the Night Sight AE (ux_mode 4,
+// relighting off, max HDR ratio 17.94, night exposure adjustment) and the AWB-method colour look); if the AWB cannot
+// run on this shot (e.g. a white level that is not a 10-bit scale), the normal finishing is used and stats->note says so.
 bool finish_jpeg(const EngineResult &res, const f84::ShotMeta &meta, const std::string &lib_path, std::vector<uint8_t> &jpeg,
-                 std::string *why, f84::FinishStats *stats = nullptr);
+                 std::string *why, f84::FinishStats *stats = nullptr, bool night = false);
 
 }  // namespace sabre84

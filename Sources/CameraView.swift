@@ -1163,6 +1163,9 @@ struct CameraView: View {
             }
         }
         VStack(alignment: .leading, spacing: 4) {
+            Toggle("Night Sight finishing (JPEG)", isOn: $cam.tuningParams.gcam84_nightsight)
+            Text("On by default. JPEG output uses GCam 8.4's Night Sight finishing: Google's own learned white balance (FFCC, Pixel 3 model) computed on the base frame, the Night Sight exposure (night exposure boost, higher HDR ratio) and its colour look, byte-identical to Google's Night Sight on the PC. Off = GCam 8.4's normal finishing (white balance from the DNG). DNG output is not affected.")
+                .font(.footnote).foregroundColor(.secondary)
             Toggle("Alignment from 88759c3 (not Google)", isOn: $cam.tuningParams.gcam84_align88)
             Text("NOT Google's; off by default. Replaces GCam 8.4's alignment with the old app's (commit 88759c3, its default settings: full-resolution FFT grey, 16 px tiles, block matching + LK). Each motion vector is used exactly where it was measured. Robustness, merge, DNG and JPEG stay GCam 8.4 (or the Wronski merge if that is on). Overrides global pre-alignment. Slower: the old alignment runs on the CPU. Outputs are stamped \"alignment: 88759c3\".")
                 .font(.footnote).foregroundColor(.secondary)

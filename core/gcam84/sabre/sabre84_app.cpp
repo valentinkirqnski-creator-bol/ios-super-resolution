@@ -207,7 +207,8 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
     const std::string provenance = "FuzeFrame GCam 8.4 SABRE replica (" + build_id() + "), mode " + mode_label(o.mode) +
                                    (o.align88 ? ", alignment: 88759c3 (not Google)" : (o.prealign ? ", + global prealign (not Google)" : "")) +
                                    (o.unblocker_off ? ", unblocker off (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg);
-    const std::string jpeg_extra = std::string(raisr ? ", RAISR2020 x2" : "") + look_text(cfg);
+    const std::string jpeg_extra = std::string(cfg.gcam84_nightsight ? ", Night Sight finishing (GCam AWB)" : "") +
+                                   std::string(raisr ? ", RAISR2020 x2" : "") + look_text(cfg);
     o.software = provenance;
     g_last_diag += "run: mode " + std::string(mode_label(o.mode)) + (raisr ? ", JPEG + RAISR2020 x2" : "") +
                    (o.align88 ? ", alignment from 88759c3 (not Google)" : (o.prealign ? ", global pre-alignment ON (not Google)" : "")) +
@@ -270,7 +271,7 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
         meta.look_contrast = cfg.gcam84_look_contrast;
         meta.nr_luma = cfg.gcam84_nr_luma;
         meta.nr_chroma = cfg.gcam84_nr_chroma;
-        ok = ok && sabre84::finish_jpeg(r, meta, cfg.gcam84_lib_path, jpeg, &ferr, &st);
+        ok = ok && sabre84::finish_jpeg(r, meta, cfg.gcam84_lib_path, jpeg, &ferr, &st, cfg.gcam84_nightsight);
         g_last_diag += "finishing of " + base_of(out_dng) + ": " + std::string(ok ? "ok" : "FAILED: " + ferr) +
                        (st.note.empty() ? "" : " (" + st.note + ")") + "\n";
         if (ok) {

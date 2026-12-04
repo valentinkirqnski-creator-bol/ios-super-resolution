@@ -26,7 +26,7 @@
 int main(int argc, char **argv) {
     std::string burst, mode = "1x", alu, jpg, dng, rgb;
     std::string lib = "C:/Users/valen/AppData/Local/Temp/claude/b742f57fdf29e2e2/75d997e5-7f0e-41b3-bcd6-cbef711f0996/scratchpad/gcam84_sabre_run/apk/lib/libgcastartup.so";
-    bool select = true, diag = false, raisr = false, prealign = false;
+    bool select = true, diag = false, raisr = false, prealign = false, night = false;
     float look[4] = {1, 1, 1, 1};
     std::string rgb8;
     sabre84::KernelTuning84 kern;
@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
         else if (a == "--no-select") select = false;
         else if (a == "--diag") diag = true;
         else if (a == "--no-upscale") raisr = false;   // (the default now)
+        else if (a == "--night") night = true;          // GCam 8.4 Night Sight finishing (FFCC AWB, night AE)
         else if (a == "--raisr") raisr = true;
         else if (a == "--prealign") prealign = true;
         else if (a == "--wronski") {
@@ -106,11 +107,16 @@ int main(int argc, char **argv) {
     bool fin_ok = meta_ok;
     if (fin_ok && !rgb8.empty()) {   // the same finishing, keeping the final RGB (identical JPEG bytes)
         std::string e2;
-        fin_ok = f84::finish84_to_jpeg(lib, meta, r.rgb.data(), jpeg, e2, &st, &out8);
+        f84::NightAwb awb;
+        std::string aerr;
+        if (night && f84::night84_awb(lib, meta, awb, aerr) && awb.ok)
+            fin_ok = f84::night84_to_jpeg(lib, meta, r.rgb.data(), jpeg, e2, &st, nullptr, &awb, &out8);
+        else
+            fin_ok = f84::finish84_to_jpeg(lib, meta, r.rgb.data(), jpeg, e2, &st, &out8);
         if (!fin_ok) why = e2;
         if (FILE *g = std::fopen(rgb8.c_str(), "wb")) { std::fwrite(out8.data(), 1, out8.size(), g); std::fclose(g); }
     } else if (fin_ok) {
-        fin_ok = sabre84::finish_jpeg(r, meta, lib, jpeg, &why, &st);
+        fin_ok = sabre84::finish_jpeg(r, meta, lib, jpeg, &why, &st, night);
     }
     if (!fin_ok) {
         std::fprintf(stderr, "FINISHING FAILED: %s\n", why.c_str());

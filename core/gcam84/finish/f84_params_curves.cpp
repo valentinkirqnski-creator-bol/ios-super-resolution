@@ -598,7 +598,10 @@ bool params_lut3d(const Lib& lib, const uint8_t* frp, std::vector<int16_t>& lut,
     const bool keep_g = frp[0xcc] != 0;
     std::memcpy(q, frp + 0xd0, 8);
     int32_t mode;
-    std::memcpy(&mode, frp + 0xd8, 4);
+    // The look's mode is the WhiteBalanceMethod FinishRaw passes to RawFinishTuning::GetRgbMapping (FRP+0x338, the
+    // FrameMetadata AwbInfo method), not Tuning+0xc8 (FRP+0xd8). Both are 0 with the driver AWB (the normal finishing is
+    // unchanged); GCam's own AWB (Night Sight, method 1) selects the mode-1 hue / saturation terms.
+    std::memcpy(&mode, frp + 0x338, 4);
     auto c = [&](uint64_t z, uint64_t k) { uint32_t u = (uint32_t)lib.mov_seq({z, k}); float f; std::memcpy(&f, &u, 4); return f; };
     const float step = c(0x1ff4630, 0x1ff4634);
     const float M[3][3] = {{c(0x1ff61c0, 0x1ff61c8), c(0x1ff61c4, 0x1ff61cc), c(0x1ff62a0, 0x1ff62a4)},

@@ -2,10 +2,17 @@
 // re-exposure mode): shot TET range (0x2985a5c, 0x29858e8), ComputeInitialAeResult (0x29821b0: weight maps,
 // RunAe short/long), safe underexposure (0x29830d0 / ComputeSafeUnderexposure 0x2a66398), FinalizeAe (0x29827b4).
 // Constants are decoded from the shipped instructions / read from the library (addresses at each use).
+//
+// NIGHT SIGHT VARIANT (gcam84_repro/night): a copy of gcam84_repro/finish/src/f84_ae_run.cpp with the
+// AeShotParams of an HDR+ Night Sight shot (n84_opts.h): ux_mode 4 -> max HDR ratio of the CaptureTuning lambda
+// for kSeeInTheDark (0x2979b7c/0x2979b80, 17.94), relighting_expected false -> the TetToAvgLdrValue flag
+// (s0_flag) clear, and FinalizeAe's night exposure adjustment (0x2982ba8 -> 0x299ca10) for ux_mode 4.
+// With night_options().night == false it is the normal finishing unchanged.
 #include "f84_ae_internal.h"
 #include "f84_ae_core.h"
 #include "f84_ae_ldr.h"
 #include "f84_ae_run.h"
+#include "n84_opts.h"
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +47,49 @@ inline float m_cbrtf(float x) { return (float)std::cbrt((double)x); }
 inline float clamp_range(float x, const float r[2]) { return r[0] <= x ? (x <= r[1] ? x : r[1]) : r[0]; }
 // (l > p && p > 0) ? p : l   (fcmp l, p; fccmp p, #0, #4, gt; fcsel gt)
 inline float portrait_or_long(float p, float l) { return (l > p && p > 0.0f) ? p : l; }
+
+// Night exposure adjustment (0x299ca10, called by FinalizeAe for ux_mode 4).
+//   EV boost v(lb): piecewise linear over the 11 (log brightness, stops) knots at 0xb0049c (std::map, upper_bound
+//   lookup; clamped to the end values); lg' = clamp(lg * 2^v); R = max(lg / sh, max_hdr_ratio);
+//   w = clamp((lg / sh - 1) / 9.3, 0, 1); sh' = (lg' / R) * w + sh * (1 - w); then blended with strength a
+//   (a = s4 > 0 ? s4 : 1) and both clamped to the shot range.  Float ops in the shipped order.
+void night_adjust(const Lib& lib, float* plg, float* psh, float lb, float mhr, const float range[2], float s4) {
+    if (*plg < *psh) *psh = *plg;
+    float key[11], val[11];
+    for (int i = 0; i < 11; ++i) {
+        key[i] = lib.at<float>(0xb0049c + 8 * i);
+        val[i] = lib.at<float>(0xb0049c + 8 * i + 4);
+    }
+    const float sh0 = *psh, lg0 = *plg;
+    const float one = 1.0f;
+    const float r = lg0 / sh0;
+    int ub = 0;                                   // upper_bound(lb): first key > lb
+    while (ub < 11 && !(key[ub] > lb)) ++ub;
+    float v;
+    if (ub == 11) v = val[10];
+    else if (ub == 0) v = val[0];
+    else {
+        const float t = (lb - key[ub - 1]) / (key[ub] - key[ub - 1]);
+        v = val[ub] * t + val[ub - 1] * (one - t);
+    }
+    const float R = r > mhr ? r : mhr;
+    float lg1 = clamp_range(lg0 * m_exp2f(v), range);
+    *plg = lg1;
+    const float k93 = movf(lib, {0x299cbb4, 0x299cbbc});          // 9.3
+    const float tt = (r + -1.0f) / k93;
+    float w = tt;
+    if (tt > one) w = one;
+    if (tt < 0.0f) w = 0.0f;
+    float sh1 = (lg1 / R) * w + (*psh) * (one - w);
+    *psh = sh1;
+    const float m = lg1 < sh1 ? lg1 : sh1;
+    const float a = s4 > 0.0f ? s4 : one;
+    const float b = one - a;
+    *psh = b * sh0 + a * m;
+    *plg = b * lg0 + a * (*plg);
+    *plg = clamp_range(*plg, range);
+    *psh = clamp_range(*psh, range);
+}
 }  // namespace
 
 // =============================================================================================================
@@ -59,6 +109,13 @@ bool ae_params_load(const Lib& lib, AeParams* p) {
     p->device_min = ((num / p->tuning0) * eighth) * k08;
     p->device_max = t10c * t150;
     p->max_hdr_ratio = fmovf(lib, 0x2979b88);                  // 11.5 (0x2979b78: AE modes other than 4 / 5)
+    if (night_options().night) {
+        const NightOptions& no = night_options();
+        // CaptureTuning max_hdr_ratio lambda (0x2979b78): ux 4 -> movz/movk 0x2979b7c/0x2979b80, ux 5 -> 0x2979b84/0x2979b8c
+        if (no.ux_mode == 4) p->max_hdr_ratio = movf(lib, {0x2979b7c, 0x2979b80});        // 17.94
+        else if (no.ux_mode == 5) p->max_hdr_ratio = movf(lib, {0x2979b84, 0x2979b8c});   // 9.3
+        p->s0_flag = no.relighting;                            // AeShotParams+0x4d -> AvgLdrValueToTet w7 -> TetToAvgLdrValue
+    }
     p->post_capture_gain[0] = t104;                            // runner +0x19c / +0x1a0 (selected by +0x182)
     p->post_capture_gain[1] = t108;
     p->max_overall_gain = t10c;
@@ -257,6 +314,17 @@ bool compute_ae(const Lib& lib, const AeParams& P, const MeterInput& in, const A
             float v = lg / d;
             v = v > hl ? v : hl;
             if (v < sh) sh = v;
+        }
+        // FinalizeAe 0x2982ad0..0x2982cc0: AE options +0x14/+0x18 are 0 (runner fields unset) -> the ux_mode
+        // predicate 0x299e218 (ux 4, absl flag off) -> night exposure adjustment 0x299ca10; options +0x10 = -1
+        // (blend strength <= 0 -> 1).
+        if (night_options().night && night_options().ux_mode == 4) {
+            const float old_lg = lg;
+            night_adjust(lib, &lg, &sh, ae[5], mhr, srange, -1.0f);
+            if (p > 0.0f) {
+                p = p * (lg / old_lg);
+                if (p < srange[0]) p = srange[0];
+            }
         }
         ae[21] = tet_to_avg_ldr_value(lib, lg, ae[12], ae[13], s, 1, 1, wm[1].data(), P.saturation, P.s0_flag);
         const float m = portrait_or_long(p, lg);
