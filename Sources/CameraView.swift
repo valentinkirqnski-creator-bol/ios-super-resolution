@@ -1163,6 +1163,12 @@ struct CameraView: View {
             }
         }
         VStack(alignment: .leading, spacing: 4) {
+            Toggle("Alignment from 88759c3 (not Google)", isOn: $cam.tuningParams.gcam84_align88)
+            Text("NOT Google's; off by default. Replaces GCam 8.4's alignment with the old app's (commit 88759c3, its default settings: full-resolution FFT grey, 16 px tiles, block matching + LK). Each motion vector is used exactly where it was measured. Robustness, merge, DNG and JPEG stay GCam 8.4 (or the Wronski merge if that is on). Overrides global pre-alignment. Slower: the old alignment runs on the CPU. Outputs are stamped \"alignment: 88759c3\".")
+                .font(.footnote).foregroundColor(.secondary)
+            Toggle("Disable unblocker (not Google)", isOn: $cam.tuningParams.gcam84_unblocker_off)
+            Text("NOT Google's; off by default. Turns off GCam's unblocker, which caps a frame's weight in fine-texture areas where the motion is irregular. Off = fewer rejections in fine texture (more detail kept, more risk of tile artefacts there). Stamped \"unblocker off\".")
+                .font(.footnote).foregroundColor(.secondary)
             Toggle("Global pre-alignment (not Google)", isOn: $cam.tuningParams.gcam84_prealign)
             Text("NOT part of Google's algorithm; off by default (off = Google's exact path). Estimates a rotation + scale + translation of every frame against the base frame, then lets SABRE's tile alignment find only the residual; every pixel is sampled at its own rotated position, the RAW is never resampled. Helps the small edge shifts that hand rotation leaves. Outputs made with it are stamped \"+ global prealign\".")
                 .font(.footnote).foregroundColor(.secondary)

@@ -44,6 +44,8 @@ python -I "$ROOT/tools/gcam84_wronski/gen_metal_src.py" --check
 c "$ROOT/core/gcam84/wronski/wr84_merge.cpp" wr84_merge -mno-avx
 c "$ROOT/tools/gcam84_wronski/wr84_shim_kernels.cpp" wr84_shim_kernels -mno-avx
 c "$ROOT/tools/gcam84_wronski/wr84_shim_device.cpp" wr84_shim_device -mno-avx
+# "Alignment from 88759c3" (EngineOptions::align88, --align88): the old app's CPU alignment, vendored in core/legacy88
+for l in l88_align l88_grey_pyramid l88_snr_tuning l88_bridge; do c "$ROOT/core/legacy88/$l.cpp" "$l"; done
 $CXX -static -mno-avx "$HERE/sabre84_pc.cpp" $objs "$LIBRAW_LIB" -lws2_32 -lpsapi -o "$OUT/sabre84_pc.exe"
 echo "built $OUT/sabre84_pc.exe"
 # JPEG path end to end: the engine + the GCam 8.4 finishing port (core/gcam84/finish, its own flags; CPU)

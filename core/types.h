@@ -86,6 +86,10 @@ struct Config {
     bool gcam84_raisr = false;
     // Global pre-alignment before SABRE's alignment (NOT Google's algorithm; outputs stamped "+ global prealign").
     bool gcam84_prealign = false;
+    // "Alignment from 88759c3" (NOT Google's): the old app's alignment replaces GCam 8.4's aligner (core/legacy88).
+    bool gcam84_align88 = false;
+    // NOT Google's: disable GCam's unblocker (its map is all zero, so it never caps a frame's weight).
+    bool gcam84_unblocker_off = false;
     // Capture OIS state (Swift): -1 not applicable (imported DNGs), 0 off, 1 requested and supported (burst taken as
     // bracketed captures with lens stabilisation), 2 requested but not supported by the camera / format.
     int gcam84_ois = -1;

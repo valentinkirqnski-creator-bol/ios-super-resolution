@@ -188,6 +188,8 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
                                : (grid2x ? sabre84::Mode::Full2x : sabre84::Mode::X1);
     o.frame_selection = cfg.gcam84_frame_selection;
     o.prealign = cfg.gcam84_prealign;
+    o.align88 = cfg.gcam84_align88;
+    o.unblocker_off = cfg.gcam84_unblocker_off;
     o.kern.k_detail = cfg.gcam84_k_detail;
     o.kern.k_denoise = cfg.gcam84_k_denoise;
     o.kern.k_stretch = cfg.gcam84_k_stretch;
@@ -203,11 +205,13 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
     const bool raisr = cfg.gcam84_raisr && sabre84::raisr_allowed(o.mode);
     // provenance: IFD0 Software of the DNG (and EXIF Software / COM of the JPEG, which add RAISR / the look)
     const std::string provenance = "FuzeFrame GCam 8.4 SABRE replica (" + build_id() + "), mode " + mode_label(o.mode) +
-                                   (o.prealign ? ", + global prealign (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg);
+                                   (o.align88 ? ", alignment: 88759c3 (not Google)" : (o.prealign ? ", + global prealign (not Google)" : "")) +
+                                   (o.unblocker_off ? ", unblocker off (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg);
     const std::string jpeg_extra = std::string(raisr ? ", RAISR2020 x2" : "") + look_text(cfg);
     o.software = provenance;
     g_last_diag += "run: mode " + std::string(mode_label(o.mode)) + (raisr ? ", JPEG + RAISR2020 x2" : "") +
-                   (o.prealign ? ", global pre-alignment ON (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg) +
+                   (o.align88 ? ", alignment from 88759c3 (not Google)" : (o.prealign ? ", global pre-alignment ON (not Google)" : "")) +
+                   (o.unblocker_off ? ", unblocker OFF (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg) +
                    look_text(cfg) + "\n";
     o.rob.enabled = cfg.gcam84_robustness;
     o.rob.mult_rgb = cfg.gcam84_rob_mult_rgb;

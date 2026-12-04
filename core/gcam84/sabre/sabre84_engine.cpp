@@ -14,6 +14,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <exception>
+#include <stdexcept>
 #include <mutex>
 #include <thread>
 
@@ -24,6 +25,7 @@
 #include "cpu/shot84.h"
 #include "cpu/unblocker84.h"
 #include "sabre84_alu.h"
+#include "../../legacy88/l88_bridge.h"
 // Bit-exactness: IEEE float / double, no contraction of a*b+c (PC: -ffp-contract=off; Xcode: these pragmas).
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -560,6 +562,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         const Unblocker84Params up = unblocker84_params_from_dng((Cfa84)bayer, frames[0].black, frames[0].white, S4, O4, 8,
                                                                  RV.unb_scale, RV.unb_offset);
         unblocker84(frames[0].px.data(), W, H, W, up, unb, uw, uh);
+        if (opt.unblocker_off) std::fill(unb.begin(), unb.end(), (uint8_t)0);   // NOT Google's: unblocker disabled
     }
     gcam84::ResolveParams rp;
     {
@@ -720,6 +723,50 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     std::vector<AlignOut> aout((size_t)NF);
     res.prealign.assign(opt.prealign ? (size_t)NF : 0, PrealignModel84());
     const int g_x0 = araw[0].x0 / 2, g_y0 = araw[0].y0 / 2;   // absolute gray coordinate of guide pixel (0, 0)
+    // ---- "Alignment from 88759c3" (NOT Google's; EngineOptions::align88): the old app's aligner on the same frames.
+    // l88_cx / l88_cy: for every flow texel, the centre (guide px) of the guide pixels whose merge / rejection fetch reads
+    // it (NEAREST of tc * flow_scale_offset.xy + .zw, as the passes do), so 88759c3's vector is applied where it belongs.
+    std::unique_ptr<hhsr88::L88Aligner> l88;
+    std::mutex l88_mu;
+    std::vector<std::vector<float>> l88_cx((size_t)NF), l88_cy((size_t)NF);
+    if (opt.align88) {
+        hhsr88::L88Shot sh;
+        sh.W = W; sh.H = H;
+        static const int kPat[4][4] = {{0, 1, 1, 2}, {2, 1, 1, 0}, {1, 0, 2, 1}, {1, 2, 0, 1}};   // RGGB BGGR GRBG GBRG
+        const int *pp = kPat[std::max(1, std::min(4, (int)bayer)) - 1];
+        float bsum[3] = {0, 0, 0};
+        int bn[3] = {0, 0, 0};
+        for (int i = 0; i < 4; ++i) {
+            sh.cfa[i / 2][i % 2] = pp[i];
+            bsum[pp[i]] += (float)frames[0].black[i];
+            ++bn[pp[i]];
+        }
+        for (int c = 0; c < 3; ++c) {
+            sh.black_rgb[c] = bn[c] ? bsum[c] / (float)bn[c] : 0.f;
+            sh.wb_rgb[c] = (float)(1.0 / frames[0].neutral[c]);
+        }
+        sh.white = (float)frames[0].white;
+        l88.reset(new hhsr88::L88Aligner());
+        std::string why;
+        if (!l88->set_reference(sh, (const uint16_t *)b_raw[0].cpu, W, &why)) return fail(why);
+        const float fsx = (float)GW / (float)(s.flow_stride * tw), fsy = (float)GH / (float)(s.flow_stride * th);
+        auto centres = [](int n, int G, float fs, int j, std::vector<float> &out) {
+            std::vector<double> sum((size_t)n, 0.0);
+            std::vector<int> cnt((size_t)n, 0);
+            for (int x = 0; x < G; ++x) {
+                const float u = ((float)x + 0.5f) / (float)G * fs + (float)j / (float)G;
+                const int t = (int)std::floor(u * (float)n);
+                if (t >= 0 && t < n) { sum[(size_t)t] += x; ++cnt[(size_t)t]; }
+            }
+            out.assign((size_t)n, -1.f);
+            for (int t = 0; t < n; ++t)
+                if (cnt[(size_t)t]) out[(size_t)t] = (float)(sum[(size_t)t] / cnt[(size_t)t]);
+        };
+        for (int k = 1; k < NF; ++k) {
+            centres(tw, GW, fsx, s.jx[(size_t)k], l88_cx[(size_t)k]);
+            centres(th, GH, fsy, s.jy[(size_t)k], l88_cy[(size_t)k]);
+        }
+    }
     std::mutex amu;
     std::condition_variable acv;
     std::atomic<int> anext{1};
@@ -734,7 +781,24 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                     PrealignModel84 pm;
                     try {
                         gcam84::Flow f = gcam84::align_frame(bp, araw[(size_t)k], prm);
-                        if (opt.prealign) {   // NOT Google's: similarity from GCam's tile flow, then the residual alignment
+                        if (opt.align88) {   // NOT Google's: 88759c3's displacement at each texel's fetch centre
+                            std::lock_guard<std::mutex> lk88(l88_mu);   // the old aligner is run one frame at a time
+                            std::string why88;
+                            if (!l88->align((const uint16_t *)b_raw[(size_t)k].cpu, W, &why88)) throw std::runtime_error(why88);
+                            gcam84::TileField &F = f.field;
+                            const std::vector<float> &cx = l88_cx[(size_t)k], &cy = l88_cy[(size_t)k];
+                            for (int ty = F.y0; ty < F.y0 + F.h; ++ty)
+                                for (int tx = F.x0; tx < F.x0 + F.w; ++tx) {
+                                    const float gx = (tx >= 0 && tx < (int)cx.size()) ? cx[(size_t)tx] : -1.f;
+                                    const float gy = (ty >= 0 && ty < (int)cy.size()) ? cy[(size_t)ty] : -1.f;
+                                    if (gx < 0.f || gy < 0.f) continue;   // a texel no pixel fetches: keep GCam's value
+                                    float dx = 0.f, dy = 0.f;
+                                    l88->displacement(2.f * gx + 1.f, 2.f * gy + 1.f, dx, dy);   // guide px -> raw px
+                                    F.at(0, tx, ty) = 0.5f * dx;   // raw px -> gray px
+                                    F.at(1, tx, ty) = 0.5f * dy;
+                                }
+                        }
+                        if (opt.prealign && !opt.align88) {   // NOT Google's: similarity from GCam's tile flow, then the residual alignment
                             pm = fit_similarity84(f, prm, s.jx[(size_t)k], s.jy[(size_t)k], g_x0, g_y0, GW, GH, opt.prealign_affine,
                                                   opt.prealign_thr_cap);
                             if (pm.on) {

@@ -97,6 +97,13 @@ struct EngineOptions {
     RobustnessTuning84 rob;
     KernelTuning84 kern;           // merge-kernel overrides (default: GCam's per-shot values)
     bool prealign = false;         // global pre-alignment (NOT Google's; off = the exact path)
+    // "Alignment from 88759c3" (NOT Google's): GCam's aligner output is replaced by the old app's (commit 88759c3) CPU
+    // alignment (core/legacy88, that app's default settings). Each flow texel gets 88759c3's displacement at the centre of
+    // the guide pixels the merge / rejection fetch it for, so the vector is applied where it was measured. GCam's
+    // ConvertAlignment (3x3 median, fp16 texture) still runs on it. Overrides prealign. Off = the exact path.
+    bool align88 = false;
+    // NOT Google's: the unblocker map is all zero (GCam's unblocker never caps a frame's weight). Off = the exact path.
+    bool unblocker_off = false;
     // "Wronski merge" (NOT Google's): ONLY the merge + normalise passes are replaced by the Wronski et al. kernel
     // regression of the app's commit 88759c3 (core/gcam84/wronski, bit-identical to 88759c3's merge.cpp / kernels.cpp on
     // the same inputs); GCam's frame selection, alignment (+ prealign), robustness, merge-count map, DNG and finishing
