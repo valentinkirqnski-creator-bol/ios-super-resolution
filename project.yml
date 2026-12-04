@@ -65,6 +65,8 @@ targets:
           - "preset_lut.cpp"
           - "render_isp.cpp"
           - "finish_hdr.cpp"
+          - "rob84md/rob84md.cpp"
+          - "rob84md/rob84md_app.cpp"
           - "metal_gpu.mm"
           - "mps_fft.mm"
           - "debug_utils.mm"

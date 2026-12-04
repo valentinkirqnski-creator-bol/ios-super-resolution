@@ -6,6 +6,8 @@
 #include "pixel4a_noise_curves.h"
 #include "prof.h"
 #include "structure_map.h"
+#include "rob84md/rob84md.h"
+#include "rob84md/rob84md_app.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -2652,6 +2654,14 @@ static void gcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const 
 
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
     if (!cfg.robustness_enabled) return RefStats();
+    // GCam 8.4 robustness from spec (core/rob84md): the whole per-shot setup lives in its
+    // own state; nothing else here is built. Without the reference's DN values (an
+    // in-memory burst) it falls through to 88759c3's paths unchanged.
+    if (cfg.gcam84md_active() && ref_raw.raw_dn) {
+        RefStats st;
+        st.rob84md = rob84md::init_from_reference(ref_raw, cfg);
+        if (st.rob84md) return st;
+    }
 #ifdef __APPLE__
     // Metal GPU only — same math as the CPU path below (golden reference).
     RefStats gpu = init_robustness_metal(ref_raw, cfg);
@@ -4713,6 +4723,13 @@ bool apply_robustness_refinement(Image& R, const Image& comp_raw,
 Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                          const FlowField& flow, int tile_size, const Config& cfg,
                          Image* s_select_out, Mask8* out8) {
+    // GCam 8.4 robustness from spec: the frame weight of ROBUSTNESS_8.4_COMPLETE.md §10 as a
+    // raw-resolution plane, nothing applied on top. An empty result (no DN values for this
+    // frame) leaves the frame out of the merge.
+    if (cfg.gcam84md_active() && ref_stats.rob84md) {
+        if (s_select_out) *s_select_out = Image();
+        return rob84md::frame_weight(comp_raw, *ref_stats.rob84md, flow, tile_size, cfg);
+    }
     bool refined_on_gpu = false;
     Image R = compute_robustness_core(comp_raw, ref_stats, flow, tile_size, cfg,
                                       s_select_out, &refined_on_gpu, out8);

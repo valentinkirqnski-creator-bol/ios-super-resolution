@@ -2894,6 +2894,11 @@ final class CameraModel: NSObject, ObservableObject {
             var maskSuffixes: [String] = []
             if tuningParams.robustness_save_mask {
                 maskSuffixes.append("_robustness.pgm")
+                // GCam 8.4 robustness from spec: the accumulated fraction of frames merged
+                // (core/rob84md/rob84md_app.cpp save_fraction_png), written in place of the PGM.
+                if tuningParams.robustness_gcam_enabled {
+                    maskSuffixes.append("_rob84_fraction.png")
+                }
             }
             let base = outURL.deletingPathExtension().path
             var robURLs = maskSuffixes
@@ -3063,7 +3068,9 @@ final class CameraModel: NSObject, ObservableObject {
             var maskJPEGs: [URL] = []
             for rob in robustnessMasks {
                 guard FileManager.default.fileExists(atPath: rob.path),
-                      let img = Self.uiImageFromPGM(url: rob),
+                      let img = (rob.pathExtension.lowercased() == "png"
+                                 ? UIImage(contentsOfFile: rob.path)
+                                 : Self.uiImageFromPGM(url: rob)),
                       let jpeg = img.jpegData(compressionQuality: 0.92) else { continue }
                 let stem = rob.deletingPathExtension().lastPathComponent
                 let tmp = FileManager.default.temporaryDirectory

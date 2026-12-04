@@ -18,6 +18,7 @@
 #include "core/finish_hdr.h"
 #include "core/dng_writer.h"
 #include "core/parallel.h"
+#include "core/rob84md/rob84md_app.h"
 
 using namespace hhsr;
 
@@ -1122,11 +1123,26 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     }
     cfg.raw_prewhitened = true;
 
+    // GCam 8.4 robustness from spec (Config::gcam84md_active): keep this frame's DN values
+    // at the plane's final crop, with its exposure and the per-site black levels.
+    auto attach_dn = [&](Image& im) {
+        if (!cfg.gcam84md_active() || (bytes_per_row & 1)) return;
+        float black_site[4];
+        for (int s = 0; s < 4; ++s) {
+            const int c = std::max(0, std::min(2, (int)cfg.cfa.p[s / 2][s % 2]));
+            black_site[s] = cfg.has_black_levels ? cfg.black_levels[c] : 0.f;
+        }
+        hhsr::rob84md::attach_raw_dn(im, reinterpret_cast<const uint16_t *>(base),
+                                     (size_t)bytes_per_row / 2u, src_y0, src_x0, out_h, out_w,
+                                     frame_shutter, frame_iso, black_site);
+    };
+
     // The Metal path cropped inside the kernel, so `img` is already the final
     // extent (or dimensions-only). Only the CPU fallback, which decodes the whole
     // plane, still needs these.
     if (img.h == out_h && img.w == out_w) {
         img.exposure = frame_exposure;
+        attach_dn(img);
         return img;
     }
 
@@ -1159,6 +1175,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         img = std::move(c);
     }
     img.exposure = frame_exposure;
+    attach_dn(img);
     return img;
 }
 

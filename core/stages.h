@@ -161,6 +161,8 @@ FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
 void clear_align_ref_ica_cache();
 
 // ---- robustness.cpp -----------------------------------------------------
+namespace rob84md { class Robustness; }
+
 struct RefStats {
     Image means;
     Image stds;
@@ -184,6 +186,11 @@ struct RefStats {
     // Non-zero when the reference tensor lives on the GPU instead (structure_ref_tensor_metal;
     // gcam_struct then carries only h/w/c): the generation the match kernel checks.
     uint64_t gcam_struct_gpu_gen = 0;
+    // Config::gcam84md_active(): the GCam 8.4 robustness from spec for this burst (shot
+    // setup, base guide / base reference, unblocker, accumulated mask). Set by
+    // init_robustness; when set, compute_robustness runs that implementation and every
+    // other field here stays empty.
+    std::shared_ptr<rob84md::Robustness> rob84md;
 }; // guide resolution [h/2, w/2, ch] for Bayer (means_hires/stds_hires: raw [h, w, ch])
 RefStats init_robustness(const Image& ref_raw, const Config& cfg);
 // Eq. 9 for the raw-resolution robustness path: 2x2 min-reduce to the guide

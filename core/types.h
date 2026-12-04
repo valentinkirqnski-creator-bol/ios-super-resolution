@@ -14,6 +14,7 @@
 #include <string>
 #include <cmath>
 #include <algorithm>
+#include <memory>
 
 namespace hhsr {
 
@@ -70,6 +71,18 @@ inline constexpr int kRobustnessRefineChannels = 47;
 inline constexpr int kRobustnessRefineHalo = 0;
 inline constexpr int kRobustnessRefineStripRows = 256;
 
+// Camera DN values of a raw frame, kept beside the normalised plane only while the
+// GCam 8.4 robustness from spec (core/rob84md, Config::gcam84md_active) needs them: that
+// robustness white-balances and exposure-matches from the DN values and DNG metadata
+// itself (its §1.2), while the loader's plane is pre-whitened and exposure-matched.
+struct RawDN {
+    int h = 0, w = 0;
+    std::vector<uint16_t> dn;            // h * w, the same crop as the Image
+    float exposure_s = 0.f;              // ExposureTime, seconds (0 = unknown)
+    float iso = 0.f;                     // ISO (0 = unknown)
+    float black[4] = {0.f, 0.f, 0.f, 0.f};   // per CFA site, raster (0,0) (0,1) (1,0) (1,1)
+};
+
 struct Image {
     int h = 0;
     int w = 0;
@@ -78,6 +91,8 @@ struct Image {
     // Raw frames only: exposure from the frame's own metadata, shutter seconds x ISO (0 = unknown). Used to
     // match brightness within a burst (Config::exposure_match_enabled).
     f32 exposure = 0.f;
+    // Raw frames only, and only while Config::gcam84md_active(): the frame's DN values.
+    std::shared_ptr<const RawDN> raw_dn;
 
     Image() = default;
     Image(int h_, int w_, int c_ = 1) : h(h_), w(w_), c(c_), data((size_t)h_ * w_ * c_, 0.f) {}
@@ -1726,6 +1741,14 @@ struct Config {
     // All constants are Pixel-sensor-calibrated in the APK; these defaults are
     // starting values and need on-device A/B. Off by default.
     bool  robustness_gcam_enabled = false;
+    // GCam 8.4.167 robustness from spec (core/rob84md): when the "GCam SABRE Robustness
+    // (exact)" toggle (robustness_gcam_enabled) is on, the mask is the clean-room
+    // implementation of ROBUSTNESS_8.4_COMPLETE.md instead of the operator below. The
+    // older gcam_* knobs are then inert; 88759c3's merge is unchanged. Toggle off = as before.
+    bool  gcam84md = true;
+    bool gcam84md_active() const {
+        return robustness_enabled && robustness_gcam_enabled && gcam84md;
+    }
     float gcam_mult = 1.0f;        // kDistanceMultiplier (GCam = 1)
     float gcam_thresh = 0.0f;      // kRejectionThreshold, additive inside exp2 (GCam = 0)
     float gcam_boost = 6.0f;       // extra_motion_robustness_boost in irregular+high-detail tiles (GCam = 6)

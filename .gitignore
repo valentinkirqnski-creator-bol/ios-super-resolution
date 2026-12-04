@@ -21,3 +21,8 @@ __pycache__/
 tools/rob_refine/refine_dataset
 tools/rob_refine/refine_bench
 tools/rob_nn/rob_dataset
+
+# Android / extracted library artefacts
+*.so
+*.apk
+*.apkm

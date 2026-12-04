@@ -1,5 +1,6 @@
 #include "raw_io.h"
 #include "parallel.h"
+#include "rob84md/rob84md_app.h"
 #include <random>
 #include <cmath>
 #include <algorithm>
@@ -416,6 +417,9 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
         }
     });
     cfg.raw_prewhitened = true;
+    // GCam 8.4 robustness from spec (Config::gcam84md_active): the crop window the two
+    // crops below compose to, so the frame's DN values can be attached at the same extent.
+    int dn_y0 = 0, dn_x0 = 0;
 
     if (cfg.input_crop_zoom > 1.f) {
         const float z = cfg.input_crop_zoom;
@@ -428,6 +432,8 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
         int y0 = ((img.h - ch) / 2) & ~1;
         int x0 = ((img.w - cw) / 2) & ~1;
         if (ch > 0 && cw > 0) {
+            dn_y0 = y0;
+            dn_x0 = x0;
             // Single-channel rows are contiguous, so this is a row memcpy
             // rather than a per-pixel copy. Identical bytes either way.
             Image cropped(ch, cw, 1);
@@ -447,6 +453,22 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
             std::memcpy(&cropped.at(y, 0), &img.at(y, 0), (size_t)mw * sizeof(f32));
         });
         img = std::move(cropped);
+    }
+    if (cfg.gcam84md_active()) {
+        // The frame's own per-site black levels (by CFA colour, as the plane above uses
+        // them) and exposure; the DN values at the plane's final crop.
+        float black_ch[4];
+        rawpy_black_level_per_channel(raw, black_ch);
+        float black_site[4];
+        for (int s = 0; s < 4; ++s) {
+            int c = (int)cfg.cfa.p[s / 2][s % 2];
+            if (c < 0) c = 0;
+            if (c > 2) c = 1;
+            black_site[s] = black_ch[c];
+        }
+        rob84md::attach_raw_dn(img, raw_image, (size_t)stride, top + dn_y0, left + dn_x0,
+                               img.h, img.w, raw.imgdata.other.shutter,
+                               raw.imgdata.other.iso_speed, black_site);
     }
     return img;
 }

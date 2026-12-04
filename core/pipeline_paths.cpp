@@ -22,6 +22,8 @@
 #include "fb_confidence.h"
 #include "burst_consensus.h"
 #include "cref.h"
+#include "rob84md/rob84md.h"
+#include "rob84md/rob84md_app.h"
 #if defined(__APPLE__)
 #include "metal_gpu.h"
 #include "neural_flow.h"
@@ -1307,6 +1309,19 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const double t_burst = prof_now_ms();
 
     Config work = cfg;
+    // GCam 8.4 robustness from spec (core/rob84md) replaces the older GCam operator, so its
+    // knobs that reach the merge or the mask are pinned off here: 88759c3's own merge and
+    // kernels stay in charge, and the mask (a raw-resolution plane) is read 1:1. Raw-res
+    // stays set so residency is refused exactly as for 88759c3's default GCam path.
+    if (work.gcam84md_active()) {
+        work.gcam_sabre_kernel = false;
+        work.gcam_sabre_flow_bilinear = false;
+        work.gcam_sabre_bilinear_upscale = false;
+        work.gcam_sabre_merge_res = false;
+        work.gcam_sabre_raw_res = true;
+        work.gcam_unblocker_enabled = false;
+        work.gcam_structure_match = false;
+    }
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
@@ -1736,6 +1751,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         ref_covs = ref_cov_fut.get();
     }
     prof_add_cpu("ref:robustness+kernels", prof_now_ms() - t_ref_analyze);
+    // The GCam 8.4 robustness from spec has taken what it needs from the DN values.
+    ref.raw_dn.reset();
     prof_mark_memory("ref:analyzed");
     if (debug) append_cov_summary(debug_summary, "cov_ref", ref_covs);
 #if defined(__APPLE__)
@@ -2416,6 +2433,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                                                   &rob_accept_frac, &rob8);
             covs = cov_fut.get();
         }
+        comp.raw_dn.reset();   // GCam 8.4 robustness from spec: DN values no longer needed
         // Consensus refiner (Config::cref_enabled): refine the finished host mask from
         // this frame's warped grey vs the reference and the leave-one-out consensus.
         // It can RAISE the mask, so the row activity is recomputed afterwards (the merge
@@ -2770,6 +2788,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     clear_align_ref_ica_cache();
     ref_grey = Image();
     ref_pyr = Pyramid();
+    // GCam 8.4 robustness from spec: keep only its accumulated mask (for the save below).
+    std::shared_ptr<rob84md::Robustness> rob84_done = ref_stats.rob84md;
+    if (rob84_done) rob84_done->release_textures();
     ref_stats = RefStats();
 
     if (ref.h <= 0) {
@@ -3269,7 +3290,12 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     metal_clear_ref_demosaic();
 #endif
     const double t_tail = prof_now_ms();
-    if (work.robustness_save_mask && have_acc_rob) {
+    if (work.robustness_save_mask && rob84_done) {
+        // GCam 8.4 robustness from spec: §9's accumulated "fraction of frames merged"
+        // (quarter resolution) as <stem>_rob84_fraction.png, in place of the PGM below.
+        if (rob84md::save_fraction_png(*rob84_done, dng_path))
+            report("Wrote robustness mask", 0.985f);
+    } else if (work.robustness_save_mask && have_acc_rob) {
         // Save at raw resolution (nearest-upsampled from the guide grid),
         // matching 1.4's full-res mask export. No-op if already raw-res.
         // gcam_sabre_merge_res: the mask is already at the output grid (48MP) --
