@@ -63,6 +63,7 @@ targets:
           - "cpu/resolve84.cpp"
           - "cpu/png84.cpp"
           - "cpu/stress84.cpp"
+          - "cpu/alg6_84.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # "Wronski merge" (Config::gcam84_wronski, NOT Google's): commit 88759c3's kernel-regression merge in place of
       # SABRE's merge + normalise (core/gcam84/wronski). Its Metal kernels are compiled at run time with fast math off
