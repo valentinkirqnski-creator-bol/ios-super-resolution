@@ -163,6 +163,10 @@ struct FlowField {
     // Row-major 3x3, identity when not estimated (has_global_h == false).
     f32 global_h[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
     bool has_global_h = false;
+    // Per-frame flow-grid offset (SABRE replica alignment with Config::ga84_grid_offset_enabled), raw px: tile tx covers
+    // raw x in [tx * ts - tile_off_x, (tx + 1) * ts - tile_off_x), i.e. the tile of raw x is floor((x + tile_off_x) / ts).
+    // 0 = the plain grid.
+    int tile_off_x = 0, tile_off_y = 0;
 
     FlowField() = default;
     FlowField(int ny_, int nx_) : ny(ny_), nx(nx_),
@@ -1027,6 +1031,23 @@ struct Config {
         return (s <= 1) ? raw_tile_size : std::max(8, raw_tile_size / s);
     }
     int  alignment_tile_size = 0; // 0 = SNR auto; otherwise force 8/16/32/64.
+    // SABRE replica alignment: the FuzeFrame GCam 8.4 replica's tile aligner (our clean-room reimplementation of Google
+    // Camera 8.4.167's: per-level L1 search + Lucas-Kanade, candidate upsampling, final 3x3 median) replaces align()
+    // for every comparison frame, with no per-frame grid jitter so its 8 gray px flow grid is the 16 raw px tile grid
+    // (core/ga84_align.h). GPU on Apple. Global warp / consensus pre-alignment are skipped while it is on.
+    bool ga84_align_enabled = false;
+    int  ga84_align_tile = 16;
+    // Per-frame flow-grid offset for the SABRE replica alignment, as GCam does it: every comparison frame's tile grid
+    // is shifted by a different few gray px, so the small steps a per-tile vector leaves at tile borders land in a
+    // different place in every frame and average out instead of stacking on the same rows (a visible break). GCam
+    // 8.4's own offset tables (ga84::grid_offset; by the frame's position among the comparison frames, as the replica);
+    // robustness (rob84s) and the merge read the flow through each frame's offset. Only with the GCam robustness
+    // toggle (rob84s is the robustness that reads the offset).
+    bool ga84_grid_offset_enabled = true;
+    // Tests: explicit offsets instead of the sequence -- frame position i (1 = first comparison frame) gets
+    // (ga84_grid_offset[2i], ga84_grid_offset[2i + 1]) gray px.
+    bool ga84_grid_offset_custom = false;
+    int  ga84_grid_offset[64] = {0};    // GCam's alignment tile (16 / 32 / 64); GCam picks it from an SNR curve, 16 in daylight
     // Off: alignment matches d5215ec, which had no thumbnail pre-alignment pass.
     // With this false the plan stays empty, so every frame enters align() with a
     // zero initial transform and frame 0 stays the reference.

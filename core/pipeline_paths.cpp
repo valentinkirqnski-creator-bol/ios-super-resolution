@@ -22,6 +22,7 @@
 #include "fb_confidence.h"
 #include "burst_consensus.h"
 #include "cref.h"
+#include "ga84_align.h"
 #if defined(__APPLE__)
 #include "metal_gpu.h"
 #include "neural_flow.h"
@@ -1683,6 +1684,19 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     Image ref_grey_padded = pad_image_circular(ref_grey, work.grey_tile_size(tile_size));
     Pyramid ref_pyr = build_pyramid(ref_grey_padded, work.bm_factors);
     prof_add_cpu("ref:pad+pyramid", prof_now_ms() - t_pyr);
+    // SABRE replica alignment (Config::ga84_align_enabled): the FuzeFrame GCam 8.4 replica's tile aligner replaces
+    // align() for every comparison frame (core/ga84_align.h; GPU on Apple). Its flow grid is this app's raw tile grid.
+    std::unique_ptr<ga84::Aligner> ga_align;
+    if (work.ga84_align_enabled && work.bayer_mode) {
+        const double t_ga = prof_now_ms();
+        std::string ga_why;
+        ga_align = ga84::Aligner::create(ref, work, work.ga84_align_tile, true, &ga_why);
+        prof_add_cpu("ref:ga84-pyramid", prof_now_ms() - t_ga);
+        if (ga_align)
+            report(std::string("Alignment: SABRE replica (") + ga_align->backend_name() + ")", 0.07f);
+        else
+            report("SABRE replica alignment unavailable (" + ga_why + "): this app's alignment is used", 0.07f);
+    }
     if (debug && !ref_pyr.levels.empty()) {
         // Match Python py_pyramid_0: first after pyramid[::-1] = coarsest.
         const Image& coarse = ref_pyr.levels.back();
@@ -2161,8 +2175,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // in. H is stored on the flow and composed back at sample time. Factored
         // into estimate_global_warp so the consensus pre-pass pre-aligns each
         // frame identically (see GlobalWarp).
-        GlobalWarp gw = estimate_global_warp(ref_grey, comp_grey, comp.h, comp.w,
-                                             k, work);
+        GlobalWarp gw = ga_align ? GlobalWarp()
+                                 : estimate_global_warp(ref_grey, comp_grey, comp.h, comp.w,
+                                                        k, work);
         const Image* align_comp = gw.warped ? &gw.warped_grey : &comp_grey;
 #if defined(__APPLE__)
         // When the comp was warped, align_metal must re-upload the warped host
@@ -2173,7 +2188,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // A warped comp is already globally registered, so the per-tile match
         // starts from zero; otherwise seed from the thumbnail pre-align.
         const bool warped = gw.warped;
-        FlowField flow = align(ref_pyr, ref_grey, *align_comp, work, tile_size,
+        FlowField flow = ga_align ? FlowField() : align(ref_pyr, ref_grey, *align_comp, work, tile_size,
                                warped ? 0.f : init.dx * grey_scale_x,
                                warped ? 0.f : init.dy * grey_scale_y,
                                warped ? 0.f : init.angle);
@@ -2188,7 +2203,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // apply_consensus_correction only touches tiles that are trusted
         // (redundantly measured) AND disagree beyond the reject threshold, so a
         // clean sub-pixel offset or an unverifiable tile is left untouched.
-        if (work.flow_consensus_enabled && traj_ready &&
+        if (!ga_align && work.flow_consensus_enabled && traj_ready &&
             k >= 0 && k < (int)traj.flow.size() && traj.flow[(size_t)k].ny > 0) {
             apply_consensus_correction(flow, traj.flow[(size_t)k],
                                        traj.trusted[(size_t)k],
@@ -2200,6 +2215,36 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // raw_coordinate / tile_size and add raw pixels. Convert here, before
         // anything downstream sees it. No-op when the grey is full resolution,
         // so the FFT path is unaffected.
+        if (ga_align) {   // SABRE replica alignment: GCam 8.4's tile aligner, straight onto the raw tile grid
+            const double t_ga = prof_now_ms();
+            const Image* ga_src = &comp;
+#if defined(__APPLE__)
+            // the CPU fallback needs host pixels; on the capture path the frame lives in its GPU slot
+            Image ga_host;
+            if (std::string(ga_align->backend_name()) == "CPU" &&
+                comp.data.size() < (size_t)comp.h * (size_t)comp.w && metal_fetch_host_raw(ga_host)) {
+                ga_host.exposure = comp.exposure;
+                ga_src = &ga_host;
+            }
+#endif
+            std::string ga_why;
+            // per-frame flow-grid offset (Config::ga84_grid_offset_enabled), by the frame's position among the
+            // comparison frames; only rob84s (the GCam robustness toggle) reads the flow through it
+            int ga_gx = 0, ga_gy = 0;
+            if (work.ga84_grid_offset_enabled && work.robustness_gcam_enabled && cons_ts == 16) {
+                const int gi = pos + 1;
+                if (work.ga84_grid_offset_custom) {
+                    if (gi < 32) { ga_gx = work.ga84_grid_offset[2 * gi]; ga_gy = work.ga84_grid_offset[2 * gi + 1]; }
+                } else {
+                    ga84::grid_offset(gi, 8, ga_gx, ga_gy);
+                }
+            }
+            flow = ga_align->align(*ga_src, cons_ts, &ga_why, ga_gx, ga_gy);
+            prof_add_cpu("comp:ga84-align", prof_now_ms() - t_ga);
+            if (flow.ny <= 0 || flow.nx <= 0)
+                report("Frame " + std::to_string(k + 1) + ": SABRE replica alignment failed (" + ga_why + ")",
+                       0.08f + 0.35f * (float)(pos + 1) / std::max(1, n - 1));
+        } else
         flow = flow_to_raw_tile_grid(flow, comp.h, comp.w,
                                      comp_grey.h, comp_grey.w, cons_ts,
                                      work.r_Mt, work.num_threads,

@@ -153,8 +153,12 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
           (cfg.gcam_sabre_bilinear_upscale && !cfg.gcam_sabre_raw_res));
     const bool rob_raw_dims = !use_m8 && robustness.h == lr_h && robustness.w == lr_w;
     const bool rob_guide = !use_m8 && !rob_raw_dims && cfg.bayer_mode;
-    auto seam_tile = [&](f32 lr, int hr, int rob_n, int nt) -> int {
-        if (!rob_nearest) return (int)(lr / (f32)tile_size);   // Python int(lr // ts)
+    // off: the frame's flow-grid offset (FlowField::tile_off_x / y, raw px; 0 = the plain grid)
+    auto seam_tile = [&](f32 lr, int hr, int rob_n, int nt, int off) -> int {
+        if (!rob_nearest) {
+            if (off == 0) return (int)(lr / (f32)tile_size);   // Python int(lr // ts)
+            return std::min(nt - 1, std::max(0, (int)std::floor((lr + (f32)off) / (f32)tile_size)));
+        }
         f32 raw;
         if (use_m8) {
             raw = ((f32)hr + 0.5f) / scale - 0.5f;
@@ -164,7 +168,7 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
         } else {
             raw = (f32)std::min(rob_n - 1, std::max(0, (int)std::floor(lr + 0.5f)));
         }
-        return std::min(nt - 1, std::max(0, (int)std::floor(raw / (f32)tile_size)));
+        return std::min(nt - 1, std::max(0, (int)std::floor((raw + (f32)off) / (f32)tile_size)));
     };
     const int rob_nh = use_m8 ? rob8->h : robustness.h, rob_nw = use_m8 ? rob8->w : robustness.w;
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
@@ -174,8 +178,8 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
             const f32 lr_x = (f32)hr_j / scale;
             const f32 lr_y = (f32)hr_i / scale;
 
-            const int px = seam_tile(lr_x, hr_j, rob_nw, flow.nx);
-            const int py = seam_tile(lr_y, hr_i, rob_nh, flow.ny);
+            const int px = seam_tile(lr_x, hr_j, rob_nw, flow.nx, flow.tile_off_x);
+            const int py = seam_tile(lr_y, hr_i, rob_nh, flow.ny, flow.tile_off_y);
             // Bilinear between tile centres: block matching gives one vector
             // per tile, and consuming it nearest makes the warp piecewise
             // constant, which rotation turns into a visible tile grid. The

@@ -43,6 +43,7 @@ targets:
           - "align.cpp"
           - "robustness.cpp"
           - "rob84s/rob84s.cpp"
+          - "ga84_align.cpp"
           - "kernels.cpp"
           - "merge.cpp"
           - "pipeline.cpp"

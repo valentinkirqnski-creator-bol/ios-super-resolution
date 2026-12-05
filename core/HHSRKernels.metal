@@ -13,6 +13,8 @@ using namespace metal;
 #include "robust_nn_shared.h"
 // 16-gradient merge-kernel structure tensor (Config::kernel_tensor16), shared with kernels.cpp.
 #include "tensor16_shared.h"
+// SABRE replica alignment (Config::ga84_align_enabled): per-pixel / per-tile pieces, shared with ga84_align.cpp.
+#include "ga84_shared.h"
 
 constant float PI = 3.14159265358979323846f;
 
@@ -917,6 +919,11 @@ struct MergeCompParams {
     // 1 = GCam merge kernel (Config::gcam_sabre_kernel): add the +5e-5 kernel epsilon
     // and MirrorUVs the warped sample at the border instead of skipping it.
     uint gcam_kernel;
+    // the frame's flow-grid offset (raw px; SABRE replica alignment): tile of raw x = floor((x + tile_off_x) / ts)
+    int tile_off_x;
+    int tile_off_y;
+    uint _pad_to0;
+    uint _pad_to1;
 };
 
 struct MergeRefParams {
@@ -1203,8 +1210,13 @@ static inline void merge_comp_contrib(device const float* img,
     // A bilinear mask fetch keeps int(lr / tile_size).
     int px, py;
     if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
-        px = int(lr_x / float(p.tile_size));
-        py = int(lr_y / float(p.tile_size));
+        if (p.tile_off_x == 0 && p.tile_off_y == 0) {
+            px = int(lr_x / float(p.tile_size));
+            py = int(lr_y / float(p.tile_size));
+        } else {
+            px = clamp(int(floor((lr_x + float(p.tile_off_x)) / float(p.tile_size))), 0, int(p.flow_nx) - 1);
+            py = clamp(int(floor((lr_y + float(p.tile_off_y)) / float(p.tile_size))), 0, int(p.flow_ny) - 1);
+        }
     } else {
         float rawx, rawy;
         if (p.rob_output_res != 0u) {
@@ -1219,8 +1231,8 @@ static inline void merge_comp_contrib(device const float* img,
             rawx = float(clamp(int(floor(lr_x + 0.5f)), 0, int(p.rob_w) - 1));
             rawy = float(clamp(int(floor(lr_y + 0.5f)), 0, int(p.rob_h) - 1));
         }
-        px = clamp(int(floor(rawx / float(p.tile_size))), 0, int(p.flow_nx) - 1);
-        py = clamp(int(floor(rawy / float(p.tile_size))), 0, int(p.flow_ny) - 1);
+        px = clamp(int(floor((rawx + float(p.tile_off_x)) / float(p.tile_size))), 0, int(p.flow_nx) - 1);
+        py = clamp(int(floor((rawy + float(p.tile_off_y)) / float(p.tile_size))), 0, int(p.flow_ny) - 1);
     }
     float flowx, flowy;
     if (p.dense_flow != 0u) {
@@ -5562,4 +5574,94 @@ kernel void cref_head(device const float* act [[buffer(0)]],
     const float r0 = clamp(F[q], 0.02f, 0.98f);
     const float z = log(r0 / (1.f - r0)) + d;
     Rout[gid.y * p.w + gid.x] = 1.f / (1.f + exp(-z));
+}
+
+// ============================================================================ SABRE replica alignment (ga84)
+// Config::ga84_align_enabled: the FuzeFrame GCam 8.4 replica's tile aligner (core/ga84_align.cpp drives these; the
+// arithmetic is ga84_shared.h, the same text the CPU backend runs). One thread per gray pixel or per tile.
+
+// gray plane from the normalised Bayer plane (raw: this frame's resident slice or an uploaded host plane)
+kernel void ga84_gray(device short* out [[buffer(0)]],
+                      device const float* raw [[buffer(1)]],
+                      constant ga_gray_p& P [[buffer(2)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= P.out.w || int(gid.y) >= P.out.h) return;
+    const ga_gray_p p = P;
+    out[int(gid.y) * p.out.w + int(gid.x)] = ga_gray_px(raw, p, p.out.x0 + int(gid.x), p.out.y0 + int(gid.y));
+}
+
+// one pyramid step (2x tent)
+kernel void ga84_down(device short* out [[buffer(0)]],
+                      device const short* in [[buffer(1)]],
+                      constant ga_down_p& P [[buffer(2)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= P.out.w || int(gid.y) >= P.out.h) return;
+    const ga_geom gi = P.in;
+    out[int(gid.y) * P.out.w + int(gid.x)] = ga_down_px(in, gi, P.out.x0 + int(gid.x), P.out.y0 + int(gid.y));
+}
+
+// base structure-tensor products of the LK box (5 planes of np)
+kernel void ga84_products(device float* prod [[buffer(0)]],
+                          device const short* base [[buffer(1)]],
+                          constant ga_tile_p& P [[buffer(2)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    const int nx = P.box[2] - P.box[0] + 1, ny = P.box[3] - P.box[1] + 1;
+    if (int(gid.x) >= nx || int(gid.y) >= ny) return;
+    float o5[5];
+    ga_products_tile(base, P.g, P.T, P.box[0] + int(gid.x), P.box[1] + int(gid.y), o5);
+    const int ti = int(gid.y) * nx + int(gid.x);
+    for (int k = 0; k < 5; ++k) prod[k * P.np + ti] = o5[k];
+}
+
+// L1 search: out = 3 planes over the box
+kernel void ga84_l1(device float* out [[buffer(0)]],
+                    device const short* base [[buffer(1)]],
+                    device const short* alt [[buffer(2)]],
+                    device const float* init [[buffer(3)]],
+                    constant ga_tile_p& P [[buffer(4)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    const int nx = P.box[2] - P.box[0] + 1, ny = P.box[3] - P.box[1] + 1;
+    if (int(gid.x) >= nx || int(gid.y) >= ny) return;
+    float o3[3];
+    ga_l1_tile(base, alt, P.g, init, P.init, P.T, P.radius, P.box[0] + int(gid.x), P.box[1] + int(gid.y), o3);
+    const int ti = int(gid.y) * nx + int(gid.x), np = nx * ny;
+    out[ti] = o3[0];
+    out[np + ti] = o3[1];
+    out[2 * np + ti] = o3[2];
+}
+
+// Lucas-Kanade: iters steps per tile, in place on the box field (planes 0, 1)
+kernel void ga84_lk(device float* field [[buffer(0)]],
+                    device const short* base [[buffer(1)]],
+                    device const short* alt [[buffer(2)]],
+                    device const float* prod [[buffer(3)]],
+                    constant ga_tile_p& P [[buffer(4)]],
+                    constant int& iters [[buffer(5)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    const int nx = P.box[2] - P.box[0] + 1, ny = P.box[3] - P.box[1] + 1;
+    if (int(gid.x) >= nx || int(gid.y) >= ny) return;
+    const int ti = int(gid.y) * nx + int(gid.x), np = nx * ny;
+    float v[2] = {field[ti], field[np + ti]};
+    for (int k = 0; k < iters; ++k)
+        ga_lk_tile(base, alt, P.g, prod, np, ti, P.T, P.box[0] + int(gid.x), P.box[1] + int(gid.y), v);
+    field[ti] = v[0];
+    field[np + ti] = v[1];
+}
+
+// candidate upsampling onto the output box
+kernel void ga84_up(device float* out [[buffer(0)]],
+                    device const float* coarse [[buffer(1)]],
+                    device const short* base [[buffer(2)]],
+                    device const short* alt [[buffer(3)]],
+                    constant ga_up_p& P [[buffer(4)]],
+                    uint2 gid [[thread_position_in_grid]]) {
+    const int nx = P.box[2] - P.box[0] + 1, ny = P.box[3] - P.box[1] + 1;
+    if (int(gid.x) >= nx || int(gid.y) >= ny) return;
+    const ga_up_p p = P;
+    float o3[3];
+    ga_up_tile(coarse, base, alt, p, P.box[0] + int(gid.x), P.box[1] + int(gid.y), o3);
+    const int ti = int(gid.y) * nx + int(gid.x), np = nx * ny;
+    out[ti] = o3[0];
+    out[np + ti] = o3[1];
+    out[2 * np + ti] = o3[2];
 }

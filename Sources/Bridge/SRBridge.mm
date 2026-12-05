@@ -658,6 +658,10 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         cfg.motion_geom_reject_enabled = tuning[@"motion_geom_reject_enabled"].boolValue;
     if (tuning[@"robustness_gcam_enabled"])
         cfg.robustness_gcam_enabled = tuning[@"robustness_gcam_enabled"].boolValue;
+    if (tuning[@"ga84_align_enabled"])
+        cfg.ga84_align_enabled = tuning[@"ga84_align_enabled"].boolValue;
+    if (tuning[@"ga84_grid_offset_enabled"])
+        cfg.ga84_grid_offset_enabled = tuning[@"ga84_grid_offset_enabled"].boolValue;
     if (tuning[@"gcam_mult"])       cfg.gcam_mult = tuning[@"gcam_mult"].floatValue;
     if (tuning[@"gcam_thresh"])     cfg.gcam_thresh = tuning[@"gcam_thresh"].floatValue;
     if (tuning[@"gcam_boost"])      cfg.gcam_boost = tuning[@"gcam_boost"].floatValue;

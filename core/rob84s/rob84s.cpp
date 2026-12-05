@@ -507,8 +507,9 @@ Image frame_weight(const Image &comp, const Shot &s, const FlowField &flow, int 
         for (int gx = 0; gx < s.GW; ++gx) {
             const float u = ((float)gx + 0.5f) / (float)s.GW, v = ((float)gy + 0.5f) / (float)s.GH;
             // this app's tile flow: the tile holding the guide pixel's raw centre (NEAREST)
-            const int tx = std::max(0, std::min(nx - 1, (2 * gx + 1) / tile_size));
-            const int ty = std::max(0, std::min(ny - 1, (2 * gy + 1) / tile_size));
+            // through the frame's flow-grid offset (FlowField::tile_off_x / y; 0 = the plain grid)
+            const int tx = std::max(0, std::min(nx - 1, (int)std::floor((float)(2 * gx + 1 + flow.tile_off_x) / (float)tile_size)));
+            const int ty = std::max(0, std::min(ny - 1, (int)std::floor((float)(2 * gy + 1 + flow.tile_off_y) / (float)tile_size)));
             const float flx = ft.at(tx, ty, 0), fly = ft.at(tx, ty, 1), extent = ft.at(tx, ty, 2);
             float wu = u + flx, wv = v + fly;
             mirror_uv(s.border_rej, wu, wv);
