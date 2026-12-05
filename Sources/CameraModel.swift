@@ -284,6 +284,11 @@ struct TuningParams: Equatable, Codable {
     // exactly; they were tuned against real DNG/reference pairs, so changing one
     // here without changing the other silently splits the two.
     var jpeg_match_python14: Bool = false
+    /// JPG output through the GCam 8.4.167 finishing (as the FuzeFrame SABRE replica) instead of this app's finish.
+    /// Needs the imported Google Camera 8.4 library; falls back to the app's finish (with a note) when it cannot run.
+    var gcam84_finish: Bool = true
+    /// With gcam84_finish: GCam 8.4's Night Sight finishing (its own white balance + night exposure), the replica's default.
+    var gcam84_nightsight: Bool = true
     var isp_enabled: Bool = true
     var isp_exposure_ev: Float = 0.0
     var isp_highlight_knee: Float = 0.90   // highlight recovery
@@ -337,6 +342,7 @@ struct TuningParams: Equatable, Codable {
         case hdr_black_percentile, hdr_vibrance
         case hdrplus_gain, hdrplus_compression
         case jpeg_match_python14
+        case gcam84_finish, gcam84_nightsight
         case isp_enabled, isp_exposure_ev, isp_local_strength, isp_highlight
         case isp_shadow, isp_black_point, isp_warmth, isp_contrast
         case isp_vibrance, isp_saturation, isp_local_contrast, isp_skin_protect
@@ -394,6 +400,8 @@ struct TuningParams: Equatable, Codable {
         dng_store_unwhitened = try c.decodeIfPresent(Bool.self, forKey: .dng_store_unwhitened) ?? dng_store_unwhitened
         merge_arch = try c.decodeIfPresent(Int32.self, forKey: .merge_arch) ?? merge_arch
         jpeg_match_python14 = try c.decodeIfPresent(Bool.self, forKey: .jpeg_match_python14) ?? jpeg_match_python14
+        gcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .gcam84_finish) ?? gcam84_finish
+        gcam84_nightsight = try c.decodeIfPresent(Bool.self, forKey: .gcam84_nightsight) ?? gcam84_nightsight
         isp_enabled = try c.decodeIfPresent(Bool.self, forKey: .isp_enabled) ?? isp_enabled
         isp_exposure_ev = try c.decodeIfPresent(Float.self, forKey: .isp_exposure_ev) ?? isp_exposure_ev
         isp_highlight_knee = try c.decodeIfPresent(Float.self, forKey: .isp_highlight_knee) ?? isp_highlight_knee
@@ -2281,6 +2289,8 @@ final class CameraModel: NSObject, ObservableObject {
             "hdrplus_gain": NSNumber(value: tuningParams.hdrplus_gain),
             "hdrplus_compression": NSNumber(value: tuningParams.hdrplus_compression),
             "hdr_mode": NSNumber(value: hdrMode),
+            "gcam84_finish_jpeg": NSNumber(value: tuningParams.gcam84_finish && exportFormat == .jpg),
+            "gcam84_nightsight": NSNumber(value: tuningParams.gcam84_nightsight),
         ]
 
         var preview: UIImage?
@@ -2416,6 +2426,12 @@ final class CameraModel: NSObject, ObservableObject {
     private static func renderExportJPEG(fromDNG dngURL: URL) -> URL? {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
+        // GCam 8.4 finishing, written by the bridge right after the merge (<stem>.gcam84.jpg)
+        let gcam = dngURL.deletingPathExtension().appendingPathExtension("gcam84.jpg")
+        if FileManager.default.fileExists(atPath: gcam.path),
+           (try? FileManager.default.moveItem(at: gcam, to: outURL)) != nil {
+            return outURL
+        }
         let ok = SRBridge.exportHDRJPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
         if ok { return outURL }
         try? FileManager.default.removeItem(at: outURL)
@@ -2527,9 +2543,12 @@ final class CameraModel: NSObject, ObservableObject {
                 if let tempJPEG { try? FileManager.default.removeItem(at: tempJPEG) }
                 DispatchQueue.main.async {
                     self.lastThumbnail = ispThumb
-                    // No success banner above the shutter; only report failures.
+                    // No success banner above the shutter; only report failures (and a JPEG that could not use the
+                    // GCam 8.4 finishing, with the reason).
+                    let note = format == .jpg ? SRBridge.gcam84LastFinishNote() : ""
                     self.finish(success: success,
-                                message: success ? "" : "Could not save to Photos")
+                                message: success ? (note.isEmpty ? "" : "JPG: app finish used (GCam 8.4 finishing: \(note))")
+                                                 : "Could not save to Photos")
                 }
                 self.removeBurstDir(burstDir)
                 self.burstDir = nil

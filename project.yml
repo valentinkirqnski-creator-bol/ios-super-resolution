@@ -55,6 +55,10 @@ targets:
           - "preset_lut.cpp"
           - "render_isp.cpp"
           - "finish_hdr.cpp"
+          # GCam 8.4.167 finishing for JPG output (core/gcam84: the FuzeFrame SABRE replica's finishing + library import)
+          - "gcam84/finish/*.cpp"
+          - "gcam84/fz84_finish.cpp"
+          - "gcam84/sabre/sabre84_libimport.cpp"
           - "metal_gpu.mm"
           - "mps_fft.mm"
           - "debug_utils.mm"

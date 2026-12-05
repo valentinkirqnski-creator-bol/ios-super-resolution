@@ -31,6 +31,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Decode our LinearRaw Deflate DNG and write a calibrated sRGB JPEG.
 /// Uses the same renderer as the embedded DNG preview. No CI sharpen or NR.
+/// GCam 8.4 finishing for JPEG output: when the tuning has "gcam84_finish_jpeg" = YES, processDNGs / processRawFrames
+/// also write <outPath without .dng>.gcam84.jpg (the GCam 8.4.167 finishing reproduction, as the FuzeFrame SABRE
+/// replica; "gcam84_nightsight" = Night Sight finishing). Google's library is imported by the user (never bundled).
++ (NSString *)importGcam84LibraryFromPath:(NSString *)path;
++ (NSString *)gcam84LibraryStatus;
+/// Why the last requested GCam 8.4 finishing did not run (empty when it ran or was not requested).
++ (NSString *)gcam84LastFinishNote;
+
 + (BOOL)exportJPEGFromLinearDNG:(NSString *)dngPath
                          toPath:(NSString *)jpgPath;
 

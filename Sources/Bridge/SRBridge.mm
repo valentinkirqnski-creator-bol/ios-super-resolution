@@ -8,6 +8,7 @@
 #include <vector>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 
 #include "core/types.h"
 #include "core/pipeline.h"
@@ -20,6 +21,8 @@
 #include "core/parallel.h"
 #include "core/raw_io.h"
 #include "core/hdrplus/hdrplus.h"
+#include "core/gcam84/fz84_finish.h"
+#include "core/gcam84/sabre/sabre84_libimport.h"
 
 using namespace hhsr;
 
@@ -1316,7 +1319,134 @@ static Image RunHdrPlusFromDNGPaths(const std::vector<std::string>& paths,
     return FinishHdrPlusMerge(ptrs, OW, OH, cfg, outPath);
 }
 
+// ---------------------------------------------------------------- GCam 8.4 finishing for JPEG output
+// (core/gcam84/fz84_finish: the GCam 8.4.167 finishing reproduction the FuzeFrame SABRE replica uses). Runs right
+// after a successful merge when the tuning says JPEG ("gcam84_finish_jpeg"), while the reference frame (DNG or
+// captured raw) still exists, and writes <out stem>.gcam84.jpg next to the merged DNG; the app's JPEG export uses
+// that file. g_gcam84_finish_note: why it did not run when it was asked to (empty otherwise).
+static std::string g_gcam84_finish_note;
+
+static NSString *Gcam84LibraryPath(BOOL create_dir) {
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
+                     .firstObject URLByAppendingPathComponent:@"gcam84" isDirectory:YES];
+    if (!dir) return nil;
+    if (create_dir) [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:@"libgcastartup.so"].path;
+}
+
+static std::string Gcam84JpegPathFor(const std::string &dng) {
+    std::string p = dng;
+    const std::string suf = ".dng";
+    if (p.size() >= suf.size() && p.compare(p.size() - suf.size(), suf.size(), suf) == 0) p.resize(p.size() - suf.size());
+    return p + ".gcam84.jpg";
+}
+
+// The merge's reference (frame 0) from a captured raw frame dictionary: tight u16 Bayer + its DNG / EXIF metadata.
+static bool Gcam84BaseFrameFromDictionary(NSDictionary *frame, fz84::BaseFrame &b, std::string *why) {
+    if (![frame isKindOfClass:NSDictionary.class]) { *why = "the reference frame is missing"; return false; }
+    NSData *data = frame[@"data"];
+    if (![data isKindOfClass:NSData.class]) {
+        NSString *path = frame[@"path"];
+        if ([path isKindOfClass:NSString.class])
+            data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    }
+    NSNumber *wn = frame[@"width"], *hn = frame[@"height"], *bn = frame[@"bytesPerRow"];
+    if (![data isKindOfClass:NSData.class] || ![wn isKindOfClass:NSNumber.class] || ![hn isKindOfClass:NSNumber.class] ||
+        ![bn isKindOfClass:NSNumber.class]) { *why = "the reference frame's raw buffer is missing"; return false; }
+    const int w = wn.intValue, h = hn.intValue;
+    const size_t bpr = (size_t)bn.unsignedIntegerValue;
+    if (w <= 0 || h <= 0 || bpr < (size_t)w * 2 || data.length < bpr * (size_t)h) { *why = "the reference frame's raw buffer is too small"; return false; }
+    b.w = w; b.h = h;
+    b.raw.resize((size_t)w * h);
+    const uint8_t *src = (const uint8_t *)data.bytes;
+    for (int y = 0; y < h; ++y) std::memcpy(&b.raw[(size_t)y * w], src + (size_t)y * bpr, (size_t)w * 2);
+    NSArray *cfa = frame[@"cfa"];
+    if ([cfa isKindOfClass:NSArray.class] && cfa.count >= 4)
+        for (int i = 0; i < 4; ++i) b.cfa[i] = std::max(0, std::min(2, [cfa[(NSUInteger)i] intValue]));
+    NSDictionary *md = DictValue(frame, @"metadata");
+    NSDictionary *dng = DNGMetadata(md);
+    NSDictionary *exif = EXIFMetadata(md);
+    std::vector<double> n, np, bl, wl, cm, v;
+    CollectNumbers(FirstValueForKeys(dng, @[@"AsShotNeutral"]), n);
+    CollectNumbers(FirstValueForKeys(dng, @[@"NoiseProfile"]), np);
+    CollectNumbers(FirstValueForKeys(dng, @[@"BlackLevel"]), bl);
+    CollectNumbers(FirstValueForKeys(dng, @[@"WhiteLevel"]), wl);
+    CollectNumbers(FirstValueForKeys(dng, @[@"ColorMatrix2", @"ColorMatrix1"]), cm);
+    if (n.size() < 3 || np.size() < 2 || cm.size() < 9) {
+        *why = "the capture metadata lacks AsShotNeutral / NoiseProfile / ColorMatrix";
+        return false;
+    }
+    for (int c = 0; c < 3; ++c) b.neutral[c] = n[(size_t)c];
+    b.noise_s = np[0];
+    b.noise_o = np[1];
+    for (int i = 0; i < 9; ++i) b.color_matrix[i] = cm[(size_t)i];
+    for (int s = 0; s < 4; ++s) b.black[s] = bl.empty() ? 0.f : (float)bl[bl.size() >= 4 ? (size_t)s : 0];
+    const double white = wl.empty() ? 4095.0 : wl[0];
+    b.white = (white > 0.0 && std::isfinite(white)) ? (int)std::lround(white) : 4095;
+    CollectNumbers(FirstValueForKeys(exif, @[(__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), v);
+    b.exposure_s = v.empty() ? 0.0 : v[0];
+    v.clear();
+    CollectNumbers(FirstValueForKeys(exif, @[(__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), v);
+    b.iso = v.empty() ? 0 : (int)std::lround(v[0]);
+    return true;
+}
+
+// base_dng: the reference DNG (DNG input) or empty (base_frame: the captured reference)
+static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, const std::string &out_dng,
+                               const std::string &base_dng, NSDictionary *base_frame) {
+    g_gcam84_finish_note.clear();
+    const std::string jp = Gcam84JpegPathFor(out_dng);
+    std::remove(jp.c_str());
+    if (!tuning || ![tuning[@"gcam84_finish_jpeg"] boolValue]) return;
+    const bool night = tuning[@"gcam84_nightsight"] ? [tuning[@"gcam84_nightsight"] boolValue] : true;
+    NSString *lib = Gcam84LibraryPath(NO);
+    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
+        g_gcam84_finish_note = "the Google Camera 8.4 library is not imported (Settings > GCam 8.4 finishing)";
+        return;
+    }
+    std::string why;
+    fz84::BaseFrame bf;
+    const fz84::BaseFrame *bp = nullptr;
+    if (base_dng.empty()) {
+        if (!Gcam84BaseFrameFromDictionary(base_frame, bf, &why)) { g_gcam84_finish_note = why; return; }
+        bp = &bf;
+    }
+    fz84::Result r;
+    bool ok = false;
+    @autoreleasepool {
+        ok = fz84::finish_merged_dng(out_dng, base_dng, bp, lib.UTF8String, night, 0, "FuzeFrame (e9b2a6e merge)", r, &why);
+    }
+    if (!ok) { g_gcam84_finish_note = why.empty() ? std::string("GCam 8.4 finishing failed") : why; return; }
+    FILE *f = std::fopen(jp.c_str(), "wb");
+    const bool wrote = f && std::fwrite(r.jpeg.data(), 1, r.jpeg.size(), f) == r.jpeg.size();
+    if (f) std::fclose(f);
+    if (!wrote) { std::remove(jp.c_str()); g_gcam84_finish_note = "could not write the GCam 8.4 JPEG"; }
+}
+
 @implementation SRBridge
+
++ (NSString *)importGcam84LibraryFromPath:(NSString *)path {
+    NSString *dst = Gcam84LibraryPath(YES);
+    if (!dst || path.length == 0) return @"Library: not installed";
+    std::string status;
+    const auto res = sabre84::import_gcam84_library(path.UTF8String, dst.UTF8String, &status);
+    if (res == sabre84::LibImportResult::Installed) {
+        NSURL *u = [NSURL fileURLWithPath:dst];
+        [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [NSString stringWithFormat:@"Library: %s", status.c_str()];
+}
+
++ (NSString *)gcam84LibraryStatus {
+    NSString *p = Gcam84LibraryPath(NO);
+    if (!p) return @"Library: not installed";
+    return [NSString stringWithFormat:@"Library: %s", sabre84::gcam84_library_status(p.UTF8String).c_str()];
+}
+
++ (NSString *)gcam84LastFinishNote {
+    NSString *s = [NSString stringWithUTF8String:g_gcam84_finish_note.c_str()];
+    return s ? s : @"";
+}
 
 + (BOOL)processDNGs:(NSArray<NSString *> *)paths
              toPath:(NSString *)outPath
@@ -1327,6 +1457,7 @@ static Image RunHdrPlusFromDNGPaths(const std::vector<std::string>& paths,
         previewImage:(UIImage * _Nullable * _Nullable)previewOut {
     if (paths.count < 2) return NO;
     if (previewOut) *previewOut = nil;
+    g_gcam84_finish_note.clear();
 
     // Grey-FFT + L2 BM + merge accumulate require Metal (no CPU fallback).
     if (!metal_gpu_init()) return NO;
@@ -1387,6 +1518,9 @@ static Image RunHdrPlusFromDNGPaths(const std::vector<std::string>& paths,
 
     if (preview.w <= 0) return NO;
 
+    // JPEG: GCam 8.4 finishing while the reference DNG still exists (<out>.gcam84.jpg)
+    RunGcam84Finishing(tuning, std::string(outPath.UTF8String), vpaths.front(), nil);
+
     // The capture succeeded and wrote `outPath`; let the JPEG exporter attach
     // this shot's EXIF (matched by path in BuildJpegExportOpts).
     g_capture_meta_path = outPath.UTF8String;
@@ -1403,6 +1537,7 @@ static Image RunHdrPlusFromDNGPaths(const std::vector<std::string>& paths,
              previewImage:(UIImage * _Nullable * _Nullable)previewOut {
     if (frames.count < 2) return NO;
     if (previewOut) *previewOut = nil;
+    g_gcam84_finish_note.clear();
 
     if (!metal_gpu_init()) return NO;
 
@@ -1457,6 +1592,9 @@ static Image RunHdrPlusFromDNGPaths(const std::vector<std::string>& paths,
     }
 
     if (preview.w <= 0) return NO;
+
+    // JPEG: GCam 8.4 finishing while the captured reference frame still exists (<out>.gcam84.jpg)
+    RunGcam84Finishing(tuning, std::string(outPath.UTF8String), std::string(), frames.firstObject);
 
     // The capture succeeded and wrote `outPath`; let the JPEG exporter attach
     // this shot's EXIF (matched by path in BuildJpegExportOpts).
