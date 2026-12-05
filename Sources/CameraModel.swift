@@ -304,6 +304,8 @@ struct TuningParams: Equatable, Codable {
     /// Per-frame flow-grid offset for the SABRE replica alignment (as GCam): every frame's tile grid shifted a little
     /// so tile-border steps average out. Sent as "ga84_grid_offset_enabled". On by default.
     var ga84_grid_offset_enabled: Bool = true
+    /// The same per-frame grid offset for this app's own (FFT grey) alignment. Sent as "align_grid_offset_enabled".
+    var align_grid_offset_enabled: Bool = true
     /// GCam-form robustness constants (all A/B-tunable on device; Pixel's own
     /// values are sensor-calibrated and don't transfer, so these are starting
     /// points). mult = overall strictness; thresh = dead-zone width (distance <
@@ -641,7 +643,7 @@ struct TuningParams: Equatable, Codable {
         case feat_metric_refine_enabled
         case decimate_dense_align_enabled
         case robustness_per_channel, robustness_gcam_enabled
-        case ga84_align_enabled, ga84_grid_offset_enabled
+        case ga84_align_enabled, ga84_grid_offset_enabled, align_grid_offset_enabled
         case gcam_mult, gcam_thresh, gcam_boost, gcam_tex_gate, gcam_irr_gate, gcam_green_k, gcam_dilate_soft, gcam_filter_var_scale
         case gcam_sabre_green_factor, gcam_sabre_clip_point, gcam_sabre_k_rgb, gcam_sabre_k_green, gcam_sabre_rob_noise
         case gcam_sabre_mult_rgb, gcam_sabre_mult_green, gcam_sabre_boost, gcam_sabre_boost_var_mult, gcam_sabre_motion_thresh
@@ -797,6 +799,7 @@ struct TuningParams: Equatable, Codable {
         robustness_gcam_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_gcam_enabled) ?? robustness_gcam_enabled
         ga84_align_enabled = try c.decodeIfPresent(Bool.self, forKey: .ga84_align_enabled) ?? ga84_align_enabled
         ga84_grid_offset_enabled = try c.decodeIfPresent(Bool.self, forKey: .ga84_grid_offset_enabled) ?? ga84_grid_offset_enabled
+        align_grid_offset_enabled = try c.decodeIfPresent(Bool.self, forKey: .align_grid_offset_enabled) ?? align_grid_offset_enabled
         gcam_mult = try c.decodeIfPresent(Float.self, forKey: .gcam_mult) ?? gcam_mult
         gcam_thresh = try c.decodeIfPresent(Float.self, forKey: .gcam_thresh) ?? gcam_thresh
         gcam_boost = try c.decodeIfPresent(Float.self, forKey: .gcam_boost) ?? gcam_boost
@@ -2744,6 +2747,7 @@ final class CameraModel: NSObject, ObservableObject {
             "robustness_gcam_enabled": NSNumber(value: tuningParams.robustness_gcam_enabled),
             "ga84_align_enabled": NSNumber(value: tuningParams.ga84_align_enabled),
             "ga84_grid_offset_enabled": NSNumber(value: tuningParams.ga84_grid_offset_enabled),
+            "align_grid_offset_enabled": NSNumber(value: tuningParams.align_grid_offset_enabled),
             "gcam_mult": NSNumber(value: tuningParams.gcam_mult),
             "gcam_thresh": NSNumber(value: tuningParams.gcam_thresh),
             "gcam_boost": NSNumber(value: tuningParams.gcam_boost),

@@ -1488,6 +1488,13 @@ struct CameraView: View {
                          Replaces this app's alignment with the GCam 8.4 SABRE replica's (the FuzeFrame replica's own reimplementation of Google Camera 8.4's tile aligner): a gray image of 2x2 Bayer quads, a pyramid, at every level an L1 block search and Lucas-Kanade refinement per 16 px tile, candidate upsampling between levels (with GCam's global-motion candidate) and GCam's final 3x3 median. Its 8 px flow grid is used as this app's 16 px raw tile grid (no per-frame grid offset). Runs on the GPU. Global homography / pre-alignment and flow consensus are skipped while it is on; robustness and merge are unchanged. Off by default.
                          """)
                         .font(.footnote).foregroundColor(.secondary)
+                    if !cam.tuningParams.ga84_align_enabled {
+                        Toggle("Per-frame Grid Offset (FFT alignment)", isOn: $cam.tuningParams.align_grid_offset_enabled)
+                        Text("""
+                             On by default. The same per-frame tile-grid offset as GCam, for this app's own alignment (full-resolution FFT grey): every frame's 16 px tile grid is shifted by a different few pixels (GCam 8.4's offset tables), so the steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). Used with GCam SABRE Robustness on. Slightly slower (one extra grey and reference pyramid per frame).
+                             """)
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                     if cam.tuningParams.ga84_align_enabled {
                         Toggle("Per-frame Grid Offset", isOn: $cam.tuningParams.ga84_grid_offset_enabled)
                         Text("""

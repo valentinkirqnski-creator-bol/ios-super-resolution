@@ -1047,6 +1047,13 @@ struct Config {
     // Tests: explicit offsets instead of the sequence -- frame position i (1 = first comparison frame) gets
     // (ga84_grid_offset[2i], ga84_grid_offset[2i + 1]) gray px.
     bool ga84_grid_offset_custom = false;
+    // The same per-frame flow-grid offset for this app's own alignment (the full-resolution FFT grey, 16 px tiles):
+    // GCam's tables in raw px (2 x gray px), by the frame's position among the comparison frames. The reference and
+    // comparison greys are shifted by the frame's offset (edge-clamped) before align(), so the tile grid starts at a
+    // different place in every frame and tile-border steps average out instead of stacking into a visible break; the
+    // flow carries the offset to rob84s and the merge. Only with the GCam robustness toggle and with the SABRE replica
+    // alignment off (it has its own). Costs a host grey and a reference pyramid per frame.
+    bool align_grid_offset_enabled = true;
     int  ga84_grid_offset[64] = {0};    // GCam's alignment tile (16 / 32 / 64); GCam picks it from an SNR curve, 16 in daylight
     // Off: alignment matches d5215ec, which had no thumbnail pre-alignment pass.
     // With this false the plan stays empty, so every frame enters align() with a

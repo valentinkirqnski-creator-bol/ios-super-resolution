@@ -171,9 +171,9 @@ GA_FN void ga_products_tile(GA_C ga_s16 *b, ga_geom g, int T, int tx, int ty, GA
 GA_FN float ga_vertex(bool interior, ga_u32 c0, ga_u32 cm, ga_u32 cp) {
     if (!interior) return 0.0f;
     const float den = (float)(ga_u32)(cm + cp) - ((float)c0 + (float)c0);
-    const float half = den * 0.5f;
+    const float hd = den * 0.5f;   // (not `half`: a type name in Metal)
     float v = 0.0f;
-    if (GA_FABS(half) > 1e-6f) v = (half - (float)(ga_u32)(cp - c0)) / den;
+    if (GA_FABS(hd) > 1e-6f) v = (hd - (float)(ga_u32)(cp - c0)) / den;
     return GA_FMAX(GA_FMIN(v, 0.5f), -0.5f);
 }
 GA_FN void ga_l1_tile(GA_C ga_s16 *base, GA_C ga_s16 *alt, ga_geom g, GA_C float *init, ga_geom gi, int T, int radius,
