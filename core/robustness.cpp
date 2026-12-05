@@ -1,4 +1,5 @@
 #include "stages.h"
+#include "rob84s/rob84s.h"
 #include "robustness_nn.h"
 #include "robustness_refine_shared.h"
 #include "rob_mask_nn.h"
@@ -2652,6 +2653,20 @@ static void gcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const 
 
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
     if (!cfg.robustness_enabled) return RefStats();
+    // GCam robustness toggle: GCam 8.4.167 SABRE robustness (core/rob84s) instead of every other mask path.
+    if (cfg.robustness_gcam_enabled) {
+        RefStats st;
+        const Image* src = &ref_raw;
+        Image host;
+#ifdef __APPLE__
+        if (ref_raw.data.size() < (size_t)ref_raw.h * (size_t)ref_raw.w && metal_fetch_host_raw(host)) {
+            host.exposure = ref_raw.exposure;
+            src = &host;
+        }
+#endif
+        st.rob84s = rob84s::init_shot(*src, cfg);
+        if (st.rob84s) return st;
+    }
 #ifdef __APPLE__
     // Metal GPU only — same math as the CPU path below (golden reference).
     RefStats gpu = init_robustness_metal(ref_raw, cfg);
@@ -4713,6 +4728,20 @@ bool apply_robustness_refinement(Image& R, const Image& comp_raw,
 Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                          const FlowField& flow, int tile_size, const Config& cfg,
                          Image* s_select_out, Mask8* out8) {
+    // GCam robustness toggle: the GCam 8.4.167 SABRE per-frame weight (core/rob84s), raw resolution, read 1:1 by
+    // the merge. Nothing is applied on top.
+    if (cfg.robustness_gcam_enabled && ref_stats.rob84s) {
+        if (s_select_out) *s_select_out = Image();
+        const Image* src = &comp_raw;
+        Image host;
+#ifdef __APPLE__
+        if (comp_raw.data.size() < (size_t)comp_raw.h * (size_t)comp_raw.w && metal_fetch_host_raw(host)) {
+            host.exposure = comp_raw.exposure;
+            src = &host;
+        }
+#endif
+        return rob84s::frame_weight(*src, *ref_stats.rob84s, flow, tile_size, cfg);
+    }
     bool refined_on_gpu = false;
     Image R = compute_robustness_core(comp_raw, ref_stats, flow, tile_size, cfg,
                                       s_select_out, &refined_on_gpu, out8);

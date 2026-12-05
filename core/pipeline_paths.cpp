@@ -1307,6 +1307,19 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const double t_burst = prof_now_ms();
 
     Config work = cfg;
+    // GCam robustness toggle = the GCam 8.4.167 SABRE robustness (core/rob84s). Only the robustness changes: the
+    // older gcam knobs that reach the merge or the mask are pinned off, and the raw-resolution weight plane is read
+    // 1:1 by the merge (gcam_sabre_raw_res also keeps the frames' host pixels, which rob84s reads).
+    if (work.robustness_enabled && work.robustness_gcam_enabled) {
+        work.gcam_sabre_kernel = false;
+        work.gcam_sabre_merge_res = false;
+        work.gcam_sabre_bilinear_upscale = false;
+        work.gcam_sabre_flow_bilinear = false;
+        work.gcam_unblocker_enabled = false;
+        work.gcam_structure_match = false;
+        work.gcam_sabre_raw_res = true;
+        work.merge_robustness_bilinear = false;
+    }
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
