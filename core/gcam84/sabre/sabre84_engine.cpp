@@ -670,6 +670,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
         fso[1] = (float)GH / (L_ * (float)th);
         fso[2] = (float)s.jx[(size_t)k] * (1.0f / (float)GW);
         fso[3] = (float)s.jy[(size_t)k] * (1.0f / (float)GH);
+        if (opt.align88_grid) fso[2] = fso[3] = 0.0f;   // 88759c3's tile grid has no per-frame offset
     };
     // the pre-alignment model of frame k as the kernels' per-pixel displacement in texture units (u = (q + 0.5) / GW):
     // d_u = (m0 - 1) u + m1 (GH / GW) v + (m2 - 0.5 (m0 - 1) - 0.5 m1) / GW, d_v likewise; false = GCam's exact path
@@ -746,7 +747,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
     }
     gcam84::BasePyramid bp;
     try {
-        bp = gcam84::build_base(araw[0], prm);
+        if (!opt.align88_grid) bp = gcam84::build_base(araw[0], prm);   // align88_grid: GCam's aligner never runs
     } catch (const std::exception &e) {
         return fail(std::string("alignment (base pyramid): ") + e.what());
     } catch (...) {
@@ -801,6 +802,39 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
             centres(th, GH, fsy, s.jy[(size_t)k], l88_cy[(size_t)k]);
         }
     }
+    // align88_grid: the flow texture (tw x th RGBA16F, GCam's ConvertAlignment layout) straight from 88759c3's raw tile
+    // field. Texel (tx, ty) covers guide px [S tx, S tx + S) (flow_scale_offset without jitter) = raw px [2 S tx, ...):
+    // the 88759c3 tile holding that texel's centre. xy = the vector in texture units (raw px / W, / H), z = the 3x3
+    // range (max - min per axis, then the length) of the raw field around it; exported to fp16 toward zero as
+    // ConvertAlignment does. No median: the vectors are used as 88759c3 (and rob84s) use them.
+    auto l88_grid_texture = [&](const hhsr88::L88Aligner &A) {
+        std::vector<uint16_t> t((size_t)tw * th * 4, 0);
+        const int ts = std::max(1, A.tile_size()), S = s.flow_stride;
+        auto tile_of = [&](int texel) { return (int)std::floor(((float)(2 * S * texel) + (float)S) / (float)ts); };
+        const float iw = 1.0f / (float)W, ih = 1.0f / (float)H;
+        for (int ty = 0; ty < th; ++ty)
+            for (int tx = 0; tx < tw; ++tx) {
+                const int X = std::max(0, std::min(A.tiles_x() - 1, tile_of(tx)));
+                const int Y = std::max(0, std::min(A.tiles_y() - 1, tile_of(ty)));
+                float lox = 1e30f, hix = -1e30f, loy = 1e30f, hiy = -1e30f, cx = 0.f, cy = 0.f;
+                for (int a = -1; a <= 1; ++a)
+                    for (int b = -1; b <= 1; ++b) {
+                        float dx, dy;
+                        A.tile_vector(X + b, Y + a, dx, dy);   // clamped to the field
+                        const float ux = dx * iw, uy = dy * ih;
+                        lox = std::min(lox, ux); hix = std::max(hix, ux);
+                        loy = std::min(loy, uy); hiy = std::max(hiy, uy);
+                        if (a == 0 && b == 0) { cx = ux; cy = uy; }
+                    }
+                const float ex = hix - lox, ey = hiy - loy;
+                uint16_t *o = &t[((size_t)ty * tw + tx) * 4];
+                o[0] = (uint16_t)sb84_f2h(cx, true);
+                o[1] = (uint16_t)sb84_f2h(cy, true);
+                o[2] = (uint16_t)sb84_f2h(std::sqrt(ex * ex + ey * ey), true);
+                o[3] = 0;
+            }
+        return t;
+    };
     std::mutex amu;
     std::condition_variable acv;
     std::atomic<int> anext{1};
@@ -816,6 +850,18 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                     std::string err;
                     PrealignModel84 pm;
                     try {
+                      if (opt.align88_grid) {   // NOT Google's: 88759c3's tile field is the flow texture, 1:1
+                        std::lock_guard<std::mutex> lk88(l88_mu);   // the old aligner is run one frame at a time
+                        {
+                            std::lock_guard<std::mutex> lk(amu);
+                            ++l88_started;
+                        }
+                        acv.notify_all();
+                        std::string why88;
+                        const float eg = (s.X[(size_t)k] > 0.0f) ? s.X[0] / s.X[(size_t)k] : 1.0f;   // 88759c3's exposure match
+                        if (!l88->align((const uint16_t *)b_raw[(size_t)k].cpu, W, &why88, eg)) throw std::runtime_error(why88);
+                        tex = l88_grid_texture(*l88);
+                      } else {
                         gcam84::Flow f = gcam84::align_frame(bp, araw[(size_t)k], prm);
                         if (opt.align88) {   // NOT Google's: 88759c3's displacement at each texel's fetch centre
                             std::lock_guard<std::mutex> lk88(l88_mu);   // the old aligner is run one frame at a time
@@ -869,6 +915,7 @@ bool run_sabre84(std::vector<RawFrame> &frames_in, const std::vector<std::string
                             const std::vector<uint16_t> tt = gcam84::to_flow_texture(ft, 1.0f / (float)GW, 1.0f / (float)GH, true);
                             for (size_t i = 2; i < tex.size() && i < tt.size(); i += 4) tex[i] = tt[i];
                         }
+                      }   // align88_grid
                     } catch (const std::exception &e) {
                         err = std::string("alignment: ") + e.what();
                     } catch (...) {

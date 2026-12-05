@@ -103,6 +103,11 @@ struct EngineOptions {
     // the guide pixels the merge / rejection fetch it for, so the vector is applied where it was measured. GCam's
     // ConvertAlignment (3x3 median, fp16 texture) still runs on it. Overrides prealign. Off = the exact path.
     bool align88 = false;
+    // "Alignment from 88759c3, rob84s grid" (NOT Google's; implies align88): GCam's aligner does not run at all. The flow
+    // texture is 88759c3's own raw tile field 1:1 (16 raw px tiles = the texture's 8 guide px texels; no per-frame grid
+    // jitter in flow_scale_offset, no 3x3 median, plane 2 = the 3x3 range of the raw field), and every alternate frame is
+    // exposure-matched before alignment as 88759c3's loader does. The geometry rob84s (88759c3's GCam robustness) uses.
+    bool align88_grid = false;
     // NOT Google's: the unblocker map is all zero (GCam's unblocker never caps a frame's weight). Off = the exact path.
     bool unblocker_off = false;
     // "Robustness: Algorithm 6" (NOT Google's; cpu/alg6_84.h): the whole SABRE robustness (rejection, unblocker, dilate)

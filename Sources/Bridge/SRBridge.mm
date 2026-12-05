@@ -98,6 +98,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         if (tuning[@"gcam84_nightsight"]) cfg.gcam84_nightsight = tuning[@"gcam84_nightsight"].boolValue;
         if (tuning[@"gcam84_prealign"]) cfg.gcam84_prealign = tuning[@"gcam84_prealign"].boolValue;
         if (tuning[@"gcam84_align88"]) cfg.gcam84_align88 = tuning[@"gcam84_align88"].boolValue;
+        if (tuning[@"gcam84_align88_grid"]) cfg.gcam84_align88_grid = tuning[@"gcam84_align88_grid"].boolValue;
         if (tuning[@"gcam84_unblocker_off"]) cfg.gcam84_unblocker_off = tuning[@"gcam84_unblocker_off"].boolValue;
         if (tuning[@"gcam84_alg6"]) cfg.gcam84_alg6 = tuning[@"gcam84_alg6"].boolValue;
         if (tuning[@"gcam84_ois"]) cfg.gcam84_ois = tuning[@"gcam84_ois"].intValue;
@@ -395,7 +396,8 @@ static std::string WriteReport(const char *kind, const std::string &what, const 
         [t appendFormat:@"GPU: %@\n", gpu ? gpu.name : @"none (MTLCreateSystemDefaultDevice returned nil)"];
         [t appendFormat:@"Google Camera 8.4.167 library (libgcastartup.so): %@\n", libStatus];
         [t appendFormat:@"sabre84_alu.bin: %@\n", alu];
-        [t appendFormat:@"alignment: %@, unblocker: %@\n", cfg.gcam84_align88 ? @"88759c3 (not Google)" : @"GCam 8.4",
+        [t appendFormat:@"alignment: %@, unblocker: %@\n",
+                        cfg.gcam84_align88_grid ? @"88759c3, rob84s grid (not Google)" : cfg.gcam84_align88 ? @"88759c3 (not Google)" : @"GCam 8.4",
                         cfg.gcam84_unblocker_off ? @"off (not Google)" : @"on"];
         [t appendFormat:@"mode: %@, %@, output %@, RAISR %@, global prealign %@, OIS %@, frame selection %@, "
                         @"robustness %@, stress test %@ (p %g, sigma %g), save masks %@, kernel / tile / look %@\n",

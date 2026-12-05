@@ -188,7 +188,8 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
                                : (grid2x ? sabre84::Mode::Full2x : sabre84::Mode::X1);
     o.frame_selection = cfg.gcam84_frame_selection;
     o.prealign = cfg.gcam84_prealign;
-    o.align88 = cfg.gcam84_align88;
+    o.align88_grid = cfg.gcam84_align88_grid;
+    o.align88 = cfg.gcam84_align88 || o.align88_grid;
     o.unblocker_off = cfg.gcam84_unblocker_off;
     o.alg6 = cfg.gcam84_alg6;
     o.kern.k_detail = cfg.gcam84_k_detail;
@@ -206,14 +207,16 @@ Image run(std::vector<sabre84::RawFrame> &frames, const std::vector<std::string>
     const bool raisr = cfg.gcam84_raisr && sabre84::raisr_allowed(o.mode);
     // provenance: IFD0 Software of the DNG (and EXIF Software / COM of the JPEG, which add RAISR / the look)
     const std::string provenance = "FuzeFrame GCam 8.4 SABRE replica (" + build_id() + "), mode " + mode_label(o.mode) +
-                                   (o.align88 ? ", alignment: 88759c3 (not Google)" : (o.prealign ? ", + global prealign (not Google)" : "")) +
+                                   (o.align88_grid ? ", alignment: 88759c3, rob84s grid (not Google)"
+                                    : o.align88 ? ", alignment: 88759c3 (not Google)" : (o.prealign ? ", + global prealign (not Google)" : "")) +
                                    (o.unblocker_off ? ", unblocker off (not Google)" : "") +
                                    (o.alg6 ? ", robustness: Algorithm 6 (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg);
     const std::string jpeg_extra = std::string(cfg.gcam84_nightsight ? ", Night Sight finishing (GCam AWB)" : "") +
                                    std::string(raisr ? ", RAISR2020 x2" : "") + look_text(cfg);
     o.software = provenance;
     g_last_diag += "run: mode " + std::string(mode_label(o.mode)) + (raisr ? ", JPEG + RAISR2020 x2" : "") +
-                   (o.align88 ? ", alignment from 88759c3 (not Google)" : (o.prealign ? ", global pre-alignment ON (not Google)" : "")) +
+                   (o.align88_grid ? ", alignment from 88759c3, rob84s grid (not Google)"
+                    : o.align88 ? ", alignment from 88759c3 (not Google)" : (o.prealign ? ", global pre-alignment ON (not Google)" : "")) +
                    (o.unblocker_off ? ", unblocker OFF (not Google)" : "") +
                    (o.alg6 ? ", robustness: Algorithm 6 (not Google)" : "") + kernel_text(cfg) + merge_text(cfg) + ois_text(cfg) +
                    look_text(cfg) + "\n";

@@ -91,6 +91,9 @@ struct Config {
     bool gcam84_prealign = false;
     // "Alignment from 88759c3" (NOT Google's): the old app's alignment replaces GCam 8.4's aligner (core/legacy88).
     bool gcam84_align88 = false;
+    // "Alignment from 88759c3, rob84s grid" (NOT Google's; EngineOptions::align88_grid): 88759c3's tile field used 1:1
+    // as the flow texture (no GCam aligner, no grid jitter, no median), frames exposure-matched as 88759c3 does.
+    bool gcam84_align88_grid = false;
     // NOT Google's: disable GCam's unblocker (its map is all zero, so it never caps a frame's weight).
     bool gcam84_unblocker_off = false;
     // NOT Google's: SABRE's whole robustness (rejection, unblocker, dilate) replaced by Algorithm 6 (IPOL / Wronski et

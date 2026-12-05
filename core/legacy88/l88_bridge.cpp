@@ -117,6 +117,16 @@ void L88Aligner::release() {
 #endif
 }
 int L88Aligner::tile_size() const { return p_->tile; }
+int L88Aligner::tiles_x() const { return p_->flow.nx; }
+int L88Aligner::tiles_y() const { return p_->flow.ny; }
+void L88Aligner::tile_vector(int tx, int ty, float &dx, float &dy) const {
+    const Impl &I = *p_;
+    if (I.flow.nx <= 0 || I.flow.ny <= 0) { dx = dy = 0.f; return; }
+    tx = std::max(0, std::min(I.flow.nx - 1, tx));
+    ty = std::max(0, std::min(I.flow.ny - 1, ty));
+    dx = I.flow.dx(ty, tx);
+    dy = I.flow.dy(ty, tx);
+}
 
 bool L88Aligner::set_reference(const L88Shot &shot, const uint16_t *ref, int stride, std::string *why) {
     Impl &I = *p_;
@@ -148,10 +158,29 @@ bool L88Aligner::set_reference(const L88Shot &shot, const uint16_t *ref, int str
     return true;
 }
 
-bool L88Aligner::align(const uint16_t *mov, int stride, std::string *why) {
+bool L88Aligner::align(const uint16_t *mov, int stride, std::string *why, float exposure_gain) {
     Impl &I = *p_;
     if (I.ref_pyr.levels.empty()) { if (why) *why = "88759c3 alignment: no reference"; return false; }
     Image raw = I.load(mov, stride);
+    // 88759c3's loader exposure match (pipeline_paths.cpp burst loader + raw_io.cpp apply_raw_gain): one gain for all
+    // sites, clamped to [0.67, 1.5]; a brightened site is capped at its saturation wb[c] / wb[G] (where a clipped
+    // sensor value lands after the normalisation above)
+    if (std::isfinite(exposure_gain) && exposure_gain > 0.f) {
+        const float g = std::min(1.5f, std::max(0.67f, exposure_gain));
+        if (std::fabs(g - 1.f) > 0.002f) {
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j) {
+                    const int c = std::max(0, std::min(2, I.shot.cfa[i][j]));
+                    const float cap = I.shot.wb_rgb[1] > 0.f ? I.shot.wb_rgb[c] / I.shot.wb_rgb[1] : 0.f;
+                    for (int y = i; y < raw.h; y += 2)
+                        for (int x = j; x < raw.w; x += 2) {
+                            float &p = raw.at(y, x);
+                            const float q = p * g;
+                            p = (g > 1.f && cap > 0.f && q > cap) ? std::max(p, cap) : q;
+                        }
+                }
+        }
+    }
     Image grey = compute_grey(raw, I.cfg.bayer_mode, I.cfg.grey_method);
     FlowField f = hhsr88::align(I.ref_pyr, I.ref_grey, grey, I.cfg, I.tile, 0.f, 0.f, 0.f);
     I.flow = flow_to_raw_tile_grid(f, raw.h, raw.w, grey.h, grey.w, I.tile, I.cfg.r_Mt, I.cfg.num_threads,

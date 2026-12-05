@@ -120,6 +120,9 @@ struct TuningParams: Equatable, Codable {
     var gcam84_prealign: Bool = false
     /// NOT Google: replace GCam 8.4's alignment with the old app's (commit 88759c3). Sent as "gcam84_align88".
     var gcam84_align88: Bool = false
+    /// NOT Google: GCam 8.4's alignment replaced by 88759c3's tile field used 1:1 (the geometry rob84s uses: no GCam
+    /// aligner, no grid jitter, no median; exposure-matched frames). Sent as "gcam84_align88_grid".
+    var gcam84_align88_grid: Bool = false
     /// NOT Google: disable GCam's unblocker. Sent as "gcam84_unblocker_off".
     var gcam84_unblocker_off: Bool = false
     /// NOT Google: replace SABRE's robustness with Algorithm 6 (IPOL / Wronski). Sent as "gcam84_alg6".
@@ -247,6 +250,7 @@ struct TuningParams: Equatable, Codable {
         case gcam84_rob_dilate_div, gcam84_rob_noise_mult, gcam84_rob_wscale_mult
         case gcam84_stress, gcam84_stress_p, gcam84_stress_sigma
         case gcam84_raisr, gcam84_prealign, gcam84_burst_ois, gcam84_align88, gcam84_unblocker_off, gcam84_nightsight, gcam84_alg6
+        case gcam84_align88_grid
         case gcam84_k_detail_override, gcam84_k_detail, gcam84_k_denoise_override, gcam84_k_denoise
         case gcam84_k_stretch_override, gcam84_k_stretch, gcam84_k_shrink_override, gcam84_k_shrink
         case gcam84_align_tile
@@ -283,6 +287,7 @@ struct TuningParams: Equatable, Codable {
         gcam84_nightsight = try c.decodeIfPresent(Bool.self, forKey: .gcam84_nightsight) ?? gcam84_nightsight
         gcam84_prealign = try c.decodeIfPresent(Bool.self, forKey: .gcam84_prealign) ?? gcam84_prealign
         gcam84_align88 = try c.decodeIfPresent(Bool.self, forKey: .gcam84_align88) ?? gcam84_align88
+        gcam84_align88_grid = try c.decodeIfPresent(Bool.self, forKey: .gcam84_align88_grid) ?? gcam84_align88_grid
         gcam84_unblocker_off = try c.decodeIfPresent(Bool.self, forKey: .gcam84_unblocker_off) ?? gcam84_unblocker_off
         gcam84_alg6 = try c.decodeIfPresent(Bool.self, forKey: .gcam84_alg6) ?? gcam84_alg6
         gcam84_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .gcam84_burst_ois) ?? gcam84_burst_ois
@@ -2178,6 +2183,7 @@ final class CameraModel: NSObject, ObservableObject {
         tuningDict["gcam84_prealign"] = NSNumber(value: tp.gcam84_prealign)
         tuningDict["gcam84_nightsight"] = NSNumber(value: tp.gcam84_nightsight)
         tuningDict["gcam84_align88"] = NSNumber(value: tp.gcam84_align88)
+        tuningDict["gcam84_align88_grid"] = NSNumber(value: tp.gcam84_align88_grid)
         tuningDict["gcam84_unblocker_off"] = NSNumber(value: tp.gcam84_unblocker_off)
         tuningDict["gcam84_alg6"] = NSNumber(value: tp.gcam84_alg6)
         tuningDict["gcam84_ois"] = NSNumber(value: oisState)
@@ -2261,7 +2267,8 @@ final class CameraModel: NSObject, ObservableObject {
             modeLabel = algorithmScale <= 1.01 ? "1x" : "2x"
         }
         if raisr && exportFormat == .jpg { modeLabel += " + RAISR" }
-        if tp.gcam84_align88 { modeLabel += " + 88759c3 alignment" } else if tp.gcam84_prealign { modeLabel += " + global prealign" }
+        if tp.gcam84_align88_grid { modeLabel += " + 88759c3 alignment (rob84s grid)" }
+        else if tp.gcam84_align88 { modeLabel += " + 88759c3 alignment" } else if tp.gcam84_prealign { modeLabel += " + global prealign" }
         if tp.gcam84_unblocker_off { modeLabel += " + unblocker off" }
         if tp.gcam84_alg6 { modeLabel += " + Alg.6 robustness" }
         if tp.gcam84_wronski { modeLabel += " + Wronski merge" }

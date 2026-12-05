@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
     std::string lib = "C:/Users/valen/AppData/Local/Temp/claude/b742f57fdf29e2e2/75d997e5-7f0e-41b3-bcd6-cbef711f0996/scratchpad/gcam84_sabre_run/apk/lib/libgcastartup.so";
     std::string alu;
     bool masks = false, masks_app = false, select = true, diag = false, prealign = false;
-    bool align88 = false, unblocker_off = false, alg6 = false;
+    bool align88 = false, align88_grid = false, unblocker_off = false, alg6 = false;
     bool wronski = false, wronski_resolve = false;
     wr84::Params wprm;
     int self_k = -1, align_tile = 0, hash_w = 0;
@@ -168,6 +168,7 @@ int main(int argc, char **argv) {
         else if (a == "--masks-app") { masks = true; masks_app = true; }
         else if (a == "--prealign") prealign = true;
         else if (a == "--align88") align88 = true;
+        else if (a == "--align88-grid") align88_grid = true;   // 88759c3's tile field 1:1 (rob84s geometry; NOT Google's)
         else if (a == "--no-unblocker") unblocker_off = true;
         else if (a == "--alg6") alg6 = true;   // Algorithm 6 robustness (NOT Google's)
         else if (a == "--wronski") {
@@ -225,7 +226,8 @@ int main(int argc, char **argv) {
     o.mode = mode == "2x" || mode == "full2x" ? sabre84::Mode::Full2x : mode == "zoom2x" ? sabre84::Mode::Zoom2x
              : mode == "zoom2x_2xgrid" ? sabre84::Mode::Zoom2x2xGrid : sabre84::Mode::X1;
     o.prealign = prealign;
-    o.align88 = align88;
+    o.align88_grid = align88_grid;
+    o.align88 = align88 || align88_grid;
     o.unblocker_off = unblocker_off;
     o.alg6 = alg6;
     o.wronski = wronski;
