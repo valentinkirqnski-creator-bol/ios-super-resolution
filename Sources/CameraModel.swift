@@ -665,6 +665,10 @@ final class CameraModel: NSObject, ObservableObject {
     /// and the reason of the last unreadable frame (empty = none).
     private var directRawRetries = 0
     private var burstFrameFailure = ""
+    /// Burst watchdog (session queue): if the camera delivers no photo for kBurstStallSeconds, the burst ends with the
+    /// frames it has (>= 2) or stops with the reason -- it never hangs.
+    private var burstWatchdog: DispatchWorkItem?
+    private static let kBurstStallSeconds: Double = 6
     private var zslWanted = false
     private var zslCapturing = false
     /// True while a burst is capturing/processing — ZSL ring + system ZSL stay off.
@@ -1742,6 +1746,7 @@ final class CameraModel: NSObject, ObservableObject {
             self.oisActiveFrames = 0
             self.captureKind = .burst
             self.zslCapturing = false
+            self.armBurstWatchdog()
 
             self.lockForBurst {
                 self.captureNextRaw(isZSL: false)
@@ -1750,8 +1755,36 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
+    /// (Re)arms the burst watchdog; called on the session queue at burst start and after every burst photo.
+    private func armBurstWatchdog() {
+        burstWatchdog?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.burstStalled() }
+        burstWatchdog = item
+        sessionQueue.asyncAfter(deadline: .now() + Self.kBurstStallSeconds, execute: item)
+    }
+
+    /// No photo for kBurstStallSeconds: merge what arrived (>= 2 frames) or stop with the reason.
+    private func burstStalled() {
+        guard captureKind == .burst else { return }
+        burstWatchdog = nil
+        let have = burstInputMode == .dngFallback ? capturedDNGs.count : capturedRawFrames.count
+        let stall = "the camera stopped delivering frames after \(have)"
+        burstFrameFailure = burstFrameFailure.isEmpty ? stall : burstFrameFailure + "; " + stall
+        NSLog("%@", "FuzeFrame burst stalled: \(burstFrameFailure)")
+        if have >= 2 {
+            currentBurstTotal = capturesProcessed
+            captureKind = .none
+            unlockAfterBurst()
+            processingQueue.async { self.processBurst() }
+        } else {
+            abortBurst("Capture stopped: \(burstFrameFailure)")
+        }
+    }
+
     private func abortBurst(_ message: String) {
         sessionQueue.async {
+            self.burstWatchdog?.cancel()
+            self.burstWatchdog = nil
             let dir = self.burstDir
             self.burstDir = nil
             self.capturesRequested = self.currentBurstTotal
@@ -2599,6 +2632,9 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             handleZSLPhoto(photo, error: error)
             return
         }
+        // a photo that arrives after the burst ended (watchdog) must not touch the frames being merged
+        guard captureKind == .burst else { return }
+        sessionQueue.async { if self.captureKind == .burst { self.armBurstWatchdog() } }
 
         if let error = error {
             abortBurst("Capture error: \(error.localizedDescription)")
@@ -2630,6 +2666,8 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                         try? FileManager.default.removeItem(at: rawURL)
                         burstFrameFailure = lastRawFrameFailure
                         NSLog("%@", "FuzeFrame burst: frame \(capturesProcessed + 1) unreadable: \(lastRawFrameFailure)")
+                        let shown = "Frame \(capturesProcessed + 1) unreadable: \(lastRawFrameFailure)"
+                        DispatchQueue.main.async { self.statusText = shown }
                         if directRawRetries < 2 {
                             directRawRetries += 1
                             capturesRequested -= 1   // didFinishCaptureFor requests a replacement frame
@@ -2648,6 +2686,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             if !storedFrame {
                 // a dropped frame can be the one that completes the (now shorter) burst
                 if droppedFrame && capturesProcessed >= currentBurstTotal {
+                    sessionQueue.async { self.burstWatchdog?.cancel(); self.burstWatchdog = nil }
                     unlockAfterBurst()
                     captureKind = .none
                     processingQueue.async { self.processBurst() }
@@ -2676,6 +2715,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
         }
 
         if capturesProcessed == currentBurstTotal {
+            sessionQueue.async { self.burstWatchdog?.cancel(); self.burstWatchdog = nil }
             unlockAfterBurst()
             captureKind = .none
             processingQueue.async { self.processBurst() }
