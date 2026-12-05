@@ -541,11 +541,20 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func rawFrameDictionary(from photo: AVCapturePhoto, writingTo url: URL? = nil) -> [String: Any]? {
-        guard photo.isRawPhoto, let pixelBuffer = photo.pixelBuffer else { return nil }
+        guard photo.isRawPhoto, let pixelBuffer = photo.pixelBuffer else {
+            lastRawFrameFailure = "the photo has no RAW pixel buffer"
+            return nil
+        }
         let metadata = photo.metadata
-        guard Self.hasEssentialDirectRawMetadata(metadata) else { return nil }
+        guard Self.hasEssentialDirectRawMetadata(metadata) else {
+            lastRawFrameFailure = "the photo's DNG metadata is incomplete (AsShotNeutral / BlackLevel / WhiteLevel / NoiseProfile / ColorMatrix)"
+            return nil
+        }
         let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        guard let cfa = Self.cfaPattern(for: format, metadata: metadata) else { return nil }
+        guard let cfa = Self.cfaPattern(for: format, metadata: metadata) else {
+            lastRawFrameFailure = "unknown CFA pattern (pixel format \(Self.fourCCString(format)))"
+            return nil
+        }
 
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -569,6 +578,7 @@ final class CameraModel: NSObject, ObservableObject {
         guard let baseAddress,
               width > 0, height > 0,
               bytesPerRow >= width * MemoryLayout<UInt16>.stride else {
+            lastRawFrameFailure = "unreadable RAW pixel buffer (\(width)x\(height), \(bytesPerRow) bytes per row)"
             return nil
         }
 
@@ -587,6 +597,7 @@ final class CameraModel: NSObject, ObservableObject {
                 try data.write(to: url, options: [])
                 frame["path"] = url.path
             } catch {
+                lastRawFrameFailure = "could not write the RAW frame (\(error.localizedDescription))"
                 return nil
             }
         } else {
@@ -648,6 +659,12 @@ final class CameraModel: NSObject, ObservableObject {
     private enum BurstInputMode { case undecided, directRaw, dngFallback }
     private var captureKind: CaptureKind = .none
     private var burstInputMode: BurstInputMode = .undecided
+    /// Why the last rawFrameDictionary call returned nil (shown when a burst cannot be completed).
+    private var lastRawFrameFailure = ""
+    /// Direct-RAW burst: replacement captures already requested for frames that could not be read (max 2 per burst),
+    /// and the reason of the last unreadable frame (empty = none).
+    private var directRawRetries = 0
+    private var burstFrameFailure = ""
     private var zslWanted = false
     private var zslCapturing = false
     /// True while a burst is capturing/processing — ZSL ring + system ZSL stay off.
@@ -1711,6 +1728,8 @@ final class CameraModel: NSObject, ObservableObject {
             self.capturedRawFrames.removeAll(keepingCapacity: true)
             self.capturedDNGs.removeAll(keepingCapacity: true)
             self.burstInputMode = .undecided
+            self.directRawRetries = 0
+            self.burstFrameFailure = ""
             self.currentBurstTotal = self.activeFrameCount
             self.capturesRequested = 0
             self.capturesProcessed = 0
@@ -2050,7 +2069,9 @@ final class CameraModel: NSObject, ObservableObject {
         guard rawFrames.count >= 2 || paths.count >= 2 else {
             removeBurstDir(burstDir)
             self.burstDir = nil
-            finish(success: false, message: "Not enough frames captured")
+            let why = burstFrameFailure
+            finish(success: false, message: why.isEmpty ? "Not enough frames captured"
+                                                         : "Not enough frames captured: \(why)")
             return
         }
         // Documents debug DNGs: no centre-crop, to match the full-frame Python run.
@@ -2585,6 +2606,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
         }
 
         var storedFrame = false
+        var droppedFrame = false
         if photo.isRawPhoto, let dir = burstDir {
             autoreleasepool {
                 switch burstInputMode {
@@ -2602,8 +2624,19 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                 case .directRaw:
                     let rawURL = dir.appendingPathComponent("frame_\(capturedRawFrames.count).raw16")
                     guard let rawFrame = rawFrameDictionary(from: photo, writingTo: rawURL) else {
+                        // One unreadable frame no longer throws the whole burst away (it used to abort with "RAW
+                        // pixel buffer unavailable"): up to two replacement captures per burst, then the burst
+                        // continues with one frame fewer; processBurst still needs two frames and then reports why.
                         try? FileManager.default.removeItem(at: rawURL)
-                        abortBurst("RAW pixel buffer unavailable")
+                        burstFrameFailure = lastRawFrameFailure
+                        NSLog("%@", "FuzeFrame burst: frame \(capturesProcessed + 1) unreadable: \(lastRawFrameFailure)")
+                        if directRawRetries < 2 {
+                            directRawRetries += 1
+                            capturesRequested -= 1   // didFinishCaptureFor requests a replacement frame
+                        } else {
+                            currentBurstTotal -= 1
+                            droppedFrame = true
+                        }
                         return
                     }
                     capturedRawFrames.append(rawFrame)
@@ -2612,7 +2645,15 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                     storedFrame = appendDNGPhoto(photo, to: dir)
                 }
             }
-            if !storedFrame { return }
+            if !storedFrame {
+                // a dropped frame can be the one that completes the (now shorter) burst
+                if droppedFrame && capturesProcessed >= currentBurstTotal {
+                    unlockAfterBurst()
+                    captureKind = .none
+                    processingQueue.async { self.processBurst() }
+                }
+                return
+            }
         }
 
         if pendingBurstPreview == nil, let pb = photo.previewPixelBuffer {
