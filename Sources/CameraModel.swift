@@ -933,14 +933,13 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     /// Capture defaults forced once per app launch (like the shutter auto state
-    /// above, these deliberately do not carry a prior session's choice): 48MP
-    /// super-resolution output and 8-frame bursts.
-    ///
-    /// exportFormat is NOT reset here. It used to be, from before there was a
-    /// control for it; now that the top strip has a DNG/JPG button, resetting it
-    /// would silently undo what the user tapped last session.
+    /// above, these deliberately do not carry a prior session's choice): HDR mode
+    /// off, 48MP super-resolution output in DNG, and 8-frame bursts. The user can
+    /// still switch any of them during the session; the next launch starts here again.
     func ensureCaptureDefaultsOnLaunch() {
+        hdrMode = false               // before frameCount: leaving HDR clamps the frame count
         outputResolutionMode = .super48mp
+        exportFormat = .dng
         frameCount = 8
     }
 

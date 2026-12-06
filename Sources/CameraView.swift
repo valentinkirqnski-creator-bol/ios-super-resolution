@@ -67,7 +67,7 @@ struct CameraView: View {
         .onAppear {
             if !didApplyLaunchShutter {
                 cam.ensureShutterAutoOnLaunch()
-                cam.ensureCaptureDefaultsOnLaunch()   // 48MP · DNG · 8 frames
+                cam.ensureCaptureDefaultsOnLaunch()   // HDR off · 48MP · DNG · 8 frames
                 didApplyLaunchShutter = true
             }
             cam.start()
