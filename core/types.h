@@ -75,6 +75,9 @@ struct Image {
     int w = 0;
     int c = 1;
     std::vector<f32> data;
+    // Raw frames only: exposure from the frame's own metadata, shutter seconds x ISO (0 = unknown). Used to
+    // match brightness within a burst (Config::exposure_match_enabled).
+    f32 exposure = 0.f;
 
     Image() = default;
     Image(int h_, int w_, int c_ = 1) : h(h_), w(w_), c(c_), data((size_t)h_ * w_ * c_, 0.f) {}
@@ -87,6 +90,15 @@ struct Image {
 };
 
 // Per-tile optical flow field: shape [nTilesY, nTilesX, 2] (dx, dy).
+// Apply a row-major 3x3 homography to (x,y), returning the de-homogenised
+// result. Shared by the CPU merge/robustness; mirrored in HHSRKernels.metal.
+inline void apply_homography(const f32 H[9], f32 x, f32 y, f32& ox, f32& oy) {
+    const f32 w = H[6] * x + H[7] * y + H[8];
+    const f32 iw = (w != 0.f) ? 1.f / w : 0.f;
+    ox = (H[0] * x + H[1] * y + H[2]) * iw;
+    oy = (H[3] * x + H[4] * y + H[5]) * iw;
+}
+
 struct FlowField {
     int ny = 0;
     int nx = 0;
@@ -112,6 +124,50 @@ struct FlowField {
     // deriving it, which is what the full-resolution FFT path relies on.
     std::vector<uint32_t> motion_irregular;
 
+    // 1 = this tile's vector was REPLACED by the forward-backward consistency
+    // check (neighbour-median of round-trip-consistent tiles). The replacement
+    // deliberately overrides pixel evidence: on the ambiguous/flat/repetitive
+    // tiles FB corrects, the WRONG correspondence has lower photometric cost
+    // (that is why block matching fell for it), so any later pixel-driven
+    // refinement (affine_ica_refine's IC-GN, halftile's child LK) would walk
+    // straight back into the wrong basin and its accept gate would approve it.
+    // Consumers skip pixel re-optimisation for marked tiles. Empty = no FB pass
+    // ran (same convention as motion_irregular: not allocated by default).
+    std::vector<uint32_t> fb_corrected;
+
+    // Per-tile local affine motion model (Config::affine_flow_enabled). Four
+    // floats per tile -- the 2x2 Jacobian [Jxx, Jxy, Jyx, Jyy] of the flow field,
+    // fitted by least squares over a window of neighbour tile vectors. The tile's
+    // own vector (dx/dy above) stays the exact intercept; J adds the first-order
+    // variation across the tile, so rotation/yaw/pitch (locally affine) warp each
+    // sub-region correctly instead of by one constant vector. Empty = not fitted;
+    // every consumer then falls back to the plain per-tile vector. See fit_affine
+    // and sample_affine. Deliberately NOT allocated by the constructor.
+    std::vector<f32> affine_jac;
+
+    // Dense per-pixel optical flow (Config::dense_flow_enabled), the finest
+    // motion representation: one (dx,dy) per GREY pixel, refined by windowed
+    // Lucas-Kanade from the tile/affine flow (dense_lk_refine). Stored at grey
+    // resolution in GREY-pixel displacements; dense_sx/sy are the raw/grey
+    // scale so a consumer working in raw (lr) coords samples via sample_dense.
+    // Empty = not computed; every consumer then falls back to the tile path.
+    std::vector<f32> dense;
+    int dense_h = 0, dense_w = 0;
+    f32 dense_sx = 1.f, dense_sy = 1.f;   // raw = grey * s
+
+    // Global homography warp-then-refine (Config::global_homography_enabled).
+    // H maps a reference/output pixel to the ORIGINAL comparison-raw position
+    // (lr coords): the comparison grey was warped by H into the reference frame
+    // before align(), so the per-tile flow here is the small residual, and the
+    // merge/robustness compose H back at sample time: comp_pos = H*(lr + flow).
+    // Row-major 3x3, identity when not estimated (has_global_h == false).
+    f32 global_h[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+    bool has_global_h = false;
+    // Per-frame flow-grid offset (Config::align_grid_offset_enabled), raw px: tile tx covers raw x in
+    // [tx * ts - tile_off_x, (tx + 1) * ts - tile_off_x), i.e. the tile of raw x is floor((x + tile_off_x) / ts).
+    // 0 = the plain grid.
+    int tile_off_x = 0, tile_off_y = 0;
+
     FlowField() = default;
     FlowField(int ny_, int nx_) : ny(ny_), nx(nx_),
         flow((size_t)ny_ * nx_ * 2, 0.f),
@@ -121,6 +177,13 @@ struct FlowField {
     // True when motion_irregular carries a measurement for this grid.
     inline bool has_motion_prior() const {
         return motion_irregular.size() == (size_t)ny * (size_t)nx && ny > 0 && nx > 0;
+    }
+    // True when fb_corrected carries marks for this grid.
+    inline bool has_fb_marks() const {
+        return fb_corrected.size() == (size_t)ny * (size_t)nx && ny > 0 && nx > 0;
+    }
+    inline uint32_t fb_mark(int ty, int tx) const {
+        return fb_corrected[(size_t)ty * nx + tx];
     }
     inline uint32_t& irregular(int ty, int tx) { return motion_irregular[(size_t)ty * nx + tx]; }
     inline uint32_t irregular(int ty, int tx) const { return motion_irregular[(size_t)ty * nx + tx]; }
@@ -172,6 +235,98 @@ struct FlowField {
         out_dx = tx0 + (bx0 - tx0) * ay;
         out_dy = ty0 + (by0 - ty0) * ay;
     }
+
+    inline bool has_affine() const {
+        return affine_jac.size() == (size_t)ny * (size_t)nx * 4 && ny > 0 && nx > 0;
+    }
+
+    inline bool has_dense() const {
+        return dense_h > 0 && dense_w > 0 &&
+               dense.size() == (size_t)dense_h * (size_t)dense_w * 2;
+    }
+
+    // Per-pixel displacement from the dense field, sampled at RAW (lr) coords.
+    // Maps raw -> grey with the stored scale (grey cell g sits at raw
+    // (s-1)/2 + s*g, matching merge.py's 2g+0.5 for s=2; exact identity for the
+    // full-res FFT grey where s=1), bilinearly interpolates the grey-pixel
+    // displacement, and scales it back to raw. Consumers must use this wherever
+    // they would otherwise sample the tile flow, so the robustness mask grades
+    // exactly the correspondence the merge fetches.
+    inline void sample_dense(f32 raw_y, f32 raw_x, f32& out_dx, f32& out_dy) const {
+        const f32 gy = (raw_y - 0.5f * (dense_sy - 1.f)) / dense_sy;
+        const f32 gx = (raw_x - 0.5f * (dense_sx - 1.f)) / dense_sx;
+        const int y0 = (int)std::floor(gy), x0 = (int)std::floor(gx);
+        const f32 ay = gy - (f32)y0, ax = gx - (f32)x0;
+        auto cl = [](int v, int hi) { return v < 0 ? 0 : (v >= hi ? hi - 1 : v); };
+        const int iy0 = cl(y0, dense_h), iy1 = cl(y0 + 1, dense_h);
+        const int ix0 = cl(x0, dense_w), ix1 = cl(x0 + 1, dense_w);
+        auto ddx = [&](int iy, int ix) { return dense[((size_t)iy * dense_w + ix) * 2 + 0]; };
+        auto ddy = [&](int iy, int ix) { return dense[((size_t)iy * dense_w + ix) * 2 + 1]; };
+        const f32 tx0 = ddx(iy0, ix0) + (ddx(iy0, ix1) - ddx(iy0, ix0)) * ax;
+        const f32 bx0 = ddx(iy1, ix0) + (ddx(iy1, ix1) - ddx(iy1, ix0)) * ax;
+        const f32 ty0 = ddy(iy0, ix0) + (ddy(iy0, ix1) - ddy(iy0, ix0)) * ax;
+        const f32 by0 = ddy(iy1, ix0) + (ddy(iy1, ix1) - ddy(iy1, ix0)) * ax;
+        out_dx = (tx0 + (bx0 - tx0) * ay) * dense_sx;
+        out_dy = (ty0 + (by0 - ty0) * ay) * dense_sy;
+    }
+
+    // Per-pixel displacement from the per-tile affine model (Config::
+    // affine_flow_enabled). The owning tile is floor(raw/ts) -- the same tile
+    // index the merge/robustness nearest path uses -- and the within-tile
+    // offset is in tile units, centred (off = raw/ts - 0.5 - tile_idx), so at a
+    // tile centre this returns exactly the tile's own vector. Falls back to the
+    // plain vector if the model was not fitted. See fit_affine.
+    inline void sample_affine(f32 raw_y, f32 raw_x, int tile_size,
+                              f32& out_dx, f32& out_dy) const {
+        auto cl = [](int v, int hi) { return v < 0 ? 0 : (v >= hi ? hi - 1 : v); };
+        const int px = cl((int)std::floor(raw_x / (f32)tile_size), nx);
+        const int py = cl((int)std::floor(raw_y / (f32)tile_size), ny);
+        const f32 d0x = dx(py, px), d0y = dy(py, px);
+        if (!has_affine() || tile_size <= 0) { out_dx = d0x; out_dy = d0y; return; }
+        const f32 offx = raw_x / (f32)tile_size - 0.5f - (f32)px;
+        const f32 offy = raw_y / (f32)tile_size - 0.5f - (f32)py;
+        const f32* J = &affine_jac[((size_t)py * nx + px) * 4];
+        out_dx = d0x + J[0] * offx + J[1] * offy;
+        out_dy = d0y + J[2] * offx + J[3] * offy;
+    }
+
+    // Least-squares fit of the per-tile flow Jacobian over a (2*radius+1)^2
+    // window of neighbour tile vectors, keeping the tile's own vector as the
+    // intercept. Rotation/yaw/pitch make the flow field locally affine, so J is
+    // their first-order signature; a singular window gives J=0 and each element
+    // is clamped to +/-jmax so noisy block matches cannot fling pixels.
+    inline void fit_affine(int radius = 2, f32 jmax = 2.f) {
+        if (ny <= 0 || nx <= 0) { affine_jac.clear(); return; }
+        affine_jac.assign((size_t)ny * (size_t)nx * 4, 0.f);
+        for (int ty = 0; ty < ny; ++ty) {
+            for (int tx = 0; tx < nx; ++tx) {
+                const f32 f0x = dx(ty, tx), f0y = dy(ty, tx);
+                f32 m00 = 0.f, m01 = 0.f, m11 = 0.f;
+                f32 bx0 = 0.f, bx1 = 0.f, by0 = 0.f, by1 = 0.f;
+                for (int i = ty - radius; i <= ty + radius; ++i) {
+                    if (i < 0 || i >= ny) continue;
+                    for (int j = tx - radius; j <= tx + radius; ++j) {
+                        if (j < 0 || j >= nx) continue;
+                        const f32  dxx = (f32)(j - tx), dyy = (f32)(i - ty);
+                        const f32 fx = dx(i, j) - f0x, fy = dy(i, j) - f0y;
+                        m00 += dxx * dxx; m01 += dxx * dyy; m11 += dyy * dyy;
+                        bx0 += dxx * fx;  bx1 += dyy * fx;
+                        by0 += dxx * fy;  by1 += dyy * fy;
+                    }
+                }
+                f32* J = &affine_jac[((size_t)ty * nx + tx) * 4];
+                const f32 det = m00 * m11 - m01 * m01;
+                if (std::fabs(det) < 1e-6f) { J[0] = J[1] = J[2] = J[3] = 0.f; continue; }
+                const f32 inv = 1.f / det;
+                auto cl = [&](f32 v) { return v < -jmax ? -jmax : (v > jmax ? jmax : v); };
+                J[0] = cl(inv * ( m11 * bx0 - m01 * bx1));
+                J[1] = cl(inv * (-m01 * bx0 + m00 * bx1));
+                J[2] = cl(inv * ( m11 * by0 - m01 * by1));
+                J[3] = cl(inv * (-m01 * by0 + m00 * by1));
+            }
+        }
+    }
+
     inline uint32_t& aperture(int ty, int tx) { return aperture_limited[(size_t)ty * nx + tx]; }
     inline uint32_t aperture(int ty, int tx) const { return aperture_limited[(size_t)ty * nx + tx]; }
     inline uint32_t& ambiguous(int ty, int tx) { return match_ambiguous[(size_t)ty * nx + tx]; }
@@ -189,6 +344,20 @@ struct CovField {
 
     inline f32* at(int y, int x) { return &cov[((size_t)y * w + x) * 4]; }
     inline const f32* at(int y, int x) const { return &cov[((size_t)y * w + x) * 4]; }
+};
+
+// Compact 8-bit single-channel mask (keep weight in [0,1] quantised to 0..255).
+// Used by the gcam merge-output-res path so a 48MP robustness mask costs 1 byte/
+// pixel (~48MB/frame, the same budget as a 12MP fp32 raw-res mask) instead of 4
+// bytes (~195MB/frame, which OOM'd). The merge reads it 1:1 at the output pixel
+// and dequantises (v/255). 8 bits is visually lossless for a merge weight, and
+// the saved mask is already 8-bit.
+struct Mask8 {
+    int h = 0;
+    int w = 0;
+    std::vector<uint8_t> data;             // h*w, row-major
+    bool empty() const { return data.empty() || h <= 0 || w <= 0; }
+    inline f32 keep(int y, int x) const { return (f32)data[(size_t)y * w + x] * (1.f / 255.f); }
 };
 
 enum class GreyMethod { FFT, Decimate };
@@ -363,7 +532,16 @@ struct Config {
     // balance gains) and always in the direction of trusting the data slightly
     // less. Guarded on bayer_mode: a non-Bayer guide is the raw plane itself,
     // with no quad averaging to account for.
+    // 460-parity for the noise model. 460-main feeds run_fast_MC a single
+    // RGB-averaged (alpha, beta) read straight from the DNG NoiseProfile, with
+    // no white-balance scaling and no per-channel green down-weighting, and
+    // scores all guide channels against that one curve. true restores that:
+    // noise_wb_gain and noise_guide_weight collapse to 1, and the per-channel
+    // robustness curves collapse to the single RGB-mean curve. false keeps the
+    // port's more-correct WB-scaled, green-weighted, per-channel variant.
+    bool noise_model_match_460 = true;
     float noise_wb_gain(int c) const {
+        if (noise_model_match_460) return 1.f;   // 460: profile used unscaled
         if (!raw_prewhitened) return 1.f;   // nothing applied yet, profile stands
         if (c < 0 || c > 2) return 1.f;
         const float g = white_balance[c] / white_balance[1];
@@ -374,6 +552,7 @@ struct Config {
     // and B give 1. Read from the CFA rather than hardcoded, so it tracks
     // whatever the guide actually did.
     float noise_guide_weight(int c) const {
+        if (noise_model_match_460) return 1.f;   // 460: equal weight all channels
         if (!bayer_mode || c < 0 || c > 2) return 1.f;
         const int n = cfa.count((uint8_t)c);
         return (n > 0) ? 1.f / (float)n : 1.f;
@@ -459,10 +638,15 @@ struct Config {
                                          : noise_beta() * fft_guide_noise_energy();
     }
     float noise_alpha_ch_robustness(int c) const {
-        return debug_noise_model_disabled ? 0.f : noise_alpha_ch(c);
+        if (debug_noise_model_disabled) return 0.f;
+        // 460: every guide channel scores against the one RGB-mean curve.
+        if (noise_model_match_460) return noise_alpha_robustness();
+        return noise_alpha_ch(c);
     }
     float noise_beta_ch_robustness(int c) const {
-        return debug_noise_model_disabled ? 0.f : noise_beta_ch(c);
+        if (debug_noise_model_disabled) return 0.f;
+        if (noise_model_match_460) return noise_beta_robustness();
+        return noise_beta_ch(c);
     }
     // Debug parity switch: ignore the camera/DNG NoiseProfile and use the
     // Pixel 4a model from the Python data/README, scaled by ISO. Robustness
@@ -497,8 +681,24 @@ struct Config {
     //
     // Also sets the ICA step clamp, which bounds one iteration to the level's
     // search radius -- so this is 3px at the finest level.
-    std::vector<int> bm_search_radii = {3, 4, 4, 4};
+    // 460-parity: finest-level radius is 1, not 3. 460's reference uses
+    // [1,4,4,4]; a wider finest window finds more near-ties on repeating
+    // structure. The regularizer rationale above is why the port had widened it
+    // to 3, but exact 460 alignment parity requires 1.
+    std::vector<int> bm_search_radii = {1, 4, 4, 4};
     std::vector<std::string> bm_metrics = {"L1", "L2", "L2", "L2"};
+
+    // User-adjustable offset applied ONLY to the coarsest pyramid level's block-match
+    // search radius (the largest-motion level). Range [-5, +5]; 0 = ship default. The
+    // coarsest radius bounds how far a tile can move between frames at the top of the
+    // pyramid -- raise it to catch bigger inter-frame motion (handheld drift, moving
+    // subjects), lower it to tighten the window on near-still bursts (fewer false
+    // matches on repeating structure). The effective radius is clamped to >= 1.
+    // Applied in search_radius_for_level so the CPU and Metal paths stay identical.
+    int coarsest_search_radius_delta = 0;
+    // Fix the coarsest level's search radius at exactly 4 (a +-4 px window, 9x9
+    // offsets), ignoring coarsest_search_radius_delta. Off = 4 + the offset.
+    bool coarsest_search_radius_fixed4 = false;
 
     // Settings "Use Neural Flow" toggle. When true, pipeline_paths.cpp routes
     // alignment through the bundled PWCNet Core ML model (neural_flow.h)
@@ -604,6 +804,175 @@ struct Config {
     bool flow_upsample_candidates = true;
     bool use_candidate_flow_upsample() const { return flow_upsample_candidates; }
 
+    // Sub-pixel block matching (HDR+, Hasinoff et al. 2016 supplement): after a
+    // level's integer search, fit a least-squares quadratic to the 3x3 L2 cost
+    // neighbourhood around the chosen shift and move to its analytic minimum
+    // (positive-definite Hessian required, offset clamped to +-1, L2 levels only
+    // -- a parabola on a piecewise-linear L1 surface is biased). 460-main removed
+    // this step because final ICA supersedes it at the finest level; the value
+    // here is BETWEEN levels, where each level's +-0.5 px quantisation is
+    // multiplied by the upsample factor before the next level must absorb it.
+    // Runs as a separate refine pass after each level's block match, identical
+    // math on the CPU and Metal aligners. Off by default.
+    bool bm_subpixel_enabled = false;
+
+    // Fresh per-level Lucas-Kanade refinement (independent implementation, not
+    // the 1.4 ica_every_level path): after EVERY pyramid level's block match,
+    // refine each tile's translation by inverse-compositional Gauss-Newton
+    // against that level's pixels -- normalized central-difference template
+    // gradients, Levenberg-damped 2x2 solve, per-iteration step clamp, and a
+    // per-tile SSD accept gate so no tile leaves worse than its seed. The point
+    // is BETWEEN levels: each level's residual error is multiplied by the
+    // upsample factor on the way down, so polishing to sub-pixel before the
+    // upscale keeps every finer search inside its radius and the final ICA
+    // inside its basin. The finest-level production ICA still runs afterwards.
+    // Off by default.
+    bool lk_every_level_enabled = false;
+
+    // Half-tile final refinement: after registration is finished, subdivide the
+    // raw-grid flow 2x2 (each tile -> four children), seed every child from the
+    // per-tile AFFINE model at the child's own centre (so rotation/zoom carries
+    // over exactly, not a plain parent copy), carry the PARENT-measured flow
+    // statistics (motion prior, match ambiguity, aperture flag) and the halved
+    // Jacobian to the children, then polish each child with the gated LK.
+    // Robustness and the merge then index the flow at half the tile size. The
+    // point is motion DISCONTINUITIES (subject/depth boundaries) that one model
+    // per 16px tile cannot follow; for smooth camera motion the affine model
+    // already carries the field exactly, so children revert to it where 8px of
+    // evidence cannot beat it. Off by default.
+    bool halftile_refine_enabled = false;
+    // TARGET tile size (raw px) for the refined flow. 0 => one level (ts/2, the
+    // original behaviour). A positive value (e.g. 4 or 8) is an ABSOLUTE target:
+    // the subdivision is chained until the tile reaches it, computed from the
+    // ACTUAL alignment tile size at run time -- so "ts=4" is ts=4 whether the
+    // block-match tile is 16 (2 levels), 32 (3) or 64 (4), and it works with
+    // Auto (the SNR-chosen size, unknown to the UI). Refines to a finer tile
+    // LATTICE at full resolution -- follows within-tile rotation WITHOUT the
+    // interpolated waviness of a dense per-pixel field. The LK polish runs at
+    // each level while the child tile stays >= 6 grey px (>=8px levels are
+    // pixel-refined; a 4px level carries that refined motion + the affine
+    // gradient, LK skipped there). Capped at 4 levels. The merge/mask index the
+    // flow at the reached tile size.
+    int  halftile_refine_target_ts = 0;
+
+    // Per-tile local affine motion model. When on, the finalized flow field is
+    // fitted to a per-tile affine (FlowField::fit_affine) and the merge and
+    // robustness sample the per-pixel affine displacement (FlowField::
+    // sample_affine) instead of one constant vector per tile. Models rotation /
+    // yaw / pitch / smooth parallax within a tile; genuine motion discontinuities
+    // (occlusion, moving-object edges) still fall to the robustness mask. OFF by
+    // default: not part of the 460-main algorithm, purely additive.
+    bool affine_flow_enabled = false;
+
+    // Dense per-pixel optical flow (dense_lk_refine). When on, the finalized
+    // tile/affine flow seeds a windowed inverse-compositional Lucas-Kanade that
+    // produces one displacement per grey pixel, and the merge/robustness sample
+    // it (FlowField::sample_dense) instead of the tile vector. The finest motion
+    // representation: it follows motion that varies continuously within a tile
+    // down to the pixel, where the per-tile and even half-tile models cannot.
+    // Eigenvalue-gated per pixel so flat/aperture regions keep the seed rather
+    // than drifting on noise. OFF by default. Consumed by BOTH the CPU and the
+    // Metal (on-device) merge + robustness: the per-pixel field is uploaded
+    // fp16 per frame (build 106), with a resident-memory cap that falls back to
+    // the tile flow for any frame that would exceed it.
+    bool  dense_flow_enabled = false;
+    int   dense_flow_iters = 5;        // Lucas-Kanade iterations
+    // The dense solve runs on a grey DOWNSAMPLED by this factor (not the full
+    // FFT grey). At full res the per-pixel solve's ~15 working planes are ~16x
+    // the grey (~780MB at 12MP), so the memory guard in pipeline_paths skips it
+    // on device and the merge silently falls back to the tile flow -- "dense on"
+    // then does nothing. 2 cuts the working set ~4x (~200MB) so it actually
+    // runs, and the field is stored at that resolution (one vector per 2x2 grey
+    // block -- the "ts2" density). The full-res FFT grey still drives block
+    // match / affine / mask / merge; only the dense solve is coarsened. No Metal
+    // change: dense_sx/sy carry the scale, so sample_dense (host + shader)
+    // interpolates it. 1 = full-res (heavy; likely skipped on device).
+    int   dense_flow_downsample = 2;
+    // Analysis-window half-size, in DOWNSAMPLED grey pixels. 4 => a 9x9 window
+    // on the 1/2 grey = ~18 raw px -- enough texture for a reliable solve
+    // (a 5px full-res window was too aperture-limited; it locked onto the wrong
+    // period in repetitive texture). Nearly free: separable running box sums.
+    // Effective raw window ~= (2*radius+1) * dense_flow_downsample.
+    int   dense_flow_radius = 4;
+    float dense_flow_step_max = 1.0f;  // per-iteration displacement clamp, grey px
+    float dense_flow_eig_floor = 4.0f; // min structure-tensor eigenvalue (noise units) to update a direction
+    float dense_flow_max_dev = 2.0f;   // max |dense - seed| per axis, grey px (local-refinement bound)
+    bool  dense_flow_median = true;    // 3x3 median regularization between iterations
+
+    // Feature-metric alignment refinement (feat_metric.cpp). A tiny learned CNN
+    // (core/feat_metric_weights.h, 956 params) maps the reference/comparison grey
+    // to FM_NF feature planes; a per-tile AFFINE Lucas-Kanade then refines the
+    // flow ON THOSE FEATURES, seeded from the finalized tile/affine flow, and
+    // writes a per-pixel dense field (FlowField::dense, like dense_lk_refine).
+    // Scene-aware features cut alignment error on handheld/parallax/repetitive
+    // content where intensity LK cannot (measured +16..37% endpoint over
+    // classical on held-out real bursts); the affine model keeps rotation from
+    // regressing. Runs on the HOST (memory-guarded + downsample-aware at the call
+    // site like dense). Off by default; an alternative dense-flow source (if both
+    // dense_flow_enabled and this are on, whichever runs last wins -- this does).
+    bool  feat_metric_refine_enabled = false;
+    int   feat_metric_iters = 6;        // per-tile LK iterations (training used 6)
+    int   feat_metric_downsample = 2;   // run on 1/N grey (memory, like dense_flow_downsample)
+    bool  feat_metric_accept_gate = true; // per-tile SSD accept vs seed (false only for parity tests)
+
+    // Half-res decimate alignment + dense per-pixel flow (one toggle). When on,
+    // the bridge sets grey_method = Decimate so alignment runs on the half-res
+    // Bayer-decimate grey (block match + tile ICA), then dense_lk_refine refines
+    // the PLAIN block-match tile vectors (no affine) to one vector per grey pixel
+    // with 3 LK iterations (windowed, noise-aware conditioning, bounded to seed,
+    // accept-gated). The merge/robustness sample flow.dense via sample_dense.
+    // Off by default; an explicit alternative to the full-res FFT aligner.
+    bool  decimate_dense_align_enabled = false;
+
+    // Global homography warp-then-refine for large camera roll / global
+    // perspective. Estimates one homography between the reference and each
+    // comparison grey, warps the comparison into the reference frame before
+    // align() (so the per-tile match only cleans up a small residual), and the
+    // merge/robustness compose it back at sample time. OFF by default; does not
+    // model parallax or moving objects. See core/global_homography.h.
+    bool global_homography_enabled = false;
+
+    // ImageStackAlignator-style global pre-alignment (FFT phase-correlation
+    // rotation+shift scan, core/isa_prealign.*), upgraded to a sub-pixel RIGID
+    // (rotation+translation) Lucas-Kanade refine (refine_global_rigid_seed).
+    // Estimates one global transform per comparison frame, WARPS the comparison
+    // grey into the reference before align(), and composes it back via global_h
+    // at merge/robustness sample time (same infra as global_homography). OFF by
+    // default.
+    bool  isa_prealign_enabled = false;
+    float isa_prealign_rot_range_deg = 3.0f;   // rotation search half-range (+/- deg)
+    float isa_prealign_rot_incr_deg  = 0.2f;   // rotation search increment (deg)
+    int   isa_prealign_fft_max_dim   = 256;    // FFT content cap; N = next_pow2(2*cap)
+    int   isa_prealign_refine_dim    = 384;    // finest resolution of the rigid LK refine
+
+    // Gyro-seeded global pre-alignment (IMU sensor fusion). The capture layer
+    // integrates the gyroscope between each comparison frame's and the reference
+    // frame's timestamps, and converts the inter-frame camera rotation to an
+    // IMAGE-PLANE rigid seed -- roll about the optical axis -> image rotation
+    // (rad); pitch/yaw -> image shift (focal_px * angle), expressed in GREY
+    // pixels. These are stored per burst frame as {dx, dy, rot, valid} in
+    // gyro_seed and indexed by the ABSOLUTE frame index. When a valid seed exists
+    // it REPLACES the ISA FFT angle scan as the coarse global pre-align seed: the
+    // gyro is scene-independent, so it works where image estimation fails
+    // (textureless, dominant moving subject, motion blur) and handles arbitrarily
+    // large/fast rotation with no basin problem. The existing rigid LK refine
+    // (refine_global_rigid_seed) then polishes it against the image, and -- since
+    // it reverts non-improving iterations -- is the built-in consistency gate:
+    // the result can only improve on the gyro seed, never drift away from it.
+    // Default off; an empty gyro_seed means no IMU data (falls back to the scan).
+    bool  gyro_prealign_enabled = false;
+    std::vector<f32> gyro_seed;   // 4 floats per frame: dx, dy, rot_rad, valid(0|1)
+
+    // Reads the gyro rigid seed for a frame, or false if absent/invalid.
+    bool gyro_seed_for(int frame_index, f32& dx, f32& dy, f32& rot) const {
+        if (!gyro_prealign_enabled || frame_index < 0) return false;
+        const size_t o = (size_t)frame_index * 4u;
+        if (o + 4u > gyro_seed.size()) return false;
+        if (gyro_seed[o + 3u] == 0.f) return false;   // valid flag clear
+        dx = gyro_seed[o + 0u]; dy = gyro_seed[o + 1u]; rot = gyro_seed[o + 2u];
+        return true;
+    }
+
     // Block-match search radius for a pyramid level, fine (0) to coarse.
     // Single source of truth for both align.cpp and metal_gpu.mm so the 1.4
     // finest-radius override lands on the CPU and the device identically.
@@ -611,6 +980,15 @@ struct Config {
         int r = (lvl >= 0 && lvl < (int)bm_search_radii.size())
                     ? bm_search_radii[(size_t)lvl] : 2;
         if (align_match_14 && lvl == 0) r = 1; // 1.4 ships [1,4,4,4]
+        // Coarsest level (largest index the radii vector addresses): apply the
+        // user offset, clamped to [-5,+5], and keep the final radius >= 1.
+        if (!bm_search_radii.empty() && lvl == (int)bm_search_radii.size() - 1) {
+            if (coarsest_search_radius_fixed4) return 4;
+            int d = coarsest_search_radius_delta;
+            if (d < -5) d = -5; else if (d > 5) d = 5;
+            r += d;
+            if (r < 1) r = 1;
+        }
         return r;
     }
 
@@ -660,6 +1038,13 @@ struct Config {
         return (s <= 1) ? raw_tile_size : std::max(8, raw_tile_size / s);
     }
     int  alignment_tile_size = 0; // 0 = SNR auto; otherwise force 8/16/32/64.
+    // Per-frame flow-grid offset for this app's alignment, as Google Camera 8.4 does (core/grid_offset.h): every
+    // comparison frame's 16 px tile grid starts at a different place (GCam's offset tables, in raw px), so the steps a
+    // tile's motion vector leaves at tile borders average out instead of stacking into a visible break. The reference
+    // and comparison greys are shifted by the frame's offset before align(); the flow carries it (FlowField::tile_off)
+    // and the merge and the standard robustness read the flow through it. Needs the full-resolution FFT grey and 16 px
+    // tiles; switches itself off when another flow reader is on (see grid_offset_supported in pipeline_paths.cpp).
+    bool align_grid_offset_enabled = true;
     // Off: alignment matches d5215ec, which had no thumbnail pre-alignment pass.
     // With this false the plan stays empty, so every frame enters align() with a
     // zero initial transform and frame 0 stays the reference.
@@ -717,6 +1102,39 @@ struct Config {
     // Robustness (Eq. 5: R = s·exp(-d²/σ²) - t). Match configs/default.yaml.
     bool  robustness_enabled = true;
     bool  robustness_save_mask = true;
+    // Structure map (core/structure_map.h): per frame, reference included, write a
+    // colour structure-tensor map beside the DNG (<stem>_structure_fNN[_ref].ppm; the
+    // app saves them to Photos). Hue = edge orientation, saturation = coherence,
+    // brightness = strength (burst-wide scale from the reference). Off by default.
+    bool  structure_map_save = false;
+    float structure_map_sigma = 1.5f;   // tensor integration scale, half-res px
+    // ISA-style PER-CHANNEL robustness: a separate weight per R/G/B channel
+    // (clamp(s*exp(-d_c^2/sigma_c^2)-t)) instead of the Wronski Eq.6 single
+    // channel-summed weight. Each output channel is then merged with its own
+    // weight. OFF by default: it can introduce colour fringing (one channel
+    // rejected while another is kept), which is exactly why the paper collapses
+    // the channels via the L2 norm. CPU path honours it; the Metal (device)
+    // robustness/merge path does not yet (see rob_make_mask / the merge kernel).
+    bool  robustness_per_channel = false;
+
+    // Perceptual-space robustness (reworked mask). The sensor is Poisson-Gaussian
+    // (var = alpha*x + beta), and the human eye is near-logarithmic, so a fixed
+    // colour difference in LINEAR space is neither a fixed amount of noise nor a
+    // fixed amount of perceived error -- a misalignment that is glaring in the
+    // shadows produces a tiny linear d and slips under the mask, while a harmless
+    // highlight difference produces a large linear d and is over-rejected. The
+    // square root is the variance-stabilising transform for this sensor model AND
+    // a good perceptual curve, so computing the local std and the colour distance
+    // on g = sqrt(max(x,0)) fixes both at once: one threshold then means one
+    // perceptual / one-sigma error everywhere. When on, the guide is transformed
+    // to sqrt space before the local statistics, and the mask's noise term is the
+    // matching sqrt-space variance (delta method for y=sqrt(x): var(y) =
+    // var(x)/(4x) = (alpha*x+beta)/(4x), x reconstructed as the square of the
+    // sqrt-space local mean). Distinct from the 1.4 robustness_guide_sqrt path,
+    // which indexes the LINEAR noise curve by mean^2 and omits that 1/(4x)
+    // Jacobian. Off by default; changes which pixels merge -- measure.
+    bool  robustness_perceptual_sqrt = false;
+
     // Debug: split the accumulated mask by which motion prior each pixel used,
     // writing _robustness_s1.pgm and _robustness_s2.pgm alongside the combined
     // one. s1 is the strict prior, applied where the flow field varies sharply
@@ -792,7 +1210,14 @@ struct Config {
     // now sqrt(latent), so latent = mean^2). All of that is handled behind
     // this one flag. No visible toggle; flip via the tuning dict if it ever
     // misbehaves on device. Only the robustness path changes.
-    bool robustness_guide_sqrt = true;
+    //
+    // Set to FALSE to match 460-main exactly: the robustness guide is then the
+    // plain linear per-2x2-quad channel average (no sqrt VST), and the noise
+    // curves are the linear-domain fast-MC curves indexed by brightness
+    // directly (not mean^2). This flag gates the guide transfer curve, the
+    // noise-LUT domain, and the mean^2 index on both the CPU and the Metal
+    // paths (robustness_guide_sqrt_active()).
+    bool robustness_guide_sqrt = false;
 
     // --- Guide colour processing (IPOL-author suggestion) -------------------
     // Render the robustness GUIDE as a real display RGB before d/sigma are
@@ -878,7 +1303,44 @@ struct Config {
     // the motion -- not the smoothness of the mask. Kept as a flag so the two
     // can be compared rather than assumed, and so 1.4's blocky-R behaviour is
     // still reachable.
-    bool merge_robustness_bilinear = true;
+    // 460-parity: 460 fetches R with nearest (per-tile, blocky) sampling in the
+    // merge gather. false reproduces that; true is the port's smoother variant.
+    //
+    // DEFAULT false (nearest). R is a REJECTION mask (0 = drop this comparison
+    // pixel), and Eq. 9's 5x5 local-min deliberately DILATES the R=0 regions to
+    // leave a safety margin around ghosts. Bilinear fetch smooths the 0<->1
+    // boundary, so the outer ring of a rejected region gets a fractional weight
+    // and re-admits the misaligned comparison content the mask was there to
+    // exclude -- a visible ghost/doubling, and it erodes the Eq. 9 margin. The
+    // asymmetry is the point: over-rejecting a clean pixel costs invisible SNR,
+    // under-rejecting a misaligned one is visible. So nearest (hard boundary) is
+    // correct for a rejection mask; this matched 460/IPOL and was measured to add
+    // misalignment when turned on. Build 75 flipped it true by mistake; reverted.
+    bool merge_robustness_bilinear = false;
+
+    // SABRE step 3, literal: compute R at the GUIDE (half) resolution and
+    // BILINEARLY upsample it to the merge grid. Routes robustness to the guide-res
+    // mask (robustness_raw_resolution_active() -> false, so R is computed per
+    // guide pixel on the guide stats, not the raw-res Dodgson stats) and sets the
+    // merge's bilinear R fetch, which IS the upsample: the 48 MP merge maps each
+    // output pixel back to the ~3 MP guide-res R and interpolates. We default to
+    // the full-res/nearest mask (measured +2.49 dB). KNOWN ISSUE: this mechanism
+    // (guide-res mask + merge bilinear fetch) previously showed black
+    // tile-boundary lines; the cause is NOT yet pinned (it is not geometry
+    // rejection -- that is off by default), so this may still exhibit them until
+    // reproduced in the harness. Off by default; for A/B.
+    bool robustness_guide_res_bilinear = false;
+
+    // Sample the half-res guide statistics with a CUBIC B-SPLINE (SABRE's
+    // SampleBicubic) when Dodgson-upscaling+warping them for the robustness
+    // comparison, instead of our default Dodgson approximate-quadratic. Same
+    // smooth-sub-pixel class (both avoid blocky nearest fetches); cubic B-spline
+    // is a slightly higher-order, blurrier smoothing spline. Applied to BOTH the
+    // reference and comparison stats so they stay sampled the same way. The paper
+    // (Algorithm 6) specifies Dodgson, so this is a SABRE divergence, off by
+    // default. Does not reject sub-pixel ghosts (it's a sampling-smoothness
+    // choice, not a rejection one); for A/B.
+    bool robustness_bicubic_guide = false;
 
     // Build the robustness guide from compute_grey_fft instead of the
     // decimated Bayer guide, which makes R FULL RESOLUTION with no upscale
@@ -944,9 +1406,17 @@ struct Config {
     // raw resolution, so asking for raw-resolution R means using it directly,
     // with no upscale anywhere. That is strictly more information than the
     // Dodgson route, which only ever bought positions.
+    // SINGLE ROBUSTNESS PATH (460-main / IPOL Algorithm 6). The robustness mask is
+    // ALWAYS built from 460's 3-channel half-res guide image (ComputeGuideImage),
+    // ALWAYS with 460's 3x3 local statistics, and ALWAYS Dodgson-x2 upscaled and
+    // flow-warped to raw resolution. The guide/resolution/domain is no longer
+    // config-dependent -- the FFT single-channel guide, the sqrt guide domain, and
+    // the guide-resolution (non-upscaled) path are all retired so the mask cannot
+    // silently change with a toggle. (The old flags robustness_fft_guide,
+    // robustness_raw_resolution_enabled, robustness_guide_sqrt are left in the
+    // struct for preference compatibility but no longer select anything here.)
     bool robustness_fft_guide_active() const {
-        return bayer_mode && grey_method == GreyMethod::FFT &&
-               (robustness_fft_guide || robustness_raw_resolution_enabled);
+        return false;  // retired: the guide is always 460's 3-channel RGB guide
     }
     // The Dodgson-upscale route specifically. Every consumer of this means "the
     // reference statistics were upscaled and live in means_hires/stds_hires",
@@ -955,15 +1425,20 @@ struct Config {
     // the ordinary guide-resolution code path produces raw-resolution R from
     // them without knowing anything has changed.
     bool robustness_raw_resolution_active() const {
-        return robustness_raw_resolution_enabled && !robustness_fft_guide_active() &&
-               grey_method == GreyMethod::Decimate;
+        // ALWAYS the Dodgson-x2 upscale+warp path for a Bayer burst: the half-res
+        // 3-channel guide statistics are upscaled and flow-warped to raw resolution
+        // (Algorithm 6). This is now the single robustness path, no longer tied to
+        // robustness_raw_resolution_enabled. Grey (non-Bayer) input needs no upscale
+        // -- its guide is already full-resolution -- so it stays false there.
+        // robustness_guide_res_bilinear (SABRE's step 3) instead computes R at the
+        // GUIDE resolution and bilinearly upsamples it to the merge grid (the merge
+        // fetches it bilinearly), so it opts out of the raw-res path.
+        return bayer_mode && !robustness_guide_res_bilinear;
     }
-    // Whether the guide is sqrt(raw), which decides both its transfer curve and
-    // whether the noise curve is indexed by mean^2. The FFT guide is a linear
-    // low pass of the raw, so it is indexed by brightness directly; applying
-    // sqrt to it would not even be the same thing as low-passing sqrt(raw).
+    // The guide is always linear (460-main), never sqrt. Retired alongside the FFT
+    // guide; the noise curve is indexed by brightness directly.
     bool robustness_guide_sqrt_active() const {
-        return robustness_guide_sqrt && !robustness_fft_guide_active();
+        return false;
     }
     // ImageStackAlignator's rule for unreliable matches, in the author's own
     // words: "if we cannot determine a precise shift for a given patch due to
@@ -1022,6 +1497,72 @@ struct Config {
 
     bool  align_ambiguous_fallback_enabled = false;
 
+    // Frame discard: drop a comparison frame that cannot be aligned. The
+    // per-frame alignment confidence = the fraction of robustness-mask samples
+    // confidently accepted (R > 0.25); below frame_discard_min_fraction the
+    // frame is dropped from the merge (motion blur, a hand over the lens, a
+    // scene change, motion beyond the search range). It reuses the mask pass
+    // that already runs (one scalar, no buffer) and routes the drop through the
+    // existing no-contribution path, so it REMOVES merge work -- never adds RAM
+    // or GPU. OFF by default. See pipeline_paths.cpp.
+    bool  frame_discard_enabled = false;
+    float frame_discard_min_fraction = 0.25f;
+
+    // Forward-backward consistency check IN alignment (not robustness): after the
+    // forward flow (ref->comp) is produced, align comp->ref independently and, for
+    // each tile, sample the backward flow at the forward-predicted destination. The
+    // round-trip error e_FB = ||F(x) + B(x+F(x))|| is large exactly where the match
+    // is a blunder -- a bad block match, unstable ICA, an occlusion, or a repeated
+    // pattern the two directions disagree on. Parallax and the sub-pixel offsets SR
+    // feeds on cancel in both directions, so they are NOT flagged (this is why it is
+    // safe where the removed ISA shift-consensus was not -- see isa-shift-consensus).
+    //
+    // The backward pass is a full second align() with the frames swapped, so it runs
+    // on whichever backend align() uses (GPU on device, CPU in the harness). ~2x
+    // alignment cost; OFF by default.
+    bool  flow_fb_consistency_enabled = false;
+    // Relative gate (the standard Sundaram form): a tile is a blunder when
+    //   e_FB^2 > alpha*(||F||^2 + ||B||^2) + beta   (beta in grey-px^2).
+    // alpha tolerates error that grows with motion magnitude; beta is the floor that
+    // keeps small still-frame flows from being flagged on noise. Tuned so sub-pixel
+    // offsets (SR signal) stay well under the gate and only ~>1.5px contradictions
+    // trip it.
+    float flow_fb_alpha = 0.05f;
+    float flow_fb_beta = 1.0f;
+    // Flagged tiles are not dropped (rejection is net-harmful below ~1.6px flow error
+    // -- see refine-subpixel-is-sr-signal). They are REPLACED by the component-wise
+    // median of the CONSISTENT tiles in a (2r+1)^2 window -- the neighbour-consensus
+    // flow fix (tile-reject-domain-retrain) with FB as the detector. A flagged tile
+    // with no consistent neighbour in range keeps its forward flow.
+    int   flow_fb_fill_radius = 2;
+
+    // Multi-frame trajectory consensus for the per-tile flow (Cheng et al.,
+    // doi:10.1038/nmeth.2472 -- cryo-EM patch-trajectory motion correction,
+    // adapted). The reference aligner measures each frame's shift to the
+    // reference independently; this additionally measures the ADJACENT-frame
+    // ("chain") shifts and solves, per tile, a robust over-determined system
+    // for the trajectory ref->f. The redundancy -- direct ref->f vs chained
+    // ref->(f-1)->f -- lets a single block-match BLUNDER (a repeated-pattern
+    // mis-lock, an occlusion) be out-voted and corrected, while genuine
+    // parallax stays (it is consistent across the direct and chained paths, so
+    // the solve keeps it). A detected blunder tile falls back to the consensus;
+    // clean tiles keep the refined sub-pixel flow untouched (the SR signal).
+    // See core/flow_consensus.*. A pre-pass over the burst builds the coarse
+    // measurements before the main align/merge loop -- extra decode + block
+    // match, but bounded extra RAM (a rolling pair of greys + the tiny flow
+    // fields). OFF by default; it changes the displacement field.
+    bool  flow_consensus_enabled = false;
+    // A tile's refined flow is replaced by the consensus only when the two
+    // disagree by more than this (grey px, Euclidean) -- i.e. a blunder, not a
+    // sub-pixel refinement. Lower corrects more aggressively.
+    float flow_consensus_reject_px = 3.0f;
+    // Coarse block-match search radius (grey px) for the pre-pass measurements,
+    // around the per-frame thumbnail pre-align seed.
+    int   flow_consensus_search_radius = 6;
+    // Cauchy robust scale (grey px) in the trajectory IRLS: residuals past ~this
+    // are treated as outliers. Larger = more forgiving.
+    float flow_consensus_robust_c = 1.5f;
+
     // Test switch from the aperture experiments: force merge robustness to zero
     // only when a tile is one-dimensional and its aligned guide residual is
     // high. This does not repair flow; it rejects unsafe 1D tiles.
@@ -1048,7 +1589,10 @@ struct Config {
     //     near-isotropic, so no damping applies, yet the step scales as
     //     residual/gradient. Measured at 5.1px for a 30x residual. The clamp
     //     bounds ICA to what the search that preceded it could have reached.
-    bool  ica_regularize_enabled = true;
+    // 460-parity: 460 takes a plain undamped Gauss-Newton ICA step with no
+    // aperture-eigenvalue damping and no per-iteration step clamp. false
+    // reproduces that; true was the port's LM-damped variant (above).
+    bool  ica_regularize_enabled = false;
     // Legacy setting kept for old saved app preferences. The current 1D reject
     // gate uses flow_reject_1d_residual_threshold instead.
     float flow_reject_1d_ambiguity_ratio = 1.10f;
@@ -1072,7 +1616,9 @@ struct Config {
     // match at the coarsest level is 8 px x 32 abs factor = 256 raw px of error,
     // so the flag has to survive from where the mistake is made to where the
     // mask is applied. upscale_flow_460 already propagates it.
-    bool  flow_reject_ambiguous_enabled = true;
+    // 460-parity: 460 has no ambiguous-match -> r_s1 demotion step at all. false
+    // reproduces that (the port-only rejection described above is disabled).
+    bool  flow_reject_ambiguous_enabled = false;
     // A 1D tile is rejected only when enough pixels in that tile have
     // d^2/sigma^2 above this threshold after noise correction. 2.5 means the
     // aligned-frame difference is about sqrt(2.5)=1.58 expected std-devs.
@@ -1098,10 +1644,12 @@ struct Config {
     // high-frequency signal, so condition 1 spares it.
     //
     // Off by default: it changes which pixels merge, so enable it deliberately.
+    bool  hf_artifact_removal_enabled = false;
     // loss = 1 - variance_lowpass / variance_original, both noise-corrected.
     // Above this the patch counts as high-frequency. Reference points measured
     // on typical content: flat wall ~0.04, face ~0.19, brick ~0.83,
     // checkerboard ~0.92.
+    float hf_variance_loss_threshold = 0.75f;
     // The patch is skipped unless its signal variance exceeds this multiple of
     // the estimated sensor noise variance. This is what stops ISO 6400 noise
     // reading as high-frequency detail, and it scales with brightness through
@@ -1150,6 +1698,294 @@ struct Config {
     float motion_geom_noise_floor_mult = 1.5f;
     float motion_geom_reject_threshold_relative = 0.04f;
 
+    // GCam-form robustness (robustness.cpp raw-res path + Metal twins). The EXACT
+    // SABRE ComputeFrameWeight, reverse-engineered from the real Super Res Zoom
+    // shader source, in LINEAR guide space. Per channel, then averaged:
+    //   d2_c   = (comp_c - ref_c)^2                           (filtered guide samples)
+    //   noise  = ref_noise_c + cur_noise_c ~ 2*noise_var[ch]  (Var(X-Y)=Var X+Var Y)
+    //   num_c  = max(0, d2_c - noise)                         (HARD noise subtraction)
+    //   pv     = 2 * min(var_ref, var_comp)                   (GCam's single .w, doubled)
+    //   den_c  = max(pv, noise)
+    //   distance = gcam_mult * mean_c( num_c / den_c ) * boost
+    //   boost    = gcam_boost where (std_ref > gcam_tex_gate*min_std AND flow irregular) else 1
+    //   w        = clamp( exp2( min(gcam_thresh - distance, 0) ), 0, 1 )
+    // GCam constants: mult=1, thresh=0 (additive inside exp2), boost=6, tex_gate=5.
+    // Every variance/noise term is first multiplied by gcam_filter_var_scale (the
+    // guide's filter variance reduction); the squared difference is NOT. This is the
+    // PRODUCTION operator, not the published HHSR paper form: there is NO Wiener
+    // shrink -- the noise is subtracted hard and clamped at 0, and each channel's
+    // distance is normalised by max(2*measured_var, noise) then averaged. std_comp
+    // needs the comparison frame's local variance, so GCam warps comp_vars too (one
+    // extra hires buffer -- opt-in RAM). APPROXIMATIONS vs the APK: GCam stores one
+    // guide variance per pixel (.w) and broadcasts it over channels; we use the
+    // per-channel mean of our 3-channel stats as that one scalar. The UNBLOCKER
+    // (compiled variance-loss stage), the green-only sign-bit mode, and the border
+    // MirrorUVs are omitted. The exact soft 5x5 dilation (sum/3) is approximated by
+    // gcam_dilate_soft. The comparison stats are sampled with GCam's SampleBicubic
+    // (cubic B-spline). Off by default. MEASURED (earlier sqrt-space form): the
+    // single-frame mask catches ~58% of visible ghosts but not the sub-pixel band
+    // (needs flow / consensus). Two further readable pieces exist below:
+    //   * gcam_green_k -- the green-difference aliasing tolerance. GCam raises the
+    //     allowed deviation (std_dev) using |Gr - Gb| between the two Bayer
+    //     greens, so aliased detail is not rejected. Our guide has already merged
+    //     the two greens into one channel before robustness runs, so the exact
+    //     |Gr - Gb| is unavailable without plumbing a 4th guide channel through
+    //     the whole stats chain; this reproduces its FUNCTION from the RGB guide,
+    //     using the green channel's local high-frequency content as the aliasing
+    //     indicator. It can only RAISE std_dev (never darken an aligned pixel).
+    //     Default 0 = off (no change), so it is an opt-in adaptation, not a
+    //     bit-faithful port.
+    //   * gcam_dilate_soft -- the soft mask spread. Wronski's Eq.9 hard 5x5 min
+    //     over-erodes clean detail (measured ~2 dB on the shipping guide); GCam
+    //     spreads the mask more gently. This blends the hard min with the
+    //     pre-dilation value: 1.0 = the hard min (today's behaviour), <1 softens
+    //     the spread. The exact compiled form is not recovered; this is the
+    //     tunable soft analogue. Applies to the GCam path only.
+    // All constants are Pixel-sensor-calibrated in the APK; these defaults are
+    // starting values and need on-device A/B. Off by default.
+    bool  robustness_gcam_enabled = false;
+    float gcam_mult = 1.0f;        // kDistanceMultiplier (GCam = 1)
+    float gcam_thresh = 0.0f;      // kRejectionThreshold, additive inside exp2 (GCam = 0)
+    float gcam_boost = 6.0f;       // extra_motion_robustness_boost in irregular+high-detail tiles (GCam = 6)
+    float gcam_tex_gate = 5.0f;    // boost only where ref std > this * noise std (GCam = 5)
+    float gcam_irr_gate = 0.5f;    // boost only where per-tile flow irregularity > this (raw px); A/B on device
+    float gcam_green_k = 0.0f;     // green-diff aliasing tolerance (RGB-guide adaptation); 0 = off
+    float gcam_dilate_soft = 1.0f; // soft 5x5 dilation: 1 = hard min (Eq.9), <1 softens the spread
+    // kFilterVarianceScale: scales the noise model AND the measured variances (NOT
+    // d^2) to the guide's post-filter domain. GCam's literal value for the RGB
+    // bicubic path is 0.0898866 (green-only 0.211665). Defaulted to 1.0 (off)
+    // because our ref/comp variances are already measured on the filtered guide, so
+    // GCam's 0.0898866 would double-count and over-reject; set it to GCam's value
+    // only if you confirm our variances are raw-domain. It is in the formula at
+    // GCam's exact positions, so the operator SHAPE matches regardless of the value.
+    float gcam_filter_var_scale = 1.0f;
+    float gcam_alias_k = 4.0f;     // (unused; kept for config compatibility)
+
+    // ====================================================================
+    // GCam SABRE EXACT robustness (SABRE_robustness_exact_instructions.md).
+    // When robustness_gcam_enabled is true this path REPLACES everything else
+    // (the standard s*exp(-d^2/sigma^2) Eq.5-9 mask, the learned mask, AND the
+    // earlier gcam approximation above). It is a self-contained reimplementation
+    // of GCam's ComputeFrameWeight, verbatim from the recovered shader, built on
+    // its own dedicated 4-channel guide (rgb + signed variance) in SQUARE-ROOT
+    // color space. Pipeline map, section by section, in robustness.cpp:
+    //   §2  compute_gcam_guide       -- sqrt guide, 1-2-1 mean, green-only sign
+    //                                   flag, clip guard; ref guide pre-filtered.
+    //   §3  gcam_noise_lut           -- reconstructed noise model; the robustness
+    //                                   operator runs noise-blind (rob_noise=0,
+    //                                   the measured device) while the guide's
+    //                                   green-only decision uses the real value.
+    //   §4  median3x3_tile_flow (pipeline_paths) + compute_flow_irregularity
+    //                                   -- 3x3 flow median (shared with merge) and
+    //                                   the local-motion-extent boost gate.
+    //   §5  compute_robustness_gcam_sabre -- the ComputeFrameWeight operator.
+    //   §7  robustness_gcam_dilate   -- the (sum25 - deadzone)/div dilation.
+    // Defaults are GCam's measured constants; it is bit-faithful to the spec
+    // where our pipeline allows (the structural non-matches -- the single packed
+    // guide variance, the unblocker (zero on-device), per-frame flowScaleOffset,
+    // the 2x dilation downsample -- are noted at each site). Off by default.
+    float gcam_sabre_green_factor    = 3.0f;        // §2.7 green-only trigger: green_var > factor*green_noise
+    float gcam_sabre_clip_point      = 1.0f;        // §2.8 sqrt-space green clip; center_green>=this -> poison ref
+    float gcam_sabre_k_rgb           = 0.0898866f;  // §3.5 kFilterVarianceScale, RGB bicubic path
+    float gcam_sabre_k_green         = 0.211665f;   // §3.5 kFilterVarianceScale, green-only path
+    float gcam_sabre_k_rgb_biquad    = 0.0976597f;  // §3.5 kFilterVarianceScale, RGB biquadratic (REJECTION_ONLY)
+    float gcam_sabre_k_green_biquad  = 0.25f;       // §3.5 kFilterVarianceScale, green-only biquadratic (REJECTION_ONLY)
+    // ---- GCam ComputeGuideImage o_gauss_cov: the MERGE KERNEL covariance (structure-
+    // tensor -> ConstructGaussianCovariance), NOT the robustness mask. When on (and
+    // robustness_gcam_enabled) the merge kernel is built from the GCam structure tensor
+    // instead of estimate_kernels. The six covariance_parameters are PER-SHOT in GCam
+    // (derived at runtime from zoom x ISO/gain); these defaults are the realshot2 clean
+    // 2x-SRZ green-path capture -- re-tune for a different zoom/ISO. Opt-in: this is a
+    // merge-critical change and the constants are shot-specific.
+    bool  gcam_sabre_kernel          = false;
+    float gcam_cov_shrinked_sigma    = 6.0f;        // cov_parameters1.x (precision eigenvalue, sharpen along gradient)
+    float gcam_cov_stretched_sigma   = 1.33333f;    // cov_parameters1.y (widen along the edge)
+    float gcam_cov_gradient_clip     = 0.001f;      // cov_parameters1.z (denoise gradient threshold)
+    float gcam_cov_base_sigma        = 4.0f;        // cov_parameters1.w (isotropic default)
+    float gcam_cov_blurred_sigma     = 1.1630679f;  // cov_parameters2.x (widest, flat/undercovered)
+    float gcam_cov_gradient_transition = 86.18796f; // cov_parameters2.y
+    // Offset-unit calibration: GCam's merge consumes rr as exp2(-0.5 o^T rr o); our merge
+    // is exp(-0.5 o^T P o). We set P = ln2 * gcam_cov_scale * rr so the exp2 kernel is
+    // reproduced (scale=1) and the absolute kernel SIZE can be tuned if GCam's merge
+    // offset units differ from ours.
+    float gcam_cov_scale             = 1.0f;
+    float gcam_sabre_rob_noise       = 0.0f;        // §3.6 robustness-operator noise scale (0=device, 1=paper LUT)
+    float gcam_sabre_mult_rgb        = 0.07f;       // §5.9 color_difference_multiplier, RGB
+    float gcam_sabre_mult_green      = 0.35f;       // §5.9 color_difference_multiplier, green-only
+    float gcam_sabre_boost           = 6.0f;        // §5.8 extra_motion_robustness_boost
+    float gcam_sabre_boost_var_mult  = 25.0f;       // §5.8 motion_robustness_boost_variance_threshold
+    // SABRE Unblocker (UnblockerRaw16Halide port; gcam_unblocker_map in robustness.cpp).
+    // Per alignment tile of the COMPARISON frame (8x8-green window at the tile's
+    // flow-displaced centre): V_inner = population variance of the raw green plane,
+    // V_outer = that of its 3x3 box-averaged copy, noise_var = beta + alpha*mean;
+    //   m = sqrt(max(V_outer - 4 noise_var, 0) / (V_inner * 128/9))
+    //   unblocker = clamp(scale * (m - offset), 0, 1)
+    // gated by the same flow.z test as the motion boost (0 where the local flow
+    // spread is below gcam_sabre_motion_thresh), and fused per pixel BEFORE the §7
+    // dilate as keep = min(1 - unblocker, frame_weight). Replaces HF artifact
+    // rejection on the GCam path (the two are exclusive). GCam's build constants
+    // (scale 0.2, offset 0.45) are INERT by construction: m <= sqrt(9/128) = 0.265 <
+    // 0.45, and even at offset 0 the cap would be 0.2 * 0.265 = 0.053. Our defaults make
+    // it act: m^2 * 128/9 = V_blur / V_raw (noise aside), so offset 0.15 starts where the
+    // 3x3 blur keeps >= 32% of the tile's variance (mostly low-frequency structure) and
+    // scale 8 reaches full rejection at the structural maximum m = 0.265 (all of it kept:
+    // purely low-frequency content -- under irregular flow, where per-tile flow on such
+    // weakly textured tiles is unreliable).
+    bool  gcam_unblocker_enabled     = false;
+    float gcam_unblocker_scale       = 8.0f;
+    float gcam_unblocker_offset      = 0.15f;
+    float gcam_sabre_motion_thresh   = 1.9236641e-4f; // §5.2/5.8 motion threshold (UV); converted to raw px as x tile_size x (4128/16) so the boost arms at GCam's flow GRADIENT independent of grid density/sensor res
+    float gcam_sabre_dilate_deadzone = 0.2f;        // §7 dead-zone subtracted from the 25-neighbour rejection sum
+    float gcam_sabre_dilate_div      = 2.0f;        // §7 divisor after the dead-zone
+    // §7 2x downsample: dilate AND halve the mask (guide-res -> quarter-Bayer), then
+    // nearest-upsample back. DEFAULT OFF: the recovered DilateMask shader does a plain
+    // same-resolution 5x5 dilate (gather at tex_coord +-{0.5,1.5} texels, no 2x on the
+    // coordinate), so dilate_2x=false is the byte-for-byte match. true = the coarser
+    // per-2x2-block variant (an earlier RE assumption; keep for A/B). The raw-res path
+    // forces this off regardless.
+    bool  gcam_sabre_dilate_2x       = false;
+    // Monte-Carlo noise model (the paste's §3-§6). OFF (default): the guide's
+    // green-only gate uses the reconstructed affine stand-in and the operator runs
+    // noise-blind (gcam_sabre_rob_noise, default 0 = the measured device). ON:
+    // build the real noise LUT from the DNG NoiseProfile (S=noise_alpha, O=noise_beta
+    // per channel) propagated through WB gain + clip + sqrt + the two-green average
+    // by Monte Carlo (build_gcam_noise_lut, fixed seed so host==device), then (a)
+    // the guide green-only gate reads 2*LUT(luma,row1).g and (b) the operator
+    // subtracts (LUT.row0 + LUT.row1)*kFilterVarianceScale at full strength -- the
+    // paper's noise-corrected rejection, which lets the ×6 boost's variance test
+    // actually gate (min_variance > 0) and protects calm textured regions. In this
+    // mode gcam_sabre_rob_noise is ignored (the LUT is applied fully). Requires
+    // robustness_gcam_enabled.
+    bool  gcam_sabre_noise_model     = false;
+    // Run the §5 operator on the Metal GPU twin (rob_gcam_sabre) instead of the
+    // CPU reference. The guides are still built on the host (compute_gcam_guide)
+    // and the §7 dilation still runs on the CPU (robustness_gcam_dilate) -- only
+    // the per-pixel ComputeFrameWeight loop moves to the GPU. The kernel is looked
+    // up lazily, so if it is unavailable the path falls back to the CPU operator.
+    // Off by default: the CPU operator is the verified reference and runs on device
+    // as-is. The Metal kernel is unverified until a device/CI build compiles it.
+    bool  gcam_sabre_gpu             = true;
+    // With gcam_sabre_gpu: also build each COMPARISON guide on the GPU (rob_gcam_guide +
+    // rob_gcam_prefilter, twins of compute_gcam_guide) instead of on the host -- removes
+    // ~100+ ms of CPU work and the guide upload per frame. Same math in the same order;
+    // Metal fast-math may differ from the CPU in the last bit. Off = the host guide.
+    bool  gcam_sabre_gpu_guide       = true;
+    // Compute the gcam robustness mask at the INPUT-FRAME (raw) resolution instead of
+    // the ~3MP guide -- the paper's Algorithm 6 literally: the 3x3 statistics are
+    // computed on the guide, then Dodgson x2 upscaled + flow-warped to raw res, where R
+    // and the 5x5 local-min are computed (one robustness weight per raw pixel = 4x the
+    // guide detail; the merge reads it through its existing raw-resolution path). compg
+    // is prefiltered to match the reference guide (paper uses the same ComputeGuideImage
+    // for G1/Gn) so the sharp Dodgson sampling + 5x5 keep aligned content at R=1. ~49MB
+    // mask/frame (12MP), fits the normal merge -- no band-streaming. DEFAULT ON: when
+    // gcam robustness is enabled the statistics are upsampled+warped to the input-frame
+    // resolution and R + §7 run there (better-localized rejection at 4x the guide grid).
+    // Turn OFF to revert to the pure guide-res operator (R + dilate on the ~3MP guide,
+    // bilinear-upsampled by the merge). NOTE: forces the non-resident merge on device
+    // (metal_frames_begin refuses residency for raw-res). Requires robustness_gcam_enabled.
+    bool  gcam_sabre_raw_res         = true;
+    // GCam path: also write <stem>_reference.dng, the reference frame alone through the same merge (same
+    // kernels, robustness settings, output size and DNG encoding). Done as a second pass after the output is
+    // written, with the reference fed in as both frames: the copy aligns at zero motion and lands on exactly
+    // the reference's own samples, so every output pixel is the reference's value. Requires robustness_gcam_enabled.
+    bool  gcam_save_reference        = false;
+    // Set only by the pipeline on that second pass (no profile report, no side files). Not a tuning knob.
+    bool  internal_reference_pass    = false;
+    // Like gcam_sabre_raw_res, but the guide statistics are Dodgson x2 upscaled +
+    // flow-warped all the way to the MERGE-OUTPUT grid (scale x the input frame, e.g.
+    // ~48MP at scale 2) and R + the 5x5 ComputeLocalMin are computed per OUTPUT pixel
+    // -- one robustness weight for every merged pixel, which the merge then reads 1:1
+    // (nearest). Same operator as the raw-res path, only the target grid is finer
+    // (8x the guide detail vs 4x for raw-res). Mutually exclusive with gcam_sabre_raw_res:
+    // when BOTH are set this one wins (raw-res is ignored) -- they target different grids
+    // and cannot both drive the mask at once. Heavier: ~195MB mask/frame at 48MP, built
+    // transiently per comparison frame (forces the non-resident merge path, like raw-res).
+    // Off by default. Requires robustness_gcam_enabled.
+    bool  gcam_sabre_merge_res       = false;
+    // Bilinearly upsample the GUIDE-res gcam mask to the merge-output grid: R and the
+    // 5x5 are still computed on the ~3MP guide (unchanged), but the merge samples that
+    // guide-res mask BILINEARLY per output pixel instead of nearest -- so every one of
+    // the ~48MP output pixels gets a distinct (interpolated) rejection weight rather
+    // than one weight per ~4x4 block. Zero extra memory (interpolated at fetch time).
+    // This is the merge's existing bilinear fetch (= merge_robustness_bilinear) exposed
+    // as a gcam toggle. Only applies to the guide-res mask (ignored when
+    // gcam_sabre_raw_res is on, which already has a per-raw-pixel mask). Off by default
+    // (nearest). Requires robustness_gcam_enabled.
+    bool  gcam_sabre_bilinear_upscale = false;
+    // Extra darkening pass: apply one additional HARD 5x5 ComputeLocalMin
+    // (R_hat(p) = min over the 5x5 window around p) ON TOP of the §7 result, on either
+    // gcam branch (guide-res or raw-res). Because min(window) <= center, turning this on
+    // can only lower weights -- it grows every rejection into its 5x5 neighbourhood, so
+    // the mask always gets DARKER (never brighter). Off by default. Requires
+    // robustness_gcam_enabled.
+    bool  gcam_sabre_min5x5         = false;
+    // Size n of the hard ComputeLocalMin window used by the gcam resample-path §7
+    // min AND the gcam_sabre_min5x5 extra-darkening pass: R_hat(p) = min over the
+    // n x n neighbourhood. 5 = the paper's literal 5x5; larger (6,10,20,...) grows
+    // each rejection into a wider neighbourhood (darker, more conservative). Spans
+    // exactly n samples/axis, centred. Clamped to >= 1. Implemented separably so
+    // large n stays cheap. Only affects the gcam path.
+    int   gcam_sabre_min_window     = 5;
+    // GCam's #ifdef REJECTION_ONLY variant of BaseFrameRefColor + Rejection: sample
+    // the guide-res reference AND the warped comparison with SampleBiquadraticAbsolute
+    // (Dodgson biquadratic -- GCam's shader calls it "a slightly sharper alternative to
+    // bicubic") instead of the smoothing cubic B-spline, and use the biquadratic
+    // kFilterVarianceScale pair (gcam_sabre_k_rgb_biquad/k_green_biquad = 0.0976597/0.25)
+    // in place of the bicubic pair. Sharper sampling = larger d at a given sub-pixel flow
+    // error, so slight misalignments are more likely to be rejected. Only affects the
+    // GUIDE-RES path (both upsample toggles off); the raw/merge-res paths already Dodgson-
+    // sample. Off by default (bicubic B-spline = the exact non-REJECTION_ONLY match).
+    // Requires robustness_gcam_enabled.
+    bool  gcam_sabre_rejection_only = false;
+    // Motion-field bilinear interpolation for the GCam path. Block matching gives one
+    // vector per tile; read nearest, the warp is piecewise constant and rotation /
+    // sub-pixel motion leave a staircase at every tile boundary. ON: the per-tile
+    // vectors are bilinearly interpolated between tile centres (tile t's centre at raw
+    // (t+0.5)*tile_size, edge-clamped; FlowField::sample_bilinear / gcam_tile_bilinear /
+    // flow_sample_bilinear) into one smooth per-pixel field, and BOTH consumers fetch
+    // it: the merge's sample placement (kernel regression) AND every gcam mask warp
+    // (the SABRE operator on CPU + Metal incl. its motion extent, the guide-res
+    // fallback, the raw-res stats warp, rob_make_mask), so the mask grades exactly the
+    // fetch the merge performs. OFF (default): both take the containing tile's vector
+    // (GCam's alt_flow_texture is NEAREST). Dense / affine flow still take precedence.
+    // Requires robustness_gcam_enabled -- see gcam_flow_bilinear_active().
+    bool  gcam_sabre_flow_bilinear = false;
+    // Structure match (GCam robustness add-on, off by default): compare the reference's
+    // structure tensor (core/structure_map.h) with the comparison frame's tensor at the
+    // flow-warped location -- edge-direction mismatch weighted by how edge-like both are
+    // (sqrt(coh_r coh_c) |sin dtheta|), plus |log| of the signal-strength ratio, both on
+    // the noise-subtracted tensors and only where either side has structure clearly
+    // above noise (trace > noise_k x the noise trace). The factor
+    //   S = exp(-0.5 ((D_strength / tau_strength)^2 + (D_angle / tau_angle)^2))
+    // is local-min spread over gcam_structure_min_window half-res px and MULTIPLIES the
+    // finished GCam mask (guide-, raw- or merge-res). Catches moved / appeared /
+    // re-textured content and multi-pixel misalignment; a sub-pixel slip of an edge
+    // leaves the tensor unchanged by construction.
+    bool  gcam_structure_match = false;
+    float gcam_structure_sigma = 1.5f;         // tensor integration scale, half-res px
+    float gcam_structure_tau_strength = 0.7f;  // |log strength ratio| at 1 std (0.7 ~ 2x)
+    float gcam_structure_tau_angle = 0.35f;    // coherence-weighted |sin dtheta| at 1 std (~20 deg)
+    float gcam_structure_noise_k = 1.f;        // structure must exceed k x noise trace to count
+    int   gcam_structure_min_window = 3;       // local-min spread of S (half-res px; 1 = off)
+    bool gcam_flow_bilinear_active() const {
+        return robustness_enabled && robustness_gcam_enabled && gcam_sabre_flow_bilinear;
+    }
+
+    // Edge-misalignment rejection. Attenuates the robustness weight ONLY where
+    // the reference and the (flow-warped) comparison actually disagree at an
+    // edge: it measures the sub-pixel shift along the edge normal and a genuine
+    // doubled edge, so a correctly aligned edge -- however sharp -- is kept at
+    // full weight (unlike motion_geom_reject, which rejects a fraction of clean
+    // thin lines). Every term is a DIFFERENCE between the two frames, with the
+    // gradient only a multiplier, so it cannot manufacture a rejection from edge
+    // strength alone. Soft weights 1/(1+(z/z0)^2). Off by default.
+    bool  edge_misalign_enabled = false;
+    float edge_misalign_edge_snr = 4.0f;   // edge must clear this * noise sigma
+    int   edge_misalign_radius = 3;        // normal-profile half-length (<=4)
+    float edge_misalign_shift_z = 2.0f;    // shift-damage scale
+    float edge_misalign_ghost_z = 3.0f;    // secondary-peak-excess scale
+    float edge_misalign_min_conf = 0.0f;   // floor on the confidence
+
     // Learned refinement of the analytic mask (kRobustnessRefineChannels
     // above; robustness_nn.h's *_refine_* entry points; tools/rob_refine).
     // Runs on top of everything else -- Eq. 5-9, the s1/s2 prior, the
@@ -1163,6 +1999,120 @@ struct Config {
     // falls back to leaving R untouched whenever the model is missing or
     // fails to load, so enabling it can never leave the pipeline maskless.
     bool  robustness_refine_nn_enabled = false;
+    // The build-105 "new" darken-only mask refiner (tools/nn_mask_refine, core/
+    // rob_mask_nn.h). A tiny 9-feature net trained on synthetic bursts with
+    // deliberately corrupted alignment vectors; measured +6.4% merged-MSE on
+    // held-out synthetic data. Computes its features from the full-res FFT grey
+    // in the net's own grayscale training domain (so no retrain), and its key
+    // input is a multi-frame CONSENSUS (mean of all aligned comparison greys)
+    // -- the outlier signal the analytic mask lacks -- so it needs the
+    // consensus pre-pass. Darken-only: R' = R * g, g in [0,1]. OFF by default;
+    // distinct from robustness_refine_nn_enabled (the older 47-feature net).
+    bool  rob_mask_nn_enabled = false;
+    // Consensus refiner (core/cref.h): a ~2.2k-weight CNN that refines the finished
+    // robustness mask (Wronski / Alg. 6 or GCam) from each frame's fine structure vs the
+    // reference AND vs the leave-one-out consensus of the other aligned frames (which
+    // separates sub-pixel slips from aliasing), able to lower or raise the mask. Needs
+    // the consensus pre-pass (decodes + aligns every frame twice) and host-side masks.
+    // No-op until trained weights are compiled in (core/cref_weights.h). OFF by default.
+    bool  cref_enabled = false;
+    // Demosaiced-reference fallback (core/ref_demosaic.h). Where the comparison
+    // frames are rejected the output is the reference alone, built per colour from
+    // its own Bayer sites -> colour fringes / zipper. With this on, the reference
+    // is demosaiced once per burst (edge-directed) and its merge contribution is
+    // blended toward the kernel-weighted demosaiced RGB by t = smoothstep(lo, hi,
+    // share), share = the reference's fraction of the pixel's total merge weight
+    // (1 = everything rejected; ~1/N = every frame merged). Below lo the merge is
+    // bit-identical. Works with the Wronski and GCam masks. OFF by default.
+    // HF-artifact NN (core/hfnn.h): a ~1.4k-weight CNN that replaces the HF artifact
+    // rejection rule -- only where the reference is HF / repeated-pattern texture
+    // (variance loss > hfnn_gate, soft over +-0.1) it decides from this frame's warped
+    // grey vs the reference, the tile-flow disagreement and the texture measure whether
+    // the frame is misaligned there. No multi-frame consensus, so no pre-pass / second
+    // alignment. Forces hf_artifact_removal_enabled off for the burst. OFF by default;
+    // a no-op until trained weights are compiled in (core/hfnn_weights.h).
+    bool  hfnn_enabled = false;
+    float hfnn_gate = 0.35f;
+    // Logit offset subtracted from the network output: + = stricter (rejects more),
+    // - = more lenient. 0 = the validated operating point baked into the weights
+    // (pattern px: GCam catch 82% / false 20%, Wronski 79% / 21%).
+    float hfnn_strictness = 0.f;
+    // Misalignment-artifact NN (core/mann.h): a ~2.6k-weight CNN that runs ONLY on tiles
+    // whose flow is irregular (3x3 tile-flow spread M above the GCam motion threshold x
+    // mann_gate, soft over 0.75-1.25x) and decides there from low-pass variance loss
+    // (reference, comparison, difference, pair) and local structure whether the frame
+    // leaves a shifted / doubled edge or a tile stair (aperture problem). No consensus,
+    // no second alignment. Forces hf_artifact_removal_enabled, hfnn_enabled and the
+    // SABRE Unblocker off for the burst. OFF by default. Trained weights in
+    // core/mann_weights.h (runs/mann1 best, 60-min budget on 148 bursts incl. edge scenes).
+    bool  mann_enabled = false;
+    float mann_gate = 1.0f;          // x the motion threshold (lower = more tiles checked)
+    float mann_strictness = 0.f;     // logit offset: + rejects more, - fewer
+    // Forward-backward flow confidence (core/fb_confidence.h): per tile, the backward
+    // displacement comparison -> reference is measured at the forward destination and
+    // the round-trip error e (raw px; across-edge part only, noise-corrected) becomes
+    // C = exp(-e^2 / (2 tau^2)), which MULTIPLIES the robustness mask after every other
+    // mask stage (Wronski, GCam, NN refiners). tau 0.75: e 0.3 -> 0.92, 1.5 -> 0.14,
+    // 4 -> 0. Local mode (default): a few LK steps per tile from the comparison side,
+    // no pyramid, one float per tile. fb_conf_full: an independent backward align()
+    // (~2x alignment time, one transient pyramid). OFF by default.
+    bool  fb_conf_enabled = false;
+    bool  fb_conf_full = false;
+    float fb_conf_tau_px = 0.75f;
+    int   fb_conf_iters = 6;
+    float fb_conf_noise_k = 2.0f;    // x the noise-only expected error^2 subtracted
+    int   fb_conf_subdiv = 4;        // check each tile in subdiv x subdiv patches (1 = whole tile)
+    // Burst consensus (core/burst_consensus.h): after all frames are aligned, a tile's
+    // shift in one frame is trusted only if the OTHER frames agree -- each frame's camera
+    // motion (robust affine) is removed, and the tile's remaining local motion must lie
+    // on the smooth path the other frames (and the reference at 0) trace over time.
+    // Disagreement d (raw px, across-edge only, noise-corrected) -> C = exp(-d^2/2tau^2)
+    // multiplied into that frame's mask before the merge. Vectors only: no extra
+    // alignment, no extra images. Forces the banded merge (online merges frames before
+    // all vectors exist). OFF by default.
+    bool  fb_consensus_enabled = false;
+    // Forward-backward + consensus: count the FULL disagreement, including slides ALONG an
+    // edge (default: only the across-edge part, weighted by the local structure). Along a
+    // straight uniform edge that part is unmeasurable, so this also rejects good edges.
+    bool  fb_conf_along_edges = false;
+    float fb_consensus_tau_px = 0.75f;
+    bool  ref_demosaic_fallback = false;
+    float ref_demosaic_share_lo = 0.5f;
+    float ref_demosaic_share_hi = 0.9f;
+    // tools/robust_nn: learned refinement R = sigmoid(logit(R0) + delta) of the
+    // finished analytic mask, ~2.3k params (core/robust_nn_shared.h + _weights.h).
+    // Trained on synthetic RAW bursts with exact ground-truth correspondence,
+    // Ships v13 (round 1): trained on bursts built from real DNG scenes through
+    // the app's own aligner / analytic mask / merge, against a GEOMETRIC ground-
+    // truth mask (reject any sample whose misalignment paints a visible ghost, keep
+    // every correctly aligned sample incl. aliased ones), misalignment-averse loss.
+    // 93.4% agreement with that mask on clear pixels of held-out bursts. One fused Metal
+    // kernel at guide resolution, features in threadgroup memory; ~36 MB extra
+    // on a 12 MP burst. Bayer + linear guide only; declines (mask unchanged)
+    // otherwise. OFF by default.
+    // Match every comparison frame's brightness to the reference before alignment, robustness and merge,
+    // from the frames' own exposure metadata: gain = (shutter x ISO of the reference) / (shutter x ISO of the
+    // frame), one gain for all channels. Bursts whose exposure changes mid-burst (auto-exposure on the ZSL
+    // ring, other camera apps: MEASURED 1/2000 s -> 1/2200 s inside one burst) otherwise read as misaligned
+    // everywhere. Locked bursts have equal metadata -> gain exactly 1 -> untouched; no metadata -> untouched.
+    // (A first version estimated per-site gains from image medians; camera motion biased them by several %
+    // per channel and created the very mismatch it was meant to remove.)
+    bool  exposure_match_enabled = true;
+    bool  robust_nn_enabled = false;
+    // v15 (tools/robust_nn, opt-in, needs robust_nn_enabled): pixel-seeing refinement over
+    // its own v14 base, banded kernels rnn15_*. ~3x v14's mask-step GPU work and ~25 MB of
+    // band buffers on a 12 MP burst; falls back to v14 whenever it cannot run.
+    bool  robust_nn_v15_enabled = false;
+    // Decisiveness of robust_nn: R' = clamp((R - below) / (above - below), 0, 1).
+    // The net hedges (~0.3 on ghosts, ~0.7 on good samples) and the merge's
+    // normalisation turns a 0.3 leak across several frames into most of the
+    // pixel, so its output is sharpened to hard reject / full trust.
+    // above <= below disables it (raw network output).
+    // v17, v21 and v22 (same network size as v14) are tuned for the same cutoffs; v14 was tuned with exact 0/1 output:
+    // below 0.20 -> 0, above 0.90 -> 1 (the setting at which it beat
+    // v13 on missed misalignments, partial ghost weight, small shifts, rotations and over-rejection at once).
+    float robust_nn_reject_below = 0.20f;
+    float robust_nn_accept_above = 0.90f;
     // kappa. 1.0 lets the network veto a pixel outright; the default keeps a
     // quarter of the weight even where it is most certain, because the cost
     // of a wrong rejection (a correctly aligned, aliased, high-frequency
@@ -1222,6 +2172,13 @@ struct Config {
     // pixels, so at 2x it costs four times what it does at 1x and loses to
     // banding until the burst is long. 0 compares the two and picks.
     int   merge_arch = 0;
+    // Windows D3D11 GPU merge backend (core/d3d11_merge.cpp). When true and a
+    // D3D11 compute device is available, the comparison-frame merge accumulation
+    // runs on the GPU (e.g. an AMD Radeon) instead of the CPU; the reference pass
+    // stays on the CPU, and any unsupported frame config silently falls back to
+    // the CPU accumulate. Results are close to but NOT bit-identical to the CPU /
+    // Metal paths. No effect on Apple (Metal) or where no D3D11 GPU exists.
+    bool  merge_backend_d3d11 = false;
     // Total frames in the burst, filled in by the pipeline rather than tuned.
     // The reference-kernel enlargement is derived from this and the accumulated
     // robustness, so there is no threshold to set. 0 means unknown, which
@@ -1234,6 +2191,25 @@ struct Config {
     // anisotropy ramp); 460-main uses 'hard_threshold' (snap past A=1.95). They
     // coincide at A==1 and A==2 and differ only for moderately anisotropic tiles.
     SelectionLaw selection = SelectionLaw::Linear;
+    // Merge-kernel structure tensor from 16 gradients instead of 4 (core/tensor16_shared.h):
+    // GCam's ComputeStructureTensorFromGreen -- per Bayer quad, four green-derived gradients
+    // (blue site, red site, two green diagonals) at each of 2x2 positions, averaged and
+    // rotated 45 degrees -- on GAT-domain greens, in the standard estimator's units, then the
+    // usual compute_k / covariance. Not GCam's covariance or merge kernel (gcam_sabre_kernel).
+    // Bayer only; off = the 2x2-cell gradients of the quad-averaged grey (4 gradients).
+    bool  kernel_tensor16 = true;
+    // Coarse gradient-overlay frame gate (core/frame_gate.h). At the coarsest pyramid level
+    // only, each comparison frame's gradient image is aligned to the reference's with the
+    // pipeline's own block matching (radius frame_drop_radius) and laid over it tile by tile.
+    // A structured tile whose edges still do not coincide (normalized gradient correlation
+    // below frame_drop_tile_score) means rotation or parallax; the frame is dropped from the
+    // merge when more than frame_drop_max_bad_pct % of the structured tiles are like that
+    // (0 = any one). At least frame_drop_min_frames frames (reference included) are merged.
+    bool  frame_drop_enabled = false;
+    int   frame_drop_radius = 9;
+    float frame_drop_tile_score = 0.7f;
+    float frame_drop_max_bad_pct = 0.f;
+    int   frame_drop_min_frames = 2;
     bool  snr_auto_tune = true; // Python always runs update_snr_config
     float k_detail  = 0.17f;  // SNR lerp [0.33, 0.25] when snr_auto_tune
     float k_denoise = 0.0f;   // SNR lerp [5.0, 3.0] when snr_auto_tune

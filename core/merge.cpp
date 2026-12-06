@@ -1,8 +1,13 @@
 #include "stages.h"
 #include "parallel.h"
 #include "linalg.h"
+#include "grid_offset.h"
+#include "ref_demosaic.h"
 #ifdef __APPLE__
 #include "metal_gpu.h"
+#endif
+#ifdef _WIN32
+#include "d3d11_merge.h"
 #endif
 #include <algorithm>
 #include <cmath>
@@ -43,8 +48,9 @@ static inline int cuda_round_to_int(f32 x) {
     return (int)std::lround(x);
 }
 
-static inline f32 sample_robustness_bilinear(const Image& robustness, f32 y, f32 x) {
+static inline f32 sample_robustness_bilinear(const Image& robustness, f32 y, f32 x, int ch = 0) {
     if (robustness.h <= 0 || robustness.w <= 0) return 0.f;
+    if (ch >= robustness.c) ch = robustness.c - 1;   // 1ch mask -> broadcast
     y = std::min(std::max(y, 0.f), (f32)(robustness.h - 1));
     x = std::min(std::max(x, 0.f), (f32)(robustness.w - 1));
     const int y0 = (int)std::floor(y);
@@ -53,10 +59,10 @@ static inline f32 sample_robustness_bilinear(const Image& robustness, f32 y, f32
     const int x1 = std::min(x0 + 1, robustness.w - 1);
     const f32 fy = y - (f32)y0;
     const f32 fx = x - (f32)x0;
-    const f32 top = robustness.at(y0, x0) +
-                    (robustness.at(y0, x1) - robustness.at(y0, x0)) * fx;
-    const f32 bot = robustness.at(y1, x0) +
-                    (robustness.at(y1, x1) - robustness.at(y1, x0)) * fx;
+    const f32 top = robustness.at(y0, x0, ch) +
+                    (robustness.at(y0, x1, ch) - robustness.at(y0, x0, ch)) * fx;
+    const f32 bot = robustness.at(y1, x0, ch) +
+                    (robustness.at(y1, x1, ch) - robustness.at(y1, x0, ch)) * fx;
     return top + (bot - top) * fy;
 }
 
@@ -64,7 +70,8 @@ static inline f32 sample_robustness_bilinear(const Image& robustness, f32 y, f32
 // ref (accumulate_ref): floor indices + modf fracs; invert_2x2 → I on singular.
 // comp (accumulate): int() indices + modf fracs; raw 1/det.
 static inline void interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
-                                  f32& ixx, f32& ixy, f32& iyy, bool raw_det) {
+                                  f32& ixx, f32& ixy, f32& iyy, bool raw_det,
+                                  bool no_invert = false) {
     // math.modf: fractional part keeps sign of value
     f32 frac_x = kmap_j - std::trunc(kmap_j);
     f32 frac_y = kmap_i - std::trunc(kmap_i);
@@ -91,6 +98,14 @@ static inline void interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
         return top + frac_y * (bot - top);
     };
     f32 xx = lerp2(0), xy = lerp2(1), yy = lerp2(3);
+    if (no_invert) {
+        // GCam merge kernel: the field already holds the PRECISION (inverse covariance);
+        // GCam bilinearly interpolates it and uses it directly (texture(kernel_covariance)
+        // + UNPACK, no inversion). Return the interpolated precision as-is -- no invert, no
+        // soften (GCam does neither).
+        ixx = xx; ixy = xy; iyy = yy;
+        return;
+    }
     if (raw_det) {
         f32 det = xx * yy - xy * xy;
         if (std::fabs(det) > 1e-10f) {
@@ -113,13 +128,50 @@ static inline void interp_inv_cov(const CovField& covs, f32 kmap_i, f32 kmap_j,
 // On Apple, merge_comp_band_metal runs the same math on GPU.
 static void accumulate_comp(const Image& img, const FlowField& flow, const CovField& covs,
                             const Image& robustness, int tile_size,
-                            Image& num, Image& den, int y0, const Config& cfg) {
+                            Image& num, Image& den, int y0, const Config& cfg,
+                            const Mask8* rob8 = nullptr) {
     const int band_h = num.h, Ws = num.w;
     const int lr_h = img.h, lr_w = img.w;
     const int nch = cfg.bayer_mode ? 3 : 1;
     const bool iso = (cfg.kernel == KernelShape::Iso);
     const f32 scale = cfg.scale;
+    // gcam_sabre_merge_res: the mask is a compact 8-bit output-grid mask (Mask8),
+    // read 1:1 at the output pixel (v/255). Avoids a 48MP fp32 mask in memory.
+    const bool use_m8 = (rob8 && !rob8->empty());
 
+    // Tile seam: the nearest flow tile is taken from the MASK PIXEL this output pixel
+    // reads below, not int(lr / tile_size). At 2x lr is half-integer: for lr in
+    // [k*ts - 0.5, k*ts) the mask fetch round(lr) lands in tile k while int(lr/ts) is
+    // k-1, so the last output row/column of every tile was merged with tile k-1's vector
+    // but weighted by a mask value (and any confidence folded into it) computed for
+    // tile k -- a thin line of a wrongly placed tile survived exactly at the tile end.
+    // Raw-res mask: tile of round(lr); guide mask: of raw 2g+0.5, g = round((lr-0.5)/2);
+    // merge-res mask (1:1 output pixel): of raw (hr+0.5)/scale - 0.5. A bilinear mask
+    // fetch blends pixels, so it keeps int(lr/ts). (Port + generalisation of 3f8b669.)
+    // Metal twin: merge_comp_contrib in HHSRKernels.metal.
+    const bool rob_nearest = use_m8 ||
+        !(cfg.merge_robustness_bilinear || cfg.robustness_guide_res_bilinear ||
+          (cfg.gcam_sabre_bilinear_upscale && !cfg.gcam_sabre_raw_res));
+    const bool rob_raw_dims = !use_m8 && robustness.h == lr_h && robustness.w == lr_w;
+    const bool rob_guide = !use_m8 && !rob_raw_dims && cfg.bayer_mode;
+    // off: the frame's flow-grid offset (FlowField::tile_off_x / y, raw px; 0 = the plain grid)
+    auto seam_tile = [&](f32 lr, int hr, int rob_n, int nt, int off) -> int {
+        if (!rob_nearest) {
+            if (off == 0) return (int)(lr / (f32)tile_size);   // Python int(lr // ts)
+            return offset_tile(lr, off, tile_size, nt);
+        }
+        f32 raw;
+        if (use_m8) {
+            raw = ((f32)hr + 0.5f) / scale - 0.5f;
+        } else if (rob_guide) {
+            const int g = std::min(rob_n - 1, std::max(0, (int)std::floor((lr - 0.5f) / 2.f + 0.5f)));
+            raw = 2.f * (f32)g + 0.5f;
+        } else {
+            raw = (f32)std::min(rob_n - 1, std::max(0, (int)std::floor(lr + 0.5f)));
+        }
+        return offset_tile(raw, off, tile_size, nt);
+    };
+    const int rob_nh = use_m8 ? rob8->h : robustness.h, rob_nw = use_m8 ? rob8->w : robustness.w;
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         const int hr_i = y0 + local_i;
         for (int hr_j = 0; hr_j < Ws; ++hr_j) {
@@ -127,17 +179,50 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
             const f32 lr_x = (f32)hr_j / scale;
             const f32 lr_y = (f32)hr_i / scale;
 
-            // Python: px = int(lr_x // tile_size); no clamp on flow tile index
-            const int px = (int)(lr_x / (f32)tile_size);
-            const int py = (int)(lr_y / (f32)tile_size);
+            const int px = seam_tile(lr_x, hr_j, rob_nw, flow.nx, flow.tile_off_x);
+            const int py = seam_tile(lr_y, hr_i, rob_nh, flow.ny, flow.tile_off_y);
             // Bilinear between tile centres: block matching gives one vector
             // per tile, and consuming it nearest makes the warp piecewise
             // constant, which rotation turns into a visible tile grid. The
             // mask samples the SAME way, so it still grades the fetch that
             // actually happens. See FlowField::sample_bilinear.
-            f32 flowx = flow.dx(py, px);
-            f32 flowy = flow.dy(py, px);
+            f32 flowx, flowy;
+            if (flow.has_dense()) {
+                // Dense per-pixel flow (Config::dense_flow_enabled): the finest
+                // correspondence, one vector per pixel. Takes precedence over the
+                // tile/affine path; the mask samples it the same way below.
+                flow.sample_dense(lr_y, lr_x, flowx, flowy);
+            } else if (cfg.affine_flow_enabled && flow.has_affine()) {
+                // Per-tile affine: displacement varies across the tile so
+                // rotation/yaw/pitch warp correctly. At a tile centre this
+                // equals flow.dx/dy(py,px), so flag-off behaviour is unchanged.
+                flow.sample_affine(lr_y, lr_x, tile_size, flowx, flowy);
+            } else if (cfg.gcam_flow_bilinear_active()) {
+                // gcam_sabre_flow_bilinear: smooth per-pixel field (tile vectors
+                // interpolated between tile centres) -- the same field the gcam
+                // robustness operator warps with (gcam_tile_bilinear), so the mask
+                // grades this exact fetch.
+                flow.sample_bilinear(lr_y, lr_x, tile_size, flowx, flowy);
+            } else {
+                flowx = flow.dx(py, px);
+                flowy = flow.dy(py, px);
+            }
 
+            // Which coordinate space R lives in is decided by R's ACTUAL
+            // dimensions, not Config::robustness_raw_resolution_active():
+            // the raw-resolution path returns an empty image when the hires
+            // ref stats are missing and silently falls through to the
+            // guide-resolution path, so the flag can say "raw" while the mask
+            // handed to us is guide. Trusting the flag there would sample R
+            // at half the correct position everywhere.
+            f32 local_r[3];
+            if (use_m8) {
+                // gcam_sabre_merge_res: compact 8-bit output-grid mask, read 1:1.
+                const int iy = std::min(rob8->h - 1, std::max(0, hr_i));
+                const int ix = std::min(rob8->w - 1, std::max(0, hr_j));
+                const f32 r = rob8->keep(iy, ix);
+                local_r[0] = local_r[1] = local_r[2] = r;
+            } else {
             // Which coordinate space R lives in is decided by R's ACTUAL
             // dimensions, not Config::robustness_raw_resolution_active():
             // the raw-resolution path returns an empty image when the hires
@@ -153,38 +238,80 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
             }
             // Config::merge_robustness_bilinear documents why this is no longer
             // nearest by default, and what the nearest branch was protecting.
-            f32 local_r;
-            if (cfg.merge_robustness_bilinear) {
-                local_r = sample_robustness_bilinear(robustness, rob_y, rob_x);
+            // Per-channel robustness (ISA-style): one weight per R/G/B. A 1ch
+            // mask broadcasts (local_r[*] equal). Indexed below by the raw
+            // sample's CFA channel.
+            const int rnc = robustness.c;
+            // robustness_guide_res_bilinear: the guide-res mask bilinearly
+            // upsampled to the merge grid IS this bilinear fetch.
+            if (cfg.merge_robustness_bilinear || cfg.robustness_guide_res_bilinear ||
+                (cfg.gcam_sabre_bilinear_upscale && !cfg.gcam_sabre_raw_res)) {
+                for (int rc = 0; rc < 3; ++rc)
+                    local_r[rc] = sample_robustness_bilinear(robustness, rob_y, rob_x, rc);
             } else {
                 const int iy = std::min(robustness.h - 1,
                                         std::max(0, (int)std::floor(rob_y + 0.5f)));
                 const int ix = std::min(robustness.w - 1,
                                         std::max(0, (int)std::floor(rob_x + 0.5f)));
-                local_r = robustness.at(iy, ix);
+                for (int rc = 0; rc < 3; ++rc)
+                    local_r[rc] = robustness.at(iy, ix, rc < rnc ? rc : rnc - 1);
+            }
             }
 
-            const f32 lr_mov_x = lr_x + flowx;
-            const f32 lr_mov_y = lr_y + flowy;
-            if (!(lr_mov_x >= 0.f && lr_mov_x < (f32)lr_w &&
-                  lr_mov_y >= 0.f && lr_mov_y < (f32)lr_h))
+            f32 lr_mov_x = lr_x + flowx;
+            f32 lr_mov_y = lr_y + flowy;
+            // Global homography warp-then-refine: the comparison was warped into
+            // the reference frame before align(), so the actual comp position is
+            // H*(lr + residual_flow). Compose it back here (and the covariance is
+            // then fetched at the correct comp position too).
+            if (flow.has_global_h) {
+                f32 hx, hy;
+                apply_homography(flow.global_h, lr_mov_x, lr_mov_y, hx, hy);
+                lr_mov_x = hx; lr_mov_y = hy;
+            }
+            if (cfg.gcam_sabre_kernel) {
+                // GCam Merge MirrorUVs: reflect the warped sample back into the frame
+                // (inset by the 3x3 footprint, [1, lr-2]) instead of skipping out-of-frame
+                // samples, so border pixels still merge. One reflection per side, then
+                // clamp. Reads the real mirrored pixel (correct CFA phase).
+                auto mir = [](f32 v, f32 hi) {
+                    if (v < 1.f) v = 2.f - v;
+                    if (v > hi)  v = 2.f * hi - v;
+                    return clampf(v, 1.f, hi);
+                };
+                lr_mov_x = mir(lr_mov_x, (f32)(lr_w - 2));
+                lr_mov_y = mir(lr_mov_y, (f32)(lr_h - 2));
+            } else if (!(lr_mov_x >= 0.f && lr_mov_x < (f32)lr_w &&
+                         lr_mov_y >= 0.f && lr_mov_y < (f32)lr_h)) {
                 continue;
+            }
 
             f32 ixx = 0.f, ixy = 0.f, iyy = 0.f;
             if (!iso) {
                 f32 kmap_j, kmap_i;
                 if (cfg.bayer_mode) {
-                    kmap_j = lr_mov_x / 2.f - 0.5f;
-                    kmap_i = lr_mov_y / 2.f - 0.5f;
+                    // 460-parity: a half-res grey cell g sits at coarse 2g+0.5,
+                    // so g = (x-0.5)/2 (merge.py accumulate, and the ref path
+                    // below). Was x/2 - 0.5 -- a 0.25-cell (0.5 raw-px) offset on
+                    // every comparison-frame covariance fetch.
+                    kmap_j = (lr_mov_x - 0.5f) / 2.f;
+                    kmap_i = (lr_mov_y - 0.5f) / 2.f;
                 } else {
                     kmap_j = lr_mov_x - 0.5f;
                     kmap_i = lr_mov_y - 0.5f;
                 }
-                interp_inv_cov(covs, kmap_i, kmap_j, ixx, ixy, iyy, /*raw_det=*/true);
+                interp_inv_cov(covs, kmap_i, kmap_j, ixx, ixy, iyy, /*raw_det=*/true,
+                               /*no_invert=*/cfg.gcam_sabre_kernel);
             }
 
-            const int center_j = cuda_round_to_int(lr_mov_x);
-            const int center_i = cuda_round_to_int(lr_mov_y);
+            // GCam SampleNeighborhoodRBF anchors at floor(coord) and measures the kernel
+            // offset from each neighbour's pixel CENTRE (pos+0.5): offset = (j+0.5) - coord.
+            // Our default path anchors at round() and uses offset = j - coord (a benign
+            // half-pixel). Match GCam exactly on the gcam-kernel path.
+            const bool gk = cfg.gcam_sabre_kernel;
+            const f32 ctr = gk ? 0.5f : 0.f;
+            const int center_j = gk ? (int)std::floor(lr_mov_x) : cuda_round_to_int(lr_mov_x);
+            const int center_i = gk ? (int)std::floor(lr_mov_y) : cuda_round_to_int(lr_mov_y);
 
             f32 val[3] = {0, 0, 0}, acc[3] = {0, 0, 0};
             for (int di = -1; di <= 1; ++di) {
@@ -196,16 +323,20 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
                     const int channel = cfg.bayer_mode ? cfg.cfa.p[i & 1][j & 1] : 0;
                     const f32 c = img.at(i, j);
 
-                    const f32 dist_x = (f32)j - lr_mov_x;
-                    const f32 dist_y = (f32)i - lr_mov_y;
+                    const f32 dist_x = ((f32)j + ctr) - lr_mov_x;
+                    const f32 dist_y = ((f32)i + ctr) - lr_mov_y;
                     f32 z;
                     if (iso) z = 2.f * (dist_x * dist_x + dist_y * dist_y);
                     else     z = ixx * dist_x * dist_x + 2.f * ixy * dist_x * dist_y + iyy * dist_y * dist_y;
                     z = std::max(0.f, z);
-                    const f32 w = std::exp(-0.5f * z);
+                    // GCam GetKernelWeight = exp2(-0.5*kd) + 5e-5. On the gcam-kernel path
+                    // the stored covariance folds in ln2, so exp(-0.5*z) == exp2(...); add
+                    // GCam's kEpsilon so far taps keep a tiny floor (matches the merge).
+                    const f32 w = std::exp(-0.5f * z) + (cfg.gcam_sabre_kernel ? 5e-5f : 0.f);
 
-                    val[channel] += w * local_r * c;
-                    acc[channel] += w * local_r;
+                    const f32 lr_c = local_r[channel < 3 ? channel : 2];
+                    val[channel] += w * lr_c * c;
+                    acc[channel] += w * lr_c;
                 }
             }
             for (int ch = 0; ch < nch; ++ch) {
@@ -227,6 +358,8 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
 
     (void)acc_rob;  // Adaptive denoiser removed: the reference merge is a fixed
                     // radius-1 kernel with no accumulated-robustness enlargement.
+    const Image* demo = (cfg.ref_demosaic_fallback && cfg.bayer_mode) ? merge_ref_demosaic() : nullptr;
+    if (demo && (demo->h != lr_h || demo->w != lr_w)) demo = nullptr;
 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         const int hr_i = y0 + local_i;
@@ -250,14 +383,19 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
                     kmap_j = coarse_x;
                     kmap_i = coarse_y;
                 }
-                interp_inv_cov(covs, kmap_i, kmap_j, ixx, ixy, iyy, /*raw_det=*/false);
+                interp_inv_cov(covs, kmap_i, kmap_j, ixx, ixy, iyy, /*raw_det=*/false,
+                               /*no_invert=*/cfg.gcam_sabre_kernel);
             }
 
-            // Python: center = round(coarse)
-            const int center_j = cuda_round_to_int(coarse_x);
-            const int center_i = cuda_round_to_int(coarse_y);
+            // Python: center = round(coarse). GCam merge kernel: floor anchor + (j+0.5)
+            // pixel-centre offset (matches SampleNeighborhoodRBF for the base frame too).
+            const bool gk = cfg.gcam_sabre_kernel;
+            const f32 ctr = gk ? 0.5f : 0.f;
+            const int center_j = gk ? (int)std::floor(coarse_x) : cuda_round_to_int(coarse_x);
+            const int center_i = gk ? (int)std::floor(coarse_y) : cuda_round_to_int(coarse_y);
 
             f32 val[3] = {0, 0, 0}, acc[3] = {0, 0, 0};
+            f32 dsum[3] = {0, 0, 0}, wsum = 0.f;   // demosaiced-reference fallback
             for (int di = -rad; di <= rad; ++di) {
                 for (int dj = -rad; dj <= rad; ++dj) {
                     const int j = center_j + dj;
@@ -267,17 +405,44 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
                     const int channel = cfg.bayer_mode ? cfg.cfa.p[i & 1][j & 1] : 0;
                     const f32 c = img.at(i, j);
 
-                    const f32 dist_x = (f32)j - coarse_x;
-                    const f32 dist_y = (f32)i - coarse_y;
+                    const f32 dist_x = ((f32)j + ctr) - coarse_x;
+                    const f32 dist_y = ((f32)i + ctr) - coarse_y;
                     f32 y;
                     if (iso) y = std::max(0.f, 2.f * (dist_x * dist_x + dist_y * dist_y));
                     else     y = std::max(0.f, ixx * dist_x * dist_x + 2.f * ixy * dist_x * dist_y +
                                                  iyy * dist_y * dist_y);
                     y /= additional_denoise_power;
-                    const f32 w = std::exp(-0.5f * y);
+                    // GCam GetKernelWeight: exp2(-0.5 kd) + 5e-5 (exp2 reconciled via the
+                    // ln2-scaled precision on the gcam-kernel path).
+                    const f32 w = std::exp(-0.5f * y) + (gk ? 5e-5f : 0.f);
 
                     val[channel] += c * w;
                     acc[channel] += w;
+                    if (demo) {
+                        for (int k = 0; k < 3; ++k) dsum[k] += w * demo->at(i, j, k);
+                        wsum += w;
+                    }
+                }
+            }
+
+            // Demosaiced-reference fallback: the comparison frames are already in
+            // num/den (the reference is always merged last), so the reference's share
+            // of this pixel's weight is known. Blend its contribution toward the
+            // kernel-weighted demosaiced RGB, with a common weight A for all three
+            // channels so a fully-rejected pixel comes out as exactly that RGB.
+            if (demo && nch == 3 && wsum > 0.f) {
+                const f32 sacc = acc[0] + acc[1] + acc[2];
+                const f32 dcomp = den.at(local_i, hr_j, 0) + den.at(local_i, hr_j, 1) +
+                                  den.at(local_i, hr_j, 2);
+                const f32 share = sacc / std::max(1e-30f, dcomp + sacc);
+                const f32 t = ref_fallback_t(share, cfg.ref_demosaic_share_lo,
+                                             cfg.ref_demosaic_share_hi);
+                if (t > 0.f) {
+                    const f32 A = sacc / 3.f;
+                    for (int k = 0; k < 3; ++k) {
+                        val[k] = (1.f - t) * val[k] + t * A * (dsum[k] / wsum);
+                        acc[k] = (1.f - t) * acc[k] + t * A;
+                    }
                 }
             }
 
@@ -295,14 +460,29 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
 bool merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovField& covs,
                      const Image& robustness, int tile_size,
                      Image& num_band, Image& den_band, int y0, const Config& cfg,
-                     int frame_id) {
+                     int frame_id, const Mask8* rob8) {
+    // gcam_sabre_merge_res 8-bit output-grid mask: run the CPU accumulate (which reads
+    // the Mask8). On device the frames are non-resident for merge_res, so comp_raw is
+    // on the host. The GPU merge kernels read a float mask and don't handle Mask8.
+    if (rob8 && !rob8->empty()) {
+        accumulate_comp(comp_raw, flow, covs, robustness, tile_size, num_band, den_band, y0, cfg, rob8);
+        return true;
+    }
 #ifdef __APPLE__
     // Metal GPU only — same Alg. 4 math as accumulate_comp (incl. per-pixel robustness).
     return merge_comp_band_metal(comp_raw, flow, covs, robustness, tile_size,
                                  num_band, den_band, y0, cfg, frame_id);
 #else
+#ifdef _WIN32
+    // Windows D3D11 GPU merge (opt-in). Skipped for the Mask8 (merge-res) path --
+    // the shader reads a float mask -- so that falls through to the CPU accumulate.
+    if (cfg.merge_backend_d3d11 && (!rob8 || rob8->empty()) && d3d11_merge_available() &&
+        merge_comp_band_d3d11(comp_raw, flow, covs, robustness, tile_size,
+                              num_band, den_band, y0, cfg, frame_id))
+        return true;
+#endif
     (void)frame_id;
-    accumulate_comp(comp_raw, flow, covs, robustness, tile_size, num_band, den_band, y0, cfg);
+    accumulate_comp(comp_raw, flow, covs, robustness, tile_size, num_band, den_band, y0, cfg, rob8);
     return true;
 #endif
 }

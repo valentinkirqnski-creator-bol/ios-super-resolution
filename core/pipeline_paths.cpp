@@ -11,6 +11,18 @@
 #include "prof.h"
 #include "mps_fft.h"
 #include "preset_lut.h"
+#include "global_homography.h"
+#include "flow_consensus.h"
+#include "isa_prealign.h"
+#include "structure_map.h"
+#include "frame_gate.h"
+#include "ref_demosaic.h"
+#include "hfnn.h"
+#include "mann.h"
+#include "fb_confidence.h"
+#include "burst_consensus.h"
+#include "cref.h"
+#include "grid_offset.h"
 #if defined(__APPLE__)
 #include "metal_gpu.h"
 #include "neural_flow.h"
@@ -77,6 +89,7 @@ static bool load_image(const fs::path& p, Image& im) {
 struct CachedCompFrame {
     FlowField flow;
     Image rob;
+    Mask8 rob8;        // gcam_sabre_merge_res: 8-bit 48MP mask (rob stays empty then)
     CovField covs;
     Image comp;
     std::vector<uint8_t> rob_rows_nonzero;
@@ -87,6 +100,7 @@ struct CachedCompFrame {
 struct CachedCompMeta {
     FlowField flow;
     Image rob;
+    Mask8 rob8;        // gcam_sabre_merge_res: 8-bit 48MP mask (rob stays empty then)
     CovField covs;
     std::vector<uint8_t> rob_rows_nonzero;
     bool rob_has_nonzero = true;
@@ -97,23 +111,73 @@ static bool load_cached_comp_raw(const fs::path& cache, int k, Image& comp) {
     return load_image(cache / ("f" + std::to_string(k) + ".raw"), comp) && comp.h > 0;
 }
 
-static bool robustness_row_activity(const Image& rob, std::vector<uint8_t>& rows) {
+// accept_frac (out): fraction of mask samples that are CONFIDENTLY accepted
+// (R > kFrameAcceptTau) -- a per-frame alignment-confidence used by the optional
+// frame-discard gate. Only computed when want_accept_frac, because it needs the
+// full per-pixel pass (the row-activity test early-outs at the first non-zero);
+// otherwise it is left at 1.0 (never discard). No allocation -- a scalar folded
+// into the pass that already runs over the finished mask.
+static constexpr f32 kFrameAcceptTau = 0.25f;
+static bool robustness_row_activity(const Image& rob, std::vector<uint8_t>& rows,
+                                    double* accept_frac = nullptr,
+                                    bool want_accept_frac = false) {
+    if (accept_frac) *accept_frac = 1.0;
     rows.assign((size_t)std::max(0, rob.h), 0u);
     if (rob.h <= 0 || rob.w <= 0 || rob.c <= 0 || rob.data.empty())
         return false;
     bool any = false;
+    const int nc = std::max(1, rob.c);
+    size_t accepted = 0;
     for (int y = 0; y < rob.h; ++y) {
         bool row_any = false;
-        const size_t base = (size_t)y * (size_t)rob.w * (size_t)std::max(1, rob.c);
-        const size_t count = (size_t)rob.w * (size_t)std::max(1, rob.c);
-        for (size_t i = 0; i < count; ++i) {
-            if (rob.data[base + i] != 0.f) {
-                row_any = true;
-                break;
+        const size_t base = (size_t)y * (size_t)rob.w * (size_t)nc;
+        const size_t count = (size_t)rob.w * (size_t)nc;
+        if (want_accept_frac) {
+            // Full pass: count confidently-accepted samples AND flag the row.
+            for (size_t i = 0; i < count; ++i) {
+                const f32 r = rob.data[base + i];
+                if (r != 0.f) row_any = true;
+                if (r > kFrameAcceptTau) ++accepted;
+            }
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                if (rob.data[base + i] != 0.f) { row_any = true; break; }
             }
         }
         rows[(size_t)y] = row_any ? 1u : 0u;
         any = any || row_any;
+    }
+    if (accept_frac && want_accept_frac) {
+        const double total = (double)rob.h * (double)rob.w * (double)nc;
+        *accept_frac = (total > 0.0) ? (double)accepted / total : 1.0;
+    }
+    return any;
+}
+
+// Same per-row activity + accept fraction for a compact 8-bit Mask8 (merge-res).
+static bool robustness_row_activity_u8(const Mask8& m, std::vector<uint8_t>& rows,
+                                       double* accept_frac = nullptr,
+                                       bool want_accept_frac = false) {
+    if (accept_frac) *accept_frac = 1.0;
+    rows.assign((size_t)std::max(0, m.h), 0u);
+    if (m.empty()) return false;
+    const uint8_t tau = (uint8_t)(kFrameAcceptTau * 255.f);  // 0.25 -> 63
+    bool any = false; size_t accepted = 0;
+    for (int y = 0; y < m.h; ++y) {
+        bool row_any = false;
+        const size_t base = (size_t)y * m.w;
+        for (int x = 0; x < m.w; ++x) {
+            const uint8_t v = m.data[base + x];
+            if (v != 0u) row_any = true;
+            if (want_accept_frac) { if (v > tau) ++accepted; }
+            else if (row_any) break;
+        }
+        rows[(size_t)y] = row_any ? 1u : 0u;
+        any = any || row_any;
+    }
+    if (accept_frac && want_accept_frac) {
+        const double total = (double)m.h * (double)m.w;
+        *accept_frac = (total > 0.0) ? (double)accepted / total : 1.0;
     }
     return any;
 }
@@ -126,13 +190,32 @@ static Image compute_robustness_and_activity(const Image& comp,
                                              std::vector<uint8_t>& rows,
                                              bool& has_nonzero,
                                              Image* s_select_out = nullptr,
-                                             int gpu_slot = -1) {
-    Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work, s_select_out);
+                                             int gpu_slot = -1,
+                                             double* accept_frac = nullptr,
+                                             Mask8* out8 = nullptr) {
+    if (accept_frac) *accept_frac = 1.0;
+    Image rob = compute_robustness(comp, ref_stats, flow, tile_size, work, s_select_out, out8);
+    // merge-res: the mask is the 8-bit out8 (rob is empty). Row activity + accept
+    // fraction come from the Mask8.
+    if (out8 && !out8->empty()) {
+        has_nonzero = robustness_row_activity_u8(*out8, rows, accept_frac,
+                                                 work.frame_discard_enabled);
+        return rob;
+    }
 #if defined(__APPLE__)
     // The mask stayed in its slice, so read the per-row activity from there --
     // a few KB, against pulling the whole 12MB plane back to test for non-zeros.
     if (gpu_slot >= 0 && rob.h > 0 && rob.data.empty()) {
-        if (metal_frame_rob_rows(gpu_slot, rows, has_nonzero)) return rob;
+        if (metal_frame_rob_rows(gpu_slot, rows, has_nonzero)) {
+            // Resident mask: no host pixels, so don't pull the plane back (that
+            // would add GPU/transfer). Use the already-read row flags as a free
+            // COARSE confidence -- fraction of rows with any accepted sample.
+            if (accept_frac && work.frame_discard_enabled && !rows.empty()) {
+                size_t nz = 0; for (uint8_t r : rows) nz += (r != 0u);
+                *accept_frac = (double)nz / (double)rows.size();
+            }
+            return rob;
+        }
         // Could not read the flags. Assume the frame contributes rather than
         // silently dropping it: robustness_row_activity on a mask with no host
         // storage would report "all zero", which is a different burst.
@@ -143,7 +226,8 @@ static Image compute_robustness_and_activity(const Image& comp,
 #else
     (void)gpu_slot;
 #endif
-    has_nonzero = robustness_row_activity(rob, rows);
+    has_nonzero = robustness_row_activity(rob, rows, accept_frac,
+                                          work.frame_discard_enabled);
     return rob;
 }
 
@@ -153,13 +237,28 @@ static inline int round_away_to_int(f32 x) {
 
 static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
                                            int y0, int bh, float scale,
-                                           bool bayer_mode) {
+                                           bool bayer_mode, int raw_h) {
     if (rows.empty()) return true;
     const int rh = (int)rows.size();
+    // Map the output band row to the mask row the SAME way the merge fetch does
+    // (merge.cpp accumulate_comp): decided by the mask's ACTUAL resolution, not a
+    // flag. A raw-resolution mask (gcam_sabre_raw_res, or the standard raw-res path)
+    // has one row per raw/lr pixel (rh == raw_h) and is indexed at lr_y directly; a
+    // guide-res mask has rh == raw_h/2 and is indexed at (lr_y-0.5)/2. Using the guide
+    // mapping on a raw-res mask would only ever test the top half of the rows and
+    // wrongly skip bands lower in the frame.
+    const bool rob_is_raw = (rh == raw_h);
+    // gcam_sabre_merge_res: one mask row per OUTPUT row (rh == raw_h*scale), indexed by
+    // the output row directly (merge reads it 1:1).
+    const int out_h = round_away_to_int((f32)raw_h * scale);
+    const bool rob_is_output = (rh == out_h);
     for (int local_y = 0; local_y < bh; ++local_y) {
-        const f32 lr_y = (f32)(y0 + local_y) / scale;
+        const int out_y = y0 + local_y;
+        const f32 lr_y = (f32)out_y / scale;
         int ry;
-        if (bayer_mode)
+        if (rob_is_output)
+            ry = std::min(std::max(out_y, 0), rh - 1);
+        else if (bayer_mode && !rob_is_raw)
             ry = std::min(std::max(round_away_to_int((lr_y - 0.5f) / 2.f), 0), rh - 1);
         else
             ry = std::min(std::max(round_away_to_int(lr_y), 0), rh - 1);
@@ -677,6 +776,21 @@ static void absorb_robustness_sum(Image& acc_rob, const Image& rob, bool& have) 
         acc_rob.data[i] += rob.data[i];
 }
 
+// gcam_sabre_merge_res: the mask is cached 8-bit (Mask8); dequantise (v/255) into the
+// fp32 accumulator for the save-mask dump. Same running sum as absorb_robustness_sum.
+static void absorb_robustness_sum_u8(Image& acc_rob, const Mask8& m, bool& have) {
+    if (m.empty()) return;
+    const size_t n = m.data.size();
+    if (!have) {
+        acc_rob = Image(m.h, m.w, 1);
+        for (size_t i = 0; i < n; ++i) acc_rob.data[i] = (f32)m.data[i] * (1.f / 255.f);
+        have = true;
+        return;
+    }
+    for (size_t i = 0; i < n && i < acc_rob.data.size(); ++i)
+        acc_rob.data[i] += (f32)m.data[i] * (1.f / 255.f);
+}
+
 // Split the same sum by which motion prior scored each pixel. sel is 1 where
 // the strict s1 applied and 0 where s2 did, so the two accumulators partition
 // the robustness exactly: acc_s1 + acc_s2 == acc_rob, pixel for pixel.
@@ -701,10 +815,12 @@ static void build_robustness_sum(const std::vector<CachedCompFrame>& cached,
                                  Image& acc_rob, bool& have) {
     if (stream_comp_raw) {
         for (const CachedCompMeta& meta : cached_meta)
-            absorb_robustness_sum(acc_rob, meta.rob, have);
+            if (!meta.rob8.empty()) absorb_robustness_sum_u8(acc_rob, meta.rob8, have);
+            else                    absorb_robustness_sum(acc_rob, meta.rob, have);
     } else {
         for (const CachedCompFrame& fc : cached)
-            absorb_robustness_sum(acc_rob, fc.rob, have);
+            if (!fc.rob8.empty()) absorb_robustness_sum_u8(acc_rob, fc.rob8, have);
+            else                  absorb_robustness_sum(acc_rob, fc.rob, have);
     }
 }
 
@@ -987,18 +1103,237 @@ static bool choose_online_merge(int mode, int Hs, int Ws, int nch, int n,
     return true;
 }
 
+// Global pre-alignment transform for one comparison frame: homography
+// (Config::global_homography_enabled) or rigid ISA/gyro seed + sub-pixel LK
+// refine (Config::isa_prealign_enabled / gyro_prealign_enabled), both gated to
+// the full-resolution host grey. Returns the transform H (lr/raw coords), whether
+// a warp applies, and the warped grey. DETERMINISTIC in (ref_grey, comp_grey,
+// work, frame_index) -- the trajectory-consensus pre-pass and the main analyze
+// loop both call this so they pre-align each frame identically, and the residual
+// the consensus measures is the same residual the per-tile match cleans up.
+struct GlobalWarp {
+    f32 H[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+    bool warped = false;
+    Image warped_grey;   // populated only when warped
+};
+
+// Config::align_grid_offset_enabled applies only when every stage that reads the flow tiles reads them through the
+// offset: the merge, the standard robustness (the Dodgson-upscaled raw-resolution mask, and the guide-resolution
+// one) and the GCam robustness (CPU and Metal). Any other flow reader -- the GCam unblocker / structure match /
+// merge-resolution / bilinear-upscale options, HF-artifact rejection, NN masks, bilinear / affine / dense flow, flow
+// refinements, consensus, FB confidence, global pre-alignment -- switches it off.
+static bool grid_offset_supported(const Config& w) {
+    return w.align_grid_offset_enabled && w.bayer_mode && w.grey_method == GreyMethod::FFT &&
+           !(w.robustness_gcam_enabled && (w.gcam_unblocker_enabled || w.gcam_sabre_merge_res ||
+                                           w.gcam_sabre_bilinear_upscale)) &&
+           !w.hf_artifact_removal_enabled &&
+           !w.gcam_flow_bilinear_active() && !w.affine_flow_enabled && !w.dense_flow_enabled &&
+           !w.halftile_refine_enabled && !w.feat_metric_refine_enabled && !w.flow_consensus_enabled &&
+           !w.fb_conf_enabled && !w.fb_consensus_enabled && !w.rob_mask_nn_enabled && !w.cref_enabled &&
+           !w.hfnn_enabled && !w.mann_enabled && !w.robust_nn_enabled && !w.gcam_structure_match &&
+           !w.global_homography_enabled && !w.isa_prealign_enabled && !w.gyro_prealign_enabled &&
+           !w.flow_fb_consistency_enabled && !w.lk_every_level_enabled && !w.bm_subpixel_enabled;
+}
+
+static GlobalWarp estimate_global_warp(const Image& ref_grey, const Image& comp_grey,
+                                       int raw_h, int raw_w, int frame_index,
+                                       const Config& work) {
+    GlobalWarp g;
+    const bool full_res =
+        comp_grey.h == raw_h && comp_grey.w == raw_w &&
+        ref_grey.h == raw_h && ref_grey.w == raw_w &&
+        ref_grey.data.size() == (size_t)ref_grey.h * ref_grey.w * ref_grey.c &&
+        comp_grey.data.size() == (size_t)comp_grey.h * comp_grey.w * comp_grey.c;
+    if (!full_res) return g;
+    if (work.global_homography_enabled) {
+        estimate_global_homography(ref_grey, comp_grey, work, g.H);
+        g.warped_grey = warp_grey_by_homography(comp_grey, g.H);
+        g.warped = true;
+        return g;
+    }
+    if (work.isa_prealign_enabled || work.gyro_prealign_enabled) {
+        float idx = 0.f, idy = 0.f, irot = 0.f;
+        bool seeded = false;
+        f32 gdx = 0.f, gdy = 0.f, grot = 0.f;
+        if (work.gyro_seed_for(frame_index, gdx, gdy, grot)) {
+            idx = gdx; idy = gdy; irot = grot; seeded = true;
+        } else if (work.isa_prealign_enabled) {
+            seeded = estimate_isa_prealign(ref_grey, comp_grey, work, idx, idy, irot);
+        }
+        if (seeded) {
+            refine_global_rigid_seed(ref_grey, comp_grey, work, idx, idy, irot);
+            const f32 cx = 0.5f * (f32)(ref_grey.w - 1);
+            const f32 cy = 0.5f * (f32)(ref_grey.h - 1);
+            const f32 cs = std::cos(irot), sn = std::sin(irot);
+            g.H[0] = cs; g.H[1] = -sn; g.H[2] = cx + idx - cs * cx + sn * cy;
+            g.H[3] = sn; g.H[4] =  cs; g.H[5] = cy + idy - sn * cx - cs * cy;
+            g.H[6] = 0.f; g.H[7] = 0.f; g.H[8] = 1.f;
+            g.warped_grey = warp_grey_by_homography(comp_grey, g.H);
+            g.warped = true;
+        }
+    }
+    return g;
+}
+
+// ---- build-105 NN mask refiner: multi-frame consensus pre-pass -------------
+//
+// The net's key feature is each comparison frame's deviation from the mean of
+// ALL aligned comparison greys -- a signal that does not exist until every
+// frame is aligned, hence a 2-pass. This standalone pass decodes + greys +
+// aligns each comparison frame exactly as the main loop does (same
+// estimate_global_warp + align + flow_to_raw_tile_grid), warps its grey into
+// the reference frame, and accumulates the per-pixel mean. It touches none of
+// the merge/residency state (align() is a self-contained call), so it is a
+// pure addition gated on Config::rob_mask_nn_enabled. Returns an empty Image on
+// any failure -> the refine then no-ops. CPU/harness only in this build (see
+// the call site); the device Metal twin consumes the same consensus next.
+static f32 sample_bilinear_clamp_1ch(const Image& im, f32 y, f32 x) {
+    if (im.h <= 0 || im.w <= 0) return 0.f;
+    y = std::min(std::max(y, 0.f), (f32)(im.h - 1));
+    x = std::min(std::max(x, 0.f), (f32)(im.w - 1));
+    const int y0 = (int)y, x0 = (int)x;
+    const int y1 = std::min(y0 + 1, im.h - 1), x1 = std::min(x0 + 1, im.w - 1);
+    const f32 fy = y - (f32)y0, fx = x - (f32)x0;
+    const f32 t = im.at(y0, x0) + (im.at(y0, x1) - im.at(y0, x0)) * fx;
+    const f32 b = im.at(y1, x0) + (im.at(y1, x1) - im.at(y1, x0)) * fx;
+    return t + (b - t) * fy;
+}
+
+// aligned(p) = comp_grey sampled at the merge's comp position H*(p + flow(p)),
+// in grey coords (FFT path: grey == raw). Nearest tile flow, bilinear sample.
+static Image warp_comp_grey_to_ref(const Image& comp_grey, const FlowField& flow,
+                                   int tile_size, int num_threads) {
+    Image out(comp_grey.h, comp_grey.w, 1);
+    const int ny = flow.ny, nx = flow.nx;
+    parallel_rows(comp_grey.h, num_threads, [&](int y) {
+        const int ty = (ny > 0 && tile_size > 0) ? std::min(y / tile_size, ny - 1) : 0;
+        for (int x = 0; x < comp_grey.w; ++x) {
+            f32 fx = 0.f, fy = 0.f;
+            if (ny > 0 && nx > 0 && tile_size > 0) {
+                const int tx = std::min(x / tile_size, nx - 1);
+                fx = flow.dx(ty, tx); fy = flow.dy(ty, tx);
+            }
+            f32 cx = (f32)x + fx, cy = (f32)y + fy;
+            if (flow.has_global_h) {
+                f32 hx, hy; apply_homography(flow.global_h, cx, cy, hx, hy);
+                cx = hx; cy = hy;
+            }
+            out.at(y, x) = sample_bilinear_clamp_1ch(comp_grey, cy, cx);
+        }
+    });
+    return out;
+}
+
+// Box-average a single-channel grey by an integer factor D (decimate-style),
+// for the dense-flow solve (keeps its working set ~1/D^2 of the full FFT grey
+// so it fits device memory). Returns the grey unchanged for D<=1.
+static Image downsample_box_grey(const Image& g, int D) {
+    if (D <= 1 || g.h < D || g.w < D) return g;
+    const int gh = g.h / D, gw = g.w / D;
+    Image out(gh, gw, 1);
+    const f32 inv = 1.f / (f32)(D * D);
+    parallel_rows(gh, 0, [&](int y) {
+        for (int x = 0; x < gw; ++x) {
+            f32 s = 0.f;
+            for (int dy = 0; dy < D; ++dy)
+                for (int dx = 0; dx < D; ++dx)
+                    s += g.at(y * D + dy, x * D + dx);
+            out.at(y, x) = s * inv;
+        }
+    });
+    return out;
+}
+
+static Image compute_mask_nn_consensus(const RawFrameLoaderFn& loader,
+                                       const std::vector<int>& comp_indices,
+                                       const Image& ref_grey, const Pyramid& ref_pyr,
+                                       int tile_size, int cons_ts,
+                                       int ref_h, int ref_w, Config& work) {
+    if (ref_grey.h <= 0 || ref_grey.w <= 0) return Image();
+    std::vector<double> sum((size_t)ref_grey.h * ref_grey.w, 0.0);
+    int cnt = 0;
+    for (int pos = 0; pos < (int)comp_indices.size(); ++pos) {
+        const int k = comp_indices[(size_t)pos];
+        Image comp = loader(k, work, false, ref_h, ref_w);
+        if (comp.h <= 0 || comp.w <= 0) continue;
+        Image comp_grey = compute_grey(comp, work.bayer_mode, work.grey_method);
+        GlobalWarp gw = estimate_global_warp(ref_grey, comp_grey, comp.h, comp.w, k, work);
+        const Image* align_comp = gw.warped ? &gw.warped_grey : &comp_grey;
+        FlowField flow = align(ref_pyr, ref_grey, *align_comp, work, tile_size, 0.f, 0.f, 0.f);
+        flow = flow_to_raw_tile_grid(flow, comp.h, comp.w, comp_grey.h, comp_grey.w,
+                                     cons_ts, work.r_Mt, work.num_threads,
+                                     work.grey_tile_size(cons_ts));
+        if (gw.warped) { for (int i = 0; i < 9; ++i) flow.global_h[i] = gw.H[i]; flow.has_global_h = true; }
+        // The consensus is built from the flow the merge will use (GCam: 3x3 median).
+        if (work.robustness_gcam_enabled) median3x3_tile_flow(flow);
+        Image aligned = warp_comp_grey_to_ref(comp_grey, flow, cons_ts, work.num_threads);
+        if (aligned.h != ref_grey.h || aligned.w != ref_grey.w) continue;
+        for (size_t i = 0; i < sum.size(); ++i) sum[i] += (double)aligned.data[i];
+        ++cnt;
+    }
+    if (cnt <= 0) return Image();
+    Image con(ref_grey.h, ref_grey.w, 1);
+    const double inv = 1.0 / (double)cnt;
+    for (size_t i = 0; i < sum.size(); ++i) con.data[i] = (f32)(sum[i] * inv);
+    return con;
+}
+
 } // namespace
 
-Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loader,
-                                  const Config& cfg, const std::string& dng_path,
-                                  const ProgressFn& progress, int maxPreviewDim) {
-    if (frame_count < 2 || !loader) return Image();
+static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoaderFn& loader_in,
+                                              const Config& cfg, const std::string& dng_path,
+                                              const ProgressFn& progress, int maxPreviewDim,
+                                              int* ref_index_out) {
+    if (frame_count < 2 || !loader_in) return Image();
+    // Every frame of the burst comes through this loader (reference, prealign thumbnails, analysis and merge
+    // passes), so brightness matching here covers the DNG and ZSL paths alike. The gain is the ratio of the
+    // frames' own exposure metadata (shutter x ISO), one gain for all channels; nothing happens when either
+    // frame lacks it or the exposures are equal (locked bursts). The reference is the most recent reference
+    // load (frame 0 first, then the selected reference).
+    float exp_ref_med[4] = {0.f, 0.f, 0.f, 0.f}, exp_ref_max[4] = {0.f, 0.f, 0.f, 0.f};
+    f32 exp_ref = 0.f;
+    const RawFrameLoaderFn loader = [&](int index, Config& c, bool is_reference, int crop_h, int crop_w) {
+        Image im = loader_in(index, c, is_reference, crop_h, crop_w);
+        if (!cfg.exposure_match_enabled || im.h <= 0) return im;
+        if (is_reference) {
+            exp_ref = im.exposure;
+            if (exp_ref > 0.f) raw_site_stats(im, exp_ref_med, exp_ref_max);
+        } else if (exp_ref > 0.f && im.exposure > 0.f) {
+            const float g = std::min(1.5f, std::max(0.67f, exp_ref / im.exposure));
+            if (std::fabs(g - 1.f) > 0.002f) {
+                // Brightened pixels are capped at each CFA site's SATURATION: the loader delivers
+                // (v - black) / (white - black) * wb[c] / wb[G], so a saturated site sits at wb[c] / wb[G].
+                // (Capping at the reference's observed per-site maximum instead - scene content, sampled
+                // on a sparse grid, different for every site - clipped bright areas of the brightened frames
+                // at four unrelated levels and tinted highlights cyan / purple in the merged DNG.)
+                float sat[4];
+                const bool wb_ok = std::isfinite(c.white_balance[1]) && c.white_balance[1] > 0.f;
+                for (int s = 0; s < 4; ++s) {
+                    int col = (int)c.cfa.p[s / 2][s % 2];
+                    if (col < 0) col = 0;
+                    if (col > 2) col = 1;
+                    const bool ok = wb_ok && std::isfinite(c.white_balance[col]) && c.white_balance[col] > 0.f;
+                    sat[s] = ok ? c.white_balance[col] / c.white_balance[1] : exp_ref_max[s];
+                }
+                apply_raw_gain(im, g, sat);
+            }
+        }
+        return im;
+    };
 
     prof_reset();
     prof_mark_memory("burst:begin");
     const double t_burst = prof_now_ms();
 
     Config work = cfg;
+    // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
+    if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
+    // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
+    if (work.mann_enabled) {
+        work.hf_artifact_removal_enabled = false;
+        work.hfnn_enabled = false;
+        work.gcam_unblocker_enabled = false;
+    }
     // Drives the reference-kernel enlargement; not a tuning knob.
     work.burst_frame_count = frame_count;
     // Raise the robustness threshold r_t at higher ISO: from ISO 100 up, noise
@@ -1023,7 +1358,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         double t0;
         int n;
         ~ProfOnExit() {
-            if (*written || !prof_enabled()) return;
+            if (*written || !prof_enabled() || work->internal_reference_pass) return;
             char hdr[224];
             std::snprintf(hdr, sizeof(hdr),
                           "\nburst FAILED after %.1f ms over %d frames\n",
@@ -1053,6 +1388,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         frame_count, loader, work, first_ref, progress);
     prof_add_cpu("setup:prealign", prof_now_ms() - t_prealign);
     const int ref_index = std::max(0, std::min(frame_count - 1, prealign.reference_index));
+    if (ref_index_out) *ref_index_out = ref_index;
     Image ref;
     if (ref_index == 0) {
         ref = std::move(first_ref);
@@ -1163,6 +1499,32 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     report("Reference: grey + pyramid", 0.07f);
     prof_mark_memory("ref:start");
     const double t_ref_grey = prof_now_ms();
+#if defined(__APPLE__)
+    // Global homography estimation runs on the CPU and reads the grey pixels, so
+    // the grey must be materialised host-side even on the resident GPU path.
+    // Every feature that reads GREY PIXELS on the host must be in this set, or
+    // on-device (where the grey is otherwise GPU-resident / header-only) its
+    // host-side stage silently no-ops behind its own data-size guard:
+    //   - global homography / ISA / gyro warp estimation (estimate_global_warp),
+    //   - the measured per-tile affine (affine_ica_refine, build 89 -- without
+    //     this it silently fell back to the inferred fit, which is also why the
+    //     toggle "did almost nothing" on device),
+    //   - the FB backward align and the trajectory-consensus coarse matches.
+    metal_set_grey_force_host(work.global_homography_enabled ||
+                              work.isa_prealign_enabled ||
+                              work.gyro_prealign_enabled ||
+                              work.affine_flow_enabled ||
+                              work.flow_fb_consistency_enabled ||
+                              work.flow_consensus_enabled ||
+                              work.halftile_refine_enabled ||
+                              work.dense_flow_enabled ||
+                              work.feat_metric_refine_enabled ||
+                              work.rob_mask_nn_enabled || work.cref_enabled ||
+                              work.hfnn_enabled || work.mann_enabled ||
+                              work.fb_conf_enabled || work.frame_drop_enabled ||
+                              // per-frame grid offset: shifts the host greys
+                              grid_offset_supported(work));
+#endif
     // 460-main block matching circular-pads the reference before pyramid construction.
     Image ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
     debug_dump_bin("cpp_ref_grey", ref_grey.data.data(), ref_grey.data.size());
@@ -1188,7 +1550,20 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     // consumes the reference covariances from a HOST CovField. Residency hands
     // those back dimensions-only, so the two cannot be combined -- an explicit
     // online run keeps the whole pre-residency path.
-    frames_resident = (work.merge_arch != 2) &&
+    // The NN mask refiner (Config::rob_mask_nn_enabled) refines the mask HOST-
+    // side (the verified rob_mask_nn_refine), which needs the mask materialised
+    // on the host, not left in a GPU slice. Residency is off by default anyway;
+    // this makes it explicit so the refined host mask is what the banded merge
+    // uploads -- the whole net path then runs host-side with no Metal kernel and
+    // the device result is bit-identical to the CPU path.
+    // The HF NN, the misalignment NN and the forward-backward confidence edit the HOST
+    // mask. With GCam that mask is host-side anyway (GCam returns a host mask, and it is
+    // pushed into the frame's slot by metal_frame_put_rob only AFTER those steps), so they
+    // keep residency there; only the Wronski resident path (mask produced inside a GPU
+    // slice, no host copy) still has to give it up for them.
+    const bool host_mask_editors = work.hfnn_enabled || work.mann_enabled || work.fb_conf_enabled;
+    frames_resident = (work.merge_arch != 2) && !work.rob_mask_nn_enabled && !work.cref_enabled &&
+                      !(host_mask_editors && !work.robustness_gcam_enabled) &&
                       metal_frames_begin(frame_count, ref.h, ref.w,
                                          frames_tile_size, work);
     if (frames_resident) {
@@ -1281,6 +1656,25 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     const int tile_size = work.bm_tile_sizes.empty() ? 16 : work.bm_tile_sizes[0];
     // Grid the flow consumers (grey->raw regrid, robustness, merge) index at.
     const int cons_ts = tile_size;
+    // Half-tile final refinement subdivides the finished raw-grid flow 2x2, so
+    // everything that CONSUMES the flow (robustness + merge) indexes it at half
+    // the tile; alignment itself and flow_to_raw_tile_grid stay on the parent.
+    // Half-tile subdivision depth, derived from the TARGET tile size against the
+    // ACTUAL alignment tile (cons_ts), so "refine to ts=4" is ts=4 at any tile
+    // size (16->2, 32->3, 64->4 levels) and with Auto. target<=0 => one level
+    // (ts/2, legacy). Capped at 4; at least one level when enabled.
+    int halftile_levels = 0;
+    if (work.halftile_refine_enabled) {
+        const int target = work.halftile_refine_target_ts;
+        if (target <= 0) {
+            halftile_levels = 1;
+        } else {
+            int t = cons_ts;
+            while (t > target && halftile_levels < 4) { t >>= 1; ++halftile_levels; }
+            if (halftile_levels < 1) halftile_levels = 1;
+        }
+    }
+    const int merge_ts = std::max(1, cons_ts >> halftile_levels);
     // Output dimensions are known as soon as the reference is, and the online
     // merge needs its accumulator before the first frame is analyzed.
     const int out_h = (int)std::lround(work.scale * (f32)ref_h);
@@ -1318,6 +1712,41 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     // for the whole burst.
     if (frames_resident) metal_set_active_frame(ref_index);
 #endif
+    // Structure maps (Config::structure_map_save): the reference first -- it sets the
+    // burst-wide brightness scale every comparison frame's map then shares. After the
+    // active-frame switch: on the capture path the frame lives only in its GPU slot.
+    float structure_map_scale = 0.f;
+    if (work.structure_map_save) {
+        const double t_sm = prof_now_ms();
+        write_structure_map(ref, work, dng_path, ref_index, true, structure_map_scale);
+        prof_add_cpu("debug:structure-map", prof_now_ms() - t_sm);
+    }
+    // Demosaiced-reference fallback (Config::ref_demosaic_fallback): demosaic the
+    // reference once, here -- after the active-frame switch, because on the capture
+    // path the frame lives only in its GPU slot. The merge's reference step reads it.
+    merge_clear_ref_demosaic();
+#if defined(__APPLE__)
+    metal_clear_ref_demosaic();
+#endif
+    if (work.ref_demosaic_fallback && work.bayer_mode) {
+        const double t_dm = prof_now_ms();
+        const Image* src = &ref;
+        Image ref_host;
+#if defined(__APPLE__)
+        if (ref.data.size() < (size_t)ref.h * (size_t)ref.w &&
+            metal_fetch_host_raw(ref_host) && ref_host.h == ref.h && ref_host.w == ref.w)
+            src = &ref_host;
+#endif
+        if (src->data.size() >= (size_t)src->h * (size_t)src->w) {
+            Image dm = demosaic_ref_rgb(*src, work);
+#if defined(__APPLE__)
+            if (dm.h > 0) metal_set_ref_demosaic(dm);   // half RGB on the GPU; no host copy
+#else
+            if (dm.h > 0) merge_set_ref_demosaic(std::move(dm));
+#endif
+        }
+        prof_add_cpu("ref:demosaic-fallback", prof_now_ms() - t_dm);
+    }
     if (full_res) {
         ref_stats = init_robustness(ref, work);
         ref_covs = estimate_kernels(ref, work);
@@ -1379,6 +1808,9 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     // instead of pushing them through DRAM once per frame. Only an explicit
     // merge_arch == 2 still asks for online.
     if (frames_resident) use_online = false;   // never both (see metal_frames_begin)
+    // Burst consensus scales each frame's mask AFTER every frame is aligned; online would
+    // already have merged them. An explicit merge_arch == 2 keeps online (check skipped).
+    if (work.fb_consensus_enabled && work.merge_arch != 2) use_online = false;
     // Residency could not get its slices, so do not escalate to the accumulator
     // that wants five times as much.
     //
@@ -1450,11 +1882,75 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     cached.reserve(use_online ? 0 : (size_t)std::max(0, n - 1));
     cached_meta.reserve(use_online ? 0 : (size_t)std::max(0, n - 1));
 
+    // ---- Multi-frame trajectory consensus pre-pass (Config::flow_consensus_*) -
+    // Build the coarse per-tile DIRECT shifts (reference->f) and the adjacent-
+    // frame CHAIN shifts (f->f+1) over the whole burst, then robustly solve each
+    // tile's trajectory. The redundancy -- direct ref->f versus chained
+    // ref->(f-1)->f -- lets a block-match BLUNDER be out-voted and corrected
+    // while parallax, consistent across both paths, is preserved. Consumed as a
+    // correction on each frame's host flow in the loop below, so both the CPU and
+    // the Metal merges pick it up with no kernel change. Costs an extra coarse
+    // decode + match per frame; the extra RAM is a rolling pair of greys plus the
+    // tiny per-frame flow fields. Off by default. See core/flow_consensus.*.
+    TrajectoryConsensus traj;
+    bool traj_ready = false;
+    if (work.flow_consensus_enabled && n >= 3 && ref_grey.h > 0 && ref_grey.w > 0) {
+        report("Trajectory consensus", 0.07f);
+        const int gts = std::max(1, work.grey_tile_size(tile_size));
+        const int rad = std::max(1, work.flow_consensus_search_radius);
+        std::vector<CoarseFlow> direct((size_t)n), chain((size_t)n);
+        // Rolling: the previous frame's grey, already pre-aligned into the
+        // reference frame (so the chain match measures the residual trajectory,
+        // the same frame the per-tile flow lives in).
+        Image prev_grey;
+        bool have_prev = false;
+        for (int f = 0; f < n; ++f) {
+            Image match_grey;          // grey warped into the reference frame
+            if (f == ref_index) {
+                match_grey = ref_grey;              // identity: it IS the reference
+            } else {
+                Image raw_f = loader(f, work, false, ref_h, ref_w);
+                if (raw_f.h > 0 && raw_f.w > 0) {
+                    Image grey_f = compute_grey(raw_f, work.bayer_mode, work.grey_method);
+                    const int rfh = raw_f.h, rfw = raw_f.w;
+                    raw_f = Image();   // free the raw before the (cheap) warp
+                    // SAME transform the analyze loop will apply to this frame, so
+                    // the consensus measures the residual the per-tile match sees.
+                    GlobalWarp gw_f = estimate_global_warp(ref_grey, grey_f, rfh, rfw,
+                                                           f, work);
+                    match_grey = gw_f.warped ? std::move(gw_f.warped_grey)
+                                             : std::move(grey_f);
+                }
+            }
+            if (match_grey.h <= 0 || match_grey.w <= 0) { have_prev = false; continue; }
+            if (f != ref_index)
+                direct[(size_t)f] = coarse_block_match(ref_grey, match_grey, gts, rad,
+                                                       0.f, 0.f, work.num_threads);
+            if (have_prev)
+                chain[(size_t)(f - 1)] = coarse_block_match(prev_grey, match_grey, gts,
+                                                            rad, 0.f, 0.f,
+                                                            work.num_threads);
+            prev_grey = std::move(match_grey);
+            have_prev = true;
+        }
+        traj = solve_trajectory_consensus(direct, chain, ref_index,
+                                          work.flow_consensus_robust_c,
+                                          /*iters=*/8, work.num_threads);
+        traj_ready = !traj.flow.empty();
+    }
+
     // pref_k / pref_fut are declared above: the first comparison decode is
     // already in flight, launched before the reference analysis began.
     std::future<bool> spill_fut;
     bool spill_pending = false;
     int n_comp_ok = 0;
+    // Coarse gradient-overlay frame gate (Config::frame_drop_enabled): the reference's
+    // coarsest pyramid level, the tile size block matching uses there, and the counters.
+    const bool gate_on = work.frame_drop_enabled && !ref_pyr.levels.empty();
+    const Image* gate_ref_coarse = gate_on ? &ref_pyr.levels.back() : nullptr;
+    const int gate_ts = gate_on ? std::max(1, work.grey_tile_size(work.bm_tile_sizes.empty()
+                                     ? tile_size : work.bm_tile_sizes.back())) : 1;
+    int gate_kept = 0, gate_dropped = 0;
 #if defined(__APPLE__)
     // Opened here, not at merge time, so each comparison frame can be uploaded
     // as soon as it is analyzed. set_single_acc_slot must precede begin_burst,
@@ -1470,6 +1966,12 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     prof_mark_memory(use_online ? "merge:online-armed" : "merge:banded-armed");
 #endif
 
+    // Burst consensus (Config::fb_consensus_enabled): every analysed frame's final merge
+    // tile vectors (raw px) and its burst index, for the check after the loop.
+    std::vector<std::vector<float>> cons_flows;
+    std::vector<int> cons_frames;
+    int cons_ny = 0, cons_nx = 0;
+
     auto drain_spill = [&]() {
         if (!spill_fut.valid()) return;
         const bool ok = spill_fut.get();
@@ -1479,6 +1981,23 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         }
         spill_pending = false;
     };
+
+    // ---- build-105 NN mask refiner: consensus pre-pass (Config::
+    // rob_mask_nn_enabled). Builds the multi-frame consensus grey the refiner's
+    // key feature needs (see compute_mask_nn_consensus). CPU/harness only in
+    // this build: on device the robustness mask is a GPU slice, so the host
+    // refine is a no-op there and the Metal apply twin -- which will consume
+    // this same consensus -- lands next. Decodes + aligns every frame again, so
+    // it is strictly opt-in. An empty result disables the refine downstream.
+    Image mask_nn_consensus;
+    if (work.rob_mask_nn_enabled || work.cref_enabled) {
+        const double t_cons = prof_now_ms();
+        mask_nn_consensus = compute_mask_nn_consensus(loader, comp_indices, ref_grey,
+                                                      ref_pyr, tile_size, cons_ts,
+                                                      ref_h, ref_w, work);
+        prof_add_cpu("mask_nn:consensus-ms", prof_now_ms() - t_cons);
+        prof_add_cpu("mask_nn:consensus-ok", mask_nn_consensus.h > 0 ? 1.0 : 0.0);
+    }
     for (int pos = 0; pos < (int)comp_indices.size(); ++pos) {
         const double t_frame_total = prof_now_ms();
         const int k = comp_indices[(size_t)pos];
@@ -1563,11 +2082,50 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             }
         }
 #endif
+        // Structure map of this frame (after the active-frame switch, see the reference).
+        if (work.structure_map_save) {
+            const double t_sm = prof_now_ms();
+            write_structure_map(comp, work, dng_path, k, false, structure_map_scale);
+            prof_add_cpu("debug:structure-map", prof_now_ms() - t_sm);
+        }
         const double t_comp_grey = prof_now_ms();
         Image comp_grey = compute_grey(comp, work.bayer_mode, work.grey_method);
         prof_add_cpu("comp:grey", prof_now_ms() - t_comp_grey);
         debug_dump_bin("cpp_mov_grey_" + std::to_string(pos),
                        comp_grey.data.data(), comp_grey.data.size());
+        // Coarse gradient-overlay gate: coarsest-level block matching only (radius
+        // frame_drop_radius) on the two gradient images, then the overlay. Edges that still do
+        // not coincide = rotation or parallax -> this frame is not merged. The pyramid is built
+        // exactly as align() builds it, so the coarse level is the alignment's own.
+        if (gate_on && comp_grey.data.size() >= (size_t)comp_grey.h * comp_grey.w &&
+            comp_grey.h > 0 && comp_grey.w > 0) {
+            const double t_gate = prof_now_ms();
+            const Pyramid comp_pyr = build_pyramid(
+                pad_image_circular(comp_grey, work.grey_tile_size(tile_size)), work.bm_factors);
+            FrameGateResult gr;
+            if (!comp_pyr.levels.empty() && comp_pyr.levels.back().h == gate_ref_coarse->h &&
+                comp_pyr.levels.back().w == gate_ref_coarse->w)
+                gr = frame_gate_coarse(*gate_ref_coarse, comp_pyr.levels.back(), gate_ts,
+                                       work.frame_drop_radius, work.frame_drop_tile_score, work);
+            prof_add_cpu("gate:coarse-overlay", prof_now_ms() - t_gate);
+            prof_add_cpu("gate#bad-tiles", (double)gr.bad_tiles);
+            const bool misaligned = gr.judged_tiles > 0 &&
+                100.f * gr.bad_fraction > std::max(0.f, work.frame_drop_max_bad_pct);
+            // Never below frame_drop_min_frames merged frames (reference included).
+            const int remaining = (int)comp_indices.size() - pos - 1;
+            const bool may_drop = gate_kept + remaining >= std::max(1, work.frame_drop_min_frames - 1);
+            if (misaligned && may_drop) {
+                ++gate_dropped;
+                prof_add_cpu("gate#dropped", 1.0);
+                char why[200];
+                std::snprintf(why, sizeof(why),
+                              "Frame %d dropped: %d of %d edge tiles not aligned after coarse matching "
+                              "(rotation / parallax)", k + 1, gr.bad_tiles, gr.judged_tiles);
+                report(why, 0.08f + 0.35f * (float)(pos + 1) / std::max(1, n - 1));
+                continue;
+            }
+            ++gate_kept;
+        }
         PrealignTransform init;
         if (prealign_inline && prealign_ref_thumb.w > 0 && comp.h > 0 && comp.w > 0) {
             // comp is already decoded and still resident -- this is the whole
@@ -1604,10 +2162,83 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         prof_add_cpu("prealign#grey-dx-abs-sum",
                      std::fabs((double)(init.dx * grey_scale_x)));
         const double t_align = prof_now_ms();
-        FlowField flow = align(ref_pyr, ref_grey, comp_grey, work, tile_size,
-                               init.dx * grey_scale_x,
-                               init.dy * grey_scale_y,
-                               init.angle);
+        // Global pre-alignment (homography, or rigid ISA/gyro seed + LK refine):
+        // warp the comparison grey into the reference frame so the per-tile match
+        // only cleans up the residual. Gated to the full-resolution host grey,
+        // where H is already in the lr/raw coords the merge and robustness sample
+        // in. H is stored on the flow and composed back at sample time. Factored
+        // into estimate_global_warp so the consensus pre-pass pre-aligns each
+        // frame identically (see GlobalWarp).
+        GlobalWarp gw = estimate_global_warp(ref_grey, comp_grey, comp.h, comp.w,
+                                             k, work);
+        const Image* align_comp = gw.warped ? &gw.warped_grey : &comp_grey;
+#if defined(__APPLE__)
+        // When the comp was warped, align_metal must re-upload the warped host
+        // grey rather than reuse the pinned (unwarped) sticky grey -- otherwise
+        // it aligns the unwarped grey and global_h is composed a second time.
+        if (align_comp != &comp_grey) metal_invalidate_sticky_grey();
+#endif
+        // A warped comp is already globally registered, so the per-tile match
+        // starts from zero; otherwise seed from the thumbnail pre-align.
+        const bool warped = gw.warped;
+        // Config::align_grid_offset_enabled: GCam's per-frame flow-grid offset (core/grid_offset.h). The reference
+        // and comparison greys are shifted by the frame's offset (edge-clamped) so the 16 px tile grid starts at a
+        // different place in every frame; the vectors do not change with the shift. By the frame's position among
+        // the comparison frames.
+        int ao_x = 0, ao_y = 0;
+        if (grid_offset_supported(work) && !warped && tile_size == 16 && ref_grey.w == comp.w &&
+            ref_grey.h == comp.h && align_comp->w == comp.w && align_comp->h == comp.h &&
+            !ref_grey.data.empty() && align_comp->data.size() >= (size_t)comp.w * (size_t)comp.h)
+            gcam_grid_offset_raw(pos + 1, ao_x, ao_y);
+        FlowField flow;
+        if (ao_x != 0 || ao_y != 0) {
+            auto shifted = [&](const Image& in) {
+                Image o(in.h, in.w, 1);
+                for (int y = 0; y < in.h; ++y) {
+                    const int sy = std::min(in.h - 1, std::max(0, y - ao_y));
+                    for (int x = 0; x < in.w; ++x)
+                        o.data[(size_t)y * in.w + x] = in.data[(size_t)sy * in.w + std::min(in.w - 1, std::max(0, x - ao_x))];
+                }
+                return o;
+            };
+            const Image ref_s = shifted(ref_grey), comp_s = shifted(*align_comp);
+            const Pyramid pyr_s = build_pyramid(pad_image_circular(ref_s, work.grey_tile_size(tile_size)), work.bm_factors);
+            // the reference ICA / level caches are keyed on the pyramid's host addresses (CPU and GPU): drop them
+            // around the shifted call; on device also the pinned moving grey, so the shifted one is uploaded
+            clear_align_ref_ica_cache();
+#if defined(__APPLE__)
+            metal_invalidate_sticky_grey();
+#endif
+            flow = align(pyr_s, ref_s, comp_s, work, tile_size, init.dx * grey_scale_x, init.dy * grey_scale_y, init.angle);
+            clear_align_ref_ica_cache();
+#if defined(__APPLE__)
+            metal_invalidate_sticky_grey();
+#endif
+            flow.tile_off_x = ao_x;
+            flow.tile_off_y = ao_y;
+        } else {
+            flow = align(ref_pyr, ref_grey, *align_comp, work, tile_size,
+                               warped ? 0.f : init.dx * grey_scale_x,
+                               warped ? 0.f : init.dy * grey_scale_y,
+                               warped ? 0.f : init.angle);
+        }
+        // Multi-frame trajectory consensus correction: replace blunder tiles in
+        // this frame's grey-grid flow with the burst-wide consensus before it is
+        // remapped to the raw grid (so the correction, in grey px, is carried
+        // through by flow_to_raw_tile_grid like any other flow). Works for both
+        // the plain and the globally-warped paths: the pre-pass pre-aligns each
+        // frame with the SAME estimate_global_warp the loop just used, so when
+        // this frame is warped its consensus is the residual trajectory in the
+        // same warped frame, matching the residual `flow` tile for tile.
+        // apply_consensus_correction only touches tiles that are trusted
+        // (redundantly measured) AND disagree beyond the reject threshold, so a
+        // clean sub-pixel offset or an unverifiable tile is left untouched.
+        if (work.flow_consensus_enabled && traj_ready &&
+            k >= 0 && k < (int)traj.flow.size() && traj.flow[(size_t)k].ny > 0) {
+            apply_consensus_correction(flow, traj.flow[(size_t)k],
+                                       traj.trusted[(size_t)k],
+                                       work.flow_consensus_reject_px);
+        }
         // Alignment ran on the grey. With the Bayer quad average that is half
         // resolution, so the flow is on a half-res tile grid with half-res
         // displacements, while robustness and merge both index it as
@@ -1618,10 +2249,159 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
                                      comp_grey.h, comp_grey.w, cons_ts,
                                      work.r_Mt, work.num_threads,
                                      work.grey_tile_size(cons_ts));
+        // Carry the global transform (lr/raw coords) so the merge and robustness
+        // compose it back: comp_pos = H * (lr + flow).
+        if (gw.warped) {
+            for (int i = 0; i < 9; ++i) flow.global_h[i] = gw.H[i];
+            flow.has_global_h = true;
+        }
+        // Per-tile affine motion model on the finalized raw-grid flow, before it
+        // is uploaded to the GPU slice (metal_frame_set_flow) and before
+        // robustness/merge consume it. align() now MEASURES it per tile against
+        // the pixels (affine_ica_refine, seeded by fit_affine) on the grey grid
+        // and flow_to_raw_tile_grid carries the Jacobian here, so the inferred
+        // fit below is only the fallback for a flow that arrived without one
+        // (e.g. a header-only grey skipped the measurement). Off by default
+        // (Config::affine_flow_enabled); leaves flow.affine_jac empty otherwise
+        // so every consumer keeps the plain per-tile vector.
+        if (work.affine_flow_enabled && !flow.has_affine()) flow.fit_affine();
+        // Half-tile final refinement (Config::halftile_refine_enabled): children
+        // affine-seeded, parent statistics carried, gated LK polish. Each level
+        // halves the tile; halftile_levels is derived from the target tile size
+        // above (0 -> 1 level = ts/2; ts=4 -> as many halvings as needed). The
+        // chained call re-subdivides the already-finer grid; each level's LK
+        // polish runs while the child tile stays >= 6 grey px (so ts=8 is pixel-
+        // refined, ts=4 carries that motion + affine, LK skipped there). From
+        // here on the flow is a (2^levels) grid indexed at merge_ts.
+        for (int lvl = 0; lvl < halftile_levels; ++lvl) {
+            const int level_ts = std::max(2, cons_ts >> lvl);  // 16, 8, ...
+            // Drop the per-tile affine Jacobian on the FINAL level when the tile
+            // is small (<=4px): the tile vectors already carry the rotation
+            // there, so the Jacobian is redundant (~4 floats/tile of RAM saved).
+            // Intermediate levels keep it -- the next subdivision seeds from it.
+            const bool last = (lvl == halftile_levels - 1);
+            const bool emit_affine = !(last && merge_ts <= 4);
+            halftile_subdivide_refine(flow, ref_grey,
+                                      gw.warped ? gw.warped_grey : comp_grey,
+                                      work, level_ts, comp.h, comp.w, emit_affine);
+        }
+        // Dense per-pixel optical flow (Config::dense_flow_enabled): refine the
+        // finalized tile/affine/half-tile flow to one vector per grey pixel
+        // (windowed Lucas-Kanade, eigenvalue-gated, accept-gated vs the seed).
+        // The seed grid tile size is cons_ts, halved when half-tile ran. Runs on
+        // the same (possibly globally-warped) grey the other refiners used; the
+        // merge/robustness then sample flow.dense per pixel. Must precede the
+        // comp_grey free below.
+        if (work.dense_flow_enabled) {
+            // The dense LK solves on a grey DOWNSAMPLED by dense_flow_downsample
+            // (not the full FFT grey): the per-pixel solve allocates ~15 working
+            // planes, so at full res that is ~16x the grey (~780MB at 12MP) and
+            // the guard below used to skip it on every device frame -- "dense on"
+            // did nothing. At 1/2 the working set is ~1/4, so it fits and runs.
+            // The field is stored at the downsampled resolution (dense_sx/sy
+            // carry the scale); the full-res merge/mask sample it via
+            // sample_dense with no Metal change. Block match / affine / mask /
+            // merge still use the full-res FFT grey -- only this solve is coarse.
+            const int Dd = std::max(1, work.dense_flow_downsample);
+            // Memory guard sized to the DOWNSAMPLED working set. On a jetsam-
+            // sensitive device a transient peak over the kill threshold aborts
+            // the burst, so a frame that would exceed it keeps its tile/affine/
+            // half-tile flow (merge and mask fall back consistently). 0 = query
+            // unavailable (e.g. harness) -> proceed.
+            const uint64_t avail = prof_available_bytes();
+            const size_t need = (size_t)(ref_grey.h / Dd) * (ref_grey.w / Dd) * sizeof(float);
+            const uint64_t kDenseHeadroom = (uint64_t)need * 16ull + 300ull * 1024 * 1024;
+            if (avail != 0 && avail < kDenseHeadroom) {
+                prof_add_cpu("dense#skipped-lowmem", 1.0);
+            } else {
+                // The flow grid is now at merge_ts (cons_ts >> halftile levels),
+                // so the dense seed samples the affine model at that tile size.
+                const int seed_ts = merge_ts;
+                const Image& cg = gw.warped ? gw.warped_grey : comp_grey;
+                if (Dd > 1) {
+                    // dense_lk_refine derives the raw/grey scale from the grey
+                    // dims vs raw_h/raw_w, so handing it the 1/Dd greys makes it
+                    // solve + store at that resolution automatically.
+                    Image ref_ds = downsample_box_grey(ref_grey, Dd);
+                    Image comp_ds = downsample_box_grey(cg, Dd);
+                    dense_lk_refine(flow, ref_ds, comp_ds, work, seed_ts, comp.h, comp.w);
+                } else {
+                    dense_lk_refine(flow, ref_grey, cg, work, seed_ts, comp.h, comp.w);
+                }
+            }
+        }
+        // Feature-metric refinement (Config::feat_metric_refine_enabled): a tiny
+        // learned CNN maps the greys to feature planes and a per-tile affine LK
+        // refines the flow on those features (feat_metric.cpp). Alternative dense
+        // source to dense_lk_refine; runs AFTER it so it wins when both are on.
+        // Host-side like dense: memory-guarded + downsampled (the feature planes
+        // and the warped-feature working set are a few FM_NF-channel planes, so
+        // at full 12MP res the transient would threaten jetsam -- 1/2 grey keeps
+        // it to ~150-250MB and, being nearer the grey scale the net trained on,
+        // is also the more faithful feature scale).
+        if (work.feat_metric_refine_enabled) {
+            const int Dd = std::max(1, work.feat_metric_downsample);
+            const uint64_t avail = prof_available_bytes();
+            const size_t need = (size_t)(ref_grey.h / Dd) * (ref_grey.w / Dd) * sizeof(float);
+            const uint64_t kFeatHeadroom = (uint64_t)need * 20ull + 300ull * 1024 * 1024;
+            if (avail != 0 && avail < kFeatHeadroom) {
+                prof_add_cpu("featmetric#skipped-lowmem", 1.0);
+            } else {
+                const int seed_ts = merge_ts;
+                const Image& cg = gw.warped ? gw.warped_grey : comp_grey;
+                if (Dd > 1) {
+                    Image ref_ds = downsample_box_grey(ref_grey, Dd);
+                    Image comp_ds = downsample_box_grey(cg, Dd);
+                    feat_metric_refine(flow, ref_ds, comp_ds, work, seed_ts, comp.h, comp.w);
+                } else {
+                    feat_metric_refine(flow, ref_grey, cg, work, seed_ts, comp.h, comp.w);
+                }
+            }
+        }
         prof_add_cpu("comp:align", prof_now_ms() - t_align);
         prof_mark_memory("analyze:after-align");
         debug_dump_bin("cpp_flow_" + std::to_string(pos),
                        flow.flow.data(), flow.flow.size());
+        // NN mask refiner (Config::rob_mask_nn_enabled): capture this frame's
+        // comp grey warped to the reference frame (the correspondence the merge
+        // fetches) BEFORE comp_grey is freed; the refine consumes it against the
+        // consensus below. Empty consensus (pre-pass skipped/failed, incl. the
+        // device path) leaves it empty and the refine no-ops.
+        // GCam SABRE (§4.1): clean the finalized per-tile flow with a 3x3
+        // per-component median before anyone reads it. Both robustness AND merge
+        // consume the median-filtered field (nothing downstream reads the raw
+        // flow), which is what rejects the tile-edge / rotation / parallax
+        // outliers. Applied to the shared flow by design, gated on the gcam
+        // toggle so every other path keeps its exact flow. Done before the GPU
+        // upload below so the resident merge reads the same median field, and
+        // before the aligned-grey capture so the refiners see the merged flow.
+        if (work.robustness_gcam_enabled && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
+            median3x3_tile_flow(flow);
+        Image mask_nn_aligned_grey;
+        // (The HF-artifact NN needs only this frame's warped grey -- no consensus, no pre-pass.)
+        if ((((work.rob_mask_nn_enabled || work.cref_enabled) && mask_nn_consensus.h > 0) ||
+             work.hfnn_enabled || work.mann_enabled) &&
+            !comp_grey.data.empty())
+            mask_nn_aligned_grey = warp_comp_grey_to_ref(comp_grey, flow, merge_ts,
+                                                         work.num_threads);
+        // Forward-backward flow confidence (Config::fb_conf_enabled): per-tile round-trip
+        // error of the FINAL merge flow (after the GCam median), measured now while the
+        // comparison grey still exists; applied to the mask after every mask stage below.
+        if (work.fb_consensus_enabled && !use_online && flow.ny > 0 && flow.nx > 0 &&
+            flow.flow.size() >= (size_t)flow.ny * (size_t)flow.nx * 2u) {
+            if (cons_flows.empty()) { cons_ny = flow.ny; cons_nx = flow.nx; }
+            if (flow.ny == cons_ny && flow.nx == cons_nx) {
+                cons_flows.emplace_back(flow.flow.begin(),
+                                        flow.flow.begin() + (size_t)flow.ny * (size_t)flow.nx * 2u);
+                cons_frames.push_back(k);
+            }
+        }
+        std::vector<float> fb_err;
+        if (work.fb_conf_enabled && !comp_grey.data.empty() && flow.ny > 0 && flow.nx > 0) {
+            const double t_fb = prof_now_ms();
+            fb_err = fb_tile_error(ref_grey, comp_grey, flow, comp.h, comp.w, merge_ts, work);
+            prof_add_cpu("comp:fb-conf", prof_now_ms() - t_fb);
+        }
         const double t_freeg = prof_now_ms();
         comp_grey = Image(); // free before robustness/kernels peak
         prof_add_cpu("comp:free-grey", prof_now_ms() - t_freeg);
@@ -1630,6 +2410,8 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
                    0.08f + 0.35f * (float)(pos + 1) / std::max(1, n - 1));
             continue;
         }
+
+        // (The GCam 3x3 flow median ran above, before the aligned-grey capture.)
 
 #if defined(__APPLE__)
         // The flow is the one per-frame analysis result the host still owns: the
@@ -1641,9 +2423,11 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         }
 #endif
         Image rob;
+        Mask8 rob8;   // gcam_sabre_merge_res: operator writes the 48MP mask here at 8-bit
         CovField covs;
         std::vector<uint8_t> rob_rows_nonzero;
         bool rob_has_nonzero = true;
+        double rob_accept_frac = 1.0;   // per-frame alignment confidence (frame discard)
         // Per-frame, freed at the end of this iteration once folded into the
         // running split. Only allocated when the debug masks are requested.
         Image rob_s_select;
@@ -1652,11 +2436,12 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             // Keep rob ∥ kernels serialized — dual Metal peaks jetsam on 1×.
             const double t_rob = prof_now_ms();
             rob = compute_robustness_and_activity(comp, ref_stats, flow,
-                                                  cons_ts, work,
+                                                  merge_ts, work,
                                                   rob_rows_nonzero,
                                                   rob_has_nonzero,
                                                   rob_s_select_ptr,
-                                                  frames_resident ? k : -1);
+                                                  frames_resident ? k : -1,
+                                                  &rob_accept_frac, &rob8);
             prof_add_cpu("comp:robustness", prof_now_ms() - t_rob);
             // robustness_row_activity is a pure CPU pass over the finished mask,
             // while estimate_kernels is GPU, so these two can run together. This
@@ -1681,13 +2466,103 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             std::future<CovField> cov_fut =
                 std::async(std::launch::async, [&]() { worker_qos(); return estimate_kernels(comp, work); });
             rob = compute_robustness_and_activity(comp, ref_stats, flow,
-                                                  cons_ts, work,
+                                                  merge_ts, work,
                                                   rob_rows_nonzero,
                                                   rob_has_nonzero,
                                                   rob_s_select_ptr,
-                                                  frames_resident ? k : -1);
+                                                  frames_resident ? k : -1,
+                                                  &rob_accept_frac, &rob8);
             covs = cov_fut.get();
         }
+        // Consensus refiner (Config::cref_enabled): refine the finished host mask from
+        // this frame's warped grey vs the reference and the leave-one-out consensus.
+        // It can RAISE the mask, so the row activity is recomputed afterwards (the merge
+        // skips rows it believes are all zero). Not on the 8-bit merge-res mask.
+        if (work.cref_enabled && mask_nn_consensus.h > 0 && rob8.empty() &&
+            mask_nn_aligned_grey.h == ref_grey.h && mask_nn_aligned_grey.w == ref_grey.w &&
+            rob.h > 0 && rob.data.size() == (size_t)rob.h * rob.w * rob.c) {
+            const double t_cref = prof_now_ms();
+            if (cref_refine(rob, ref_grey, mask_nn_aligned_grey, mask_nn_consensus,
+                            (int)comp_indices.size(), flow, merge_ts, work))
+                rob_has_nonzero = robustness_row_activity(rob, rob_rows_nonzero, &rob_accept_frac,
+                                                          work.frame_discard_enabled);
+            prof_add_cpu("comp:cref", prof_now_ms() - t_cref);
+        }
+        // HF-artifact NN (Config::hfnn_enabled): refines the mask only in HF / repeated-
+        // pattern areas from this frame's warped grey (no consensus). Can raise the mask,
+        // so row activity is recomputed. Not on the 8-bit merge-res mask.
+        if (work.hfnn_enabled && rob8.empty() &&
+            mask_nn_aligned_grey.h == ref_grey.h && mask_nn_aligned_grey.w == ref_grey.w &&
+            rob.h > 0 && rob.data.size() == (size_t)rob.h * rob.w * rob.c) {
+            const double t_hfnn = prof_now_ms();
+            if (hfnn_refine(rob, ref_grey, mask_nn_aligned_grey, flow, merge_ts, work))
+                rob_has_nonzero = robustness_row_activity(rob, rob_rows_nonzero, &rob_accept_frac,
+                                                          work.frame_discard_enabled);
+            prof_add_cpu("comp:hfnn", prof_now_ms() - t_hfnn);
+        }
+        // Misalignment-artifact NN (Config::mann_enabled): refines the mask only on tiles
+        // with irregular flow (shifted / doubled edges, tile stairs) from this frame's
+        // warped grey (no consensus). Can raise the mask, so row activity is recomputed.
+        if (work.mann_enabled && rob8.empty() &&
+            mask_nn_aligned_grey.h == ref_grey.h && mask_nn_aligned_grey.w == ref_grey.w &&
+            rob.h > 0 && rob.data.size() == (size_t)rob.h * rob.w * rob.c) {
+            const double t_mann = prof_now_ms();
+            if (mann_refine(rob, ref_grey, mask_nn_aligned_grey, flow, merge_ts, work))
+                rob_has_nonzero = robustness_row_activity(rob, rob_rows_nonzero, &rob_accept_frac,
+                                                          work.frame_discard_enabled);
+            prof_add_cpu("comp:mann", prof_now_ms() - t_mann);
+        }
+        // Forward-backward confidence: multiply the finished mask (host fp32 and/or the
+        // 8-bit merge-res mask) by C(e). Last, so no refiner can raise it back.
+        if (!fb_err.empty()) {
+            const double t_fba = prof_now_ms();
+            const bool host_rob = rob.h > 0 && rob.data.size() == (size_t)rob.h * rob.w * rob.c;
+            const double mean_c = fb_apply_confidence(host_rob ? &rob : nullptr,
+                                                      rob8.empty() ? nullptr : &rob8,
+                                                      fb_err, flow, comp.h, comp.w, merge_ts, work);
+            if (host_rob)
+                rob_has_nonzero = robustness_row_activity(rob, rob_rows_nonzero, &rob_accept_frac,
+                                                          work.frame_discard_enabled);
+            prof_add_cpu("comp:fb-apply", prof_now_ms() - t_fba);
+            prof_add_cpu("fb#mean-conf", mean_c);
+        }
+        // gcam_sabre_merge_res: the operator wrote the 48MP mask straight into rob8 at
+        // 8-bit (~48MB/frame, the raw-res budget) -- no 48MP fp32 mask was ever built,
+        // so the per-frame transient stays small. rob is empty here.
+        // Frame discard (Config::frame_discard_enabled): a comparison frame whose
+        // alignment confidence -- the fraction of mask samples confidently
+        // accepted -- is below the threshold cannot be aligned (motion blur, a
+        // hand over the lens, a scene change, motion beyond the search range), so
+        // drop it entirely. Routed through rob_has_nonzero=false, the existing
+        // no-contribution path: the merge is SKIPPED and the frame's flow/covs
+        // are not cached -- this REMOVES work, never adds RAM or GPU. The
+        // reference and the kept frames still merge.
+        if (work.frame_discard_enabled && rob_has_nonzero &&
+            rob_accept_frac < (double)work.frame_discard_min_fraction) {
+            rob_has_nonzero = false;
+            prof_add_cpu("frame#discarded-unalignable", 1.0);
+        }
+        // NN mask refiner: darken the mask per the net (Config::rob_mask_nn_
+        // enabled). No-op unless the mask is host-resident AND the consensus +
+        // this frame's aligned grey were built (CPU/harness path); on device the
+        // mask is a GPU slice and this returns immediately (the Metal apply twin
+        // handles it). rob_mask_nn_refine re-checks every precondition.
+        if (work.rob_mask_nn_enabled && mask_nn_consensus.h > 0 &&
+            mask_nn_aligned_grey.h == ref_grey.h && mask_nn_aligned_grey.w == ref_grey.w &&
+            rob.h == ref_grey.h && rob.w == ref_grey.w)
+            rob_mask_nn_refine(rob, ref_grey, mask_nn_aligned_grey, mask_nn_consensus,
+                               flow, merge_ts, work);
+#if defined(__APPLE__)
+        // GCam SABRE returns a HOST mask (guide resolution); the resident fused
+        // merge reads the GPU rob slot, which the gcam path never wrote (the
+        // standard resident robustness writes it in-kernel). Push the finished mask
+        // into slot k and mark its robustness ready, so the fused merge accepts the
+        // frame instead of refusing it ("rob 0"). No-op off the resident path --
+        // there the online / non-fused merge consumes the host mask directly.
+        if (work.robustness_gcam_enabled && frames_resident && rob_has_nonzero &&
+            !rob.data.empty())
+            metal_frame_put_rob(k, rob);
+#endif
         // Folded in here rather than beside absorb_robustness_sum, because that
         // call is made in only two of the three stash branches -- the cached
         // banded path defers to build_robustness_sum after the loop, and would
@@ -1715,15 +2590,18 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
 #if defined(__APPLE__)
             // Same frames in the same order the banded path walks, so the
             // robustness sum is float-for-float what it produces.
-            if (want_acc_rob) absorb_robustness_sum(acc_rob, rob, have_acc_rob);
+            if (want_acc_rob) {
+                if (!rob8.empty()) absorb_robustness_sum_u8(acc_rob, rob8, have_acc_rob);
+                else               absorb_robustness_sum(acc_rob, rob, have_acc_rob);
+            }
             bool merged = true;
             bool contributed = false;
             if (!rob_has_nonzero) {
                 online_skip_rejected++;
             } else if (comp.h <= 0 || comp.w <= 0) {
                 online_skip_nodata++;
-            } else if (!merge_comp_band(comp, flow, covs, rob, cons_ts,
-                                        num_sink, den_sink, 0, work, k)) {
+            } else if (!merge_comp_band(comp, flow, covs, rob, merge_ts,
+                                        num_sink, den_sink, 0, work, k, &rob8)) {
                 // The GPU refused the frame -- geometry, an allocation, or the
                 // upload. Dropping that silently is how a burst ends up as the
                 // reference frame alone with nothing reported anywhere.
@@ -1814,7 +2692,10 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             }
             // Same frames in the same order build_robustness_sum walked, so
             // the sum is float-for-float what it produced.
-            if (want_acc_rob) absorb_robustness_sum(acc_rob, rob, have_acc_rob);
+            if (want_acc_rob) {
+                if (!rob8.empty()) absorb_robustness_sum_u8(acc_rob, rob8, have_acc_rob);
+                else               absorb_robustness_sum(acc_rob, rob, have_acc_rob);
+            }
 
             CachedCompMeta meta;
             meta.index = k;
@@ -1831,6 +2712,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             } else {
                 meta.flow = rob_has_nonzero ? std::move(flow) : FlowField();
                 meta.rob = std::move(rob);
+                meta.rob8 = rob_has_nonzero ? std::move(rob8) : Mask8();
                 meta.covs = rob_has_nonzero ? std::move(covs) : CovField();
             }
             meta.rob_rows_nonzero = std::move(rob_rows_nonzero);
@@ -1842,6 +2724,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             fc.index = k;
             fc.flow = rob_has_nonzero ? std::move(flow) : FlowField();
             fc.rob = std::move(rob);
+            fc.rob8 = rob_has_nonzero ? std::move(rob8) : Mask8();
             fc.covs = rob_has_nonzero ? std::move(covs) : CovField();
             fc.comp = rob_has_nonzero ? std::move(comp) : Image();
             fc.rob_rows_nonzero = std::move(rob_rows_nonzero);
@@ -1870,6 +2753,66 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         metal_merge_end_online();
 #endif
         return Image();
+    }
+
+    // Burst consensus: now that every frame's vectors exist, test each frame's shift per
+    // tile against the other frames, and scale its stored mask (host, 8-bit, or already
+    // in the GPU merge cache) by the confidence before the merge reads it.
+    if (work.fb_consensus_enabled && !use_online && cons_flows.size() >= 3u) {
+        const double t_cons = prof_now_ms();
+        const std::vector<float> tstruct =
+            consensus_tile_structure(ref_grey, ref_h, ref_w, cons_ny, cons_nx, merge_ts, work);
+        const std::vector<std::vector<float>> cerr =
+            burst_consensus_error(cons_flows, cons_frames, ref_index, cons_ny, cons_nx,
+                                  merge_ts, tstruct, work);
+        // The mask of burst frame fk, wherever it is stored now.
+        auto mask_of = [&](int fk, float*& d, int& h, int& w, int& c, uint8_t*& d8, int& h8, int& w8) {
+            d = nullptr; d8 = nullptr; h = w = c = h8 = w8 = 0;
+            Image* rp = nullptr;
+            Mask8* mp = nullptr;
+            for (CachedCompFrame& fc : cached) if (fc.index == fk) { rp = &fc.rob; mp = &fc.rob8; }
+            for (CachedCompMeta& m : cached_meta) if (m.index == fk) { rp = &m.rob; mp = &m.rob8; }
+            if (rp && rp->h > 0 && rp->w > 0 && rp->data.size() == (size_t)rp->h * rp->w * rp->c) {
+                d = rp->data.data(); h = rp->h; w = rp->w; c = rp->c;
+            }
+            if (mp && !mp->empty()) { d8 = mp->data.data(); h8 = mp->h; w8 = mp->w; }
+#if defined(__APPLE__)
+            if (!d && !d8) d = metal_merge_frame_rob(fk, h, w, c);   // uploaded during analysis
+#endif
+        };
+        double csum = 0.0;
+        int capplied = 0;
+        for (size_t i = 0; i < cons_frames.size() && i < cerr.size(); ++i) {
+            if (cerr[i].empty()) continue;
+            float* d; uint8_t* d8; int h, w, c, h8, w8;
+            mask_of(cons_frames[i], d, h, w, c, d8, h8, w8);
+            if (!d && !d8) continue;
+            csum += fb_apply_confidence_raw(d, h, w, c, d8, h8, w8, cerr[i], cons_ny, cons_nx,
+                                            ref_h, ref_w, merge_ts, /*subdiv=*/1,
+                                            work.fb_consensus_tau_px, work);
+            ++capplied;
+        }
+        // Save-mask: the streamed path summed the masks inside the loop (before this
+        // check), so rebuild the sum from the scaled masks; the cached path sums later.
+        if (want_acc_rob && stream_comp_raw && capplied > 0) {
+            acc_rob = Image();
+            have_acc_rob = false;
+            for (const CachedCompMeta& m : cached_meta) {
+                float* d; uint8_t* d8; int h, w, c, h8, w8;
+                mask_of(m.index, d, h, w, c, d8, h8, w8);
+                if (d8) {
+                    Mask8 tmp; tmp.h = h8; tmp.w = w8; tmp.data.assign(d8, d8 + (size_t)h8 * w8);
+                    absorb_robustness_sum_u8(acc_rob, tmp, have_acc_rob);
+                } else if (d) {
+                    Image tmp(h, w, c);
+                    std::copy(d, d + (size_t)h * w * c, tmp.data.begin());
+                    absorb_robustness_sum(acc_rob, tmp, have_acc_rob);
+                }
+            }
+        }
+        prof_add_cpu("merge:burst-consensus", prof_now_ms() - t_cons);
+        prof_add_cpu("consensus#frames", (double)capplied);
+        if (capplied > 0) prof_add_cpu("consensus#mean-conf", csum / capplied);
     }
 
     // Release reference-side helpers not needed during merge.
@@ -2151,7 +3094,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             const uint16_t* rows = nullptr;
             const bool got = metal_merge_band_fused(
                 fused_slots.data(), (int)fused_slots.size(), ref_index,
-                y0, bh, Hs, Ws, nch, cons_ts, work,
+                y0, bh, Hs, Ws, nch, merge_ts, work,
                 prev_step, ph, pw, pscale, band_index & 1, &rows);
             if (!got || !rows) { fused_ok = false; break; }
             // Wait for the write two bands back before handing out a new one: the
@@ -2233,33 +3176,33 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             for (const CachedCompMeta& meta : cached_meta) {
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode))
+                                                    work.scale, work.bayer_mode, ref_h))
                     continue;
                 if (metal_merge_has_frame(meta.index)) {
                     Image empty;
-                    merge_comp_band(empty, meta.flow, meta.covs, meta.rob, cons_ts,
-                                    num_band, den_band, y0, work, meta.index);
+                    merge_comp_band(empty, meta.flow, meta.covs, meta.rob, merge_ts,
+                                    num_band, den_band, y0, work, meta.index, &meta.rob8);
                     continue;
                 }
                 if (!load_streamed_comp_raw(meta.index, comp_scratch)) continue;
-                merge_comp_band(comp_scratch, meta.flow, meta.covs, meta.rob, cons_ts,
-                                num_band, den_band, y0, work, meta.index);
+                merge_comp_band(comp_scratch, meta.flow, meta.covs, meta.rob, merge_ts,
+                                num_band, den_band, y0, work, meta.index, &meta.rob8);
             }
         } else {
             for (const CachedCompFrame& fc : cached) {
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode))
+                                                    work.scale, work.bayer_mode, ref_h))
                     continue;
                 if (metal_merge_has_frame(fc.index)) {
                     Image empty;
-                    merge_comp_band(empty, fc.flow, fc.covs, fc.rob, cons_ts,
-                                    num_band, den_band, y0, work, fc.index);
+                    merge_comp_band(empty, fc.flow, fc.covs, fc.rob, merge_ts,
+                                    num_band, den_band, y0, work, fc.index, &fc.rob8);
                     continue;
                 }
                 if (fc.comp.h <= 0) continue;
-                merge_comp_band(fc.comp, fc.flow, fc.covs, fc.rob, cons_ts,
-                                num_band, den_band, y0, work, fc.index);
+                merge_comp_band(fc.comp, fc.flow, fc.covs, fc.rob, merge_ts,
+                                num_band, den_band, y0, work, fc.index, &fc.rob8);
             }
         }
 
@@ -2342,20 +3285,20 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
             for (const CachedCompMeta& meta : cached_meta) {
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode))
+                                                    work.scale, work.bayer_mode, ref_h))
                     continue;
                 if (!load_streamed_comp_raw(meta.index, comp_scratch)) continue;
-                merge_comp_band(comp_scratch, meta.flow, meta.covs, meta.rob, cons_ts,
-                                num_band, den_band, y0, work, meta.index);
+                merge_comp_band(comp_scratch, meta.flow, meta.covs, meta.rob, merge_ts,
+                                num_band, den_band, y0, work, meta.index, &meta.rob8);
             }
         } else {
             for (const CachedCompFrame& fc : cached) {
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode))
+                                                    work.scale, work.bayer_mode, ref_h))
                     continue;
-                merge_comp_band(fc.comp, fc.flow, fc.covs, fc.rob, cons_ts,
-                                num_band, den_band, y0, work, fc.index);
+                merge_comp_band(fc.comp, fc.flow, fc.covs, fc.rob, merge_ts,
+                                num_band, den_band, y0, work, fc.index, &fc.rob8);
             }
         }
 
@@ -2379,18 +3322,27 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     const double t_close = prof_now_ms();
     writer.close();
     prof_add_cpu("out:dng-close(flush)", prof_now_ms() - t_close);
+    merge_clear_ref_demosaic();
+#if defined(__APPLE__)
+    metal_clear_ref_demosaic();
+#endif
     const double t_tail = prof_now_ms();
     if (work.robustness_save_mask && have_acc_rob) {
         // Save at raw resolution (nearest-upsampled from the guide grid),
         // matching 1.4's full-res mask export. No-op if already raw-res.
-        if (write_robustness_mask_pgm(acc_rob, n - 1, dng_path, "", ref.h, ref.w))
+        // gcam_sabre_merge_res: the mask is already at the output grid (48MP) --
+        // dump it natively so the per-output-pixel detail is preserved, instead of
+        // downsampling it back to raw.
+        const int rob_tgt_h = work.gcam_sabre_merge_res ? acc_rob.h : ref.h;
+        const int rob_tgt_w = work.gcam_sabre_merge_res ? acc_rob.w : ref.w;
+        if (write_robustness_mask_pgm(acc_rob, n - 1, dng_path, "", rob_tgt_h, rob_tgt_w))
             report("Wrote robustness mask", 0.985f);
         // Same normalisation as the combined mask, so the three are directly
         // comparable: a pixel is bright in exactly one of _s1 and _s2, at the
         // value it contributed to the combined one.
         if (want_s_masks && have_acc_rob_split) {
-            write_robustness_mask_pgm(acc_rob_s1, n - 1, dng_path, "_s1", ref.h, ref.w);
-            write_robustness_mask_pgm(acc_rob_s2, n - 1, dng_path, "_s2", ref.h, ref.w);
+            write_robustness_mask_pgm(acc_rob_s1, n - 1, dng_path, "_s1", rob_tgt_h, rob_tgt_w);
+            write_robustness_mask_pgm(acc_rob_s2, n - 1, dng_path, "_s2", rob_tgt_h, rob_tgt_w);
             report("Wrote s1/s2 robustness masks", 0.986f);
         }
     }
@@ -2426,7 +3378,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     }
 
     prof_mark_memory("burst:end");
-    if (prof_enabled()) {
+    if (prof_enabled() && !work.internal_reference_pass) {
         // Wall time reported separately: the buckets above overlap (async
         // decode/encode threads) and must not be summed against it.
         const double wall = prof_now_ms() - t_burst;
@@ -2454,6 +3406,47 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     }
     prof_written = true;
     report("Done", 1.f);
+    return preview;
+}
+
+Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loader_in,
+                                  const Config& cfg, const std::string& dng_path,
+                                  const ProgressFn& progress, int maxPreviewDim) {
+    // <stem>_reference.dng beside the output: removed first so a file from an earlier run (imports reuse
+    // one output name) is never saved with this one.
+    const fs::path ref_dng = fs::path(dng_path).parent_path() /
+                             (fs::path(dng_path).stem().string() + "_reference.dng");
+    std::error_code ec;
+    fs::remove(ref_dng, ec);
+
+    Config main_cfg = cfg;
+    main_cfg.internal_reference_pass = false;
+    int ref_index = 0;
+    Image preview = process_burst_loader_to_dng_impl(frame_count, loader_in, main_cfg, dng_path, progress,
+                                                     maxPreviewDim, &ref_index);
+    if (preview.h <= 0 || !cfg.robustness_gcam_enabled || !cfg.gcam_save_reference) return preview;
+
+    // Save Reference Frame: the reference alone through the same merge. The merge needs a comparison frame,
+    // so the reference is loaded as both: the copy aligns at zero motion and adds exactly the reference's own
+    // samples, so each output pixel is the reference's value at any weight the copy gets. Same Config, so the
+    // kernels, output size and DNG encoding are the output's; no side files, no profile report.
+    Config rc = main_cfg;
+    rc.internal_reference_pass = true;
+    rc.robustness_save_mask = false;
+    rc.structure_map_save = false;
+    rc.global_prealignment_choose_reference = false;
+    const int ri = ref_index;
+    const RawFrameLoaderFn ref_loader = [&loader_in, ri](int, Config& c, bool is_reference, int crop_h, int crop_w) {
+        return loader_in(ri, c, is_reference, crop_h, crop_w);
+    };
+    // Statuses prefixed so the app shows them as a second step and never reads them as the output's error.
+    const ProgressFn ref_progress = [&progress](const std::string& s, float f) {
+        if (progress) progress("Reference frame: " + s, f);
+    };
+    const Image ref_preview = process_burst_loader_to_dng_impl(2, ref_loader, rc, ref_dng.string(), ref_progress,
+                                                               std::max(1, std::min(maxPreviewDim, 64)), nullptr);
+    if (ref_preview.h <= 0) fs::remove(ref_dng, ec);
+    if (progress) progress(ref_preview.h > 0 ? "Wrote reference frame DNG" : "Reference frame DNG failed", 1.f);
     return preview;
 }
 

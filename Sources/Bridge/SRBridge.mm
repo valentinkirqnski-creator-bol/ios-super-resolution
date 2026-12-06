@@ -456,8 +456,19 @@ static inline void render_python14_pixel(float r, float g, float b,
     sb = to_srgb_gamma(clampf(sb, 0.f, 1.f));
 }
 
+// Pending gyro rigid seed (4 floats/frame: dx,dy,rot,valid), set by +setGyroSeed:
+// and consumed by the next ApplyTuningParams. Static because the seed is runtime
+// capture data, not a tuning scalar, and the process entry points are one-shot.
+static std::vector<float> g_pending_gyro_seed;
+
 static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Config& cfg) {
     if (tuning[@"hdr_mode"]) cfg.hdr_mode = tuning[@"hdr_mode"].boolValue;
+    // Gyro seed is applied even when `tuning` is nil, then cleared (one-shot).
+    if (tuning && tuning[@"gyro_prealign_enabled"])
+        cfg.gyro_prealign_enabled = tuning[@"gyro_prealign_enabled"].boolValue;
+    if (cfg.gyro_prealign_enabled && !g_pending_gyro_seed.empty())
+        cfg.gyro_seed = g_pending_gyro_seed;
+    g_pending_gyro_seed.clear();  // consume: one seed per process call
     if (!tuning) return;
     if (tuning[@"r_t"]) cfg.r_t = tuning[@"r_t"].floatValue;
     if (tuning[@"r_s1"]) cfg.r_s1 = tuning[@"r_s1"].floatValue;
@@ -467,9 +478,18 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     // average at half resolution that Wronski et al. describe. The quad average
     // also constrains displacements to multiples of 2 Bayer pixels, so shifted
     // samples keep coincident colors.
+    if (tuning[@"align_grid_offset_enabled"])
+        cfg.align_grid_offset_enabled = tuning[@"align_grid_offset_enabled"].boolValue;
     if (tuning[@"alignment_grey_fft"])
         cfg.grey_method = tuning[@"alignment_grey_fft"].boolValue
                               ? GreyMethod::FFT : GreyMethod::Decimate;
+    // One toggle: half-res decimate alignment + dense per-pixel flow. Forces the
+    // decimate grey (overriding alignment_grey_fft above) and runs the per-pixel
+    // dense refinement of the plain block-match vectors (no affine).
+    if (tuning[@"decimate_dense_align_enabled"]) {
+        cfg.decimate_dense_align_enabled = tuning[@"decimate_dense_align_enabled"].boolValue;
+        if (cfg.decimate_dense_align_enabled) cfg.grey_method = GreyMethod::Decimate;
+    }
     if (tuning[@"hf_min_texture_snr"])
         cfg.hf_min_texture_snr = tuning[@"hf_min_texture_snr"].floatValue;
     if (tuning[@"flow_regularize_aperture_ratio"])
@@ -482,12 +502,25 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"k_denoise"]) cfg.k_denoise = tuning[@"k_denoise"].floatValue;
     if (tuning[@"k_stretch"]) cfg.k_stretch = tuning[@"k_stretch"].floatValue;
     if (tuning[@"k_shrink"]) cfg.k_shrink = tuning[@"k_shrink"].floatValue;
+    if (tuning[@"kernel_tensor16"]) cfg.kernel_tensor16 = tuning[@"kernel_tensor16"].boolValue;
+    if (tuning[@"frame_drop_enabled"]) cfg.frame_drop_enabled = tuning[@"frame_drop_enabled"].boolValue;
+    if (tuning[@"frame_drop_radius"])
+        cfg.frame_drop_radius = std::max(1, std::min(16, tuning[@"frame_drop_radius"].intValue));
+    if (tuning[@"frame_drop_tile_score"]) cfg.frame_drop_tile_score = tuning[@"frame_drop_tile_score"].floatValue;
+    if (tuning[@"frame_drop_max_bad_pct"]) cfg.frame_drop_max_bad_pct = tuning[@"frame_drop_max_bad_pct"].floatValue;
+    if (tuning[@"frame_drop_min_frames"])
+        cfg.frame_drop_min_frames = std::max(2, tuning[@"frame_drop_min_frames"].intValue);
     if (tuning[@"snr_auto_tune"]) cfg.snr_auto_tune = tuning[@"snr_auto_tune"].boolValue;
     if (tuning[@"alignment_tile_size"]) {
         const int ts = tuning[@"alignment_tile_size"].intValue;
         cfg.alignment_tile_size =
             (ts == 8 || ts == 16 || ts == 32 || ts == 64) ? ts : 0;
     }
+    if (tuning[@"coarsest_search_radius_delta"])
+        cfg.coarsest_search_radius_delta =
+            std::max(-5, std::min(5, tuning[@"coarsest_search_radius_delta"].intValue));
+    if (tuning[@"coarsest_search_radius_fixed4"])
+        cfg.coarsest_search_radius_fixed4 = tuning[@"coarsest_search_radius_fixed4"].boolValue;
     if (tuning[@"global_prealignment_enabled"])
         cfg.global_prealignment_enabled = tuning[@"global_prealignment_enabled"].boolValue;
     if (tuning[@"global_prealignment_choose_reference"])
@@ -508,6 +541,42 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         cfg.robustness_enabled = tuning[@"robustness_enabled"].boolValue;
     if (tuning[@"robustness_save_mask"])
         cfg.robustness_save_mask = tuning[@"robustness_save_mask"].boolValue;
+    if (tuning[@"structure_map_save"])
+        cfg.structure_map_save = tuning[@"structure_map_save"].boolValue;
+    if (tuning[@"cref_enabled"])
+        cfg.cref_enabled = tuning[@"cref_enabled"].boolValue;
+    if (tuning[@"hfnn_enabled"])
+        cfg.hfnn_enabled = tuning[@"hfnn_enabled"].boolValue;
+    if (tuning[@"hfnn_gate"])
+        cfg.hfnn_gate = tuning[@"hfnn_gate"].floatValue;
+    if (tuning[@"hfnn_strictness"])
+        cfg.hfnn_strictness = tuning[@"hfnn_strictness"].floatValue;
+    if (tuning[@"mann_enabled"])
+        cfg.mann_enabled = tuning[@"mann_enabled"].boolValue;
+    if (tuning[@"mann_gate"])
+        cfg.mann_gate = tuning[@"mann_gate"].floatValue;
+    if (tuning[@"mann_strictness"])
+        cfg.mann_strictness = tuning[@"mann_strictness"].floatValue;
+    if (tuning[@"fb_conf_enabled"])
+        cfg.fb_conf_enabled = tuning[@"fb_conf_enabled"].boolValue;
+    if (tuning[@"fb_conf_full"])
+        cfg.fb_conf_full = tuning[@"fb_conf_full"].boolValue;
+    if (tuning[@"fb_conf_tau_px"])
+        cfg.fb_conf_tau_px = tuning[@"fb_conf_tau_px"].floatValue;
+    if (tuning[@"fb_conf_subdiv"])
+        cfg.fb_conf_subdiv = std::max(1, std::min(8, tuning[@"fb_conf_subdiv"].intValue));
+    if (tuning[@"fb_consensus_enabled"])
+        cfg.fb_consensus_enabled = tuning[@"fb_consensus_enabled"].boolValue;
+    if (tuning[@"fb_consensus_tau_px"])
+        cfg.fb_consensus_tau_px = tuning[@"fb_consensus_tau_px"].floatValue;
+    if (tuning[@"fb_conf_along_edges"])
+        cfg.fb_conf_along_edges = tuning[@"fb_conf_along_edges"].boolValue;
+    if (tuning[@"ref_demosaic_fallback"])
+        cfg.ref_demosaic_fallback = tuning[@"ref_demosaic_fallback"].boolValue;
+    if (tuning[@"ref_demosaic_share_lo"])
+        cfg.ref_demosaic_share_lo = tuning[@"ref_demosaic_share_lo"].floatValue;
+    if (tuning[@"ref_demosaic_share_hi"])
+        cfg.ref_demosaic_share_hi = tuning[@"ref_demosaic_share_hi"].floatValue;
     // dng_codec is the current knob (0 = none, 1 = lossless JPEG, 2 = Deflate).
     // dng_lossless_compress is the older boolean and still honoured for saved
     // tuning presets; "lossless" now means the codec that actually earns it.
@@ -555,8 +624,30 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     g_isp = cfg.isp;
     if (tuning[@"align_match_14"])
         cfg.align_match_14 = tuning[@"align_match_14"].boolValue;
+    if (tuning[@"affine_flow_enabled"])
+        cfg.affine_flow_enabled = tuning[@"affine_flow_enabled"].boolValue;
+    if (tuning[@"global_homography_enabled"])
+        cfg.global_homography_enabled = tuning[@"global_homography_enabled"].boolValue;
+    if (tuning[@"isa_prealign_enabled"])
+        cfg.isa_prealign_enabled = tuning[@"isa_prealign_enabled"].boolValue;
+    if (tuning[@"isa_prealign_rot_range_deg"])
+        cfg.isa_prealign_rot_range_deg = tuning[@"isa_prealign_rot_range_deg"].floatValue;
+    if (tuning[@"isa_prealign_refine_dim"])
+        cfg.isa_prealign_refine_dim = tuning[@"isa_prealign_refine_dim"].intValue;
     if (tuning[@"flow_upsample_candidates"])
         cfg.flow_upsample_candidates = tuning[@"flow_upsample_candidates"].boolValue;
+    if (tuning[@"bm_subpixel_enabled"])
+        cfg.bm_subpixel_enabled = tuning[@"bm_subpixel_enabled"].boolValue;
+    if (tuning[@"lk_every_level_enabled"])
+        cfg.lk_every_level_enabled = tuning[@"lk_every_level_enabled"].boolValue;
+    if (tuning[@"halftile_refine_enabled"])
+        cfg.halftile_refine_enabled = tuning[@"halftile_refine_enabled"].boolValue;
+    if (tuning[@"halftile_refine_target_ts"])
+        cfg.halftile_refine_target_ts = tuning[@"halftile_refine_target_ts"].intValue;
+    if (tuning[@"dense_flow_enabled"])
+        cfg.dense_flow_enabled = tuning[@"dense_flow_enabled"].boolValue;
+    if (tuning[@"feat_metric_refine_enabled"])
+        cfg.feat_metric_refine_enabled = tuning[@"feat_metric_refine_enabled"].boolValue;
     if (tuning[@"real_rgb_guide"])
         cfg.real_rgb_guide = tuning[@"real_rgb_guide"].boolValue;
     if (tuning[@"guide_white_balance"])
@@ -565,8 +656,82 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         cfg.guide_color_matrix = tuning[@"guide_color_matrix"].boolValue;
     if (tuning[@"guide_curve"])
         cfg.guide_curve = tuning[@"guide_curve"].intValue;
+    if (tuning[@"robustness_per_channel"])
+        cfg.robustness_per_channel = tuning[@"robustness_per_channel"].boolValue;
+    if (tuning[@"robustness_perceptual_sqrt"])
+        cfg.robustness_perceptual_sqrt = tuning[@"robustness_perceptual_sqrt"].boolValue;
+    if (tuning[@"hf_artifact_removal_enabled"])
+        cfg.hf_artifact_removal_enabled = tuning[@"hf_artifact_removal_enabled"].boolValue;
+    if (tuning[@"hf_variance_loss_threshold"])
+        cfg.hf_variance_loss_threshold = tuning[@"hf_variance_loss_threshold"].floatValue;
+    if (tuning[@"flow_consensus_enabled"])
+        cfg.flow_consensus_enabled = tuning[@"flow_consensus_enabled"].boolValue;
+    if (tuning[@"flow_consensus_reject_px"])
+        cfg.flow_consensus_reject_px = tuning[@"flow_consensus_reject_px"].floatValue;
+    if (tuning[@"flow_consensus_search_radius"])
+        cfg.flow_consensus_search_radius = tuning[@"flow_consensus_search_radius"].intValue;
+    if (tuning[@"flow_consensus_robust_c"])
+        cfg.flow_consensus_robust_c = tuning[@"flow_consensus_robust_c"].floatValue;
+    if (tuning[@"flow_fb_consistency_enabled"])
+        cfg.flow_fb_consistency_enabled = tuning[@"flow_fb_consistency_enabled"].boolValue;
+    if (tuning[@"flow_fb_alpha"])
+        cfg.flow_fb_alpha = tuning[@"flow_fb_alpha"].floatValue;
+    if (tuning[@"flow_fb_beta"])
+        cfg.flow_fb_beta = tuning[@"flow_fb_beta"].floatValue;
     if (tuning[@"motion_geom_reject_enabled"])
         cfg.motion_geom_reject_enabled = tuning[@"motion_geom_reject_enabled"].boolValue;
+    if (tuning[@"robustness_gcam_enabled"])
+        cfg.robustness_gcam_enabled = tuning[@"robustness_gcam_enabled"].boolValue;
+    if (tuning[@"gcam_mult"])       cfg.gcam_mult = tuning[@"gcam_mult"].floatValue;
+    if (tuning[@"gcam_thresh"])     cfg.gcam_thresh = tuning[@"gcam_thresh"].floatValue;
+    if (tuning[@"gcam_boost"])      cfg.gcam_boost = tuning[@"gcam_boost"].floatValue;
+    if (tuning[@"gcam_tex_gate"])   cfg.gcam_tex_gate = tuning[@"gcam_tex_gate"].floatValue;
+    if (tuning[@"gcam_irr_gate"])   cfg.gcam_irr_gate = tuning[@"gcam_irr_gate"].floatValue;
+    if (tuning[@"gcam_green_k"])    cfg.gcam_green_k = tuning[@"gcam_green_k"].floatValue;
+    if (tuning[@"gcam_dilate_soft"]) cfg.gcam_dilate_soft = tuning[@"gcam_dilate_soft"].floatValue;
+    if (tuning[@"gcam_filter_var_scale"]) cfg.gcam_filter_var_scale = tuning[@"gcam_filter_var_scale"].floatValue;
+    // GCam SABRE exact path (active whenever robustness_gcam_enabled).
+    if (tuning[@"gcam_sabre_green_factor"])   cfg.gcam_sabre_green_factor = tuning[@"gcam_sabre_green_factor"].floatValue;
+    if (tuning[@"gcam_sabre_clip_point"])     cfg.gcam_sabre_clip_point = tuning[@"gcam_sabre_clip_point"].floatValue;
+    if (tuning[@"gcam_sabre_k_rgb"])          cfg.gcam_sabre_k_rgb = tuning[@"gcam_sabre_k_rgb"].floatValue;
+    if (tuning[@"gcam_sabre_k_green"])        cfg.gcam_sabre_k_green = tuning[@"gcam_sabre_k_green"].floatValue;
+    if (tuning[@"gcam_sabre_rob_noise"])      cfg.gcam_sabre_rob_noise = tuning[@"gcam_sabre_rob_noise"].floatValue;
+    if (tuning[@"gcam_sabre_mult_rgb"])       cfg.gcam_sabre_mult_rgb = tuning[@"gcam_sabre_mult_rgb"].floatValue;
+    if (tuning[@"gcam_sabre_mult_green"])     cfg.gcam_sabre_mult_green = tuning[@"gcam_sabre_mult_green"].floatValue;
+    if (tuning[@"gcam_sabre_boost"])          cfg.gcam_sabre_boost = tuning[@"gcam_sabre_boost"].floatValue;
+    if (tuning[@"gcam_sabre_boost_var_mult"]) cfg.gcam_sabre_boost_var_mult = tuning[@"gcam_sabre_boost_var_mult"].floatValue;
+    if (tuning[@"gcam_sabre_motion_thresh"])  cfg.gcam_sabre_motion_thresh = tuning[@"gcam_sabre_motion_thresh"].floatValue;
+    if (tuning[@"gcam_sabre_dilate_deadzone"]) cfg.gcam_sabre_dilate_deadzone = tuning[@"gcam_sabre_dilate_deadzone"].floatValue;
+    if (tuning[@"gcam_sabre_dilate_div"])     cfg.gcam_sabre_dilate_div = tuning[@"gcam_sabre_dilate_div"].floatValue;
+    if (tuning[@"gcam_sabre_gpu"])            cfg.gcam_sabre_gpu = tuning[@"gcam_sabre_gpu"].boolValue;
+    if (tuning[@"gcam_sabre_gpu_guide"])      cfg.gcam_sabre_gpu_guide = tuning[@"gcam_sabre_gpu_guide"].boolValue;
+    if (tuning[@"gcam_sabre_raw_res"])        cfg.gcam_sabre_raw_res = tuning[@"gcam_sabre_raw_res"].boolValue;
+    if (tuning[@"gcam_save_reference"])       cfg.gcam_save_reference = tuning[@"gcam_save_reference"].boolValue;
+    if (tuning[@"gcam_sabre_bilinear_upscale"]) cfg.gcam_sabre_bilinear_upscale = tuning[@"gcam_sabre_bilinear_upscale"].boolValue;
+    if (tuning[@"gcam_sabre_min5x5"]) cfg.gcam_sabre_min5x5 = tuning[@"gcam_sabre_min5x5"].boolValue;
+    if (tuning[@"gcam_sabre_merge_res"]) cfg.gcam_sabre_merge_res = tuning[@"gcam_sabre_merge_res"].boolValue;
+    if (tuning[@"gcam_sabre_min_window"])
+        cfg.gcam_sabre_min_window = std::max(1, std::min(31, tuning[@"gcam_sabre_min_window"].intValue));
+    if (tuning[@"gcam_sabre_noise_model"])    cfg.gcam_sabre_noise_model = tuning[@"gcam_sabre_noise_model"].boolValue;
+    if (tuning[@"gcam_sabre_dilate_2x"])      cfg.gcam_sabre_dilate_2x = tuning[@"gcam_sabre_dilate_2x"].boolValue;
+    if (tuning[@"gcam_sabre_rejection_only"]) cfg.gcam_sabre_rejection_only = tuning[@"gcam_sabre_rejection_only"].boolValue;
+    if (tuning[@"gcam_sabre_flow_bilinear"]) cfg.gcam_sabre_flow_bilinear = tuning[@"gcam_sabre_flow_bilinear"].boolValue;
+    if (tuning[@"gcam_structure_match"]) cfg.gcam_structure_match = tuning[@"gcam_structure_match"].boolValue;
+    if (tuning[@"gcam_unblocker_enabled"]) cfg.gcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
+    if (tuning[@"gcam_unblocker_scale"]) cfg.gcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
+    if (tuning[@"gcam_unblocker_offset"]) cfg.gcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
+    if (tuning[@"gcam_structure_tau_strength"]) cfg.gcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;
+    if (tuning[@"gcam_structure_tau_angle"]) cfg.gcam_structure_tau_angle = tuning[@"gcam_structure_tau_angle"].floatValue;
+    if (tuning[@"gcam_structure_noise_k"]) cfg.gcam_structure_noise_k = tuning[@"gcam_structure_noise_k"].floatValue;
+    if (tuning[@"gcam_structure_min_window"]) cfg.gcam_structure_min_window = std::max(1, tuning[@"gcam_structure_min_window"].intValue);
+    if (tuning[@"gcam_sabre_kernel"])        cfg.gcam_sabre_kernel = tuning[@"gcam_sabre_kernel"].boolValue;
+    if (tuning[@"gcam_cov_scale"])           cfg.gcam_cov_scale = tuning[@"gcam_cov_scale"].floatValue;
+    if (tuning[@"robustness_guide_res_bilinear"])
+        cfg.robustness_guide_res_bilinear = tuning[@"robustness_guide_res_bilinear"].boolValue;
+    if (tuning[@"merge_robustness_bilinear"])
+        cfg.merge_robustness_bilinear = tuning[@"merge_robustness_bilinear"].boolValue;
+    if (tuning[@"robustness_bicubic_guide"])
+        cfg.robustness_bicubic_guide = tuning[@"robustness_bicubic_guide"].boolValue;
     if (tuning[@"motion_geom_reject_threshold"])
         cfg.motion_geom_reject_threshold = tuning[@"motion_geom_reject_threshold"].floatValue;
     if (tuning[@"motion_geom_relative"])
@@ -575,8 +740,24 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         cfg.motion_geom_noise_floor_mult = tuning[@"motion_geom_noise_floor_mult"].floatValue;
     if (tuning[@"motion_geom_reject_threshold_relative"])
         cfg.motion_geom_reject_threshold_relative = tuning[@"motion_geom_reject_threshold_relative"].floatValue;
+    if (tuning[@"edge_misalign_enabled"])
+        cfg.edge_misalign_enabled = tuning[@"edge_misalign_enabled"].boolValue;
+    if (tuning[@"edge_misalign_edge_snr"])
+        cfg.edge_misalign_edge_snr = tuning[@"edge_misalign_edge_snr"].floatValue;
+    if (tuning[@"edge_misalign_radius"])
+        cfg.edge_misalign_radius = tuning[@"edge_misalign_radius"].intValue;
+    if (tuning[@"edge_misalign_shift_z"])
+        cfg.edge_misalign_shift_z = tuning[@"edge_misalign_shift_z"].floatValue;
+    if (tuning[@"edge_misalign_ghost_z"])
+        cfg.edge_misalign_ghost_z = tuning[@"edge_misalign_ghost_z"].floatValue;
+    if (tuning[@"edge_misalign_min_conf"])
+        cfg.edge_misalign_min_conf = tuning[@"edge_misalign_min_conf"].floatValue;
     if (tuning[@"align_ambiguous_fallback_enabled"])
         cfg.align_ambiguous_fallback_enabled = tuning[@"align_ambiguous_fallback_enabled"].boolValue;
+    if (tuning[@"frame_discard_enabled"])
+        cfg.frame_discard_enabled = tuning[@"frame_discard_enabled"].boolValue;
+    if (tuning[@"frame_discard_min_fraction"])
+        cfg.frame_discard_min_fraction = tuning[@"frame_discard_min_fraction"].floatValue;
     if (tuning[@"debug_noise_model_disabled"])
         cfg.debug_noise_model_disabled = tuning[@"debug_noise_model_disabled"].boolValue;
     if (tuning[@"kernel_selection_linear"])
@@ -588,11 +769,185 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         cfg.use_neural_robustness = tuning[@"use_neural_robustness"].boolValue;
     if (tuning[@"robustness_refine_nn_enabled"])
         cfg.robustness_refine_nn_enabled = tuning[@"robustness_refine_nn_enabled"].boolValue;
+    if (tuning[@"rob_mask_nn_enabled"])
+        cfg.rob_mask_nn_enabled = tuning[@"rob_mask_nn_enabled"].boolValue;
+    if (tuning[@"robust_nn_enabled"])
+        cfg.robust_nn_enabled = tuning[@"robust_nn_enabled"].boolValue;
+    if (tuning[@"exposure_match_enabled"])
+        cfg.exposure_match_enabled = tuning[@"exposure_match_enabled"].boolValue;
+    if (tuning[@"robust_nn_v15_enabled"])
+        cfg.robust_nn_v15_enabled = tuning[@"robust_nn_v15_enabled"].boolValue;
+    if (tuning[@"robust_nn_reject_below"])
+        cfg.robust_nn_reject_below = tuning[@"robust_nn_reject_below"].floatValue;
+    if (tuning[@"robust_nn_accept_above"])
+        cfg.robust_nn_accept_above = tuning[@"robust_nn_accept_above"].floatValue;
     if (tuning[@"robustness_refine_max_reduction"])
         cfg.robustness_refine_max_reduction = tuning[@"robustness_refine_max_reduction"].floatValue;
     if (tuning[@"robustness_refine_deadzone"])
         cfg.robustness_refine_deadzone = tuning[@"robustness_refine_deadzone"].floatValue;
 }
+
+// ----------------------------------------------------------------------------------------------------------------------
+// SABRE profile: this branch runs the burst algorithm of commit c78f4f5 (FuzeFrame 88759c3 line + per-frame grid offset)
+// in place of the Wronski et al. pipeline, with these settings fixed: 16-Gradient Structure Tensor ON, GCam SABRE
+// Robustness (exact) ON, SABRE Unblocker OFF, Noise Model (Monte-Carlo) ON, GCam 2x Dilation Downsample OFF, Bilinear
+// Upsample Mask to Output (guide-res) OFF, Extra NxN Minimum ON with Min Window Size 5x5, Mask at Input-Frame Resolution
+// (Alg. 6) ON, Mask at Merge-Output Resolution OFF, Run operator on GPU ON, Build Guide on GPU ON. Every other algorithm
+// value is c78f4f5's app default (its TuningParams, through the same ApplyTuningParams mapping). Applied after the app's
+// own tuning, so it overrides the algorithm keys; the JPG look, DNG options and debug saves stay the app's.
+static NSDictionary<NSString *, NSNumber *> *SabreProfile() {
+    static NSDictionary<NSString *, NSNumber *> *d = @{
+        @"affine_flow_enabled": @NO,
+        @"align_ambiguous_fallback_enabled": @NO,
+        @"align_grid_offset_enabled": @YES,
+        @"align_match_14": @NO,
+        @"alignment_grey_fft": @YES,
+        @"alignment_tile_size": @(16),
+        @"bm_subpixel_enabled": @NO,
+        @"coarsest_search_radius_delta": @(0),
+        @"coarsest_search_radius_fixed4": @NO,
+        @"cref_enabled": @NO,
+        @"debug_noise_model_disabled": @NO,
+        @"decimate_dense_align_enabled": @NO,
+        @"dense_flow_enabled": @NO,
+        @"edge_misalign_edge_snr": @(4.0f),
+        @"edge_misalign_enabled": @NO,
+        @"edge_misalign_ghost_z": @(3.0f),
+        @"edge_misalign_min_conf": @(0.0f),
+        @"edge_misalign_radius": @(3),
+        @"edge_misalign_shift_z": @(2.0f),
+        @"exposure_match_enabled": @YES,
+        @"fb_conf_along_edges": @NO,
+        @"fb_conf_enabled": @NO,
+        @"fb_conf_full": @NO,
+        @"fb_conf_subdiv": @(4),
+        @"fb_conf_tau_px": @(0.75f),
+        @"fb_consensus_enabled": @NO,
+        @"fb_consensus_tau_px": @(0.75f),
+        @"feat_metric_refine_enabled": @NO,
+        @"flow_consensus_enabled": @NO,
+        @"flow_consensus_reject_px": @(3.0f),
+        @"flow_fb_alpha": @(0.05f),
+        @"flow_fb_beta": @(1.0f),
+        @"flow_fb_consistency_enabled": @NO,
+        @"flow_regularize_aperture_ratio": @(0.15f),
+        @"flow_reject_1d_ambiguity_ratio": @(1.1f),
+        @"flow_upsample_candidates": @YES,
+        @"frame_discard_enabled": @NO,
+        @"frame_discard_min_fraction": @(0.25f),
+        @"frame_drop_enabled": @NO,
+        @"frame_drop_max_bad_pct": @(0.0f),
+        @"frame_drop_min_frames": @(2),
+        @"frame_drop_radius": @(9),
+        @"frame_drop_tile_score": @(0.7f),
+        @"gcam_boost": @(8.0f),
+        @"gcam_cov_scale": @(1.0f),
+        @"gcam_dilate_soft": @(1.0f),
+        @"gcam_filter_var_scale": @(1.0f),
+        @"gcam_green_k": @(0.0f),
+        @"gcam_irr_gate": @(0.5f),
+        @"gcam_mult": @(1.0f),
+        @"gcam_sabre_bilinear_upscale": @NO,   // fixed setting
+        @"gcam_sabre_boost": @(6.0f),
+        @"gcam_sabre_boost_var_mult": @(25.0f),
+        @"gcam_sabre_clip_point": @(1.0f),
+        @"gcam_sabre_dilate_2x": @NO,   // fixed setting
+        @"gcam_sabre_dilate_deadzone": @(0.2f),
+        @"gcam_sabre_dilate_div": @(2.0f),
+        @"gcam_sabre_flow_bilinear": @NO,
+        @"gcam_sabre_gpu": @YES,   // fixed setting
+        @"gcam_sabre_gpu_guide": @YES,   // fixed setting
+        @"gcam_sabre_green_factor": @(3.0f),
+        @"gcam_sabre_k_green": @(0.211665f),
+        @"gcam_sabre_k_rgb": @(0.0898866f),
+        @"gcam_sabre_kernel": @NO,
+        @"gcam_sabre_merge_res": @NO,   // fixed setting
+        @"gcam_sabre_min5x5": @YES,   // fixed setting
+        @"gcam_sabre_min_window": @(5),   // fixed setting
+        @"gcam_sabre_motion_thresh": @(0.00019236641f),
+        @"gcam_sabre_mult_green": @(0.35f),
+        @"gcam_sabre_mult_rgb": @(0.07f),
+        @"gcam_sabre_noise_model": @YES,   // fixed setting
+        @"gcam_sabre_raw_res": @YES,   // fixed setting
+        @"gcam_sabre_rejection_only": @NO,
+        @"gcam_sabre_rob_noise": @(0.0f),
+        @"gcam_structure_match": @NO,
+        @"gcam_structure_min_window": @(3),
+        @"gcam_structure_noise_k": @(1.0f),
+        @"gcam_structure_tau_angle": @(0.35f),
+        @"gcam_structure_tau_strength": @(0.7f),
+        @"gcam_tex_gate": @(1.5f),
+        @"gcam_thresh": @(0.5f),
+        @"gcam_unblocker_enabled": @NO,   // fixed setting
+        @"gcam_unblocker_offset": @(0.15f),
+        @"gcam_unblocker_scale": @(8.0f),
+        @"global_homography_enabled": @NO,
+        @"global_prealignment_choose_reference": @NO,
+        @"global_prealignment_enabled": @NO,
+        @"global_prealignment_max_shift": @(24),
+        @"global_prealignment_rotation_range_deg": @(0.0f),
+        @"global_prealignment_rotation_step_deg": @(0.25f),
+        @"guide_color_matrix": @NO,
+        @"guide_curve": @(0),
+        @"guide_white_balance": @NO,
+        @"gyro_prealign_enabled": @NO,
+        @"halftile_refine_enabled": @NO,
+        @"halftile_refine_target_ts": @(0),
+        @"hf_artifact_removal_enabled": @NO,
+        @"hf_min_texture_snr": @(4.0f),
+        @"hf_variance_loss_threshold": @(0.75f),
+        @"hfnn_enabled": @NO,
+        @"hfnn_gate": @(0.35f),
+        @"hfnn_strictness": @(0.0f),
+        @"isa_prealign_enabled": @NO,
+        @"isa_prealign_refine_dim": @(384),
+        @"isa_prealign_rot_range_deg": @(3.0f),
+        @"k_denoise": @(1.0f),
+        @"k_detail": @(0.17f),
+        @"k_shrink": @(1.0f),
+        @"k_stretch": @(3.0f),
+        @"kernel_selection_linear": @YES,
+        @"kernel_tensor16": @YES,   // fixed setting
+        @"lk_every_level_enabled": @NO,
+        @"mann_enabled": @NO,
+        @"mann_gate": @(1.0f),
+        @"mann_strictness": @(0.0f),
+        @"merge_arch": @(1),
+        @"merge_robustness_bilinear": @NO,
+        @"motion_geom_noise_floor_mult": @(1.5f),
+        @"motion_geom_reject_enabled": @NO,
+        @"motion_geom_reject_threshold": @(0.0045f),
+        @"motion_geom_reject_threshold_relative": @(0.04f),
+        @"motion_geom_relative": @NO,
+        @"r_Mt": @(0.8f),
+        @"r_s1": @(2.0f),
+        @"r_s2": @(12.0f),
+        @"r_t": @(0.12f),
+        @"real_rgb_guide": @NO,
+        @"ref_demosaic_fallback": @NO,
+        @"ref_demosaic_share_hi": @(0.9f),
+        @"ref_demosaic_share_lo": @(0.5f),
+        @"rob_mask_nn_enabled": @NO,
+        @"robust_nn_accept_above": @(0.9f),
+        @"robust_nn_enabled": @NO,
+        @"robust_nn_reject_below": @(0.2f),
+        @"robust_nn_v15_enabled": @NO,
+        @"robustness_bicubic_guide": @NO,
+        @"robustness_enabled": @YES,   // fixed setting
+        @"robustness_gcam_enabled": @YES,   // fixed setting
+        @"robustness_guide_res_bilinear": @NO,
+        @"robustness_per_channel": @NO,
+        @"robustness_perceptual_sqrt": @NO,
+        @"robustness_raw_resolution_enabled": @NO,
+        @"robustness_refine_deadzone": @(0.05f),
+        @"robustness_refine_max_reduction": @(1.0f),
+        @"robustness_refine_nn_enabled": @NO,
+        @"snr_auto_tune": @NO,
+        @"use_neural_robustness": @NO,
+    };
+    return d;
+}
+static void ApplySabreProfile(Config& cfg) { ApplyTuningParams(SabreProfile(), cfg); }
 
 static std::string NSStringToStd(id value) {
     if (![value isKindOfClass:NSString.class]) return std::string();
@@ -862,6 +1217,13 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
 
     if (is_reference)
         FillReferenceMetadataFromRawFrame(frame, cfg);
+    // This frame's exposure (shutter seconds x ISO) for brightness matching within the burst; 0 = unknown.
+    NSDictionary *frame_exif = EXIFMetadata(DictValue(frame, @"metadata"));
+    const float frame_shutter = FirstNumber(FirstValueForKeys(frame_exif, @[
+        (__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), 0.f);
+    const float frame_iso = FirstNumber(FirstValueForKeys(frame_exif, @[
+        (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f);
+    const float frame_exposure = (frame_shutter > 0.f && frame_iso > 0.f) ? frame_shutter * frame_iso : 0.f;
 
     float maxv = cfg.has_black_levels ? cfg.white_level : 65535.f;
     float site_black[2][2];
@@ -949,7 +1311,10 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // The Metal path cropped inside the kernel, so `img` is already the final
     // extent (or dimensions-only). Only the CPU fallback, which decodes the whole
     // plane, still needs these.
-    if (img.h == out_h && img.w == out_w) return img;
+    if (img.h == out_h && img.w == out_w) {
+        img.exposure = frame_exposure;
+        return img;
+    }
 
     if (cfg.input_crop_zoom > 1.f) {
         const float z = cfg.input_crop_zoom;
@@ -979,6 +1344,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
                 c.at(y, x) = img.at(y, x);
         img = std::move(c);
     }
+    img.exposure = frame_exposure;
     return img;
 }
 
@@ -1448,6 +1814,13 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     return s ? s : @"";
 }
 
++ (void)setGyroSeed:(NSArray<NSNumber *> *)seed {
+    g_pending_gyro_seed.clear();
+    if (seed.count == 0) return;
+    g_pending_gyro_seed.reserve(seed.count);
+    for (NSNumber *n in seed) g_pending_gyro_seed.push_back(n.floatValue);
+}
+
 + (BOOL)processDNGs:(NSArray<NSString *> *)paths
              toPath:(NSString *)outPath
               scale:(float)scale
@@ -1484,6 +1857,7 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.stream_comp_raw_from_loader = true;
 
     ApplyTuningParams(tuning, cfg);
+    ApplySabreProfile(cfg);   // the c78f4f5 algorithm with the fixed settings (SabreProfile)
 
     // HDR mode: stack the imported DNGs with the HDR+ pipeline instead of the
     // super-resolution path, matching what the shutter does in HDR mode. Native
@@ -1550,6 +1924,7 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.num_threads = 0;
     cfg.stream_comp_raw_from_loader = true;
     ApplyTuningParams(tuning, cfg);
+    ApplySabreProfile(cfg);   // the c78f4f5 algorithm with the fixed settings (SabreProfile)
 
     ProgressFn cb = nullptr;
     if (progress) {

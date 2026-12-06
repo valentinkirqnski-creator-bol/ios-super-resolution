@@ -391,7 +391,13 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
             const int fj = x & 1;
             float bl = site_black[fi][fj];
             float denom = site_denom[fi][fj];
-            float v = ((float)raw_image[(top + y) * stride + (left + x)] - bl) / denom;
+            // GCam parity: ExtractBayer adds +1e-4 to the extracted SENSOR value before
+            // the (v-black)/(white-black) normalization and WB gain, so it is a ~1e-7
+            // floor in the normalized [0,1] domain -- "nothing is exactly zero" before
+            // the guide's sqrt / variance / division. Applied here so it propagates to
+            // everything the extracted Bayer feeds (guide, grey/align, merge), as GCam.
+            float sensor = (float)raw_image[(top + y) * stride + (left + x)] + 1e-4f;
+            float v = (sensor - bl) / denom;
             v *= site_wb[fi][fj];
             if (!std::isfinite(v)) v = 0.f;
             // No upper clip. White balance multiplies red by ~2 and blue by
@@ -455,6 +461,9 @@ Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
     if (raw->open_file(path.c_str()) != LIBRAW_SUCCESS) return Image();
     if (raw->unpack() != LIBRAW_SUCCESS) { raw->recycle(); return Image(); }
     Image img = decode_raw_file(*raw, cfg, is_reference, crop_h, crop_w, path);
+    // exposure metadata for brightness matching within a burst (0 = unknown)
+    const double shutter = raw->imgdata.other.shutter, iso = raw->imgdata.other.iso_speed;
+    if (shutter > 0.0 && iso > 0.0) img.exposure = (f32)(shutter * iso);
     raw->recycle();
     return img;
 #else
@@ -502,6 +511,48 @@ std::vector<uint8_t> to_rgba8(const Image& rgb) {
         }
     }
     return out;
+}
+
+
+// Robust brightness of a raw frame: the median of each 2x2 CFA site over the inner 3/4 of the frame
+// (the burst's small motion barely moves that distribution), sampled every 4th quad for speed, plus each
+// site's maximum (a saturation estimate; raw values are pre-white-balanced, so R/B can exceed 1).
+void raw_site_stats(const Image& raw, float med[4], float mx[4]) {
+    for (int s = 0; s < 4; ++s) {
+        const int i = s / 2, j = s % 2;
+        std::vector<float> v;
+        v.reserve((size_t)(raw.h / 8 + 1) * (size_t)(raw.w / 8 + 1));
+        float m = 0.f;
+        for (int y = raw.h / 8 + i; y < raw.h - raw.h / 8; y += 8)
+            for (int x = raw.w / 8 + j; x < raw.w - raw.w / 8; x += 8) {
+                const float p = raw.at(y, x, 0);
+                v.push_back(p);
+                m = std::max(m, p);
+            }
+        mx[s] = m;
+        if (v.empty()) { med[s] = 0.f; continue; }
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        med[s] = v[v.size() / 2];
+    }
+}
+
+// Scales a comparison raw frame by one exposure gain g (Config::exposure_match_enabled). A brightened pixel is
+// capped at cap[site] unless it was already above it. The caller passes each CFA site's SATURATION level
+// (raw values are pre-white-balanced: white = wb[c] / wb[G] per site), so saturated highlights stay saturated and
+// bright areas keep their channel ratios. Do not pass the reference's observed per-site maximum: that is scene
+// content, differs per site, and tints highlights.
+void apply_raw_gain(Image& raw, float g, const float ref_max[4]) {
+    if (raw.c != 1 || !(g > 0.f) || std::fabs(g - 1.f) < 1e-6f) return;
+    for (int s = 0; s < 4; ++s) {
+        const int i = s / 2, j = s % 2;
+        const float cap = ref_max[s];
+        for (int y = i; y < raw.h; y += 2)
+            for (int x = j; x < raw.w; x += 2) {
+                float& p = raw.at(y, x, 0);
+                const float q = p * g;
+                p = (g > 1.f && cap > 0.f && q > cap) ? std::max(p, cap) : q;
+            }
+    }
 }
 
 } // namespace hhsr

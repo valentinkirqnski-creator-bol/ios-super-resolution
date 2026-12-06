@@ -777,21 +777,16 @@ static void ica_refine_level(const Image& ref, const Image& gradx,
             f32 fy = flow.dy(ty, tx);
 
             for (int it = 0; it < n_iter; ++it) {
-                // floor, not trunc. ICA.py uses math.modf + int(), which
-                // truncates toward zero, so a negative displacement such as
-                // -0.25 yields offset 0 and fraction -0.25. bilinear_ica then
-                // evaluates m00 + (m01 - m00) * (-0.25): the right position, but
-                // reached by extrapolating from the pair to the RIGHT of it
-                // instead of interpolating from the pair that straddles it.
-                //
-                // Positive displacements interpolate, negative ones extrapolate,
-                // so the converged sub-pixel flow differs by direction. Measured
-                // on a synthetic shift at ts=16: 0.075px of spread between +0.75
-                // and -0.75, against 0.0025px with floor. It does not reduce the
-                // peak error -- both variants carry the same ~0.11px bilinear
-                // shrinkage toward zero -- but it makes that error symmetric, so
-                // frames drifting left and right land consistently rather than
-                // scattering by direction.
+                // floor, NOT 460's trunc. ICA.py uses math.modf + int(), which
+                // truncates toward zero: a negative displacement such as -2.05
+                // then gives offset -2 and fraction -0.05, and the bilinear sample
+                // EXTRAPOLATES from the pair to the right instead of interpolating
+                // the straddling pair. The fixed point is biased: measured on exact
+                // even-pixel shifted copies of a real frame, -2 / -4 px came out at
+                // median -2.05 / -4.08 (10% of tiles -2.23 / -4.25) while positive
+                // shifts were exact, offsetting the merge ~0.07 raw px and softening
+                // it ~3%. floor makes +/- symmetric (exact to +-0.01 px). Metal
+                // twins: ica_kernel_* in HHSRKernels.metal.
                 const f32 base_x = std::floor(fx);
                 const f32 base_y = std::floor(fy);
                 f32 frac_x = fx - base_x;
@@ -1015,14 +1010,17 @@ static FlowField upscale_flow_460(const Image& ref, const Image& moving,
             // every level and every shipped configuration -- circular padding
             // only guarantees divisibility at level 0.
             //
-            // Those uncovered tiles form a strip along the bottom and right
-            // edges. They used to be reset to zero motion, which the finest
-            // level could not recover: its search radius is 1, so a burst with
-            // any real handheld motion left that strip unaligned. Clamping to
-            // the nearest covered coarse tile hands them the neighbouring
-            // estimate instead, and the three-candidate test below still
-            // re-verifies it against the image. upscale_flow(), the sibling
-            // above, has always clamped.
+            // 460-parity: those uncovered bottom/right-strip tiles get ZERO
+            // motion, exactly as cuda_upsample_alignments (block_matching.py:
+            // 298-302) does. (A clamp-to-nearest-covered-tile variant recovered
+            // that strip better -- the finest level's search radius is 1 and
+            // cannot fix a zeroed strip -- but 460 does not do it, so matching
+            // the reference means leaving the strip at zero.)
+            if (tx >= repeat_factor * in.nx || ty >= repeat_factor * in.ny) {
+                out.dx(ty, tx) = 0.f;
+                out.dy(ty, tx) = 0.f;
+                continue;
+            }
             const int prev_x = std::min(tx / repeat_factor, in.nx - 1);
             const int prev_y = std::min(ty / repeat_factor, in.ny - 1);
             const int ups_x = tx % repeat_factor;
@@ -1124,6 +1122,17 @@ struct RefIcaBurstCache {
 };
 static RefIcaBurstCache g_ref_ica_cache;
 
+FlowField block_match_coarse(const Image& ref, const Image& moving, int tile_size,
+                             int search_radius, const Config& cfg) {
+    FlowField flow;
+    if (tile_size <= 0 || ref.h < tile_size || ref.w < tile_size ||
+        moving.h != ref.h || moving.w != ref.w)
+        return flow;
+    flow = FlowField(ref.h / tile_size, ref.w / tile_size);   // zero initial flow
+    block_match_level_L2(ref, moving, tile_size, search_radius, flow, cfg, cfg.num_threads);
+    return flow;
+}
+
 void clear_align_ref_ica_cache() {
     g_ref_ica_cache = {};
 #ifdef __APPLE__
@@ -1161,9 +1170,982 @@ FlowField make_global_initial_flow(int ny, int nx, int tile_size, int abs_factor
     return flow;
 }
 
+// ---- sub-pixel block matching (Config::bm_subpixel_enabled) -----------------
+//
+// HDR+'s quadratic sub-pixel refinement (Hasinoff et al. 2016, supplement):
+// recompute the 3x3 L2 cost neighbourhood around each tile's chosen integer
+// shift and fit the least-squares quadratic
+//
+//   f(x,y) = a x^2 + b y^2 + c xy + d x + e y + g      over x,y in {-1,0,1}
+//
+// whose analytic minimum mu = -H^-1 grad (H = [2a c; c 2b], grad = (d,e)) is the
+// sub-pixel offset. Safeguards per HDR+: the fit is used only when every cost in
+// the window is finite/in-bounds and H is positive definite, and mu is clamped
+// to [-1,1]; otherwise the integer shift stands. The refined value replaces any
+// fractional carry in the seed -- it is a MEASURED sub-pixel position around the
+// integer centre the search actually evaluated. 460-main removed this step
+// because final ICA supersedes it at the finest level; its value in this port is
+// between levels, where integer quantisation is amplified by the upsample factor.
+void bm_subpixel_refine_level(const Image& ref, const Image& moving,
+                              int tile_size, FlowField& flow,
+                              int num_threads) {
+    const int ny = flow.ny, nx = flow.nx, ts = tile_size;
+    if (ny <= 0 || nx <= 0 || ts <= 0 || flow.flow.empty()) return;
+    parallel_rows(ny, num_threads, [&](int ty) {
+        for (int tx = 0; tx < nx; ++tx) {
+            const int oy = ty * ts, ox = tx * ts;
+            const int bx = cuda_round_to_int(flow.dx(ty, tx));
+            const int by = cuda_round_to_int(flow.dy(ty, tx));
+            f32 D[3][3];
+            bool ok = true;
+            for (int i = -1; i <= 1 && ok; ++i) {
+                for (int j = -1; j <= 1 && ok; ++j) {
+                    f32 acc = 0.f;
+                    for (int v = 0; v < ts && ok; ++v) {
+                        const int ry = oy + v;
+                        if (ry >= ref.h) { ok = false; break; }
+                        const int myy = ry + by + i;
+                        if (myy < 0 || myy >= moving.h) { ok = false; break; }
+                        for (int u = 0; u < ts; ++u) {
+                            const int rx = ox + u;
+                            if (rx >= ref.w) { ok = false; break; }
+                            const int mxx = rx + bx + j;
+                            if (mxx < 0 || mxx >= moving.w) { ok = false; break; }
+                            const f32 d = ref.at(ry, rx) - moving.at(myy, mxx);
+                            acc += d * d;
+                        }
+                    }
+                    D[i + 1][j + 1] = acc;
+                }
+            }
+            if (!ok) continue;
+            f32 S0 = 0.f, Sx = 0.f, Sy = 0.f, Sxx = 0.f, Syy = 0.f, Sxy = 0.f;
+            for (int i = -1; i <= 1; ++i)
+                for (int j = -1; j <= 1; ++j) {
+                    const f32 val = D[i + 1][j + 1];
+                    S0 += val;
+                    Sx += (f32)j * val;       Sy += (f32)i * val;
+                    Sxx += (f32)(j * j) * val; Syy += (f32)(i * i) * val;
+                    Sxy += (f32)(i * j) * val;
+                }
+            // Closed-form LS solution on the symmetric 3x3 design.
+            const f32 d1 = Sx / 6.f, e1 = Sy / 6.f, c1 = Sxy / 4.f;
+            const f32 T = (3.f * (Sxx + Syy) - 4.f * S0) / 6.f;   // a + b
+            const f32 a1 = 0.5f * T + 0.25f * (Sxx - Syy);
+            const f32 b1 = 0.5f * T - 0.25f * (Sxx - Syy);
+            const f32 det = 4.f * a1 * b1 - c1 * c1;              // det(H)
+            if (!(a1 > 0.f) || !(det > 0.f)) continue;            // not a PD minimum
+            f32 mux = -(2.f * b1 * d1 - c1 * e1) / det;
+            f32 muy = (c1 * d1 - 2.f * a1 * e1) / det;
+            if (!std::isfinite(mux) || !std::isfinite(muy)) continue;
+            mux = std::min(std::max(mux, -1.f), 1.f);             // HDR+ range clamp
+            muy = std::min(std::max(muy, -1.f), 1.f);
+            flow.dx(ty, tx) = (f32)bx + mux;
+            flow.dy(ty, tx) = (f32)by + muy;
+        }
+    });
+}
+
+// ---- fresh per-level Lucas-Kanade (Config::lk_every_level_enabled) ----------
+//
+// Independent implementation (not the 1.4 ica_every_level path): per tile,
+// refine the translation d by inverse-compositional Gauss-Newton against this
+// pyramid level's pixels, minimising sum (moving(p + d) - ref(p))^2.
+//
+//   - Template gradients: NORMALIZED central differences of the reference,
+//     g = (ref(p+1) - ref(p-1)) / 2, so Gauss-Newton steps are full-size.
+//   - The 2x2 Hessian H = sum g g^T comes from the reference alone (the
+//     inverse-compositional property), computed once per tile, with Levenberg
+//     damping lambda = 1e-4 * tr(H) so an aperture-limited tile's weak
+//     direction stays at its seed instead of being flung by a near-singular
+//     solve.
+//   - Each iteration samples the moving image by clamped bilinear at p + d,
+//     accumulates b = -sum g * (mov - ref), steps d += H^-1 b, with the step
+//     clamped to +-1.5 px (the refinement polishes a verified seed; it must
+//     not wander out of the region block matching actually evaluated).
+//   - Accept gate: the tile's mean per-pixel SSD must IMPROVE over the seed
+//     (with >= 3/4 of the seed's coverage), else the tile reverts -- no tile
+//     can leave this function worse than block matching left it.
+//
+// Runs at EVERY level, immediately after the block match and before the
+// upscale multiplies whatever error is left by the upsample factor.
+void lk_refine_level_fresh(const Image& ref, const Image& moving,
+                           int tile_size, FlowField& flow, int n_iter,
+                           int num_threads) {
+    const int ny = flow.ny, nx = flow.nx, ts = tile_size;
+    if (ny <= 0 || nx <= 0 || ts <= 0 || flow.flow.empty()) return;
+    if (ref.data.size() != (size_t)ref.h * ref.w * ref.c ||
+        moving.data.size() != (size_t)moving.h * moving.w * moving.c)
+        return;
+    const int iters = std::max(1, n_iter);
+
+    auto sample_bilin = [](const Image& img, f32 y, f32 x) -> f32 {
+        y = std::min(std::max(y, 0.f), (f32)(img.h - 1));
+        x = std::min(std::max(x, 0.f), (f32)(img.w - 1));
+        const int y0 = (int)y, x0 = (int)x;
+        const int y1 = std::min(y0 + 1, img.h - 1);
+        const int x1 = std::min(x0 + 1, img.w - 1);
+        const f32 fy = y - (f32)y0, fx = x - (f32)x0;
+        const f32 top = img.at(y0, x0) + (img.at(y0, x1) - img.at(y0, x0)) * fx;
+        const f32 bot = img.at(y1, x0) + (img.at(y1, x1) - img.at(y1, x0)) * fx;
+        return top + (bot - top) * fy;
+    };
+    auto grad_at = [&](int y, int x, f32& gx, f32& gy) {
+        const int xl = std::max(0, x - 1), xr = std::min(ref.w - 1, x + 1);
+        const int yu = std::max(0, y - 1), yd = std::min(ref.h - 1, y + 1);
+        gx = 0.5f * (ref.at(y, xr) - ref.at(y, xl));
+        gy = 0.5f * (ref.at(yd, x) - ref.at(yu, x));
+    };
+
+    const bool fb_marks = flow.has_fb_marks();
+    parallel_rows(ny, num_threads, [&](int ty) {
+        for (int tx = 0; tx < nx; ++tx) {
+            // FB-corrected tiles keep their consensus vector: pixel evidence is
+            // exactly what the FB replacement overruled (the wrong minimum
+            // scores BETTER photometrically on these tiles), so a fresh LK
+            // polish would pull them back and its gate would approve it. Marks
+            // only exist on a post-FB field, so the per-level use of this
+            // function (which runs before FB) is unaffected.
+            if (fb_marks && flow.fb_mark(ty, tx)) continue;
+            const int oy = ty * ts, ox = tx * ts;
+            if (oy >= ref.h || ox >= ref.w) continue;
+            const f32 seed_x = flow.dx(ty, tx), seed_y = flow.dy(ty, tx);
+            f32 dx = seed_x, dy = seed_y;
+
+            // Template Hessian (fixed across iterations).
+            f32 Sxx = 0.f, Sxy = 0.f, Syy = 0.f;
+            for (int v = 0; v < ts; ++v) {
+                const int py = oy + v;
+                if (py >= ref.h) break;
+                for (int u = 0; u < ts; ++u) {
+                    const int px = ox + u;
+                    if (px >= ref.w) break;
+                    f32 gx, gy;
+                    grad_at(py, px, gx, gy);
+                    Sxx += gx * gx; Sxy += gx * gy; Syy += gy * gy;
+                }
+            }
+            const f32 lm = 1e-4f * (Sxx + Syy) + 1e-12f;
+            const f32 h00 = Sxx + lm, h11 = Syy + lm, h01 = Sxy;
+            const f32 det = h00 * h11 - h01 * h01;
+            if (!(det > 0.f)) continue;
+            const f32 idet = 1.f / det;
+
+            // Mean per-pixel SSD of a displacement (out-of-frame samples skipped).
+            auto tile_cost = [&](f32 ddx, f32 ddy, int& n_valid) -> f32 {
+                f32 ssd = 0.f; n_valid = 0;
+                for (int v = 0; v < ts; ++v) {
+                    const int py = oy + v;
+                    if (py >= ref.h) break;
+                    const f32 wy = (f32)py + ddy;
+                    if (wy < 0.f || wy > (f32)(moving.h - 1)) continue;
+                    for (int u = 0; u < ts; ++u) {
+                        const int px = ox + u;
+                        if (px >= ref.w) break;
+                        const f32 wx = (f32)px + ddx;
+                        if (wx < 0.f || wx > (f32)(moving.w - 1)) continue;
+                        const f32 r = sample_bilin(moving, wy, wx) - ref.at(py, px);
+                        ssd += r * r;
+                        ++n_valid;
+                    }
+                }
+                return (n_valid > 0) ? ssd / (f32)n_valid
+                                     : std::numeric_limits<f32>::infinity();
+            };
+            int n_seed = 0;
+            const f32 cost_seed = tile_cost(seed_x, seed_y, n_seed);
+            if (n_seed < ts * ts / 4) continue;
+
+            for (int it = 0; it < iters; ++it) {
+                f32 bx = 0.f, by = 0.f;
+                for (int v = 0; v < ts; ++v) {
+                    const int py = oy + v;
+                    if (py >= ref.h) break;
+                    const f32 wy = (f32)py + dy;
+                    if (wy < 0.f || wy > (f32)(moving.h - 1)) continue;
+                    for (int u = 0; u < ts; ++u) {
+                        const int px = ox + u;
+                        if (px >= ref.w) break;
+                        const f32 wx = (f32)px + dx;
+                        if (wx < 0.f || wx > (f32)(moving.w - 1)) continue;
+                        const f32 r = sample_bilin(moving, wy, wx) - ref.at(py, px);
+                        f32 gx, gy;
+                        grad_at(py, px, gx, gy);
+                        bx -= gx * r;
+                        by -= gy * r;
+                    }
+                }
+                f32 sx = idet * (h11 * bx - h01 * by);
+                f32 sy = idet * (-h01 * bx + h00 * by);
+                if (!std::isfinite(sx) || !std::isfinite(sy)) { dx = seed_x; dy = seed_y; break; }
+                const f32 mag = std::sqrt(sx * sx + sy * sy);
+                if (mag > 1.5f) { sx *= 1.5f / mag; sy *= 1.5f / mag; }
+                dx += sx; dy += sy;
+            }
+
+            int n_new = 0;
+            const f32 cost_new = tile_cost(dx, dy, n_new);
+            // Same relative margin as the affine refine: a noise-level win must
+            // not move a tile that block matching already placed correctly.
+            if (std::isfinite(cost_new) && n_new * 4 >= n_seed * 3 &&
+                cost_new < 0.98f * cost_seed) {
+                flow.dx(ty, tx) = dx;
+                flow.dy(ty, tx) = dy;
+            }
+            // else: keep the block-match seed.
+        }
+    });
+}
+
+// ---- measured per-tile affine (Config::affine_flow_enabled) -----------------
+//
+// fit_affine INFERS the Jacobian by differentiating the measured per-tile
+// TRANSLATIONS across a neighbour window -- a smoothed finite difference that is
+// fine for slow global rotation but smears across depth discontinuities and
+// inherits every block-match error in the window. This refines each tile's full
+// 6-DOF warp AGAINST THE PIXELS instead (inverse-compositional Gauss-Newton):
+//
+//   W(p) = p + d + J*off(p),  off(p) = p/ts - 0.5 - tile   (centred tile units,
+//                                      FlowField::sample_affine's convention)
+//
+// seeded by the tile's translation d and fit_affine's J, so rotation / zoom /
+// perspective and locally-planar parallax are genuinely measured rather than
+// approximated from neighbours. The six steepest-descent images are
+// [gx, gy, gx*ox, gx*oy, gy*ox, gy*oy] from the REFERENCE gradients. A tile is
+// accepted only if its mean per-pixel SSD against the moving grey IMPROVES over
+// the seed, so no tile can leave this function worse than fit_affine left it.
+//
+// The gradients are the same unnormalised central differences the 2-DOF ICA
+// uses (2x dI/dx), which halves each Gauss-Newton step; the iteration count is
+// doubled to compensate (1-(1/2)^n of the true step is recovered after n).
+void affine_ica_refine(FlowField& flow, const Image& ref_grey,
+                       const Image& moving_grey, const Config& cfg,
+                       int tile_size) {
+    if (!cfg.affine_flow_enabled) return;
+    if (flow.ny <= 0 || flow.nx <= 0 || flow.flow.empty() || tile_size <= 0) return;
+    // Host pixels required on both sides; on the resident GPU path a grey can be
+    // header-only, in which case the inferred fit (pipeline fallback) stands.
+    if (ref_grey.data.size() != (size_t)ref_grey.h * ref_grey.w * ref_grey.c ||
+        moving_grey.data.size() !=
+            (size_t)moving_grey.h * moving_grey.w * moving_grey.c)
+        return;
+
+    flow.fit_affine();            // seed J (and the fallback if a tile reverts)
+    if (!flow.has_affine()) return;
+
+    const Image gx = compute_sobel_gradx(ref_grey);
+    const Image gy = compute_sobel_grady(ref_grey);
+    const int ts = tile_size;
+    const int n_iter = std::max(3, cfg.ica_n_iter * 2);
+    const f32 jmax = 2.f;        // same absolute clamp as fit_affine
+    const f32 dstep_max = 1.f;   // translation update per iteration, grey px
+    const f32 jstep_max = 0.5f;  // Jacobian update per iteration, tile units
+
+    auto sample_bilin = [](const Image& img, f32 y, f32 x) -> f32 {
+        y = std::min(std::max(y, 0.f), (f32)(img.h - 1));
+        x = std::min(std::max(x, 0.f), (f32)(img.w - 1));
+        const int y0 = (int)y, x0 = (int)x;
+        const int y1 = std::min(y0 + 1, img.h - 1);
+        const int x1 = std::min(x0 + 1, img.w - 1);
+        const f32 fy = y - (f32)y0, fx = x - (f32)x0;
+        const f32 top = img.at(y0, x0) + (img.at(y0, x1) - img.at(y0, x0)) * fx;
+        const f32 bot = img.at(y1, x0) + (img.at(y1, x1) - img.at(y1, x0)) * fx;
+        return top + (bot - top) * fy;
+    };
+
+    const bool fb_marks = flow.has_fb_marks();
+    parallel_rows(flow.ny, cfg.num_threads, [&](int ty) {
+        for (int tx = 0; tx < flow.nx; ++tx) {
+            const int oy = ty * ts, ox = tx * ts;
+            if (oy >= ref_grey.h || ox >= ref_grey.w) continue;
+            // FB-corrected tiles keep their consensus vector: the replacement
+            // deliberately overrides pixel evidence (the wrong correspondence
+            // scores BETTER photometrically on these ambiguous tiles -- that is
+            // how block matching lost them), so running IC-GN here would walk
+            // back into the wrong minimum and the 2% gate would approve it.
+            // Their J stays the fit_affine neighbour-inferred one, which is
+            // consensus-consistent by construction.
+            if (fb_marks && flow.fb_mark(ty, tx)) continue;
+            f32* J = &flow.affine_jac[((size_t)ty * flow.nx + tx) * 4];
+            f32 th[6] = {flow.dx(ty, tx), flow.dy(ty, tx), J[0], J[1], J[2], J[3]};
+            const f32 seed[6] = {th[0], th[1], th[2], th[3], th[4], th[5]};
+
+            // Mean per-pixel SSD of a parameter vector; pixels whose warp leaves
+            // the moving frame are not scored (counted via n_valid).
+            auto tile_cost = [&](const f32 t[6], int& n_valid) -> f32 {
+                f32 ssd = 0.f; n_valid = 0;
+                for (int i = 0; i < ts; ++i) {
+                    const int py = oy + i;
+                    if (py >= ref_grey.h) break;
+                    const f32 offy = (f32)py / (f32)ts - 0.5f - (f32)ty;
+                    for (int j = 0; j < ts; ++j) {
+                        const int px = ox + j;
+                        if (px >= ref_grey.w) break;
+                        const f32 offx = (f32)px / (f32)ts - 0.5f - (f32)tx;
+                        const f32 wx = (f32)px + t[0] + t[2] * offx + t[3] * offy;
+                        const f32 wy = (f32)py + t[1] + t[4] * offx + t[5] * offy;
+                        if (wx < 0.f || wx > (f32)(moving_grey.w - 1) ||
+                            wy < 0.f || wy > (f32)(moving_grey.h - 1))
+                            continue;
+                        const f32 r = sample_bilin(moving_grey, wy, wx) -
+                                      ref_grey.at(py, px);
+                        ssd += r * r;
+                        ++n_valid;
+                    }
+                }
+                return (n_valid > 0) ? ssd / (f32)n_valid
+                                     : std::numeric_limits<f32>::infinity();
+            };
+
+            int n_seed = 0;
+            const f32 cost_seed = tile_cost(th, n_seed);
+            if (n_seed < ts * ts / 4) continue;   // mostly out of frame: keep seed
+
+            for (int it = 0; it < n_iter; ++it) {
+                f32 H[36] = {0.f};
+                f32 B[6] = {0.f};
+                for (int i = 0; i < ts; ++i) {
+                    const int py = oy + i;
+                    if (py >= ref_grey.h) break;
+                    const f32 offy = (f32)py / (f32)ts - 0.5f - (f32)ty;
+                    for (int j = 0; j < ts; ++j) {
+                        const int px = ox + j;
+                        if (px >= ref_grey.w) break;
+                        const f32 offx = (f32)px / (f32)ts - 0.5f - (f32)tx;
+                        const f32 wx = (f32)px + th[0] + th[2] * offx + th[3] * offy;
+                        const f32 wy = (f32)py + th[1] + th[4] * offx + th[5] * offy;
+                        if (wx < 0.f || wx > (f32)(moving_grey.w - 1) ||
+                            wy < 0.f || wy > (f32)(moving_grey.h - 1))
+                            continue;
+                        const f32 gxx = gx.at(py, px), gyy = gy.at(py, px);
+                        const f32 sd[6] = {gxx, gyy, gxx * offx, gxx * offy,
+                                           gyy * offx, gyy * offy};
+                        const f32 gradt =
+                            sample_bilin(moving_grey, wy, wx) - ref_grey.at(py, px);
+                        for (int a = 0; a < 6; ++a) {
+                            B[a] -= sd[a] * gradt;
+                            for (int b = a; b < 6; ++b)
+                                H[a * 6 + b] += sd[a] * sd[b];
+                        }
+                    }
+                }
+                // Symmetrise + Levenberg damping relative to the diagonal, so a
+                // texture-poor direction (aperture) stays at its seed instead of
+                // being flung by a near-singular solve.
+                f32 tr = 0.f;
+                for (int a = 0; a < 6; ++a) tr += H[a * 6 + a];
+                const f32 lm = 1e-4f * tr + 1e-12f;
+                for (int a = 0; a < 6; ++a) {
+                    H[a * 6 + a] += lm;
+                    for (int b = 0; b < a; ++b) H[a * 6 + b] = H[b * 6 + a];
+                }
+                // Gaussian elimination with partial pivoting on [H | B].
+                f32 dlt[6];
+                bool ok = true;
+                {
+                    f32 A[36]; f32 rhs[6];
+                    std::copy(H, H + 36, A);
+                    std::copy(B, B + 6, rhs);
+                    for (int col = 0; col < 6 && ok; ++col) {
+                        int piv = col; f32 pv = std::fabs(A[col * 6 + col]);
+                        for (int r = col + 1; r < 6; ++r)
+                            if (std::fabs(A[r * 6 + col]) > pv) {
+                                pv = std::fabs(A[r * 6 + col]); piv = r;
+                            }
+                        if (pv < 1e-20f) { ok = false; break; }
+                        if (piv != col) {
+                            for (int c2 = 0; c2 < 6; ++c2)
+                                std::swap(A[col * 6 + c2], A[piv * 6 + c2]);
+                            std::swap(rhs[col], rhs[piv]);
+                        }
+                        const f32 inv = 1.f / A[col * 6 + col];
+                        for (int r = col + 1; r < 6; ++r) {
+                            const f32 f = A[r * 6 + col] * inv;
+                            if (f == 0.f) continue;
+                            for (int c2 = col; c2 < 6; ++c2)
+                                A[r * 6 + c2] -= f * A[col * 6 + c2];
+                            rhs[r] -= f * rhs[col];
+                        }
+                    }
+                    if (ok) {
+                        for (int r = 5; r >= 0; --r) {
+                            f32 s = rhs[r];
+                            for (int c2 = r + 1; c2 < 6; ++c2)
+                                s -= A[r * 6 + c2] * dlt[c2];
+                            dlt[r] = s / A[r * 6 + r];
+                        }
+                    }
+                }
+                if (!ok) break;
+                auto clampv = [](f32 v, f32 m) {
+                    return v < -m ? -m : (v > m ? m : v);
+                };
+                th[0] += clampv(dlt[0], dstep_max);
+                th[1] += clampv(dlt[1], dstep_max);
+                for (int a = 2; a < 6; ++a)
+                    th[a] = clampv(th[a] + clampv(dlt[a], jstep_max), jmax);
+                bool fin = true;
+                for (int a = 0; a < 6; ++a) fin = fin && std::isfinite(th[a]);
+                if (!fin) { std::copy(seed, seed + 6, th); break; }
+            }
+
+            // Accept only a measured improvement over the seed (per valid pixel,
+            // and without losing a large part of the tile's coverage).
+            int n_new = 0;
+            const f32 cost_new = tile_cost(th, n_new);
+            // Relative margin, not any-improvement: on a near-still burst the
+            // true J is ~0 and a noise-level SSD win would otherwise accept a
+            // spurious Jacobian whose edge pixels then disagree with the
+            // neighbouring tiles -- a thin dark/colored seam along the tile
+            // side. A genuine within-tile correction improves the tile far
+            // beyond 2%.
+            if (std::isfinite(cost_new) && n_new * 4 >= n_seed * 3 &&
+                cost_new < 0.98f * cost_seed) {
+                flow.dx(ty, tx) = th[0];
+                flow.dy(ty, tx) = th[1];
+                J[0] = th[2]; J[1] = th[3]; J[2] = th[4]; J[3] = th[5];
+            }
+            // else: keep the block-match translation and fit_affine's J.
+        }
+    });
+}
+
+// ---- dense per-pixel optical flow (Config::dense_flow_enabled) ---------------
+
+// Separable windowed box sum with replicate (edge-clamp) borders, so the
+// support is a constant (2r+1)^2 at every pixel -- the structure tensor and the
+// gradient-weighted RHS then share the same support exactly.
+static void box_sum_sep(const std::vector<f32>& in, int h, int w, int r,
+                        std::vector<f32>& out, int num_threads) {
+    std::vector<f32> tmp((size_t)h * w);
+    auto cl = [](int v, int hi) { return v < 0 ? 0 : (v >= hi ? hi - 1 : v); };
+    parallel_rows(h, num_threads, [&](int y) {
+        const f32* row = &in[(size_t)y * w];
+        f32* to = &tmp[(size_t)y * w];
+        double s = 0.0;
+        for (int k = -r; k <= r; ++k) s += row[cl(k, w)];
+        to[0] = (f32)s;
+        for (int x = 1; x < w; ++x) {
+            s += row[cl(x + r, w)] - row[cl(x - r - 1, w)];
+            to[x] = (f32)s;
+        }
+    });
+    out.assign((size_t)h * w, 0.f);
+    parallel_rows(w, num_threads, [&](int x) {
+        double s = 0.0;
+        for (int k = -r; k <= r; ++k) s += tmp[(size_t)cl(k, h) * w + x];
+        out[(size_t)0 * w + x] = (f32)s;
+        for (int y = 1; y < h; ++y) {
+            s += tmp[(size_t)cl(y + r, h) * w + x] - tmp[(size_t)cl(y - r - 1, h) * w + x];
+            out[(size_t)y * w + x] = (f32)s;
+        }
+    });
+}
+
+// 3x3 component-wise median of a packed (dx,dy) field, replicate borders.
+static void median3x3_flow(std::vector<f32>& d, int h, int w, int num_threads) {
+    std::vector<f32> src = d;
+    auto cl = [](int v, int hi) { return v < 0 ? 0 : (v >= hi ? hi - 1 : v); };
+    parallel_rows(h, num_threads, [&](int y) {
+        for (int x = 0; x < w; ++x) {
+            f32 vx[9], vy[9]; int n = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const size_t s = (size_t)cl(y + dy, h) * w + cl(x + dx, w);
+                    vx[n] = src[s * 2 + 0]; vy[n] = src[s * 2 + 1]; ++n;
+                }
+            std::nth_element(vx, vx + 4, vx + 9);
+            std::nth_element(vy, vy + 4, vy + 9);
+            d[((size_t)y * w + x) * 2 + 0] = vx[4];
+            d[((size_t)y * w + x) * 2 + 1] = vy[4];
+        }
+    });
+}
+
+// Windowed inverse-compositional Lucas-Kanade producing ONE displacement per
+// grey pixel, seeded from the finalized tile/affine flow so it starts in the
+// correct pyramidal basin (no large-motion failure) and only resolves the
+// within-tile variation the per-tile / affine / half-tile models cannot carry.
+//
+// Per grey pixel p the flow d minimises  sum_{q in W(p)} [M(q+d) - R(q)]^2 over
+// a (2r+1)^2 window, using the REFERENCE gradients as the steepest-descent
+// images (the Lucas-Kanade gradient approximation). The structure tensor
+// A = sum_W [gx^2 gxgy; gxgy gy^2] is built ONCE; each iteration warps M by the
+// current per-pixel flow, forms the windowed b = sum_W grad*(M(q+d)-R(q)) and
+// steps d += -A^-1 b.
+//
+// APERTURE HANDLING is explicit: A is eigendecomposed per pixel and the step is
+// taken ONLY along eigen-directions whose eigenvalue clears a noise-scaled
+// floor. On a straight edge the tangential eigenvalue is ~0, so that component
+// keeps its seed (no sliding along the edge); in a flat region both are below
+// the floor and the pixel keeps the seed entirely -- the field never drifts
+// where the image cannot constrain it. A 3x3 median between iterations removes
+// isolated outliers (standard for dense LK). Runs on the GREY image; the result
+// is stored grey-resolution with the raw/grey scale so the merge/robustness
+// sample it in raw coords (FlowField::sample_dense).
+void dense_lk_refine(FlowField& flow, const Image& ref_grey,
+                     const Image& comp_grey, const Config& cfg,
+                     int raw_tile_size, int raw_h, int raw_w) {
+    if (!cfg.dense_flow_enabled) return;
+    if (flow.ny <= 0 || flow.nx <= 0 || flow.flow.empty() || raw_tile_size <= 0) return;
+    if (ref_grey.data.size() != (size_t)ref_grey.h * ref_grey.w * ref_grey.c ||
+        comp_grey.data.size() != (size_t)comp_grey.h * comp_grey.w * comp_grey.c)
+        return;
+    const int h = ref_grey.h, w = ref_grey.w;
+    if (h < 3 || w < 3 || comp_grey.h != h || comp_grey.w != w) return;
+    const int r = std::max(1, cfg.dense_flow_radius);
+    const int iters = std::max(1, cfg.dense_flow_iters);
+    const f32 step_max = std::max(0.01f, cfg.dense_flow_step_max);
+    const f32 sx = (w > 0) ? (f32)raw_w / (f32)w : 1.f;
+    const f32 sy = (h > 0) ? (f32)raw_h / (f32)h : 1.f;
+    const int nt = cfg.num_threads;
+    const size_t N = (size_t)h * w;
+
+    const Image gx = compute_sobel_gradx(ref_grey);
+    const Image gy = compute_sobel_grady(ref_grey);
+    // Structure tensor via ONE scratch plane boxed three times, rather than
+    // three full gx2/gy2/gxy planes held at once -- at full-res grey each plane
+    // is tens of MB and the device is jetsam-sensitive, so the transient peak
+    // of this host pass matters.
+    std::vector<f32> Axx, Ayy, Axy;
+    {
+        std::vector<f32> scratch(N);
+        for (size_t i = 0; i < N; ++i) scratch[i] = gx.data[i] * gx.data[i];
+        box_sum_sep(scratch, h, w, r, Axx, nt);
+        for (size_t i = 0; i < N; ++i) scratch[i] = gy.data[i] * gy.data[i];
+        box_sum_sep(scratch, h, w, r, Ayy, nt);
+        for (size_t i = 0; i < N; ++i) scratch[i] = gx.data[i] * gy.data[i];
+        box_sum_sep(scratch, h, w, r, Axy, nt);
+    }
+
+    // Noise-scaled eigenvalue floor: grey noise sigma from the median |second
+    // difference| (robust to structure), squared-gradient noise ~2 sigma^2 per
+    // axis, so a pure-noise eigenvalue over the window is ~n_win*2*sigma^2.
+    f32 sigma2 = 0.f;
+    {
+        std::vector<f32> sd;
+        for (int y = 0; y < h; y += 3)
+            for (int x = 1; x + 1 < w; x += 3)
+                sd.push_back(std::fabs(ref_grey.at(y, x - 1) - 2.f * ref_grey.at(y, x) +
+                                       ref_grey.at(y, x + 1)));
+        if (!sd.empty()) {
+            std::nth_element(sd.begin(), sd.begin() + sd.size() / 2, sd.end());
+            const f32 s = 1.4826f * sd[sd.size() / 2] / 2.4494897f;  // /sqrt(6)
+            sigma2 = s * s;
+        }
+    }
+    const int n_win = (2 * r + 1) * (2 * r + 1);
+    const f32 eig_tau =
+        std::max(1e-12f, cfg.dense_flow_eig_floor * (f32)n_win * 2.f * sigma2);
+
+    // Seed one displacement per grey pixel from the tile/affine flow. d0 keeps
+    // the seed so the refinement can be bounded to it (below): dense LK is a
+    // LOCAL correction of an already-trusted field, so a pixel may not wander
+    // more than dense_flow_max_dev from its seed -- that both carries the within
+    // tile variation (sub-pixel) and forbids a periodic-texture lock onto a
+    // neighbouring image period, which unbounded LK is prone to.
+    std::vector<f32> d(N * 2), d0(N * 2);
+    parallel_rows(h, nt, [&](int y) {
+        for (int x = 0; x < w; ++x) {
+            const f32 raw_y = 0.5f * (sy - 1.f) + sy * (f32)y;
+            const f32 raw_x = 0.5f * (sx - 1.f) + sx * (f32)x;
+            f32 drx, dry;
+            flow.sample_affine(raw_y, raw_x, raw_tile_size, drx, dry);
+            const size_t i = (size_t)y * w + x;
+            d[i * 2 + 0] = d0[i * 2 + 0] = drx / sx;   // grey-px displacement
+            d[i * 2 + 1] = d0[i * 2 + 1] = dry / sy;
+        }
+    });
+    const f32 max_dev = std::max(0.25f, cfg.dense_flow_max_dev);
+
+    auto sample_bilin = [](const Image& img, f32 yy, f32 xx) -> f32 {
+        yy = std::min(std::max(yy, 0.f), (f32)(img.h - 1));
+        xx = std::min(std::max(xx, 0.f), (f32)(img.w - 1));
+        const int y0 = (int)yy, x0 = (int)xx;
+        const int y1 = std::min(y0 + 1, img.h - 1), x1 = std::min(x0 + 1, img.w - 1);
+        const f32 fy = yy - (f32)y0, fx = xx - (f32)x0;
+        const f32 t = img.at(y0, x0) + (img.at(y0, x1) - img.at(y0, x0)) * fx;
+        const f32 b = img.at(y1, x0) + (img.at(y1, x1) - img.at(y1, x0)) * fx;
+        return t + (b - t) * fy;
+    };
+
+    std::vector<f32> ge_x(N), ge_y(N), Bx, By;
+    for (int it = 0; it < iters; ++it) {
+        parallel_rows(h, nt, [&](int y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = (size_t)y * w + x;
+                const f32 wy = (f32)y + d[i * 2 + 1], wx = (f32)x + d[i * 2 + 0];
+                const f32 err = sample_bilin(comp_grey, wy, wx) - ref_grey.at(y, x);
+                ge_x[i] = gx.data[i] * err;
+                ge_y[i] = gy.data[i] * err;
+            }
+        });
+        box_sum_sep(ge_x, h, w, r, Bx, nt);
+        box_sum_sep(ge_y, h, w, r, By, nt);
+        parallel_rows(h, nt, [&](int y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = (size_t)y * w + x;
+                const f32 axx = Axx[i], ayy = Ayy[i], axy = Axy[i];
+                const f32 bx = -Bx[i], by = -By[i];       // rhs = -b  (Δ = A^-1(-b))
+                const f32 tr = axx + ayy;
+                const f32 disc =
+                    std::sqrt(std::max(0.f, (axx - ayy) * (axx - ayy) + 4.f * axy * axy));
+                const f32 l1 = 0.5f * (tr + disc), l2 = 0.5f * (tr - disc);
+                f32 v1x, v1y;                              // eigenvector of l1
+                if (std::fabs(axy) > 1e-20f) { v1x = axy; v1y = l1 - axx; }
+                else if (axx >= ayy) { v1x = 1.f; v1y = 0.f; }
+                else { v1x = 0.f; v1y = 1.f; }
+                const f32 n1 = std::sqrt(v1x * v1x + v1y * v1y);
+                if (n1 > 1e-20f) { v1x /= n1; v1y /= n1; }
+                const f32 v2x = -v1y, v2y = v1x;           // orthogonal (l2)
+                const f32 p1 = bx * v1x + by * v1y, p2 = bx * v2x + by * v2y;
+                // A direction updates only if its eigenvalue clears BOTH the
+                // noise floor (absolute) AND a condition ratio of the dominant
+                // eigenvalue (scale-free). The ratio catches an ill-conditioned
+                // structure tensor even with no noise -- without it a nearly
+                // singular direction divides a tiny projection by a tiny
+                // eigenvalue and flings the pixel; with it such a pixel keeps
+                // its seed in that direction. 0.02 ~ aspect ratio 50:1.
+                const f32 cond = 0.02f * l1;
+                const f32 lo = std::max(eig_tau, cond);
+                const f32 c1 = (l1 > lo) ? p1 / (l1 + 1e-6f) : 0.f;
+                const f32 c2 = (l2 > lo) ? p2 / (l2 + 1e-6f) : 0.f;
+                f32 dxs = c1 * v1x + c2 * v2x, dys = c1 * v1y + c2 * v2y;
+                dxs = std::min(std::max(dxs, -step_max), step_max);
+                dys = std::min(std::max(dys, -step_max), step_max);
+                if (std::isfinite(dxs)) d[i * 2 + 0] += dxs;
+                if (std::isfinite(dys)) d[i * 2 + 1] += dys;
+                // Bound the refinement to a neighbourhood of the seed.
+                const f32 ox = d0[i * 2 + 0], oy = d0[i * 2 + 1];
+                d[i * 2 + 0] = std::min(std::max(d[i * 2 + 0], ox - max_dev), ox + max_dev);
+                d[i * 2 + 1] = std::min(std::max(d[i * 2 + 1], oy - max_dev), oy + max_dev);
+            }
+        });
+        if (cfg.dense_flow_median && it + 1 < iters) median3x3_flow(d, h, w, nt);
+    }
+
+    // Per-pixel accept gate, the same "never worse than the seed" discipline the
+    // affine / fresh-LK / half-tile refiners use. The comparison is POINTWISE
+    // (a tiny 3x3 smoothing to tame single-sample noise, not the LK window):
+    // windowed LK assumes the flow is constant over its window, so in a
+    // steep-flow-gradient region (a rotation's periphery, a motion boundary) its
+    // fixed point minimises the WINDOW residual at a flow that is geometrically
+    // off-centre -- a windowed gate would bless exactly those pixels. The merge
+    // fetches each pixel pointwise and super-resolution needs the sample placed
+    // at the right sub-pixel location, so a pixel is kept only where it improves
+    // the match AT that pixel. Reverts the steep-gradient over-reach and any
+    // periodic-texture mislead the eigen/condition/deviation guards let through.
+    {
+        std::vector<f32> rs(N), rf(N), Ss, Sf;
+        parallel_rows(h, nt, [&](int y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = (size_t)y * w + x;
+                const f32 rv = ref_grey.at(y, x);
+                const f32 es = sample_bilin(comp_grey, (f32)y + d0[i * 2 + 1],
+                                            (f32)x + d0[i * 2 + 0]) - rv;
+                const f32 ef = sample_bilin(comp_grey, (f32)y + d[i * 2 + 1],
+                                            (f32)x + d[i * 2 + 0]) - rv;
+                rs[i] = es * es; rf[i] = ef * ef;
+            }
+        });
+        // Gate on the SAME (2r+1)^2 window the LK solve used, with a relative
+        // margin. Window size matters: fitting the 2 translation DOF to pure
+        // noise lowers the window residual by ~(2 / n_win) by chance (~8% for a
+        // 5x5 window, ~22% for 3x3), so the margin must EXCEED that fraction or
+        // dense overfits noise on pixels the seed already matched. 15% on a 5x5
+        // window clears the ~8% noise-overfit with headroom; a smaller window
+        // would need a larger margin. (An absolute sigma^2 floor was tried and
+        // rejected: the median-2nd-difference noise estimate conflates texture
+        // curvature with noise and over-suppressed real gains on busy content.)
+        box_sum_sep(rs, h, w, r, Ss, nt);
+        box_sum_sep(rf, h, w, r, Sf, nt);
+        // The gate must clear the noise-overfit fraction's mean AND spread: for
+        // a 2-DOF fit to n_win samples the chance residual drop has mean ~2/n
+        // and a comparable std, so a few-sigma margin ~ 4*2/n (~0.32 at 5x5)
+        // keeps noise from passing while genuine within-tile gains (far larger)
+        // clear it easily.
+        const f32 margin = 1.f - std::min(0.5f, 4.f * 2.f / (f32)n_win);  // ~0.68 at 5x5
+        parallel_rows(h, nt, [&](int y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = (size_t)y * w + x;
+                if (!(Sf[i] < margin * Ss[i])) {      // not clearly better (or NaN): revert
+                    d[i * 2 + 0] = d0[i * 2 + 0];
+                    d[i * 2 + 1] = d0[i * 2 + 1];
+                }
+            }
+        });
+    }
+
+    flow.dense = std::move(d);
+    flow.dense_h = h; flow.dense_w = w;
+    flow.dense_sx = sx; flow.dense_sy = sy;
+}
+
+// ---- half-tile final refinement (Config::halftile_refine_enabled) -----------
+//
+// Subdivide the FINISHED raw-grid flow 2x2 and polish the children:
+//   - each child is seeded by the parent's AFFINE model evaluated at the
+//     child's own centre (sample_affine), so the seed already carries the
+//     measured rotation/zoom -- a plain parent copy would re-centre the model
+//     wrongly inside each child;
+//   - the parent-measured statistics are carried verbatim (motion prior,
+//     match ambiguity, aperture) -- re-measuring them on the finer, noisier
+//     grid is what would inflate the mask's s1 flagging and geometry test;
+//   - the Jacobian is carried as J/2: a child tile unit spans half the parent
+//     tile, so the same per-pixel gradient is half per tile unit;
+//   - each child is then refined by the gated LK (lk_refine_level_fresh) in
+//     grey coordinates, so a child whose 8 px of evidence cannot beat the
+//     affine seed REVERTS to it -- small-tile estimation noise never enters
+//     the field. On the half-res decimate grey a child is only ~4 grey px and
+//     the refinement is skipped (seeding + carry still apply).
+// Downstream, robustness and the merge index the result at half the tile size
+// -- the consumption shape the overlapping-tiles experiment already proved.
+void halftile_subdivide_refine(FlowField& flow, const Image& ref_grey,
+                               const Image& comp_grey, const Config& cfg,
+                               int raw_tile_size, int raw_h, int raw_w,
+                               bool emit_affine) {
+    if (flow.ny <= 0 || flow.nx <= 0 || flow.flow.empty() || raw_tile_size < 2)
+        return;
+    if (!flow.has_affine()) flow.fit_affine();  // seed model (inferred is fine)
+    const int ny2 = flow.ny * 2, nx2 = flow.nx * 2;
+    const int ts2 = raw_tile_size / 2;
+    FlowField out(ny2, nx2);
+    const bool carry_m = flow.has_motion_prior();
+    if (carry_m) out.motion_irregular.assign((size_t)ny2 * nx2, 0u);
+    // Children are always SEEDED from the parent affine (sample_affine below);
+    // carry_j only controls whether the OUTPUT keeps its own Jacobian.
+    const bool carry_j = flow.has_affine() && emit_affine;
+    if (carry_j) out.affine_jac.assign((size_t)ny2 * (size_t)nx2 * 4, 0.f);
+    const bool carry_ap =
+        flow.aperture_limited.size() == (size_t)flow.ny * flow.nx;
+    const bool carry_am =
+        flow.match_ambiguous.size() == (size_t)flow.ny * flow.nx;
+    const bool carry_fb = flow.has_fb_marks();
+    if (carry_fb) out.fb_corrected.assign((size_t)ny2 * nx2, 0u);
+    for (int cy = 0; cy < ny2; ++cy) {
+        const int pyt = std::min(cy / 2, flow.ny - 1);
+        for (int cx = 0; cx < nx2; ++cx) {
+            const int pxt = std::min(cx / 2, flow.nx - 1);
+            const f32 ccx = ((f32)cx + 0.5f) * (f32)ts2;
+            const f32 ccy = ((f32)cy + 0.5f) * (f32)ts2;
+            f32 dx, dy;
+            flow.sample_affine(ccy, ccx, raw_tile_size, dx, dy);
+            out.dx(cy, cx) = dx;
+            out.dy(cy, cx) = dy;
+            if (carry_ap) out.aperture(cy, cx) = flow.aperture(pyt, pxt);
+            if (carry_am) out.ambiguous(cy, cx) = flow.ambiguous(pyt, pxt);
+            if (carry_m) out.irregular(cy, cx) = flow.irregular(pyt, pxt);
+            if (carry_fb)
+                out.fb_corrected[(size_t)cy * nx2 + cx] = flow.fb_mark(pyt, pxt);
+            if (carry_j) {
+                const f32* Js = &flow.affine_jac[((size_t)pyt * flow.nx + pxt) * 4];
+                f32* Jd = &out.affine_jac[((size_t)cy * nx2 + cx) * 4];
+                for (int k = 0; k < 4; ++k) Jd[k] = Js[k] * 0.5f;
+            }
+        }
+    }
+    for (int i = 0; i < 9; ++i) out.global_h[i] = flow.global_h[i];
+    out.has_global_h = flow.has_global_h;
+
+    // Gated LK polish, in GREY coordinates (the flow is raw-grid; on the FFT
+    // grey they coincide, on the decimate grey positions and displacements both
+    // halve). Host pixels required on both sides; skipped otherwise -- the
+    // affine-seeded subdivision stands on its own.
+    const bool host =
+        ref_grey.h > 0 && raw_w > 0 && raw_h > 0 &&
+        ref_grey.data.size() == (size_t)ref_grey.h * ref_grey.w * ref_grey.c &&
+        comp_grey.data.size() == (size_t)comp_grey.h * comp_grey.w * comp_grey.c;
+    if (host) {
+        const f32 s = (f32)ref_grey.w / (f32)raw_w;
+        const int gts2 = (int)std::lround((f32)ts2 * s);
+        if (gts2 >= 6) {
+            if (ref_grey.w == raw_w && ref_grey.h == raw_h) {
+                lk_refine_level_fresh(ref_grey, comp_grey, gts2, out,
+                                      cfg.ica_n_iter, cfg.num_threads);
+            } else {
+                FlowField g = out;
+                for (size_t i = 0; i < g.flow.size(); ++i) g.flow[i] *= s;
+                lk_refine_level_fresh(ref_grey, comp_grey, gts2, g,
+                                      cfg.ica_n_iter, cfg.num_threads);
+                const f32 inv = (s > 0.f) ? 1.f / s : 1.f;
+                for (size_t i = 0; i < out.flow.size(); ++i)
+                    out.flow[i] = g.flow[i] * inv;
+            }
+        }
+    }
+    flow = std::move(out);
+}
+
 // align() — Python alignment.align
 // ref_grey must already be circular-padded (init_alignment); moving is NOT.
 // ============================================================================
+// ---- forward-backward consistency (Config::flow_fb_consistency_enabled) -----
+//
+// Bilinear sample of a tile-grid flow at a tile coordinate (tcy,tcx already in
+// tile units, i.e. grey_pixel / tile_size). Clamps to the grid edge.
+static void fb_sample_flow(const FlowField& f, f32 tcy, f32 tcx,
+                           f32& out_dx, f32& out_dy) {
+    int y0 = (int)std::floor(tcy), x0 = (int)std::floor(tcx);
+    f32 ay = tcy - (f32)y0, ax = tcx - (f32)x0;
+    int iy0 = std::max(0, std::min(y0,     f.ny - 1));
+    int iy1 = std::max(0, std::min(y0 + 1, f.ny - 1));
+    int ix0 = std::max(0, std::min(x0,     f.nx - 1));
+    int ix1 = std::max(0, std::min(x0 + 1, f.nx - 1));
+    auto at = [&](int iy, int ix, int c) -> f32 {
+        return f.flow[((size_t)iy * f.nx + ix) * 2 + c];
+    };
+    f32 tx = at(iy0, ix0, 0) + (at(iy0, ix1, 0) - at(iy0, ix0, 0)) * ax;
+    f32 bx = at(iy1, ix0, 0) + (at(iy1, ix1, 0) - at(iy1, ix0, 0)) * ax;
+    f32 ty = at(iy0, ix0, 1) + (at(iy0, ix1, 1) - at(iy0, ix0, 1)) * ax;
+    f32 by = at(iy1, ix0, 1) + (at(iy1, ix1, 1) - at(iy1, ix0, 1)) * ax;
+    out_dx = tx + (bx - tx) * ay;
+    out_dy = ty + (by - ty) * ay;
+}
+
+// Flag blunder tiles by round-trip error and replace them with the component-wise
+// median of the consistent tiles in a window. fwd/bwd share the (ny,nx) tile grid;
+// gts is the grey-pixel tile size the flow was measured at. In place on fwd.
+// Non-static (declared in stages.h) so the CPU harness can unit-test the
+// flag/escalating-fill/mark mechanics directly on synthetic flow fields.
+void apply_fb_consistency(FlowField& fwd, const FlowField& bwd,
+                          int gts, const Config& cfg) {
+    if (fwd.ny <= 0 || fwd.nx <= 0 || gts <= 0) return;
+    if (bwd.ny != fwd.ny || bwd.nx != fwd.nx) return;  // grids must match
+    const int ny = fwd.ny, nx = fwd.nx;
+    const f32 alpha = cfg.flow_fb_alpha;
+    const f32 beta = cfg.flow_fb_beta;
+
+    std::vector<uint8_t> flagged((size_t)ny * nx, 0u);
+    size_t n_flagged = 0;
+    for (int iy = 0; iy < ny; ++iy) {
+        for (int ix = 0; ix < nx; ++ix) {
+            const size_t t = (size_t)iy * nx + ix;
+            const f32 fx = fwd.flow[t * 2 + 0], fy = fwd.flow[t * 2 + 1];
+            // Forward destination in grey pixels -> backward tile coordinate.
+            const f32 cx = ((f32)ix + 0.5f) * (f32)gts + fx;
+            const f32 cy = ((f32)iy + 0.5f) * (f32)gts + fy;
+            f32 bx, by;
+            fb_sample_flow(bwd, cy / (f32)gts - 0.5f, cx / (f32)gts - 0.5f, bx, by);
+            const f32 rx = fx + bx, ry = fy + by;       // round-trip residual
+            const f32 e2 = rx * rx + ry * ry;
+            const f32 fmag2 = fx * fx + fy * fy;
+            const f32 bmag2 = bx * bx + by * by;
+            if (!std::isfinite(e2) ||
+                e2 > alpha * (fmag2 + bmag2) + beta) {
+                flagged[t] = 1u;
+                ++n_flagged;
+            }
+        }
+    }
+    prof_add_cpu("fb#flagged", (double)n_flagged);
+    prof_add_cpu("fb#flagged-frac",
+                 ny * nx > 0 ? (double)n_flagged / (double)(ny * nx) : 0.0);
+    if (n_flagged == 0) return;
+
+    // Replace each flagged tile by the median of consistent neighbours. Read from
+    // the ORIGINAL field (snapshot) so one correction never seeds another.
+    const std::vector<f32> src = fwd.flow;
+    const int r = std::max(1, cfg.flow_fb_fill_radius);
+    fwd.fb_corrected.assign((size_t)ny * nx, 0u);
+    size_t n_corrected = 0, n_unanchored = 0;
+    std::vector<f32> mx, my;
+    mx.reserve((size_t)(8 * r + 1) * (8 * r + 1));
+    my.reserve((size_t)(8 * r + 1) * (8 * r + 1));
+    for (int iy = 0; iy < ny; ++iy) {
+        for (int ix = 0; ix < nx; ++ix) {
+            const size_t t = (size_t)iy * nx + ix;
+            if (!flagged[t]) continue;
+            // Escalating window: blunders arrive in CLUSTERS (a flat low-light
+            // region fails block matching as a patch, not as lone tiles), so
+            // the base radius often holds no consistent anchor at all -- the
+            // old code then kept the known-bad vector. Doubling the radius
+            // twice reaches past a cluster up to ~4r tiles across.
+            mx.clear(); my.clear();
+            for (int rr = r; rr <= 4 * r; rr *= 2) {
+                for (int dy = -rr; dy <= rr; ++dy) {
+                    int ny0 = iy + dy;
+                    if (ny0 < 0 || ny0 >= ny) continue;
+                    for (int dx = -rr; dx <= rr; ++dx) {
+                        int nx0 = ix + dx;
+                        if (nx0 < 0 || nx0 >= nx) continue;
+                        if (rr > r && std::abs(dy) <= rr / 2 && std::abs(dx) <= rr / 2)
+                            continue;                     // inner ring already scanned
+                        const size_t s = (size_t)ny0 * nx + nx0;
+                        if (flagged[s]) continue;         // consistent neighbours only
+                        mx.push_back(src[s * 2 + 0]);
+                        my.push_back(src[s * 2 + 1]);
+                    }
+                }
+                if (!mx.empty()) break;
+            }
+            if (mx.empty()) { ++n_unanchored; continue; }  // nothing within 4r: keep
+            const size_t mid = mx.size() / 2;
+            std::nth_element(mx.begin(), mx.begin() + mid, mx.end());
+            std::nth_element(my.begin(), my.begin() + mid, my.end());
+            fwd.flow[t * 2 + 0] = mx[mid];
+            fwd.flow[t * 2 + 1] = my[mid];
+            // Mark the replacement: it deliberately OVERRIDES pixel evidence,
+            // and the later pixel-driven refiners (affine IC-GN, halftile LK)
+            // must not re-optimise it back into the wrong photometric minimum.
+            fwd.fb_corrected[t] = 1u;
+            ++n_corrected;
+        }
+    }
+    prof_add_cpu("fb#corrected", (double)n_corrected);
+    prof_add_cpu("fb#unanchored", (double)n_unanchored);
+}
+
+// Guards the recursive backward align() so it does not itself spawn a backward
+// pass. Not thread-local-across-frames state: align() is called once per frame on
+// the pipeline thread, and the backward call completes before this clears.
+static thread_local bool g_fb_backward_active = false;
+
+static void maybe_fb_correct(FlowField& flow, const Image& ref_grey,
+                             const Image& moving_grey, const Config& cfg,
+                             int tile_size, f32 idx, f32 idy, f32 irot) {
+    if (!cfg.flow_fb_consistency_enabled) return;
+    if (g_fb_backward_active) return;                     // inside the backward pass
+    // The backward pass needs host pixels for both greys to build its pyramid and
+    // upload. The pipeline computes host greys whenever this is on (see the
+    // force-host set in pipeline_paths), but guard anyway.
+    if (ref_grey.data.empty() || moving_grey.data.empty()) return;
+
+    const int gts = cfg.grey_tile_size(tile_size);
+    Pyramid comp_pyr;
+    {
+        // Scope the padded copy so its ~full-frame float plane is freed before
+        // the backward align adds its own peak (build_pyramid copies level 0).
+        Image comp_padded = pad_image_circular(moving_grey, gts);
+        comp_pyr = build_pyramid(comp_padded, cfg.bm_factors);
+    }
+#ifdef __APPLE__
+    // Forward align pinned the comp grey as sticky_grey; the backward moving is the
+    // REFERENCE grey, which has the same dimensions, so align_metal would otherwise
+    // reuse the pinned comp pixels. Drop it so the backward pass uploads ref_grey.
+    metal_invalidate_sticky_grey();
+#endif
+    g_fb_backward_active = true;
+    FlowField bwd = align(comp_pyr, moving_grey, ref_grey, cfg, tile_size,
+                          -idx, -idy, -irot);
+    g_fb_backward_active = false;
+#ifdef __APPLE__
+    metal_invalidate_sticky_grey();  // leave nothing stale for the next frame's grey
+    // The backward align_metal keyed GPU cache entries (ref_level_buffer,
+    // prep_level_ica_gpu) on THIS frame's temporary pyramid/grey host pointers.
+    // Those caches were designed for the burst's one stable reference pyramid
+    // ("upload once per burst", 8 slots = two 4-level pyramids): the backward
+    // pass fills half the ring with dead keys every frame, and the next frame's
+    // temporaries routinely reallocate at the SAME heap addresses, so a stale
+    // "hit" silently aligns against the PREVIOUS frame's pixels. Dropping both
+    // caches here also releases the ~200MB of GPU buffers those dead entries
+    // would otherwise keep squatting between frames (jetsam pressure). Cost:
+    // the real reference levels re-upload next frame -- milliseconds, and FB
+    // is opt-in.
+    metal_clear_ref_ica_cache();
+#endif
+    apply_fb_consistency(flow, bwd, gts, cfg);
+}
+
 FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                 const Image& moving_grey, const Config& cfg, int tile_size,
                 f32 initial_dx, f32 initial_dy, f32 initial_rotation_rad) {
@@ -1175,6 +2157,12 @@ FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
         FlowField flow_gpu;
         if (align_metal(ref_pyr, ref_grey, moving_grey, cfg, tile_size, flow_gpu,
                         initial_dx, initial_dy, initial_rotation_rad)) {
+            maybe_fb_correct(flow_gpu, ref_grey, moving_grey, cfg, tile_size,
+                             initial_dx, initial_dy, initial_rotation_rad);
+            // Measured per-tile affine on the host greys (the GPU align returns a
+            // translation per tile); no-op unless Config::affine_flow_enabled.
+            affine_ica_refine(flow_gpu, ref_grey, moving_grey, cfg,
+                              cfg.grey_tile_size(tile_size));
             mark_aperture_limited_tiles(flow_gpu, nullptr, cfg);
             mark_motion_irregular_tiles(flow_gpu, cfg);
             return flow_gpu;
@@ -1273,6 +2261,17 @@ FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
             block_match_level_L1(r, m, ts, radius, flow, cfg, cfg.num_threads);
         else
             block_match_level_L2(r, m, ts, radius, flow, cfg, cfg.num_threads);
+        // HDR+ sub-pixel refinement of this level's integer shifts (L2 levels
+        // only; a parabola on a piecewise-linear L1 surface is biased). Runs
+        // BEFORE the upscale to the next level, so the +-0.5 px quantisation is
+        // removed before the upsample factor multiplies it.
+        if (cfg.bm_subpixel_enabled && metric != "L1")
+            bm_subpixel_refine_level(r, m, ts, flow, cfg.num_threads);
+        // Fresh per-level LK (Config::lk_every_level_enabled): polish this
+        // level's translations to sub-pixel BEFORE the upscale multiplies the
+        // residual by the upsample factor. Independent of ica_every_level().
+        if (cfg.lk_every_level_enabled)
+            lk_refine_level_fresh(r, m, ts, flow, cfg.ica_n_iter, cfg.num_threads);
 
         // alignment.py align_lvl: block matching, then ICA, at this level --
         // before the flow is upscaled and its error multiplied.
@@ -1313,6 +2312,12 @@ FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                g_ref_ica_cache.levels[0].hess.nx == flow.nx) {
         mark_hess = &g_ref_ica_cache.levels[0].hess;
     }
+    maybe_fb_correct(flow, ref_grey, moving_grey, cfg, tile_size,
+                     initial_dx, initial_dy, initial_rotation_rad);
+    // Measured per-tile affine (CPU twin of the Metal-path call above); no-op
+    // unless Config::affine_flow_enabled.
+    affine_ica_refine(flow, ref_grey, moving_grey, cfg,
+                      cfg.grey_tile_size(tile_size));
     mark_aperture_limited_tiles(flow, mark_hess, cfg);
     mark_motion_irregular_tiles(flow, cfg);
     return flow;
@@ -1366,6 +2371,18 @@ FlowField flow_to_raw_tile_grid(const FlowField& flow, int raw_h, int raw_w,
         src_irregular = compute_motion_irregular(flow, r_Mt, sx, sy, num_threads);
     const bool carry_motion = src_irregular.size() == (size_t)flow.ny * flow.nx;
     if (carry_motion) out.motion_irregular.assign((size_t)raw_ny * raw_nx, 0u);
+    // Carry the measured per-tile affine Jacobian (affine_ica_refine) onto the
+    // raw grid. J maps a CENTRED TILE-UNIT offset to a displacement; a grey tile
+    // and a raw tile cover the same content span (grey_tile_size = tile_size /
+    // grey_scale), so the offset is grid-invariant and only the displacement
+    // rows rescale: the dx row by sx, the dy row by sy -- exactly like dx/dy.
+    const bool carry_affine =
+        flow.affine_jac.size() == (size_t)flow.ny * (size_t)flow.nx * 4;
+    if (carry_affine) out.affine_jac.assign((size_t)raw_ny * raw_nx * 4, 0.f);
+    // FB-corrected marks ride along so halftile_subdivide_refine (raw grid)
+    // knows not to pixel-re-optimise a consensus-replaced tile.
+    const bool carry_fb = flow.has_fb_marks();
+    if (carry_fb) out.fb_corrected.assign((size_t)raw_ny * raw_nx, 0u);
     for (int ty = 0; ty < raw_ny; ++ty) {
         const f32 raw_cy = ((f32)ty + 0.5f) * (f32)tile_size;
         const int gy = std::max(0, std::min(flow.ny - 1,
@@ -1382,6 +2399,14 @@ FlowField flow_to_raw_tile_grid(const FlowField& flow, int raw_h, int raw_w,
                 out.ambiguous(ty, tx) = flow.ambiguous(gy, gx);
             if (carry_motion)
                 out.irregular(ty, tx) = src_irregular[(size_t)gy * flow.nx + gx];
+            if (carry_affine) {
+                const f32* Js = &flow.affine_jac[((size_t)gy * flow.nx + gx) * 4];
+                f32* Jd = &out.affine_jac[((size_t)ty * raw_nx + tx) * 4];
+                Jd[0] = Js[0] * sx; Jd[1] = Js[1] * sx;
+                Jd[2] = Js[2] * sy; Jd[3] = Js[3] * sy;
+            }
+            if (carry_fb)
+                out.fb_corrected[(size_t)ty * raw_nx + tx] = flow.fb_mark(gy, gx);
         }
     }
     return out;

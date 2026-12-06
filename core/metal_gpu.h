@@ -193,6 +193,29 @@ void metal_release_host_ref_stats(RefStats& ref_stats); // free host pixels; kee
 //
 // Returns false if the buffers are missing or the dimensions disagree.
 bool metal_fetch_host_ref_stats(RefStats& ref_stats);
+// Read the ACTIVE frame's resident raw plane back to a host Image (h,w,1), the
+// inverse of metal_frame_put_raw. The GCam SABRE guide is built on the host, but on
+// the capture path the Bayer frame lives only in the GPU slot (header-only host
+// shell), so the gcam path calls this to recover the pixels. False if residency is
+// off or the slot has no raw.
+bool metal_fetch_host_raw(Image& out);
+
+// Copy the reference's GPU-resident HF variance-loss map (guide grid, built by
+// init_robustness_metal when hf_artifact_removal_enabled) to the host. The GCam
+// path applies HF rejection on the host, once per burst. False if absent.
+bool metal_fetch_ref_hf_loss(Image& out);
+
+// Demosaiced-reference fallback (Config::ref_demosaic_fallback): upload the
+// reference's demosaic (H x W x 3 float) as half RGB for the reference merge, and
+// release it. One burst at a time; the merge checks dimensions before using it.
+bool metal_set_ref_demosaic(const Image& rgb);
+void metal_clear_ref_demosaic();
+// Upload a host robustness mask into slot's resident rob slice and mark it ready.
+// The GCam SABRE path returns a host guide-resolution mask; the fused merge reads
+// the GPU rob slot, so this pushes it in (mirrors what the standard resident mask
+// kernel does in-place). The resident slot is guide-res / rob_nch -- the gcam mask
+// matches it. Returns false on a shape mismatch (frame then stays "not ready").
+bool metal_frame_put_rob(int slot, const Image& mask);
 // s_select_out, when non-null, also receives a per-pixel record of which motion
 // prior was applied: 1 where the strict s1 was used, 0 where s2 was.
 //
@@ -204,6 +227,52 @@ Image compute_robustness_metal(const Image& comp_raw, const RefStats& ref_stats,
                                const FlowField& flow, int tile_size, const Config& cfg,
                                Image* s_select_out = nullptr,
                                bool* refined_out = nullptr);
+
+// GCam SABRE operator on the GPU (Config::gcam_sabre_gpu). Builds the 4-channel
+// sqrt guides on the host (compute_gcam_guide), runs the §5 ComputeFrameWeight as
+// the rob_gcam_sabre kernel, reads back, and applies the §7 dilation on the CPU
+// (robustness_gcam_dilate) -- returning a guide-resolution host keep mask the
+// merge consumes exactly as the CPU operator's. Returns an empty Image if the
+// kernel/guide are unavailable so the caller can fall back to the CPU operator.
+// compute_gcam_guide(raw, cfg, /*prefilter_ref=*/true) on the GPU (the same kernels the
+// operator uses for the comparison guide), read back to the host. Empty on failure.
+Image compute_gcam_guide_metal(const Image& raw, const Config& cfg);
+
+Image compute_robustness_gcam_sabre_metal(const Image& comp_raw, const RefStats& ref_stats,
+                                          const FlowField& flow, int tile_size,
+                                          const Config& cfg, Image* s_select_out = nullptr);
+
+// Structure tensors on the GPU (sm_* kernels; twins of core/structure_map.cpp and
+// gcam_structure_match_apply). All take a HOST raw (1-channel Bayer) and return
+// empty / false / 0 when Metal or the kernels are unavailable, so callers fall back
+// to the CPU code.
+//  structure_tensor_metal: half-res tensor read back as Image(h/2, w/2, 4) (the
+//    Structure Map export).
+//  structure_ref_tensor_metal: the reference tensor kept RESIDENT for the burst;
+//    returns its generation (non-zero) for structure_match_metal.
+//  structure_match_metal: comparison tensor, warped match against the resident
+//    reference, local min -> S (half-res, row-major) read back.
+Image structure_tensor_metal(const Image& raw, const Config& cfg, float sigma);
+// Consensus refiner (core/cref.h) on the GPU: cref_feat / cref_conv / cref_head over
+// 256-row bands with an 8-row halo. Rg / Rout are on the grey grid (host). False when
+// Metal or the kernels are unavailable (the CPU twin then runs).
+// tdis / ny / nx / tile_size: the per-tile flow disagreement (cref_flow_disagreement)
+// for features 6-7, which the host computes per band (cref_aux_rows) and stages.
+bool cref_refine_bands_metal(const Image& ref_grey, const Image& comp_aligned, const Image& cons,
+                             const Image& Rg, int n_frames, const std::vector<float>& tdis,
+                             int ny, int nx, int tile_size, const Config& cfg, Image& Rout);
+// HF-artifact NN (core/hfnn.h): 3 convs of one band on the GPU (cref_conv kernel) from
+// host-built features; returns the head's delta for the band's out_rows rows.
+bool hfnn_band_metal(const std::vector<float>& F, int rows, int w, int halo, int out_rows,
+                     int vlo, int vhi, std::vector<float>& delta_out);
+// Misalignment-artifact NN (core/mann.h): the 4 convs of one window on the GPU
+// (cref_conv kernel) from host-built features [kMannIn][rows*cols]; returns the last
+// layer's activations [8][rows*cols] (the head + blend run on the host).
+bool mann_window_metal(const std::vector<float>& F, int rows, int cols, std::vector<float>& act_out);
+uint64_t structure_ref_tensor_metal(const Image& ref_raw, const Config& cfg, float sigma);
+bool structure_match_metal(const Image& comp_raw, uint64_t ref_gen, const FlowField& flow,
+                           int tile_size, const Config& cfg, std::vector<float>& S_out,
+                           int& gh, int& gw);
 
 // Alg. 4 / 11 band merge on GPU. Accumulates into num_band/den_band.
 // Same math as merge_comp_band / merge_ref_band (robustness unchanged).
@@ -243,6 +312,9 @@ void metal_trim_analyze_scratch();
 
 // Drop the pinned moving grey so align_metal re-uploads instead of reusing it.
 void metal_invalidate_sticky_grey();
+// Force compute_grey_fft to materialize the grey host-side (for the CPU global
+// homography estimator). No-op effect when off.
+void metal_set_grey_force_host(bool v);
 
 // When true, reuse one GPU num/den slot (wait each band). Cuts peak RAM ~2× so
 // full-res 1× can use larger bands without jetsam. Default false (2× double-buffer).
@@ -252,6 +324,11 @@ void metal_merge_set_single_acc_slot(bool enabled);
 // band into its host images (so encode can overlap the next GPU band). Call this
 // to wait + readback the latest band before using its num/den. No-op if idle.
 bool metal_merge_wait_inflight();
+// The merge cache's GPU mask of comparison frame `frame_id` (uploaded during analysis by
+// metal_merge_prefetch_frame), as a CPU pointer into its shared buffer, after any
+// in-flight GPU work has finished. Null if the frame is not cached. Used by the burst
+// consensus check to scale masks in place after the analysis loop.
+float* metal_merge_frame_rob(int frame_id, int& h, int& w, int& c);
 
 // ---------------------------------------------------------------------------
 // Fused band merge.

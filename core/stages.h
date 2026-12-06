@@ -44,6 +44,79 @@ FlowField flow_to_raw_tile_grid(const FlowField& flow, int raw_h, int raw_w,
                                 f32 r_Mt, int num_threads,
                                 int guide_tile_size = 0);
 
+// Half-tile final refinement (Config::halftile_refine_enabled): subdivide the
+// finished RAW-GRID flow 2x2 (children affine-seeded at their centres, parent
+// statistics and J/2 carried), then gated-LK polish in grey coordinates.
+// raw_tile_size is the PARENT raw tile; consumers must then index the flow at
+// raw_tile_size/2. comp_grey must be the grey align() actually matched (the
+// warped one under global pre-alignment).
+// emit_affine=false drops the per-tile affine Jacobian from the OUTPUT grid (the
+// children are still affine-SEEDED from the parent; they just don't carry their
+// own J). Used on the FINAL subdivision level when the tile is small (<=4px): at
+// that granularity the tile vectors already carry the rotation, so the Jacobian
+// is redundant and skipping it saves ~4 floats/tile of RAM. Intermediate levels
+// must keep it (the next level's subdivision seeds from it).
+void halftile_subdivide_refine(FlowField& flow, const Image& ref_grey,
+                               const Image& comp_grey, const Config& cfg,
+                               int raw_tile_size, int raw_h, int raw_w,
+                               bool emit_affine = true);
+
+// Build-105 "new" NN mask refiner (Config::rob_mask_nn_enabled): darken-only
+// refine of the robustness mask R (R *= g, g in [0,1]) from the tiny net in
+// core/rob_mask_nn.h. Features are computed from the full-res grayscale greys
+// in the net's training domain; consensus_grey is the per-pixel mean of all
+// aligned comparison greys (the multi-frame outlier signal). ref_grey /
+// comp_aligned_grey / consensus_grey are single channel, same resolution as R.
+void rob_mask_nn_refine(Image& R, const Image& ref_grey,
+                        const Image& comp_aligned_grey,
+                        const Image& consensus_grey, const FlowField& flow,
+                        int tile_size, const Config& cfg);
+
+// Dense per-pixel optical flow (Config::dense_flow_enabled): windowed
+// inverse-compositional Lucas-Kanade producing one displacement per grey pixel,
+// seeded from the finalized tile/affine flow and eigenvalue-gated per pixel so
+// flat/aperture regions keep the seed. Stored grey-resolution on the flow
+// (FlowField::dense + sample_dense); raw_tile_size is the tile size of the seed
+// grid, raw_h/raw_w the raw frame dims (for the raw/grey scale). No-op when the
+// flag is off or a grey is header-only.
+void dense_lk_refine(FlowField& flow, const Image& ref_grey,
+                     const Image& comp_grey, const Config& cfg,
+                     int raw_tile_size, int raw_h, int raw_w);
+
+// Feature-metric alignment refinement (Config::feat_metric_refine_enabled): a
+// tiny learned CNN (core/feat_metric_shared.h + feat_metric_weights.h) maps the
+// greys to FM_NF feature planes; a per-tile affine Lucas-Kanade refines the flow
+// on those features, seeded from the finalized tile/affine flow, and writes a
+// per-pixel dense field (FlowField::dense + sample_dense), same contract as
+// dense_lk_refine. raw_tile_size is the seed grid's tile size, raw_h/raw_w the
+// raw frame dims (grey->raw scale). Host-side, memory-guarded at the call site.
+// No-op when the flag is off or a grey is header-only.
+void feat_metric_refine(FlowField& flow, const Image& ref_grey,
+                        const Image& comp_grey, const Config& cfg,
+                        int raw_tile_size, int raw_h, int raw_w);
+
+// Fresh per-level Lucas-Kanade (Config::lk_every_level_enabled): per-tile
+// inverse-compositional GN translation refinement against one pyramid level,
+// Levenberg-damped, step-clamped, with a per-tile SSD accept gate.
+void lk_refine_level_fresh(const Image& ref, const Image& moving,
+                           int tile_size, FlowField& flow, int n_iter,
+                           int num_threads);
+
+// HDR+ sub-pixel block matching (Config::bm_subpixel_enabled): LS-quadratic fit
+// on the 3x3 L2 cost neighbourhood around each tile's integer shift; PD + [-1,1]
+// safeguards, L2 levels only. tile_size is the level's grey tile size.
+void bm_subpixel_refine_level(const Image& ref, const Image& moving,
+                              int tile_size, FlowField& flow, int num_threads);
+
+// Measured per-tile affine (Config::affine_flow_enabled): refine each tile's
+// 6-DOF warp W(p)=p+d+J*off(p) by inverse-compositional Gauss-Newton against the
+// pixels, seeded by fit_affine's inferred Jacobian; a tile is accepted only when
+// its per-pixel SSD improves over the seed. tile_size is the GREY tile size the
+// flow grid was built at; no-op when the flag is off or a grey is header-only.
+void affine_ica_refine(FlowField& flow, const Image& ref_grey,
+                       const Image& moving_grey, const Config& cfg,
+                       int tile_size);
+
 // 1 where the flow field is irregular over the 3x3 tile neighbourhood -- the
 // r_Mt test (Wronski et al. Eq. 7/8, literally: raw max-min span, no
 // detrending). sx/sy scale the stored displacements into r_Mt's units.
@@ -62,10 +135,22 @@ Image pad_image_circular(const Image& img, int tile_size);
 int pad_image_circular_amount(const Image& img, int tile_size);
 
 // ---- align.cpp ----------------------------------------------------------
+// Forward-backward consistency core (Config::flow_fb_consistency_enabled):
+// flags round-trip-inconsistent tiles in fwd, replaces them with the median of
+// consistent neighbours (escalating window up to 4x the fill radius for
+// blunder clusters) and marks them in fwd.fb_corrected so later pixel-driven
+// refiners do not undo the correction. Exposed for the CPU harness.
+void apply_fb_consistency(FlowField& fwd, const FlowField& bwd,
+                          int gts, const Config& cfg);
 FlowField make_global_initial_flow(int ny, int nx, int tile_size, int abs_factor,
                                    int finest_h, int finest_w,
                                    f32 initial_dx, f32 initial_dy,
                                    f32 initial_rotation_rad);
+// One level of the pipeline's L2 block matching (block_match_level_L2: Metal on Apple, the
+// same direct search on the CPU otherwise) from a zero initial flow: ny = h / ts, nx = w / ts
+// tiles, integer offsets within +-search_radius. Used by the coarse frame gate.
+FlowField block_match_coarse(const Image& ref, const Image& moving, int tile_size,
+                             int search_radius, const Config& cfg);
 FlowField align(const Pyramid& ref_pyr, const Image& ref_grey,
                 const Image& moving_grey, const Config& cfg,
                 int tile_size,
@@ -87,6 +172,18 @@ struct RefStats {
     // change. Empty unless that toggle is on.
     Image means_hires;
     Image stds_hires;
+    // GCam SABRE path only (Config::robustness_gcam_enabled): the reference's
+    // dedicated 4-channel sqrt guide (rgb + signed variance), already sign-
+    // preservingly pre-filtered per §2.10 so the operator reads it with a plain
+    // lookup. Built once per burst in init_robustness (host, both platforms).
+    // Empty on every other path.
+    Image gcam_guide;
+    // Config::gcam_structure_match: the reference's half-res structure tensor
+    // (structure_tensor_half: Jxx, Jxy, Jyy, noise), built once per burst on the host.
+    Image gcam_struct;
+    // Non-zero when the reference tensor lives on the GPU instead (structure_ref_tensor_metal;
+    // gcam_struct then carries only h/w/c): the generation the match kernel checks.
+    uint64_t gcam_struct_gpu_gen = 0;
 }; // guide resolution [h/2, w/2, ch] for Bayer (means_hires/stds_hires: raw [h, w, ch])
 RefStats init_robustness(const Image& ref_raw, const Config& cfg);
 // Eq. 9 for the raw-resolution robustness path: 2x2 min-reduce to the guide
@@ -100,6 +197,60 @@ Image robustness_local_min_on_guide(const Image& R);
 // mode). Exposed so callers besides robustness.cpp (neural_flow's caller)
 // can build the exact same guide image the classical path scores against.
 Image compute_guide(const Image& raw, const Config& cfg);
+
+// GCam SABRE (§3): Monte-Carlo noise LUT, 2 rows (ref/comp) x 10 luma columns x 4
+// channels (R,G,B,unused), flat row-major v[(row*10+col)*4+ch]. The green column
+// stores the averaged-two-green variance (half the individual); read it x2 for the
+// guide gate (§6). Built on the host with a fixed seed so the CPU operator and the
+// uploaded GPU copy are identical. Config::gcam_sabre_noise_model gates its use.
+struct GcamNoiseLut { float v[80]; };
+GcamNoiseLut build_gcam_noise_lut(const Config& cfg);
+
+// GCam SABRE (§2): the dedicated 4-channel sqrt guide (rgb + signed variance,
+// the sign carrying the green-only flag). half-res, built from the raw CFA. When
+// prefilter_ref is true the §2.10 sign-preserving B-spline pre-filter is applied
+// (reference frame); comparison guides pass false. Exposed for the Metal host.
+Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref);
+// GCam ComputeGuideImage's o_gauss_cov: merge KERNEL covariance from the structure
+// tensor (guide res), stored as the merge COVARIANCE our exp(-0.5) merge consumes.
+// Used in place of estimate_kernels when robustness_gcam_enabled && gcam_sabre_kernel.
+CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg);
+// GCam SABRE (§7): dilate a guide-resolution KEEP mask (R in [0,1]) by the
+// (sum25 - deadzone)/div rejection-contrast rule. Returns a guide-resolution keep
+// mask (the 2x downsample of the shader is dropped -- strictly finer, same math).
+Image robustness_gcam_dilate(const Image& R, const Config& cfg);
+// Paper Alg. 6 ComputeLocalMin: hard 5x5 minimum keep weight (R_hat = min over N5),
+// edge-clamped. The §7 refinement for the raw-res gcam path (gcam_sabre_raw_res).
+Image robustness_gcam_min_5x5(const Image& R);
+// Generalised n x n hard local-minimum (separable; n=5 == robustness_gcam_min_5x5).
+Image robustness_gcam_min_window(const Image& R, int n);
+// Quantise a keep mask (R in [0,1]) to a compact 8-bit Mask8 (gcam merge-res cache).
+Mask8 quantize_mask_u8(const Image& R);
+// n x n hard local-minimum directly on an 8-bit Mask8 (== fp32 min then quantise).
+Mask8 robustness_gcam_min_window_u8(const Mask8& in, int n);
+// GCam SABRE (§4.1): per-component 3x3 median of the per-tile flow vectors, in
+// place, edge-clamped. Both robustness and merge read the result. No-op on an
+// empty / dense-only field.
+void median3x3_tile_flow(FlowField& flow);
+// GCam SABRE (§4.2): per-tile local motion extent = length of the min-max spread
+// of the flow vectors over the 3x3 tile neighbourhood (raw px). Drives the motion
+// boost. Exposed so the Metal host can build the same buffer the CPU operator uses.
+std::vector<f32> compute_flow_irregularity(const FlowField& flow);
+// SABRE Unblocker (Config::gcam_unblocker_enabled): per flow tile of the comparison
+// frame, in [0,1] (ny x nx). Not yet gated by the flow spread -- the operator applies
+// that gate (same flow.z threshold as the motion boost) per pixel.
+std::vector<f32> gcam_unblocker_map(const Image& comp_raw, const FlowField& flow, int tile_size,
+                                    const Config& cfg);
+// GCam SABRE (§5+§7): the full CPU ComputeFrameWeight operator -> guide-resolution
+// keep mask (dilated). The verified reference and the device default; also the
+// fallback when the GPU twin is unavailable. Empty if the reference guide
+// (ref_stats.gcam_guide) was not built.
+// out8 (gcam_sabre_merge_res only): when non-null, the 48MP keep mask is written
+// straight to this 8-bit Mask8 (no 48MP fp32 buffer) and an empty Image is returned.
+Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_stats,
+                                    const FlowField& flow, int tile_size,
+                                    const Config& cfg, Image* s_select_out = nullptr,
+                                    Mask8* out8 = nullptr);
 
 // MC noise std at brightness in [0,1]: std_curve[round(1000*b)] (fast_monte_carlo).
 f32 noise_std_at_brightness(f32 brightness, f32 alpha, f32 beta);
@@ -177,7 +328,7 @@ Image build_robustness_nn_features(const RefStats& ref_stats, const Image& comp_
 
 Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                          const FlowField& flow, int tile_size, const Config& cfg,
-                         Image* s_select_out = nullptr);
+                         Image* s_select_out = nullptr, Mask8* out8 = nullptr);
 
 // ---- learned refinement of the analytic mask (Config::
 // robustness_refine_nn_enabled) -------------------------------------------
@@ -404,7 +555,7 @@ CovField estimate_kernels(const Image& raw, const Config& cfg);
 bool merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovField& covs,
                      const Image& robustness, int tile_size,
                      Image& num_band, Image& den_band, int y0, const Config& cfg,
-                     int frame_id = -1);
+                     int frame_id = -1, const Mask8* rob8 = nullptr);
 
 void merge_ref_band(const Image& ref_raw, const CovField& covs,
                     Image& num_band, Image& den_band, int y0, const Config& cfg,
