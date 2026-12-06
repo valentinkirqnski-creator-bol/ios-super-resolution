@@ -984,6 +984,7 @@ struct BurstFrames {
     // (row-major 3x3, lr coords) carried into the fused merge's MergeCompParams.
     std::vector<f32> homography;         // n*9
     std::vector<uint8_t> have_homography; // n
+    std::vector<int32_t> tile_off;        // n*2: FlowField::tile_off_x / y per slot
 
     bool valid_slot(int slot) const { return open && slot >= 0 && slot < n; }
 };
@@ -1140,6 +1141,7 @@ bool metal_frames_begin(int n_frames, int raw_h, int raw_w, int tile_size,
     g_bf.have_flow.assign(nn, 0u);
     g_bf.homography.assign(nn * 9u, 0.f);
     g_bf.have_homography.assign(nn, 0u);
+    g_bf.tile_off.assign(nn * 2u, 0);
     g_bf.open = true;
     return true;
 }
@@ -1170,6 +1172,10 @@ bool metal_frame_set_flow(int slot, const FlowField& flow) {
     if (g_bf.homography.size() >= (size_t)(slot + 1) * 9u) {
         for (int i = 0; i < 9; ++i) g_bf.homography[(size_t)slot * 9u + i] = flow.global_h[i];
         g_bf.have_homography[(size_t)slot] = flow.has_global_h ? 1u : 0u;
+    }
+    if (g_bf.tile_off.size() >= (size_t)(slot + 1) * 2u) {
+        g_bf.tile_off[(size_t)slot * 2u] = flow.tile_off_x;
+        g_bf.tile_off[(size_t)slot * 2u + 1u] = flow.tile_off_y;
     }
     g_bf.have_flow[(size_t)slot] = 1u;
     return true;
@@ -1725,8 +1731,10 @@ struct RobDogsonParamsCPU {
     // precedence over `bicubic`; set for the GCam path. Keep in lockstep with
     // RobDogsonParams.
     uint32_t catmull = 0;
+    // the frame's flow-grid offset (FlowField::tile_off_x / y, raw px). Keep in lockstep with the Metal struct.
+    int32_t tile_off_x = 0, tile_off_y = 0;
 };
-static_assert(sizeof(RobDogsonParamsCPU) == 116, "RobDogsonParamsCPU");
+static_assert(sizeof(RobDogsonParamsCPU) == 124, "RobDogsonParamsCPU");
 
 struct RobMaskParamsCPU {
     uint32_t h, w, nch, tile_size, flow_ny, flow_nx, curve_n, bayer;
@@ -1781,8 +1789,10 @@ struct RobMaskParamsCPU {
     float    gcam_na = 0.0f;
     float    gcam_nb = 0.0f;
     float    gcam_fvs = 1.0f;  // kFilterVarianceScale (Config::gcam_filter_var_scale)
+    // the frame's flow-grid offset (FlowField::tile_off_x / y, raw px). Keep in lockstep with the Metal struct.
+    int32_t tile_off_x = 0, tile_off_y = 0;
 };
-static_assert(sizeof(RobMaskParamsCPU) == 220, "RobMaskParamsCPU");
+static_assert(sizeof(RobMaskParamsCPU) == 228, "RobMaskParamsCPU");
 
 // Keep in lockstep with RobMaskRawParams in HHSRKernels.metal.
 struct RobMaskRawParamsCPU {
@@ -1832,8 +1842,10 @@ struct RobMaskRawParamsCPU {
     float    gcam_na = 0.0f;
     float    gcam_nb = 0.0f;
     float    gcam_fvs = 1.0f;  // kFilterVarianceScale (Config::gcam_filter_var_scale)
+    // the frame's flow-grid offset (FlowField::tile_off_x / y, raw px). Keep in lockstep with the Metal struct.
+    int32_t tile_off_x = 0, tile_off_y = 0;
 };
-static_assert(sizeof(RobMaskRawParamsCPU) == 180, "RobMaskRawParamsCPU");
+static_assert(sizeof(RobMaskRawParamsCPU) == 188, "RobMaskRawParamsCPU");
 
 // Twin of GcamSabreParams in HHSRKernels.metal (same order, all 4-byte scalars).
 struct GcamSabreParamsCPU {
@@ -1865,8 +1877,10 @@ struct GcamSabreParamsCPU {
     uint32_t flow_bilinear = 0;
     // SABRE Unblocker: 1 = buffer 7 holds the per-tile map (gcam_unblocker_map).
     uint32_t unblocker = 0;
+    // the frame's flow-grid offset (FlowField::tile_off_x / y, raw px). Keep in lockstep with the Metal struct.
+    int32_t tile_off_x = 0, tile_off_y = 0;
 };
-static_assert(sizeof(GcamSabreParamsCPU) == 128, "GcamSabreParamsCPU");
+static_assert(sizeof(GcamSabreParamsCPU) == 136, "GcamSabreParamsCPU");
 
 struct RobHfLossParamsCPU {
     uint32_t h, w, nch;
@@ -2127,6 +2141,8 @@ static bool rob_dogson(id<MTLBuffer> b_in, __strong id<MTLBuffer>& b_out,
     dp.tile_size = (uint32_t)std::max(0, tile_size);
     dp.flow_ny = (!is_ref && flow) ? (uint32_t)flow->ny : 0u;
     dp.flow_nx = (!is_ref && flow) ? (uint32_t)flow->nx : 0u;
+    dp.tile_off_x = (!is_ref && flow) ? flow->tile_off_x : 0;
+    dp.tile_off_y = (!is_ref && flow) ? flow->tile_off_y : 0;
     dp.s = 2.f;
     dp.flow_bilinear = flow_bilinear ? 1u : 0u;
     dp.bicubic = bicubic ? 1u : 0u;  // cubic B-spline guide sampling (SABRE SampleBicubic)
@@ -2938,6 +2954,8 @@ static Image compute_robustness_metal_raw_res_impl(const Image& comp_raw,
         return Image();
 
     RobMaskRawParamsCPU mp{};
+    mp.tile_off_x = flow.tile_off_x;   // the frame's flow-grid offset
+    mp.tile_off_y = flow.tile_off_y;
     mp.h = (uint32_t)ch_h;
     mp.w = (uint32_t)ch_w;
     mp.nch = (uint32_t)nch;
@@ -3223,6 +3241,8 @@ Image compute_robustness_gcam_sabre_metal(const Image& comp_raw, const RefStats&
     if (!b_refg || !b_compg || !b_flow || !b_irr || !b_R || !b_lut || !b_unb) return Image();
 
     GcamSabreParamsCPU mp{};
+    mp.tile_off_x = flow.tile_off_x;   // the frame's flow-grid offset
+    mp.tile_off_y = flow.tile_off_y;
     mp.h = (uint32_t)gh; mp.w = (uint32_t)gw;
     mp.tile_size = (uint32_t)tile_size;
     mp.flow_ny = (uint32_t)flow.ny; mp.flow_nx = (uint32_t)flow.nx;
@@ -3524,6 +3544,8 @@ static Image compute_robustness_metal_impl(const Image& comp_raw, const RefStats
         return Image();
 
     RobMaskParamsCPU mp{};
+    mp.tile_off_x = flow.tile_off_x;   // the frame's flow-grid offset
+    mp.tile_off_y = flow.tile_off_y;
     mp.h = (uint32_t)gh;
     mp.w = (uint32_t)gw;
     mp.nch = (uint32_t)nch;
@@ -4983,8 +5005,11 @@ struct MergeCompParamsCPU {
     uint32_t rob_output_res = 0;
     // 1 = GCam merge kernel (gcam_sabre_kernel): +5e-5 kernel epsilon + border MirrorUVs.
     uint32_t gcam_kernel = 0;
+    // the frame's flow-grid offset (FlowField::tile_off_x / y, raw px). Keep in lockstep with the Metal struct.
+    int32_t tile_off_x = 0, tile_off_y = 0;
+    uint32_t _pad_to0 = 0, _pad_to1 = 0;
 };
-static_assert(sizeof(MergeCompParamsCPU) == 192, "MergeCompParamsCPU layout");
+static_assert(sizeof(MergeCompParamsCPU) == 208, "MergeCompParamsCPU layout");
 
 struct MergeRefParamsCPU {
     uint32_t band_h, Ws, y0, lr_h, lr_w;
@@ -5072,6 +5097,7 @@ struct MergeFrameGpu {
     // longer read flow.global_h from its argument -- it must come from here.
     int has_global_h = 0;
     float hmat[9] = {1,0,0, 0,1,0, 0,0,1};
+    int tile_off_x = 0, tile_off_y = 0;   // FlowField::tile_off_x / y at upload (the prefetch path clears the flow)
     int flow_ny = 0, flow_nx = 0;
     int cov_h = 0, cov_w = 0;
     const f32* img = nullptr;
@@ -5343,6 +5369,8 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
             e.rob_nch = std::max(1, rob.c);
             e.has_global_h = flow.has_global_h ? 1 : 0;
             for (int i = 0; i < 9; ++i) e.hmat[i] = flow.global_h[i];
+            e.tile_off_x = flow.tile_off_x;
+            e.tile_off_y = flow.tile_off_y;
             e.flow_ny = flow.ny;
             e.flow_nx = flow.nx;
             e.cov_h = covs.h;
@@ -5409,6 +5437,8 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
         e.rob_nch = std::max(1, rob.c);
         e.has_global_h = flow.has_global_h ? 1 : 0;
         for (int i = 0; i < 9; ++i) e.hmat[i] = flow.global_h[i];
+        e.tile_off_x = flow.tile_off_x;
+        e.tile_off_y = flow.tile_off_y;
         e.flow = fp;
         e.cov = cp;
         e.rob = rp;
@@ -5437,6 +5467,8 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
     e.rob_nch = std::max(1, rob.c);
     e.has_global_h = flow.has_global_h ? 1 : 0;
     for (int i = 0; i < 9; ++i) e.hmat[i] = flow.global_h[i];
+    e.tile_off_x = flow.tile_off_x;
+    e.tile_off_y = flow.tile_off_y;
     e.flow_ny = flow.ny;
     e.flow_nx = flow.nx;
     e.cov_h = covs.h;
@@ -5894,6 +5926,10 @@ bool metal_merge_band_fused(const int* comp_slots, int n_comp, int ref_slot,
         p.cov_stride = g_bf.cov_stride;
         p.img_off  = (uint32_t)bf_raw_off(slot);
         p.flow_off = (uint32_t)bf_flow_off(slot);
+        if (g_bf.tile_off.size() >= (size_t)(slot + 1) * 2u) {
+            p.tile_off_x = g_bf.tile_off[(size_t)slot * 2u];
+            p.tile_off_y = g_bf.tile_off[(size_t)slot * 2u + 1u];
+        }
         p.cov_off  = (uint32_t)bf_cov_off(slot);
         p.rob_off  = (uint32_t)bf_rob_off(slot);
         p.affine_flow = cfg.affine_flow_enabled ? 1u : 0u;
@@ -6214,6 +6250,14 @@ bool merge_comp_band_metal(const Image& comp_raw, const FlowField& flow,
     }
     p.use_homography = hg ? 1u : 0u;
     for (int i = 0; i < 9; ++i) p.hmat[i] = H[i];
+    // the frame's flow-grid offset: from the live flow, or the cache entry when the prefetch path cleared it
+    int tox = flow.tile_off_x, toy = flow.tile_off_y;
+    if (flow.flow.empty() && frame_id >= 0) {
+        for (const MergeFrameGpu& e : g_merge_frames)
+            if (e.key == frame_id) { tox = e.tile_off_x; toy = e.tile_off_y; break; }
+    }
+    p.tile_off_x = tox;
+    p.tile_off_y = toy;
     // Per-tile affine (Config::affine_flow_enabled) on the banded/online merge --
     // the path that actually runs with residency off. b_affine comes from
     // acquire_frame_gpu (and so from the cache entry on the prefetch path, the

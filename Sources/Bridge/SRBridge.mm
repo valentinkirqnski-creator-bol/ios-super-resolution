@@ -458,6 +458,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     // average at half resolution that Wronski et al. describe. The quad average
     // also constrains displacements to multiples of 2 Bayer pixels, so shifted
     // samples keep coincident colors.
+    if (tuning[@"align_grid_offset_enabled"])
+        cfg.align_grid_offset_enabled = tuning[@"align_grid_offset_enabled"].boolValue;
     if (tuning[@"alignment_grey_fft"])
         cfg.grey_method = tuning[@"alignment_grey_fft"].boolValue
                               ? GreyMethod::FFT : GreyMethod::Decimate;

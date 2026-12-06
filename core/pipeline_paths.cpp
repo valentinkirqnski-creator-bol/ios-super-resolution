@@ -22,6 +22,7 @@
 #include "fb_confidence.h"
 #include "burst_consensus.h"
 #include "cref.h"
+#include "grid_offset.h"
 #if defined(__APPLE__)
 #include "metal_gpu.h"
 #include "neural_flow.h"
@@ -1116,6 +1117,24 @@ struct GlobalWarp {
     Image warped_grey;   // populated only when warped
 };
 
+// Config::align_grid_offset_enabled applies only when every stage that reads the flow tiles reads them through the
+// offset: the merge, the standard robustness (the Dodgson-upscaled raw-resolution mask, and the guide-resolution
+// one) and the GCam robustness (CPU and Metal). Any other flow reader -- the GCam unblocker / structure match /
+// merge-resolution / bilinear-upscale options, HF-artifact rejection, NN masks, bilinear / affine / dense flow, flow
+// refinements, consensus, FB confidence, global pre-alignment -- switches it off.
+static bool grid_offset_supported(const Config& w) {
+    return w.align_grid_offset_enabled && w.bayer_mode && w.grey_method == GreyMethod::FFT &&
+           !(w.robustness_gcam_enabled && (w.gcam_unblocker_enabled || w.gcam_sabre_merge_res ||
+                                           w.gcam_sabre_bilinear_upscale)) &&
+           !w.hf_artifact_removal_enabled &&
+           !w.gcam_flow_bilinear_active() && !w.affine_flow_enabled && !w.dense_flow_enabled &&
+           !w.halftile_refine_enabled && !w.feat_metric_refine_enabled && !w.flow_consensus_enabled &&
+           !w.fb_conf_enabled && !w.fb_consensus_enabled && !w.rob_mask_nn_enabled && !w.cref_enabled &&
+           !w.hfnn_enabled && !w.mann_enabled && !w.robust_nn_enabled && !w.gcam_structure_match &&
+           !w.global_homography_enabled && !w.isa_prealign_enabled && !w.gyro_prealign_enabled &&
+           !w.flow_fb_consistency_enabled && !w.lk_every_level_enabled && !w.bm_subpixel_enabled;
+}
+
 static GlobalWarp estimate_global_warp(const Image& ref_grey, const Image& comp_grey,
                                        int raw_h, int raw_w, int frame_index,
                                        const Config& work) {
@@ -1502,7 +1521,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                               work.feat_metric_refine_enabled ||
                               work.rob_mask_nn_enabled || work.cref_enabled ||
                               work.hfnn_enabled || work.mann_enabled ||
-                              work.fb_conf_enabled || work.frame_drop_enabled);
+                              work.fb_conf_enabled || work.frame_drop_enabled ||
+                              // per-frame grid offset: shifts the host greys
+                              grid_offset_supported(work));
 #endif
     // 460-main block matching circular-pads the reference before pyramid construction.
     Image ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
@@ -2160,10 +2181,47 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // A warped comp is already globally registered, so the per-tile match
         // starts from zero; otherwise seed from the thumbnail pre-align.
         const bool warped = gw.warped;
-        FlowField flow = align(ref_pyr, ref_grey, *align_comp, work, tile_size,
+        // Config::align_grid_offset_enabled: GCam's per-frame flow-grid offset (core/grid_offset.h). The reference
+        // and comparison greys are shifted by the frame's offset (edge-clamped) so the 16 px tile grid starts at a
+        // different place in every frame; the vectors do not change with the shift. By the frame's position among
+        // the comparison frames.
+        int ao_x = 0, ao_y = 0;
+        if (grid_offset_supported(work) && !warped && tile_size == 16 && ref_grey.w == comp.w &&
+            ref_grey.h == comp.h && align_comp->w == comp.w && align_comp->h == comp.h &&
+            !ref_grey.data.empty() && align_comp->data.size() >= (size_t)comp.w * (size_t)comp.h)
+            gcam_grid_offset_raw(pos + 1, ao_x, ao_y);
+        FlowField flow;
+        if (ao_x != 0 || ao_y != 0) {
+            auto shifted = [&](const Image& in) {
+                Image o(in.h, in.w, 1);
+                for (int y = 0; y < in.h; ++y) {
+                    const int sy = std::min(in.h - 1, std::max(0, y - ao_y));
+                    for (int x = 0; x < in.w; ++x)
+                        o.data[(size_t)y * in.w + x] = in.data[(size_t)sy * in.w + std::min(in.w - 1, std::max(0, x - ao_x))];
+                }
+                return o;
+            };
+            const Image ref_s = shifted(ref_grey), comp_s = shifted(*align_comp);
+            const Pyramid pyr_s = build_pyramid(pad_image_circular(ref_s, work.grey_tile_size(tile_size)), work.bm_factors);
+            // the reference ICA / level caches are keyed on the pyramid's host addresses (CPU and GPU): drop them
+            // around the shifted call; on device also the pinned moving grey, so the shifted one is uploaded
+            clear_align_ref_ica_cache();
+#if defined(__APPLE__)
+            metal_invalidate_sticky_grey();
+#endif
+            flow = align(pyr_s, ref_s, comp_s, work, tile_size, init.dx * grey_scale_x, init.dy * grey_scale_y, init.angle);
+            clear_align_ref_ica_cache();
+#if defined(__APPLE__)
+            metal_invalidate_sticky_grey();
+#endif
+            flow.tile_off_x = ao_x;
+            flow.tile_off_y = ao_y;
+        } else {
+            flow = align(ref_pyr, ref_grey, *align_comp, work, tile_size,
                                warped ? 0.f : init.dx * grey_scale_x,
                                warped ? 0.f : init.dy * grey_scale_y,
                                warped ? 0.f : init.angle);
+        }
         // Multi-frame trajectory consensus correction: replace blunder tiles in
         // this frame's grey-grid flow with the burst-wide consensus before it is
         // remapped to the raw grid (so the correction, in grey px, is carried

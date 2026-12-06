@@ -1192,6 +1192,11 @@ struct CameraView: View {
                          ? "Full-res FFT low-pass. Slower."
                          : "2x2 Bayer quad average at half res (Wronski et al.). Much faster.")
                         .font(.caption2).foregroundColor(.secondary)
+                    if cam.tuningParams.alignment_grey_fft {
+                        Toggle("Per-frame Grid Offset", isOn: $cam.tuningParams.align_grid_offset_enabled)
+                        Text("As Google Camera: every frame's 16 px alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). Applies with the standard robustness and with GCam robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on.")
+                            .font(.caption2).foregroundColor(.secondary)
+                    }
                 }
     }
 

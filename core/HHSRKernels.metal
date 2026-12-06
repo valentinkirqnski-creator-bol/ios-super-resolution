@@ -14,6 +14,12 @@ using namespace metal;
 // 16-gradient merge-kernel structure tensor (Config::kernel_tensor16), shared with kernels.cpp.
 #include "tensor16_shared.h"
 
+// Config::align_grid_offset_enabled: tile of coordinate v on a grid shifted by off (raw px), clamped (CPU twin:
+// offset_tile in core/grid_offset.h).
+inline int offset_tile(float v, int off, int ts, int n) {
+    return clamp(int(floor((v + float(off)) / float(ts))), 0, n - 1);
+}
+
 constant float PI = 3.14159265358979323846f;
 
 struct RawDecodeParams {
@@ -917,6 +923,11 @@ struct MergeCompParams {
     // 1 = GCam merge kernel (Config::gcam_sabre_kernel): add the +5e-5 kernel epsilon
     // and MirrorUVs the warped sample at the border instead of skipping it.
     uint gcam_kernel;
+    // the frame's flow-grid offset (raw px; Config::align_grid_offset_enabled): tile of raw x = floor((x + off) / ts)
+    int tile_off_x;
+    int tile_off_y;
+    uint _pad_to0;
+    uint _pad_to1;
 };
 
 struct MergeRefParams {
@@ -1203,8 +1214,13 @@ static inline void merge_comp_contrib(device const float* img,
     // A bilinear mask fetch keeps int(lr / tile_size).
     int px, py;
     if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
-        px = int(lr_x / float(p.tile_size));
-        py = int(lr_y / float(p.tile_size));
+        if (p.tile_off_x == 0 && p.tile_off_y == 0) {
+            px = int(lr_x / float(p.tile_size));
+            py = int(lr_y / float(p.tile_size));
+        } else {
+            px = offset_tile(lr_x, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
+            py = offset_tile(lr_y, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
+        }
     } else {
         float rawx, rawy;
         if (p.rob_output_res != 0u) {
@@ -1219,8 +1235,8 @@ static inline void merge_comp_contrib(device const float* img,
             rawx = float(clamp(int(floor(lr_x + 0.5f)), 0, int(p.rob_w) - 1));
             rawy = float(clamp(int(floor(lr_y + 0.5f)), 0, int(p.rob_h) - 1));
         }
-        px = clamp(int(floor(rawx / float(p.tile_size))), 0, int(p.flow_nx) - 1);
-        py = clamp(int(floor(rawy / float(p.tile_size))), 0, int(p.flow_ny) - 1);
+        px = offset_tile(rawx, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
+        py = offset_tile(rawy, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
     }
     float flowx, flowy;
     if (p.dense_flow != 0u) {
@@ -1910,6 +1926,9 @@ struct RobDogsonParams {
     // Takes precedence over `bicubic`. Set for the GCam path so the raw-res stats
     // upscale/warp matches Super Res Zoom's interpolant.
     uint catmull;
+    // the frame's flow-grid offset (raw px; Config::align_grid_offset_enabled): tile of raw x = floor((x + off) / ts)
+    int tile_off_x;
+    int tile_off_y;
 };
 
 struct RobMaskParams {
@@ -1982,6 +2001,9 @@ struct RobMaskParams {
     // measured variances (not d^2) in the gcam distance. Keep in lockstep with
     // RobMaskParamsCPU.
     float gcam_fvs;
+    // the frame's flow-grid offset (raw px; Config::align_grid_offset_enabled): tile of raw x = floor((x + off) / ts)
+    int tile_off_x;
+    int tile_off_y;
 };
 
 // Bilinear sample of the per-tile motion scale S at a tile coordinate (already
@@ -2191,6 +2213,9 @@ struct GcamSabreParams {
     // SABRE Unblocker: 1 = buffer 7 holds the per-tile map (host gcam_unblocker_map);
     // fused as min(1 - unblocker, weight) where motion_extent > motion_thresh.
     uint  unblocker;    // 128 bytes
+    // the frame's flow-grid offset (raw px; Config::align_grid_offset_enabled): tile of raw x = floor((x + off) / ts)
+    int   tile_off_x;
+    int   tile_off_y;
 };
 
 // §5 LUT read: uv.x = luma*0.9+0.05 -> texel position 9*luma over 10 columns;
@@ -2304,8 +2329,9 @@ kernel void rob_gcam_sabre(device float* R [[buffer(0)]],
     // field. Off: the containing tile (weights forced to 0 -> exactly tile fy0/fx0 below,
     // computed from the un-shifted coordinate) = the merge's nearest fetch.
     const float tbias = (p.flow_bilinear != 0u) ? 0.5f : 0.f;
-    float t_y = (2.f * gy + 0.5f) / float(max(p.tile_size, 1u)) - tbias;
-    float t_x = (2.f * gx + 0.5f) / float(max(p.tile_size, 1u)) - tbias;
+    // through the frame's flow-grid offset (tile t covers raw [t ts - off, (t + 1) ts - off))
+    float t_y = (2.f * gy + 0.5f + float(p.tile_off_y)) / float(max(p.tile_size, 1u)) - tbias;
+    float t_x = (2.f * gx + 0.5f + float(p.tile_off_x)) / float(max(p.tile_size, 1u)) - tbias;
     int fy0 = int(floor(t_y)), fx0 = int(floor(t_x));
     float wfy = t_y - float(fy0), wfx = t_x - float(fx0);
     if (p.flow_bilinear == 0u) { wfy = 0.f; wfx = 0.f; }   // nearest: tile (fy0, fx0) only
@@ -2703,6 +2729,10 @@ kernel void rob_upscale_dogson(device float* out [[buffer(0)]],
         } else {
             int patch_idy = y / int(p.tile_size);
             int patch_idx = x / int(p.tile_size);
+            if (p.tile_off_x != 0 || p.tile_off_y != 0) {   // the frame's flow-grid offset
+                patch_idy = offset_tile(float(y), p.tile_off_y, int(p.tile_size), int(p.flow_ny));
+                patch_idx = offset_tile(float(x), p.tile_off_x, int(p.tile_size), int(p.flow_nx));
+            }
             if (patch_idy >= 0 && patch_idy < int(p.flow_ny) &&
                 patch_idx >= 0 && patch_idx < int(p.flow_nx)) {
                 uint fi = (uint(patch_idy) * p.flow_nx + uint(patch_idx)) * 2u;
@@ -2910,6 +2940,10 @@ kernel void rob_make_mask(device float* R [[buffer(0)]],
     if (p.nch == 1u) {
         patch_idy = int(gid.y) / int(p.tile_size);
         patch_idx = int(gid.x) / int(p.tile_size);
+        if (p.tile_off_x != 0 || p.tile_off_y != 0) {   // the frame's flow-grid offset
+            patch_idy = offset_tile(float(gid.y), p.tile_off_y, int(p.tile_size), int(p.flow_ny));
+            patch_idx = offset_tile(float(gid.x), p.tile_off_x, int(p.tile_size), int(p.flow_nx));
+        }
         if (p.affine_flow != 0u) {
             flow_sample_affine(flow, affine_jac, p.flow_ny, p.flow_nx, float(gid.y),
                                float(gid.x), float(p.tile_size), flow_x, flow_y);
@@ -2924,6 +2958,10 @@ kernel void rob_make_mask(device float* R [[buffer(0)]],
     } else {
         patch_idy = int((2.f * float(gid.y) + 0.5f) / float(p.tile_size));
         patch_idx = int((2.f * float(gid.x) + 0.5f) / float(p.tile_size));
+        if (p.tile_off_x != 0 || p.tile_off_y != 0) {   // the frame's flow-grid offset
+            patch_idy = offset_tile(2.f * float(gid.y) + 0.5f, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
+            patch_idx = offset_tile(2.f * float(gid.x) + 0.5f, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
+        }
         if (p.affine_flow != 0u) {
             float rdx, rdy;
             flow_sample_affine(flow, affine_jac, p.flow_ny, p.flow_nx,
@@ -3269,6 +3307,9 @@ struct RobMaskRawParams {
     // kFilterVarianceScale (Config::gcam_filter_var_scale). Keep in lockstep with
     // RobMaskRawParamsCPU.
     float gcam_fvs;
+    // the frame's flow-grid offset (raw px; Config::align_grid_offset_enabled): tile of raw x = floor((x + off) / ts)
+    int tile_off_x;
+    int tile_off_y;
 };
 
 // Algorithm 6, read literally: ref_means/ref_vars/comp_means are already at
@@ -3393,8 +3434,10 @@ kernel void rob_make_mask_raw(device float* R [[buffer(0)]],
                               device const float* comp_vars [[buffer(16)]],  // GCam std_comp
                               uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= p.w || gid.y >= p.h) return;
-    uint patch_idy = gid.y / p.tile_size;
-    uint patch_idx = gid.x / p.tile_size;
+    // through the frame's flow-grid offset (0 = the plain grid)
+    const bool toff = p.tile_off_x != 0 || p.tile_off_y != 0;
+    uint patch_idy = toff ? uint(offset_tile(float(gid.y), p.tile_off_y, int(p.tile_size), int(p.flow_ny))) : gid.y / p.tile_size;
+    uint patch_idx = toff ? uint(offset_tile(float(gid.x), p.tile_off_x, int(p.tile_size), int(p.flow_nx))) : gid.x / p.tile_size;
     uint out_o = gid.y * p.w + gid.x;
     if (patch_idy >= p.flow_ny || patch_idx >= p.flow_nx) {
         R[out_o] = 0.f;
@@ -3444,8 +3487,8 @@ kernel void rob_make_mask_raw(device float* R [[buffer(0)]],
     // raw pixel's tile coordinate. Else nearest. Raw res -> tc = gid/ts - 0.5.
     float s;
     if (p.per_pixel_s != 0u) {
-        float tcy = float(gid.y) / float(p.tile_size) - 0.5f;
-        float tcx = float(gid.x) / float(p.tile_size) - 0.5f;
+        float tcy = (float(gid.y) + float(p.tile_off_y)) / float(p.tile_size) - 0.5f;
+        float tcx = (float(gid.x) + float(p.tile_off_x)) / float(p.tile_size) - 0.5f;
         s = rob_sample_s_bilinear(S, p.flow_ny, p.flow_nx, tcy, tcx);
     } else {
         s = S[pidx];
@@ -3493,8 +3536,8 @@ kernel void rob_make_mask_raw(device float* R [[buffer(0)]],
             gdxdx -= affine_jac[ji + 0u] * its; gdxdy -= affine_jac[ji + 1u] * its;
             gdydx -= affine_jac[ji + 2u] * its; gdydy -= affine_jac[ji + 3u] * its;
         }
-        float u = float(gid.x) - (float(patch_idx) + 0.5f) * float(p.tile_size);
-        float v = float(gid.y) - (float(patch_idy) + 0.5f) * float(p.tile_size);
+        float u = float(int(gid.x) + p.tile_off_x) - (float(patch_idx) + 0.5f) * float(p.tile_size);
+        float v = float(int(gid.y) + p.tile_off_y) - (float(patch_idy) + 0.5f) * float(p.tile_size);
         float ex = gdxdx * u + gdxdy * v, ey = gdydx * u + gdydy * v;
         float Emag = sqrt(ex * ex + ey * ey);
         int xl = max(0, int(gid.x) - 1), xr = min(int(p.w) - 1, int(gid.x) + 1);

@@ -163,6 +163,10 @@ struct FlowField {
     // Row-major 3x3, identity when not estimated (has_global_h == false).
     f32 global_h[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
     bool has_global_h = false;
+    // Per-frame flow-grid offset (Config::align_grid_offset_enabled), raw px: tile tx covers raw x in
+    // [tx * ts - tile_off_x, (tx + 1) * ts - tile_off_x), i.e. the tile of raw x is floor((x + tile_off_x) / ts).
+    // 0 = the plain grid.
+    int tile_off_x = 0, tile_off_y = 0;
 
     FlowField() = default;
     FlowField(int ny_, int nx_) : ny(ny_), nx(nx_),
@@ -1027,6 +1031,13 @@ struct Config {
         return (s <= 1) ? raw_tile_size : std::max(8, raw_tile_size / s);
     }
     int  alignment_tile_size = 0; // 0 = SNR auto; otherwise force 8/16/32/64.
+    // Per-frame flow-grid offset for this app's alignment, as Google Camera 8.4 does (core/grid_offset.h): every
+    // comparison frame's 16 px tile grid starts at a different place (GCam's offset tables, in raw px), so the steps a
+    // tile's motion vector leaves at tile borders average out instead of stacking into a visible break. The reference
+    // and comparison greys are shifted by the frame's offset before align(); the flow carries it (FlowField::tile_off)
+    // and the merge and the standard robustness read the flow through it. Needs the full-resolution FFT grey and 16 px
+    // tiles; switches itself off when another flow reader is on (see grid_offset_supported in pipeline_paths.cpp).
+    bool align_grid_offset_enabled = true;
     // Off: alignment matches d5215ec, which had no thumbnail pre-alignment pass.
     // With this false the plan stays empty, so every frame enters align() with a
     // zero initial transform and frame 0 stays the reference.

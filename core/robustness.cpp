@@ -1,4 +1,5 @@
 #include "stages.h"
+#include "grid_offset.h"
 #include "robustness_nn.h"
 #include "robustness_refine_shared.h"
 #include "rob_mask_nn.h"
@@ -1116,9 +1117,13 @@ static Image upscale_warp_stats(const Image& guide_stats,
                 } else if (bilinear_flow) {
                     flow->sample_bilinear((f32)y, (f32)x, tile_size, flow_x, flow_y);
                 } else {
-                    // Python: patch_idy = int(y // tile_size)  (no clamp)
+                    // Python: patch_idy = int(y // tile_size)  (no clamp); through the frame's grid offset
                     int patch_idy = y / tile_size;
                     int patch_idx = x / tile_size;
+                    if (flow->tile_off_x || flow->tile_off_y) {
+                        patch_idy = offset_tile((f32)y, flow->tile_off_y, tile_size, flow->ny);
+                        patch_idx = offset_tile((f32)x, flow->tile_off_x, tile_size, flow->nx);
+                    }
                     if (patch_idy >= 0 && patch_idy < flow->ny &&
                         patch_idx >= 0 && patch_idx < flow->nx) {
                         flow_x = flow->dx(patch_idy, patch_idx);
@@ -3005,8 +3010,12 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
             // (gcam_tile_bilinear) -- the same smooth field the merge fetches. OFF: the
             // containing tile's vector + extent (GCam's NEAREST alt_flow_texture, and the
             // merge's nearest fetch). (The affine-flow path keeps its own affine sampling.)
-            const int patch_idy = (int)((2.f * gy + 0.5f) / (f32)tile_size);
-            const int patch_idx = (int)((2.f * gx + 0.5f) / (f32)tile_size);
+            // through the frame's flow-grid offset (FlowField::tile_off_x / y; 0 = the plain grid)
+            const bool toff = flow.tile_off_x != 0 || flow.tile_off_y != 0;
+            const int patch_idy = toff ? offset_tile(2.f * gy + 0.5f, flow.tile_off_y, tile_size, flow.ny)
+                                       : (int)((2.f * gy + 0.5f) / (f32)tile_size);
+            const int patch_idx = toff ? offset_tile(2.f * gx + 0.5f, flow.tile_off_x, tile_size, flow.nx)
+                                       : (int)((2.f * gx + 0.5f) / (f32)tile_size);
             f32 flow_x, flow_y, motion_extent;
             if (aff) {
                 f32 rdx, rdy;
@@ -3018,7 +3027,8 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
                 motion_extent = (pidx < irr.size()) ? irr[pidx] : 0.f;
             } else if (flow_bilin) {
                 f32 fdx, fdy, fz;
-                gcam_tile_bilinear(2.f * gy + 0.5f, 2.f * gx + 0.5f, tile_size, flow, irr, fdx, fdy, fz);
+                gcam_tile_bilinear(2.f * gy + 0.5f + (f32)flow.tile_off_y, 2.f * gx + 0.5f + (f32)flow.tile_off_x,
+                                   tile_size, flow, irr, fdx, fdy, fz);
                 flow_x = 0.5f * fdx; flow_y = 0.5f * fdy; motion_extent = fz;
             } else {
                 // Nearest = exactly the merge's fetch: no clamp on the tile index
@@ -3284,8 +3294,10 @@ static Image compute_robustness_raw_res(const Image& comp_raw, const RefStats& r
         for (int x = 0; x < w; ++x) {
             // Raw resolution throughout -- a plain tile_size divide is
             // already the raw tile grid, no guide->raw rescale needed.
-            const int patch_idy = y / tile_size;
-            const int patch_idx = x / tile_size;
+            // through the frame's flow-grid offset (FlowField::tile_off_x / y; 0 = the plain grid)
+            const bool toff = flow.tile_off_x != 0 || flow.tile_off_y != 0;
+            const int patch_idy = toff ? offset_tile((f32)y, flow.tile_off_y, tile_size, flow.ny) : y / tile_size;
+            const int patch_idx = toff ? offset_tile((f32)x, flow.tile_off_x, tile_size, flow.nx) : x / tile_size;
             const size_t pidx = (size_t)patch_idy * flow.nx + patch_idx;
             if (patch_idy < 0 || patch_idy >= flow.ny ||
                 patch_idx < 0 || patch_idx >= flow.nx) {
@@ -3341,8 +3353,9 @@ static Image compute_robustness_raw_res(const Image& comp_raw, const RefStats& r
                     gdxdx -= Jm[0] * its; gdxdy -= Jm[1] * its;
                     gdydx -= Jm[2] * its; gdydy -= Jm[3] * its;
                 }
-                const f32 u = (f32)x - ((f32)patch_idx + 0.5f) * (f32)tile_size;
-                const f32 v = (f32)y - ((f32)patch_idy + 0.5f) * (f32)tile_size;
+                // offset from the tile centre (the centre of tile t is (t + 0.5) ts - tile_off on a shifted grid)
+                const f32 u = (f32)(x + flow.tile_off_x) - ((f32)patch_idx + 0.5f) * (f32)tile_size;
+                const f32 v = (f32)(y + flow.tile_off_y) - ((f32)patch_idy + 0.5f) * (f32)tile_size;
                 const f32 ex = gdxdx * u + gdxdy * v, ey = gdydx * u + gdydy * v;
                 const f32 Emag = std::sqrt(ex * ex + ey * ey);
                 const int xl = std::max(0, x - 1), xr = std::min(w - 1, x + 1);
@@ -4008,6 +4021,10 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
                 // Full-res guide: guide position IS the raw position.
                 patch_idy = y / tile_size;
                 patch_idx = x / tile_size;
+                if (flow.tile_off_x || flow.tile_off_y) {   // the frame's flow-grid offset
+                    patch_idy = offset_tile((f32)y, flow.tile_off_y, tile_size, flow.ny);
+                    patch_idx = offset_tile((f32)x, flow.tile_off_x, tile_size, flow.nx);
+                }
                 if (aff) {
                     flow.sample_affine((f32)y, (f32)x, tile_size, flow_x, flow_y);
                 } else if (cfg.gcam_flow_bilinear_active()) {   // merge's smooth field
@@ -4020,6 +4037,10 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
                 // Half-res 3ch guide: raw position is 2*guide+0.5, flow halved.
                 patch_idy = (int)((2.f * (f32)y + 0.5f) / (f32)tile_size);
                 patch_idx = (int)((2.f * (f32)x + 0.5f) / (f32)tile_size);
+                if (flow.tile_off_x || flow.tile_off_y) {   // the frame's flow-grid offset
+                    patch_idy = offset_tile(2.f * (f32)y + 0.5f, flow.tile_off_y, tile_size, flow.ny);
+                    patch_idx = offset_tile(2.f * (f32)x + 0.5f, flow.tile_off_x, tile_size, flow.nx);
+                }
                 if (aff) {
                     f32 rdx, rdy;
                     flow.sample_affine(2.f * (f32)y + 0.5f, 2.f * (f32)x + 0.5f,
@@ -4139,9 +4160,17 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
             if (ref_stats.means.c == 3) {
                 patch_idy = (int)((2.f * (f32)y + 0.5f) / (f32)tile_size);
                 patch_idx = (int)((2.f * (f32)x + 0.5f) / (f32)tile_size);
+                if (flow.tile_off_x || flow.tile_off_y) {   // the frame's flow-grid offset
+                    patch_idy = offset_tile(2.f * (f32)y + 0.5f, flow.tile_off_y, tile_size, flow.ny);
+                    patch_idx = offset_tile(2.f * (f32)x + 0.5f, flow.tile_off_x, tile_size, flow.nx);
+                }
             } else {
                 patch_idy = y / tile_size;
                 patch_idx = x / tile_size;
+                if (flow.tile_off_x || flow.tile_off_y) {
+                    patch_idy = offset_tile((f32)y, flow.tile_off_y, tile_size, flow.ny);
+                    patch_idx = offset_tile((f32)x, flow.tile_off_x, tile_size, flow.nx);
+                }
             }
             const size_t pidx = (size_t)patch_idy * flow.nx + patch_idx;
             f32 s = S[pidx];
