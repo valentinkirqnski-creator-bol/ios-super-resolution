@@ -1192,11 +1192,6 @@ struct CameraView: View {
                          ? "Full-res FFT low-pass. Slower."
                          : "2x2 Bayer quad average at half res (Wronski et al.). Much faster.")
                         .font(.caption2).foregroundColor(.secondary)
-                    if cam.tuningParams.alignment_grey_fft {
-                        Toggle("Per-frame Grid Offset", isOn: $cam.tuningParams.align_grid_offset_enabled)
-                        Text("As Google Camera: every frame's 16 px alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). Applies with the standard robustness and with GCam robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on.")
-                            .font(.caption2).foregroundColor(.secondary)
-                    }
                 }
     }
 
@@ -1487,6 +1482,9 @@ struct CameraView: View {
                     Text("""
                          Experimental. A full local affine (rotation/shear/scale) per tile instead of one translation, so camera rotation, yaw/pitch and smooth parallax align correctly within each tile rather than ghosting at tile seams. The affine is now MEASURED per tile against the pixels (6-parameter Gauss-Newton refinement seeded by the neighbour fit; a tile is kept only if it provably improves), and the robustness mask scores exactly the same affine correspondence the merge fetches — previously the mask used the plain per-tile vector while the merge warped affinely. Does not model sharp depth or moving-object edges — robustness still handles those.
                          """)
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Per-frame Grid Offset", isOn: $cam.tuningParams.align_grid_offset_enabled)
+                    Text("On by default. As Google Camera: every frame's 16 px alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). For the full-resolution FFT alignment (the default). Works with the standard robustness and with GCam SABRE Robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("GCam SABRE Robustness (exact)", isOn: $cam.tuningParams.robustness_gcam_enabled)
                     Text("""
