@@ -1184,6 +1184,12 @@ struct CameraView: View {
                 }
 
 
+                Section(header: Text("Robustness Mask")) {
+                    Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
+                    Text("Off by default. When on, each burst also saves its robustness mask (white = the other frames were merged, black = rejected, so only the reference frame was used) to Photos as a separate JPEG next to the photo.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
                 Section(header: Text("Viewfinder")) {
                     Toggle(isOn: $cam.gridEnabled) {
                         settingsRowLabel("Viewfinder Grid") {
