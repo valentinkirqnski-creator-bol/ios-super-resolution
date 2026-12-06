@@ -17,8 +17,6 @@ struct CameraView: View {
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
     @State private var showGallery = false
-    @State private var gcam84LibStatus = SRBridge.gcam84LibraryStatus()
-    @State private var showGcam84LibImporter = false
 
     var body: some View {
         GeometryReader { geo in
@@ -1135,33 +1133,6 @@ struct CameraView: View {
                 }
     }
 
-    /// JPG output through the GCam 8.4.167 finishing (the FuzeFrame SABRE replica's), with the user-imported library.
-    private var gcam84FinishSection: some View {
-        Section(header: Text("GCam 8.4 finishing (JPG)")) {
-            Toggle("GCam 8.4 finishing for JPG", isOn: $cam.tuningParams.gcam84_finish)
-            Toggle("Night Sight finishing", isOn: $cam.tuningParams.gcam84_nightsight)
-                .disabled(!cam.tuningParams.gcam84_finish)
-            Button("Import Google Camera 8.4 library\u{2026}") { showGcam84LibImporter = true }
-                .fileImporter(isPresented: $showGcam84LibImporter,
-                              allowedContentTypes: [.data, .item],
-                              allowsMultipleSelection: false) { result in
-                    guard case .success(let urls) = result, let url = urls.first else { return }
-                    // An .apkm is ~370 MB (base.apk is inflated in memory): import off the main thread.
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    gcam84LibStatus = "Library: importing\u{2026}"
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        let status = SRBridge.importGcam84Library(fromPath: url.path)
-                        if scoped { url.stopAccessingSecurityScopedResource() }
-                        DispatchQueue.main.async { gcam84LibStatus = status }
-                    }
-                }
-            Text(gcam84LibStatus)
-                .font(.footnote)
-                .foregroundColor(gcam84LibStatus.contains("md5 OK") ? .secondary : .orange)
-            Text("JPG output goes through the same GCam 8.4.167 finishing as the FuzeFrame SABRE replica (Google's own tone mapping, colour, denoise and sharpening, reproduced byte for byte), at 12 MP or 48 MP as selected; Night Sight uses GCam's own white balance and night exposure. The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 8.4.167 APK or the APKMirror .apkm once; it is checked (md5 f5e5c600\u{2026}) and kept on this device only. Without it, or for digital-zoom crops, the app's own JPG finish is used and the reason is shown. DNG output is not affected.")
-                .font(.footnote).foregroundColor(.secondary)
-        }
-    }
 
     private var tuningSettingsView: some View {
         NavigationView {
@@ -1212,7 +1183,6 @@ struct CameraView: View {
                     .pickerStyle(.segmented)
                 }
 
-                gcam84FinishSection
 
                 Section(header: Text("Viewfinder")) {
                     Toggle(isOn: $cam.gridEnabled) {

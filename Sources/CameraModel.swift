@@ -2289,7 +2289,7 @@ final class CameraModel: NSObject, ObservableObject {
             "hdrplus_gain": NSNumber(value: tuningParams.hdrplus_gain),
             "hdrplus_compression": NSNumber(value: tuningParams.hdrplus_compression),
             "hdr_mode": NSNumber(value: hdrMode),
-            "gcam84_finish_jpeg": NSNumber(value: tuningParams.gcam84_finish && exportFormat == .jpg),
+            "gcam84_finish_jpeg": NSNumber(value: false),   // GCam 8.4 finishing removed from Settings: JPG uses the app's finish
             "gcam84_nightsight": NSNumber(value: tuningParams.gcam84_nightsight),
         ]
 
