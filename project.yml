@@ -91,6 +91,12 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: FuzeFrame
+        # App version. XcodeGen regenerates Sources/Info.plist from these properties on every build, so the
+        # version must be set HERE (an edit to Info.plist alone is overwritten with its default 1.0).
+        # Raise CFBundleShortVersionString for every App Store Connect upload (the approved 1.0 train is closed),
+        # and CFBundleVersion (build number) for every new build of the same version.
+        CFBundleShortVersionString: "1.1"
+        CFBundleVersion: "3"
         # The app uses only the OS's standard TLS (via StoreKit); no custom or
         # non-exempt encryption. Declaring this skips the export-compliance
         # question on every App Store Connect submission.
