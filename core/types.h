@@ -2070,6 +2070,13 @@ struct Config {
     bool  fb_conf_along_edges = false;
     float fb_consensus_tau_px = 0.75f;
     bool  ref_demosaic_fallback = false;
+    // GCam robustness: the reference is fully demosaiced exactly where no comparison frame contributed any merge weight
+    // (a hard rule; every other pixel keeps the plain merge). Turns the fallback above on with that rule.
+    bool  ref_demosaic_hard = false;
+    // GCam robustness: drop comparison frames that are blurrier than the reference (core/blur_gate.h): a frame whose
+    // fine-detail energy is below blur_drop_ratio x the reference's is not aligned or merged.
+    bool  blur_drop_enabled = false;
+    float blur_drop_ratio = 0.8f;
     float ref_demosaic_share_lo = 0.5f;
     float ref_demosaic_share_hi = 0.9f;
     // tools/robust_nn: learned refinement R = sigmoid(logit(R0) + delta) of the

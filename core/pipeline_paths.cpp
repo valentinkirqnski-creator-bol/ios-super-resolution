@@ -16,6 +16,7 @@
 #include "isa_prealign.h"
 #include "structure_map.h"
 #include "frame_gate.h"
+#include "blur_gate.h"
 #include "ref_demosaic.h"
 #include "hfnn.h"
 #include "mann.h"
@@ -1326,6 +1327,12 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const double t_burst = prof_now_ms();
 
     Config work = cfg;
+    // GCam robustness section options: only while GCam robustness is on
+    if (!(work.robustness_enabled && work.robustness_gcam_enabled)) {
+        work.ref_demosaic_hard = false;
+        work.blur_drop_enabled = false;
+    }
+    if (work.ref_demosaic_hard && work.bayer_mode) work.ref_demosaic_fallback = true;   // with its hard rule
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
@@ -1951,6 +1958,16 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const int gate_ts = gate_on ? std::max(1, work.grey_tile_size(work.bm_tile_sizes.empty()
                                      ? tile_size : work.bm_tile_sizes.back())) : 1;
     int gate_kept = 0, gate_dropped = 0;
+    // Blurry-frame drop (Config::blur_drop_enabled, core/blur_gate.h): the reference's sharpness, once.
+    const bool blur_on = work.blur_drop_enabled && work.bayer_mode;
+    FrameSharpness blur_ref;
+    int blur_dropped = 0;
+    if (blur_on) {
+        if (ref.data.size() >= (size_t)ref.h * (size_t)ref.w) blur_ref = measure_frame_sharpness(ref, work, 1.f);
+        if (!sharpness_judgeable(blur_ref))
+            report("Blurry-frame drop: the reference has too little detail against its noise to judge; no frame dropped",
+                   0.08f);
+    }
 #if defined(__APPLE__)
     // Opened here, not at merge time, so each comparison frame can be uploaded
     // as soon as it is analyzed. set_single_acc_slot must precede begin_burst,
@@ -2082,6 +2099,43 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             }
         }
 #endif
+        // Blurry-frame drop: this frame's fine-detail energy against the reference's (core/blur_gate.h). A frame
+        // clearly blurrier than the reference (camera shake, missed focus) is not aligned or merged.
+        if (blur_on && sharpness_judgeable(blur_ref)) {
+            const double t_bl = prof_now_ms();
+            const Image* bsrc = &comp;
+            Image bhost;
+            float bgain = 1.f;
+            if (comp.data.size() >= (size_t)comp.h * (size_t)comp.w) {
+                // the gain the loader's exposure match applied to this frame (same rule as the loader)
+                if (work.exposure_match_enabled && ref.exposure > 0.f && comp.exposure > 0.f) {
+                    const float g = std::min(1.5f, std::max(0.67f, ref.exposure / comp.exposure));
+                    if (std::fabs(g - 1.f) > 0.002f) bgain = g;
+                }
+            } else {
+                bsrc = nullptr;
+#if defined(__APPLE__)
+                if (metal_fetch_host_raw(bhost) && bhost.h == comp.h && bhost.w == comp.w) bsrc = &bhost;
+#endif
+            }
+            if (bsrc) {
+                const FrameSharpness bs = measure_frame_sharpness(*bsrc, work, bgain);
+                prof_add_cpu("blur:measure", prof_now_ms() - t_bl);
+                if (bs.ok && blur_ref.rel() > 0.0) {
+                    const double rel = bs.rel() / blur_ref.rel();
+                    prof_add_cpu("blur#relative-sharpness-pct", 100.0 * rel);
+                    if (rel < (double)work.blur_drop_ratio) {
+                        ++blur_dropped;
+                        prof_add_cpu("blur#dropped", 1.0);
+                        char why[160];
+                        std::snprintf(why, sizeof(why), "Frame %d dropped: blurry (%.0f%% of the reference's sharpness)",
+                                      k + 1, 100.0 * rel);
+                        report(why, 0.08f + 0.35f * (float)(pos + 1) / std::max(1, n - 1));
+                        continue;
+                    }
+                }
+            }
+        }
         // Structure map of this frame (after the active-frame switch, see the reference).
         if (work.structure_map_save) {
             const double t_sm = prof_now_ms();

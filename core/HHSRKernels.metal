@@ -967,7 +967,7 @@ struct MergeRefParams {
     float fb_lo;        // was _pad3
     float fb_hi;
     uint _pad4;
-    uint _pad5;
+    uint fb_hard;       // 1 = Config::ref_demosaic_hard: demosaic exactly where no comparison weight. was _pad5
     uint _pad6;         // 128 bytes, a multiple of 16 for setBytes
 };
 
@@ -1612,7 +1612,9 @@ static inline void merge_ref_contrib(device const float* img,
     if (fb && p.nch == 3u && wsum > 0.f) {
         float sacc = acc0 + acc1 + acc2;
         float share = sacc / max(1e-30f, dc0 + dc1 + dc2 + sacc);
-        float t = ref_fallback_t(share, p.fb_lo, p.fb_hi);
+        // hard rule (fb_hard): fully demosaiced exactly where no comparison frame contributed any weight
+        float t = (p.fb_hard != 0u) ? (((dc0 + dc1 + dc2) <= 0.f) ? 1.f : 0.f)
+                                    : ref_fallback_t(share, p.fb_lo, p.fb_hi);
         if (t > 0.f) {
             float A = sacc / 3.f;
             val0 = (1.f - t) * val0 + t * A * (ds0 / wsum);

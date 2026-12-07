@@ -1492,6 +1492,19 @@ struct CameraView: View {
                          """)
                         .font(.footnote).foregroundColor(.secondary)
                     if cam.tuningParams.robustness_gcam_enabled {
+                        Picker("Alignment Tile Size", selection: $cam.tuningParams.alignment_tile_size) {
+                            Text("16").tag(16)
+                            Text("32").tag(32)
+                            Text("64").tag(64)
+                        }
+                        Text("The alignment tile (the same setting as Alignment Tile Size in Advanced): one motion vector per tile. GCam uses 16 in daylight and 32 or 64 in low light, where larger tiles average more noise and lock on more reliably but follow rotation and parallax less closely. The robustness and the merge read the flow on the same tiles. The per-frame grid offset only applies at 16.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Toggle("Demosaic Reference Where Only It Merged", isOn: $cam.tuningParams.ref_demosaic_hard)
+                        Text("A hard rule: wherever no other frame contributed to a pixel, the output there is the reference frame fully demosaiced (edge-directed), instead of the merge rebuilding each colour from that colour's own Bayer samples, which leaves colour fringes, zipper edges and diagonal patterns in flat colours. Every pixel that any other frame contributed to keeps the merge unchanged.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Toggle("Drop Blurry Frames", isOn: $cam.tuningParams.blur_drop_enabled)
+                        Text("Like GCam's frame selection, measures each frame's finest detail (green pixel-to-pixel differences in the middle of the frame, minus what noise alone would give, independent of brightness) and drops frames clearly blurrier than the reference: below 80% of its detail. Such frames, from camera shake or a missed focus, would only soften the merge. A frame with 2 px of motion blur measures about 55-65%; sharp frames 95-105%. Dropped frames are not aligned or merged.")
+                            .font(.footnote).foregroundColor(.secondary)
                         Toggle("SABRE Unblocker", isOn: Binding(
                             get: { cam.tuningParams.gcam_unblocker_enabled },
                             set: { v in

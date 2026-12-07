@@ -5028,7 +5028,9 @@ struct MergeRefParamsCPU {
     uint32_t gcam_kernel = 0;     // 1 = GCam merge kernel (precision cov, floor anchor, +eps)
     uint32_t ref_fallback = 0;    // demosaiced-reference fallback (was _pad2)
     float fb_lo = 0.5f, fb_hi = 0.9f;
-    uint32_t _pad4 = 0, _pad5 = 0, _pad6 = 0;
+    uint32_t _pad4 = 0;
+    uint32_t fb_hard = 0;         // 1 = Config::ref_demosaic_hard (was _pad5)
+    uint32_t _pad6 = 0;
 };
 static_assert(sizeof(MergeRefParamsCPU) == 128, "MergeRefParamsCPU layout");
 
@@ -5068,6 +5070,7 @@ static id<MTLBuffer> ref_fallback_bind(MergeRefParamsCPU& p, const Config& cfg,
     p.ref_fallback = on ? 1u : 0u;
     p.fb_lo = cfg.ref_demosaic_share_lo;
     p.fb_hi = cfg.ref_demosaic_share_hi;
+    p.fb_hard = cfg.ref_demosaic_hard ? 1u : 0u;
     return on ? g_ref_demo : placeholder;
 }
 

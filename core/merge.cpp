@@ -435,8 +435,11 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
                 const f32 dcomp = den.at(local_i, hr_j, 0) + den.at(local_i, hr_j, 1) +
                                   den.at(local_i, hr_j, 2);
                 const f32 share = sacc / std::max(1e-30f, dcomp + sacc);
-                const f32 t = ref_fallback_t(share, cfg.ref_demosaic_share_lo,
-                                             cfg.ref_demosaic_share_hi);
+                // hard rule (Config::ref_demosaic_hard): fully demosaiced exactly where no comparison frame
+                // contributed any weight, untouched everywhere else
+                const f32 t = cfg.ref_demosaic_hard ? (dcomp <= 0.f ? 1.f : 0.f)
+                                                    : ref_fallback_t(share, cfg.ref_demosaic_share_lo,
+                                                                     cfg.ref_demosaic_share_hi);
                 if (t > 0.f) {
                     const f32 A = sacc / 3.f;
                     for (int k = 0; k < 3; ++k) {

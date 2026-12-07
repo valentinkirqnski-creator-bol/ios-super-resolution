@@ -369,6 +369,10 @@ struct TuningParams: Equatable, Codable {
     var gcam_sabre_flow_bilinear: Bool = false
     /// GCam add-on: multiply the mask by a reference-vs-comparison structure-tensor match.
     var gcam_structure_match: Bool = false
+    /// GCam robustness: demosaic the reference exactly where no other frame merged (hard rule). "ref_demosaic_hard".
+    var ref_demosaic_hard: Bool = false
+    /// GCam robustness: drop comparison frames blurrier than the reference. "blur_drop_enabled".
+    var blur_drop_enabled: Bool = false
     /// SABRE Unblocker (GCam path; exclusive with HF artifact rejection). Defaults 8.0 / 0.15 make it act
     /// (GCam's build constants 0.2 / 0.45 are inert: m never exceeds 0.265).
     var gcam_unblocker_enabled: Bool = false
@@ -645,6 +649,7 @@ struct TuningParams: Equatable, Codable {
         case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
              gcam_unblocker_enabled, gcam_unblocker_scale, gcam_unblocker_offset,
              gcam_structure_match, gcam_structure_tau_strength, gcam_structure_tau_angle, gcam_structure_noise_k, gcam_structure_min_window
+        case ref_demosaic_hard, blur_drop_enabled
         case robustness_guide_res_bilinear, merge_robustness_bilinear, robustness_bicubic_guide
         case robustness_perceptual_sqrt
         case hf_artifact_removal_enabled, hf_variance_loss_threshold
@@ -826,6 +831,8 @@ struct TuningParams: Equatable, Codable {
         gcam_sabre_rejection_only = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_rejection_only) ?? gcam_sabre_rejection_only
         gcam_sabre_flow_bilinear = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_flow_bilinear) ?? gcam_sabre_flow_bilinear
         gcam_structure_match = try c.decodeIfPresent(Bool.self, forKey: .gcam_structure_match) ?? gcam_structure_match
+        ref_demosaic_hard = try c.decodeIfPresent(Bool.self, forKey: .ref_demosaic_hard) ?? ref_demosaic_hard
+        blur_drop_enabled = try c.decodeIfPresent(Bool.self, forKey: .blur_drop_enabled) ?? blur_drop_enabled
         gcam_unblocker_enabled = try c.decodeIfPresent(Bool.self, forKey: .gcam_unblocker_enabled) ?? gcam_unblocker_enabled
         gcam_unblocker_scale = try c.decodeIfPresent(Float.self, forKey: .gcam_unblocker_scale) ?? gcam_unblocker_scale
         gcam_unblocker_offset = try c.decodeIfPresent(Float.self, forKey: .gcam_unblocker_offset) ?? gcam_unblocker_offset
@@ -2771,6 +2778,8 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam_sabre_rejection_only": NSNumber(value: tuningParams.gcam_sabre_rejection_only),
             "gcam_sabre_flow_bilinear": NSNumber(value: tuningParams.gcam_sabre_flow_bilinear),
             "gcam_structure_match": NSNumber(value: tuningParams.gcam_structure_match),
+            "ref_demosaic_hard": NSNumber(value: tuningParams.ref_demosaic_hard),
+            "blur_drop_enabled": NSNumber(value: tuningParams.blur_drop_enabled),
             "gcam_unblocker_enabled": NSNumber(value: tuningParams.gcam_unblocker_enabled),
             "gcam_unblocker_scale": NSNumber(value: tuningParams.gcam_unblocker_scale),
             "gcam_unblocker_offset": NSNumber(value: tuningParams.gcam_unblocker_offset),
