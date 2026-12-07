@@ -5007,7 +5007,8 @@ struct MergeCompParamsCPU {
     uint32_t gcam_kernel = 0;
     // the frame's flow-grid offset (FlowField::tile_off_x / y, raw px). Keep in lockstep with the Metal struct.
     int32_t tile_off_x = 0, tile_off_y = 0;
-    uint32_t _pad_to0 = 0, _pad_to1 = 0;
+    uint32_t center_sample = 0;   // 1 = GCam's pixel-centre sample point (Config::merge_center_sample). was _pad_to0
+    uint32_t _pad_to1 = 0;
 };
 static_assert(sizeof(MergeCompParamsCPU) == 208, "MergeCompParamsCPU layout");
 
@@ -5028,7 +5029,8 @@ struct MergeRefParamsCPU {
     uint32_t gcam_kernel = 0;     // 1 = GCam merge kernel (precision cov, floor anchor, +eps)
     uint32_t ref_fallback = 0;    // demosaiced-reference fallback (was _pad2)
     float fb_lo = 0.5f, fb_hi = 0.9f;
-    uint32_t _pad4 = 0, _pad5 = 0, _pad6 = 0;
+    uint32_t center_sample = 0;   // 1 = GCam's pixel-centre sample point (Config::merge_center_sample). was _pad4
+    uint32_t _pad5 = 0, _pad6 = 0;
 };
 static_assert(sizeof(MergeRefParamsCPU) == 128, "MergeRefParamsCPU layout");
 
@@ -5919,6 +5921,7 @@ bool metal_merge_band_fused(const int* comp_slots, int n_comp, int ref_slot,
             (p.rob_h == (uint32_t)std::llround((double)p.lr_h * (double)p.scale) &&
              p.rob_w == (uint32_t)std::llround((double)p.lr_w * (double)p.scale)) ? 1u : 0u;
         p.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
+        p.center_sample = cfg.merge_center_sample ? 1u : 0u;
         p.flow_bilinear = cfg.gcam_flow_bilinear_active() ? 1u : 0u;   // gcam_sabre_flow_bilinear
         // robustness_guide_res_bilinear: bilinear fetch = the guide-res mask's
         // upsample to the merge grid.
@@ -5982,6 +5985,7 @@ bool metal_merge_band_fused(const int* comp_slots, int n_comp, int ref_slot,
     rp.raw_res_robustness = 0u;
     rp.cov_stride = g_bf.cov_stride;
     rp.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
+    rp.center_sample = cfg.merge_center_sample ? 1u : 0u;
     id<MTLBuffer> b_ref_demo = ref_fallback_bind(rp, cfg, g_bf.affines);
 
     MergeNormParamsCPU np = merge_norm_params(bh, Ws, nch, cfg);
@@ -6235,6 +6239,7 @@ bool merge_comp_band_metal(const Image& comp_raw, const FlowField& flow,
         (p.rob_h == (uint32_t)std::llround((double)p.lr_h * (double)p.scale) &&
          p.rob_w == (uint32_t)std::llround((double)p.lr_w * (double)p.scale)) ? 1u : 0u;
     p.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
+    p.center_sample = cfg.merge_center_sample ? 1u : 0u;
     // Global pre-align homography: the comp pixels are fetched at comp_pos =
     // H*(lr+flow). Without it a pre-aligned burst is fetched in the wrong pose ->
     // ghosted/blurred output. The direct call has the frame's flow in hand, but
@@ -6359,6 +6364,7 @@ bool merge_ref_band_metal(const Image& ref_raw, const CovField& covs,
         (denoise && p.acc_h == p.lr_h && p.acc_w == p.lr_w) ? 1u : 0u;
     // The resident-raw ref keeps lr dims in ref_raw.h/w (header shell), so the size
     // check inside matches the demosaic built from the same frame.
+    p.center_sample = cfg.merge_center_sample ? 1u : 0u;
     id<MTLBuffer> b_demo = ref_fallback_bind(p, cfg, b_img);
 
     MergeAccSlot& slot = g_merge_acc[g_merge_write_slot];

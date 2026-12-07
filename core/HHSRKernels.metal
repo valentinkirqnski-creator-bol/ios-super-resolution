@@ -926,7 +926,7 @@ struct MergeCompParams {
     // the frame's flow-grid offset (raw px; Config::align_grid_offset_enabled): tile of raw x = floor((x + off) / ts)
     int tile_off_x;
     int tile_off_y;
-    uint _pad_to0;
+    uint center_sample;   // 1 = GCam's pixel-centre sample point (Config::merge_center_sample). was _pad_to0
     uint _pad_to1;
 };
 
@@ -966,7 +966,7 @@ struct MergeRefParams {
     uint ref_fallback;  // was _pad2
     float fb_lo;        // was _pad3
     float fb_hi;
-    uint _pad4;
+    uint center_sample; // 1 = GCam's pixel-centre sample point (Config::merge_center_sample). was _pad4
     uint _pad5;
     uint _pad6;         // 128 bytes, a multiple of 16 for setBytes
 };
@@ -1205,8 +1205,10 @@ static inline void merge_comp_contrib(device const float* img,
                                       thread float& n0, thread float& n1, thread float& n2,
                                       thread float& d0, thread float& d1, thread float& d2) {
     int hr_i = int(p.y0 + local_i);
-    float lr_x = float(hr_j) / p.scale;
-    float lr_y = float(hr_i) / p.scale;
+    // GCam robustness (p.center_sample): GCam's pixel centre (hr + 0.5) / scale - 0.5 (CPU twin: accumulate_comp)
+    const bool ctr_s = (p.center_sample != 0u);
+    float lr_x = ctr_s ? (float(hr_j) + 0.5f) / p.scale - 0.5f : float(hr_j) / p.scale;
+    float lr_y = ctr_s ? (float(hr_i) + 0.5f) / p.scale - 0.5f : float(hr_i) / p.scale;
 
     // Tile seam (CPU twin: seam_tile in merge.cpp accumulate_comp): the nearest flow
     // tile is the tile of the MASK PIXEL read below, so the last output row/column of a
@@ -1325,8 +1327,8 @@ static inline void merge_comp_contrib(device const float* img,
         if (lr_mov_y > hy2) lr_mov_y = 2.f * hy2 - lr_mov_y;
         lr_mov_x = clamp(lr_mov_x, 1.f, hx2);
         lr_mov_y = clamp(lr_mov_y, 1.f, hy2);
-    } else if (!(lr_mov_x >= 0.f && lr_mov_x < float(p.lr_w) &&
-                 lr_mov_y >= 0.f && lr_mov_y < float(p.lr_h))) {
+    } else if (!(lr_mov_x >= (ctr_s ? -0.5f : 0.f) && lr_mov_x < float(p.lr_w) - (ctr_s ? 0.5f : 0.f) &&
+                 lr_mov_y >= (ctr_s ? -0.5f : 0.f) && lr_mov_y < float(p.lr_h) - (ctr_s ? 0.5f : 0.f))) {
         return;
     }
 
@@ -1506,8 +1508,9 @@ static inline void merge_ref_contrib(device const float* img,
                                      device const half* demo,
                                      float dc0, float dc1, float dc2) {
     int hr_i = int(p.y0 + local_i);
-    float coarse_x = float(hr_j) / p.scale;
-    float coarse_y = float(hr_i) / p.scale;
+    // GCam robustness (p.center_sample): GCam's pixel centre (hr + 0.5) / scale - 0.5 (CPU twin: accumulate_ref)
+    float coarse_x = p.center_sample != 0u ? (float(hr_j) + 0.5f) / p.scale - 0.5f : float(hr_j) / p.scale;
+    float coarse_y = p.center_sample != 0u ? (float(hr_i) + 0.5f) / p.scale - 0.5f : float(hr_i) / p.scale;
 
     float local_acc_r = 0.f;
     float additional_denoise_power = 1.f;

@@ -1877,6 +1877,12 @@ struct Config {
     // bilinear-upsampled by the merge). NOTE: forces the non-resident merge on device
     // (metal_frames_begin refuses residency for raw-res). Requires robustness_gcam_enabled.
     bool  gcam_sabre_raw_res         = true;
+    // Set by the pipeline while GCam robustness is on (not a user setting): the merge samples every output pixel at its
+    // centre, GCam's (hr + 0.5) / scale - 0.5 in raw pixel-centre coordinates, for the reference and every comparison
+    // frame (CPU + Metal), instead of hr / scale. At 2x every output pixel is then 0.25 raw px from one raw pixel and
+    // 0.75 from the other, so the nearest read of the raw-resolution mask (and the flow tile taken from that mask pixel)
+    // is never a tie: no half-pixel bias on odd output rows / columns, and the image is not shifted against GCam's grid.
+    bool  merge_center_sample        = false;
     // GCam path: also write <stem>_reference.dng, the reference frame alone through the same merge (same
     // kernels, robustness settings, output size and DNG encoding). Done as a second pass after the output is
     // written, with the reference fed in as both frames: the copy aligns at zero motion and lands on exactly

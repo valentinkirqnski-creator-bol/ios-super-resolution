@@ -175,9 +175,11 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         const int hr_i = y0 + local_i;
         for (int hr_j = 0; hr_j < Ws; ++hr_j) {
-            // Python accumulate(): coarse_ref_sub_pos = output_pixel / scale.
-            const f32 lr_x = (f32)hr_j / scale;
-            const f32 lr_y = (f32)hr_i / scale;
+            // Python accumulate(): coarse_ref_sub_pos = output_pixel / scale. GCam robustness
+            // (Config::merge_center_sample): GCam's pixel centre (hr + 0.5) / scale - 0.5.
+            const bool ctr_s = cfg.merge_center_sample;
+            const f32 lr_x = ctr_s ? ((f32)hr_j + 0.5f) / scale - 0.5f : (f32)hr_j / scale;
+            const f32 lr_y = ctr_s ? ((f32)hr_i + 0.5f) / scale - 0.5f : (f32)hr_i / scale;
 
             const int px = seam_tile(lr_x, hr_j, rob_nw, flow.nx, flow.tile_off_x);
             const int py = seam_tile(lr_y, hr_i, rob_nh, flow.ny, flow.tile_off_y);
@@ -281,9 +283,9 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
                 };
                 lr_mov_x = mir(lr_mov_x, (f32)(lr_w - 2));
                 lr_mov_y = mir(lr_mov_y, (f32)(lr_h - 2));
-            } else if (!(lr_mov_x >= 0.f && lr_mov_x < (f32)lr_w &&
-                         lr_mov_y >= 0.f && lr_mov_y < (f32)lr_h)) {
-                continue;
+            } else if (!(lr_mov_x >= (ctr_s ? -0.5f : 0.f) && lr_mov_x < (f32)lr_w - (ctr_s ? 0.5f : 0.f) &&
+                         lr_mov_y >= (ctr_s ? -0.5f : 0.f) && lr_mov_y < (f32)lr_h - (ctr_s ? 0.5f : 0.f))) {
+                continue;   // centre sampling: the frame's pixel extent in centre coordinates is [-0.5, n - 0.5)
             }
 
             f32 ixx = 0.f, ixy = 0.f, iyy = 0.f;
@@ -364,9 +366,11 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         const int hr_i = y0 + local_i;
         for (int hr_j = 0; hr_j < Ws; ++hr_j) {
-            // Python: coarse_ref_sub_pos = output_pixel / scale  (no +0.5)
-            const f32 coarse_x = (f32)hr_j / scale;
-            const f32 coarse_y = (f32)hr_i / scale;
+            // Python: coarse_ref_sub_pos = output_pixel / scale  (no +0.5). GCam robustness
+            // (Config::merge_center_sample): GCam's (hr + 0.5) / scale - 0.5, the comparison frames' point.
+            const bool ctr_s = cfg.merge_center_sample;
+            const f32 coarse_x = ctr_s ? ((f32)hr_j + 0.5f) / scale - 0.5f : (f32)hr_j / scale;
+            const f32 coarse_y = ctr_s ? ((f32)hr_i + 0.5f) / scale - 0.5f : (f32)hr_i / scale;
 
             const f32 additional_denoise_power = 1.f;
             const int rad = 1;
@@ -476,7 +480,7 @@ bool merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovFiel
 #ifdef _WIN32
     // Windows D3D11 GPU merge (opt-in). Skipped for the Mask8 (merge-res) path --
     // the shader reads a float mask -- so that falls through to the CPU accumulate.
-    if (cfg.merge_backend_d3d11 && (!rob8 || rob8->empty()) && d3d11_merge_available() &&
+    if (cfg.merge_backend_d3d11 && !cfg.merge_center_sample && (!rob8 || rob8->empty()) && d3d11_merge_available() &&
         merge_comp_band_d3d11(comp_raw, flow, covs, robustness, tile_size,
                               num_band, den_band, y0, cfg, frame_id))
         return true;
