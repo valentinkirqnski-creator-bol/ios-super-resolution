@@ -13,6 +13,7 @@ using namespace metal;
 #include "robust_nn_shared.h"
 // 16-gradient merge-kernel structure tensor (Config::kernel_tensor16), shared with kernels.cpp.
 #include "tensor16_shared.h"
+#include "rob84s_fetch_shared.h"
 
 // Config::align_grid_offset_enabled: tile of coordinate v on a grid shifted by off (raw px), clamped (CPU twin:
 // offset_tile in core/grid_offset.h).
@@ -966,7 +967,7 @@ struct MergeRefParams {
     uint ref_fallback;  // was _pad2
     float fb_lo;        // was _pad3
     float fb_hi;
-    uint _pad4;
+    uint uv_center;     // 1 = rob84s: sample at (hr + 0.5) / scale - 0.5 (Config::rob84s_mask_uv). was _pad4
     uint _pad5;
     uint _pad6;         // 128 bytes, a multiple of 16 for setBytes
 };
@@ -1205,15 +1206,20 @@ static inline void merge_comp_contrib(device const float* img,
                                       thread float& n0, thread float& n1, thread float& n2,
                                       thread float& d0, thread float& d1, thread float& d2) {
     int hr_i = int(p.y0 + local_i);
-    float lr_x = float(hr_j) / p.scale;
-    float lr_y = float(hr_i) / p.scale;
+    // rob84s (rob_output_res == 2): GCam 8.4's sample point (hr + 0.5) / scale - 0.5 (CPU twin: accumulate_comp)
+    const bool uvc = (p.rob_output_res == 2u);
+    float lr_x = uvc ? (float(hr_j) + 0.5f) / p.scale - 0.5f : float(hr_j) / p.scale;
+    float lr_y = uvc ? (float(hr_i) + 0.5f) / p.scale - 0.5f : float(hr_i) / p.scale;
 
     // Tile seam (CPU twin: seam_tile in merge.cpp accumulate_comp): the nearest flow
     // tile is the tile of the MASK PIXEL read below, so the last output row/column of a
     // tile is merged with the same vector its mask value (and FB confidence) graded.
     // A bilinear mask fetch keeps int(lr / tile_size).
     int px, py;
-    if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
+    if (uvc) {   // the tile GCam's nearest flow fetch reads at this uv, through the frame's grid offset
+        px = offset_tile(lr_x + 0.5f, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
+        py = offset_tile(lr_y + 0.5f, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
+    } else if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
         if (p.tile_off_x == 0 && p.tile_off_y == 0) {
             px = int(lr_x / float(p.tile_size));
             py = int(lr_y / float(p.tile_size));
@@ -1223,7 +1229,7 @@ static inline void merge_comp_contrib(device const float* img,
         }
     } else {
         float rawx, rawy;
-        if (p.rob_output_res != 0u) {
+        if (p.rob_output_res == 1u) {
             rawx = (float(hr_j) + 0.5f) / p.scale - 0.5f;
             rawy = (float(hr_i) + 0.5f) / p.scale - 0.5f;
         } else if (p.raw_res_robustness == 0u && p.bayer != 0u) {
@@ -1262,7 +1268,13 @@ static inline void merge_comp_contrib(device const float* img,
     // p.rob_output_res: the mask is at the MERGE-OUTPUT grid (gcam_sabre_merge_res),
     // one weight per output pixel -> read it 1:1 (nearest) at this output pixel.
     float rob_y, rob_x;
-    if (p.rob_output_res != 0u) {
+    if (p.rob_output_res == 2u) {
+        // rob84s: GCam 8.4's quarter-resolution mask, read as its merge shader does --
+        // texture(rejection_texture, tex_coord), LINEAR + clamp to edge, at this output pixel's uv.
+        const float out_w = float(p.Ws), out_h = float(p.lr_h) * p.scale;
+        rob_x = (float(hr_j) + 0.5f) / out_w * float(p.rob_w) - 0.5f;
+        rob_y = (float(hr_i) + 0.5f) / out_h * float(p.rob_h) - 0.5f;
+    } else if (p.rob_output_res != 0u) {
         rob_y = float(hr_i);
         rob_x = float(hr_j);
     } else {
@@ -1282,7 +1294,14 @@ static inline void merge_comp_contrib(device const float* img,
     // default path is unchanged.
     const uint rnc = max(p.rob_nch, 1u);
     float local_r0, local_r1, local_r2;
-    if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
+    if (p.rob_output_res == 2u) {
+        // GCam robustness (rob84s): the SABRE replica's merge-shader read of its dilated weight -- the GPU's
+        // fixed-point coordinate of this output pixel + the replica's filtered-unorm8 table, which the host appended
+        // after the mask (rob84s_fetch_shared.h; CPU twin: accumulate_comp)
+        local_r0 = rob84s_fetch(robustness, int(p.rob_w), int(p.rob_h), int(hr_j), hr_i);
+        local_r1 = local_r0;
+        local_r2 = local_r0;
+    } else if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
         local_r0 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 0u);
         local_r1 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 1u);
         local_r2 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 2u);
@@ -1325,8 +1344,8 @@ static inline void merge_comp_contrib(device const float* img,
         if (lr_mov_y > hy2) lr_mov_y = 2.f * hy2 - lr_mov_y;
         lr_mov_x = clamp(lr_mov_x, 1.f, hx2);
         lr_mov_y = clamp(lr_mov_y, 1.f, hy2);
-    } else if (!(lr_mov_x >= 0.f && lr_mov_x < float(p.lr_w) &&
-                 lr_mov_y >= 0.f && lr_mov_y < float(p.lr_h))) {
+    } else if (!(lr_mov_x >= (uvc ? -0.5f : 0.f) && lr_mov_x < float(p.lr_w) - (uvc ? 0.5f : 0.f) &&
+                 lr_mov_y >= (uvc ? -0.5f : 0.f) && lr_mov_y < float(p.lr_h) - (uvc ? 0.5f : 0.f))) {
         return;
     }
 
@@ -1506,8 +1525,9 @@ static inline void merge_ref_contrib(device const float* img,
                                      device const half* demo,
                                      float dc0, float dc1, float dc2) {
     int hr_i = int(p.y0 + local_i);
-    float coarse_x = float(hr_j) / p.scale;
-    float coarse_y = float(hr_i) / p.scale;
+    // rob84s (p.uv_center): GCam 8.4's sample point (hr + 0.5) / scale - 0.5 (CPU twin: accumulate_ref)
+    float coarse_x = p.uv_center != 0u ? (float(hr_j) + 0.5f) / p.scale - 0.5f : float(hr_j) / p.scale;
+    float coarse_y = p.uv_center != 0u ? (float(hr_i) + 0.5f) / p.scale - 0.5f : float(hr_i) / p.scale;
 
     float local_acc_r = 0.f;
     float additional_denoise_power = 1.f;

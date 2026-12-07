@@ -5,6 +5,9 @@
 #include <dispatch/dispatch.h>
 
 #include "metal_gpu.h"
+#include "ga84_align.h"
+#include "ga84_metal_src.h"
+#include "rob84s/rob84s.h"
 #include "cref.h"
 #include "cref_weights.h"
 #include "hfnn.h"
@@ -21,6 +24,7 @@
 #include "robustness_refine_weights.h"
 #include "robust_nn_shared.h"   // RNN_NF / RNN15_* sizes for the v15 band buffers
 #include <algorithm>
+#include <map>
 #include <cstdint>
 #include <cmath>
 #include <cstdio>
@@ -5028,7 +5032,8 @@ struct MergeRefParamsCPU {
     uint32_t gcam_kernel = 0;     // 1 = GCam merge kernel (precision cov, floor anchor, +eps)
     uint32_t ref_fallback = 0;    // demosaiced-reference fallback (was _pad2)
     float fb_lo = 0.5f, fb_hi = 0.9f;
-    uint32_t _pad4 = 0, _pad5 = 0, _pad6 = 0;
+    uint32_t uv_center = 0;       // 1 = rob84s: sample at (hr + 0.5) / scale - 0.5 (was _pad4)
+    uint32_t _pad5 = 0, _pad6 = 0;
 };
 static_assert(sizeof(MergeRefParamsCPU) == 128, "MergeRefParamsCPU layout");
 
@@ -5335,6 +5340,19 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
     const size_t cov_b = covs.cov.size() * sizeof(float);
     const size_t rob_b = rob.data.size() * sizeof(float);
     const size_t affine_b = ap ? flow.affine_jac.size() * sizeof(float) : 0;
+    // GCam robustness (rob84s): the quarter-resolution frame weight is uploaded with the replica's fetch table appended
+    // (rob84s_fetch_shared.h), which merge_comp_contrib reads when rob_output_res == 2
+    auto rob_buffer = [&]() -> id<MTLBuffer> {
+        if (rp && rob.c == 1 && rob.data.size() == (size_t)rob.h * (size_t)rob.w)
+            if (const std::vector<float>* t = rob84s::tail_for_mask(rob.w, rob.h)) {
+                id<MTLBuffer> b = buf(nullptr, rob_b + t->size() * sizeof(float));
+                if (!b) return nil;
+                memcpy([b contents], rp, rob_b);
+                memcpy((uint8_t*)[b contents] + rob_b, t->data(), t->size() * sizeof(float));
+                return b;
+            }
+        return buf(rp, rob_b);
+    };
 
     auto finish = [&](MergeFrameGpu& e) -> bool {
         b_img = e.b_img;
@@ -5388,7 +5406,7 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
             e.b_img = buf(ip, img_b);
             e.b_flow = buf(fp, flow_b);
             e.b_cov = cov_b ? buf_cov3(cp, cov_b / sizeof(float)) : nil;
-            e.b_rob = buf(rp, rob_b);
+            e.b_rob = rob_buffer();
             e.b_affine = affine_b ? buf(ap, affine_b) : nil;
             e.b_dense = build_dense_fp16(flow);  // nil = absent/over budget -> tile fallback
             e.dense_w = flow.has_dense() ? flow.dense_w : 0;
@@ -5425,7 +5443,7 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
         if (!ensure_sized(e.b_img, img_b) || !copy_into(e.b_img, ip, img_b)) return false;
         e.b_flow = buf(fp, flow_b);
         e.b_cov = cov_b ? buf_cov3(cp, cov_b / sizeof(float)) : nil;
-        e.b_rob = buf(rp, rob_b);
+        e.b_rob = rob_buffer();
         e.b_affine = affine_b ? buf(ap, affine_b) : nil;
         e.b_dense = build_dense_fp16(flow);
         e.dense_w = flow.has_dense() ? flow.dense_w : 0;
@@ -5486,7 +5504,7 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
     e.b_img = buf(ip, img_b);
     e.b_flow = buf(fp, flow_b);
     e.b_cov = cov_b ? buf_cov3(cp, cov_b / sizeof(float)) : nil;
-    e.b_rob = buf(rp, rob_b);
+    e.b_rob = rob_buffer();
     e.b_affine = affine_b ? buf(ap, affine_b) : nil;
     e.b_dense = build_dense_fp16(flow);
     e.dense_w = flow.has_dense() ? flow.dense_w : 0;
@@ -5918,6 +5936,7 @@ bool metal_merge_band_fused(const int* comp_slots, int n_comp, int ref_slot,
         p.rob_output_res =
             (p.rob_h == (uint32_t)std::llround((double)p.lr_h * (double)p.scale) &&
              p.rob_w == (uint32_t)std::llround((double)p.lr_w * (double)p.scale)) ? 1u : 0u;
+        if (cfg.rob84s_mask_uv) p.rob_output_res = 2u;   // rob84s: quarter-res mask, bilinear at the output uv
         p.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
         p.flow_bilinear = cfg.gcam_flow_bilinear_active() ? 1u : 0u;   // gcam_sabre_flow_bilinear
         // robustness_guide_res_bilinear: bilinear fetch = the guide-res mask's
@@ -5982,6 +6001,7 @@ bool metal_merge_band_fused(const int* comp_slots, int n_comp, int ref_slot,
     rp.raw_res_robustness = 0u;
     rp.cov_stride = g_bf.cov_stride;
     rp.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
+    rp.uv_center = cfg.rob84s_mask_uv ? 1u : 0u;
     id<MTLBuffer> b_ref_demo = ref_fallback_bind(rp, cfg, g_bf.affines);
 
     MergeNormParamsCPU np = merge_norm_params(bh, Ws, nch, cfg);
@@ -6234,6 +6254,7 @@ bool merge_comp_band_metal(const Image& comp_raw, const FlowField& flow,
     p.rob_output_res =
         (p.rob_h == (uint32_t)std::llround((double)p.lr_h * (double)p.scale) &&
          p.rob_w == (uint32_t)std::llround((double)p.lr_w * (double)p.scale)) ? 1u : 0u;
+    if (cfg.rob84s_mask_uv) p.rob_output_res = 2u;   // rob84s: quarter-res mask, bilinear at the output uv
     p.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
     // Global pre-align homography: the comp pixels are fetched at comp_pos =
     // H*(lr+flow). Without it a pre-aligned burst is fetched in the wrong pose ->
@@ -6345,6 +6366,7 @@ bool merge_ref_band_metal(const Image& ref_raw, const CovField& covs,
     p.robustness_denoise = 0u;
     p.rad_max = 0u;
     p.scale = cfg.scale;
+    p.uv_center = cfg.rob84s_mask_uv ? 1u : 0u;
     p.max_multiplier = 1.f;
     p.burst_frames = (float)cfg.burst_frame_count;
     p.adaptive = 0u;
@@ -6828,5 +6850,240 @@ float* metal_merge_frame_rob(int frame_id, int& h, int& w, int& c) {
     }
     return nullptr;
 }
+
+// ============================================================================ SABRE replica alignment (ga84): Metal
+// Config::ga84_align_enabled ("SABRE Alignment and Flow"). core/ga84_align.cpp drives the levels; every per-pixel / per-tile stage runs here as one
+// dispatch of a ga84_* kernel (HHSRKernels.metal, arithmetic in ga84_shared.h). Planes and the base products stay on the
+// GPU for the whole burst; the small tile fields go back to the host after each stage (the coarse-to-fine driver and
+// GCam's global estimate read them). The comparison frame's gray is built straight from its resident raw slice.
+namespace {
+class Ga84Metal : public ga84::Backend {
+public:
+    // The kernels are compiled at run time with fast math OFF (ga84_metal_src.h = ga84_shared.h + the ga84 kernels):
+    // the default library is built with fast math, which may reassociate / contract and would break bit-identity with
+    // the CPU backend and the replica. Once per process.
+    bool init() {
+        if (!metal_gpu_init()) return false;
+        static std::mutex mu;
+        static id<MTLComputePipelineState> s_pso[6] = {nil, nil, nil, nil, nil, nil};
+        static bool tried = false;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!tried) {
+            tried = true;
+            MetalCtx& c = ctx();
+            NSMutableString* src = [NSMutableString string];
+            for (int i = 0; kGa84MetalSrc[i]; ++i) [src appendString:[NSString stringWithUTF8String:kGa84MetalSrc[i]]];
+            MTLCompileOptions* opt = [MTLCompileOptions new];
+            opt.languageVersion = MTLLanguageVersion2_4;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opt.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+#if (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) ||     (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
+            if (@available(iOS 18.0, macOS 15.0, *)) {
+                opt.mathMode = MTLMathModeSafe;
+                opt.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+            }
+#endif
+            NSError* err = nil;
+            id<MTLLibrary> lib = [c.device newLibraryWithSource:src options:opt error:&err];
+            if (!lib) {
+                NSLog(@"[ga84] SABRE alignment kernels did not compile: %@", err);
+                return false;
+            }
+            NSString* names[6] = {@"ga84_gray", @"ga84_down", @"ga84_products", @"ga84_l1", @"ga84_lk", @"ga84_up"};
+            for (int i = 0; i < 6; ++i) {
+                id<MTLFunction> f = [lib newFunctionWithName:names[i]];
+                NSError* e = nil;
+                s_pso[i] = f ? [c.device newComputePipelineStateWithFunction:f error:&e] : nil;
+                if (!s_pso[i]) { NSLog(@"[ga84] pipeline %@ failed: %@", names[i], e); return false; }
+            }
+        }
+        p_gray_ = s_pso[0]; p_down_ = s_pso[1]; p_prod_ = s_pso[2]; p_l1_ = s_pso[3]; p_lk_ = s_pso[4]; p_up_ = s_pso[5];
+        return p_gray_ && p_down_ && p_prod_ && p_l1_ && p_lk_ && p_up_;
+    }
+    const char* name() const override { return "GPU"; }
+
+    bool gray(int slot, const Image& raw, const ga_gray_p& p) override {
+        MetalCtx& c = ctx();
+        const size_t n = (size_t)p.raw_w * (size_t)p.raw_h;
+        id<MTLBuffer> src = nil;
+        size_t off = 0;
+        if (raw.c == 1 && raw.w == p.raw_w && raw.h == p.raw_h && raw.data.size() >= n) {
+            src = buffer(upload_, upload_cap_, n * sizeof(float));
+            if (!src) return false;
+            memcpy([src contents], raw.data.data(), n * sizeof(float));
+        } else {
+            // header-only host frame: its pixels are the active frame's resident slice (written by the decode, earlier
+            // on the same queue)
+            const int s = bf_active();
+            id<MTLBuffer> rb = bf_raw_buffer(s);
+            if (!rb || g_bf.raw_h != p.raw_h || g_bf.raw_w != p.raw_w) return false;
+            if ([rb length] < (bf_raw_off(s) + n) * sizeof(float)) return false;
+            src = rb;
+            off = bf_raw_off(s) * sizeof(float);
+        }
+        id<MTLBuffer> dst = plane(slot, p.out);
+        if (!dst) return false;
+        id<MTLCommandBuffer> cmd = [c.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!enc) return false;
+        [enc setBuffer:dst offset:0 atIndex:0];
+        [enc setBuffer:src offset:off atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        dispatch2(enc, p_gray_, (NSUInteger)p.out.w, (NSUInteger)p.out.h);
+        return finish(cmd, enc);
+    }
+    bool down(int dst, int src, const ga_down_p& p) override {
+        id<MTLBuffer> in = get(src, p.in);
+        id<MTLBuffer> out = plane(dst, p.out);
+        if (!in || !out) return false;
+        id<MTLCommandBuffer> cmd = [ctx().queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!enc) return false;
+        [enc setBuffer:out offset:0 atIndex:0];
+        [enc setBuffer:in offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        dispatch2(enc, p_down_, (NSUInteger)p.out.w, (NSUInteger)p.out.h);
+        return finish(cmd, enc);
+    }
+    bool products(int base, int prod_slot, const ga_tile_p& p) override {
+        id<MTLBuffer> b = get(base, p.g);
+        const int nx = p.box[2] - p.box[0] + 1, ny = p.box[3] - p.box[1] + 1;
+        if (!b || nx <= 0 || ny <= 0 || p.np != nx * ny) return false;
+        Prod& pr = prods_[prod_slot];
+        pr.np = p.np;
+        pr.b = buffer(pr.b, pr.cap, (size_t)5 * p.np * sizeof(float));
+        if (!pr.b) return false;
+        id<MTLCommandBuffer> cmd = [ctx().queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!enc) return false;
+        [enc setBuffer:pr.b offset:0 atIndex:0];
+        [enc setBuffer:b offset:0 atIndex:1];
+        [enc setBytes:&p length:sizeof(p) atIndex:2];
+        dispatch2(enc, p_prod_, (NSUInteger)nx, (NSUInteger)ny);
+        return finish(cmd, enc);
+    }
+    bool l1(int base, int alt, const ga_tile_p& p, const ga84::Field& init, ga84::Field& out) override {
+        id<MTLBuffer> b = get(base, p.g), a = get(alt, p.g);
+        const int nx = p.box[2] - p.box[0] + 1, ny = p.box[3] - p.box[1] + 1;
+        if (!b || !a || nx <= 0 || ny <= 0 || p.radius > 3 || init.d.empty()) return false;
+        id<MTLBuffer> in = put_field(fin_, fin_cap_, init);
+        id<MTLBuffer> o = buffer(fout_, fout_cap_, (size_t)3 * nx * ny * sizeof(float));
+        if (!in || !o) return false;
+        id<MTLCommandBuffer> cmd = [ctx().queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!enc) return false;
+        [enc setBuffer:o offset:0 atIndex:0];
+        [enc setBuffer:b offset:0 atIndex:1];
+        [enc setBuffer:a offset:0 atIndex:2];
+        [enc setBuffer:in offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        dispatch2(enc, p_l1_, (NSUInteger)nx, (NSUInteger)ny);
+        if (!finish(cmd, enc)) return false;
+        out.reset(p.box[0], p.box[1], nx, ny);
+        memcpy(out.d.data(), [o contents], out.d.size() * sizeof(float));
+        return true;
+    }
+    bool lk(int base, int alt, int prod_slot, const ga_tile_p& p, int iters, ga84::Field& f) override {
+        id<MTLBuffer> b = get(base, p.g), a = get(alt, p.g);
+        auto it = prods_.find(prod_slot);
+        const int nx = p.box[2] - p.box[0] + 1, ny = p.box[3] - p.box[1] + 1;
+        if (!b || !a || it == prods_.end() || !it->second.b || it->second.np != nx * ny) return false;
+        if (f.x0 != p.box[0] || f.y0 != p.box[1] || f.w != nx || f.h != ny) return false;
+        id<MTLBuffer> fb = put_field(fout_, fout_cap_, f);
+        if (!fb) return false;
+        id<MTLCommandBuffer> cmd = [ctx().queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!enc) return false;
+        [enc setBuffer:fb offset:0 atIndex:0];
+        [enc setBuffer:b offset:0 atIndex:1];
+        [enc setBuffer:a offset:0 atIndex:2];
+        [enc setBuffer:it->second.b offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc setBytes:&iters length:sizeof(iters) atIndex:5];
+        dispatch2(enc, p_lk_, (NSUInteger)nx, (NSUInteger)ny);
+        if (!finish(cmd, enc)) return false;
+        memcpy(f.d.data(), [fb contents], (size_t)2 * nx * ny * sizeof(float));   // planes 0, 1 (plane 2 unchanged)
+        return true;
+    }
+    bool up(int base, int alt, const ga_up_p& p, const ga84::Field& coarse, ga84::Field& out) override {
+        id<MTLBuffer> b = get(base, p.g), a = get(alt, p.g);
+        const int nx = p.box[2] - p.box[0] + 1, ny = p.box[3] - p.box[1] + 1;
+        if (!b || !a || nx <= 0 || ny <= 0 || p.rate <= 0 || coarse.d.empty()) return false;
+        id<MTLBuffer> in = put_field(fin_, fin_cap_, coarse);
+        id<MTLBuffer> o = buffer(fout_, fout_cap_, (size_t)3 * nx * ny * sizeof(float));
+        if (!in || !o) return false;
+        id<MTLCommandBuffer> cmd = [ctx().queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!enc) return false;
+        [enc setBuffer:o offset:0 atIndex:0];
+        [enc setBuffer:in offset:0 atIndex:1];
+        [enc setBuffer:b offset:0 atIndex:2];
+        [enc setBuffer:a offset:0 atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        dispatch2(enc, p_up_, (NSUInteger)nx, (NSUInteger)ny);
+        if (!finish(cmd, enc)) return false;
+        out.reset(p.box[0], p.box[1], nx, ny);
+        memcpy(out.d.data(), [o contents], out.d.size() * sizeof(float));
+        return true;
+    }
+
+private:
+    struct Plane {
+        ga_geom g{0, 0, 0, 0};
+        id<MTLBuffer> b = nil;
+        size_t cap = 0;
+    };
+    struct Prod {
+        id<MTLBuffer> b = nil;
+        size_t cap = 0;
+        int np = 0;
+    };
+    static bool same(const ga_geom& a, const ga_geom& b) { return a.x0 == b.x0 && a.y0 == b.y0 && a.w == b.w && a.h == b.h; }
+    // a shared buffer of at least `need` bytes, reusing the one held
+    static id<MTLBuffer> buffer(__strong id<MTLBuffer>& b, size_t& cap, size_t need) {
+        if (need == 0) need = 4;
+        if (b && cap >= need) return b;
+        b = [ctx().device newBufferWithLength:need options:MTLResourceStorageModeShared];
+        cap = b ? need : 0;
+        return b;
+    }
+    id<MTLBuffer> plane(int slot, const ga_geom& g) {
+        Plane& pl = planes_[slot];
+        pl.g = g;
+        return buffer(pl.b, pl.cap, (size_t)g.w * (size_t)g.h * sizeof(int16_t));
+    }
+    id<MTLBuffer> get(int slot, const ga_geom& g) {
+        auto it = planes_.find(slot);
+        return (it != planes_.end() && same(it->second.g, g)) ? it->second.b : nil;
+    }
+    static id<MTLBuffer> put_field(__strong id<MTLBuffer>& b, size_t& cap, const ga84::Field& f) {
+        id<MTLBuffer> o = buffer(b, cap, f.d.size() * sizeof(float));
+        if (o && !f.d.empty()) memcpy([o contents], f.d.data(), f.d.size() * sizeof(float));
+        return o;
+    }
+    static bool finish(id<MTLCommandBuffer> cmd, id<MTLComputeCommandEncoder> enc) {
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        return cmd.status == MTLCommandBufferStatusCompleted;
+    }
+    id<MTLComputePipelineState> p_gray_ = nil, p_down_ = nil, p_prod_ = nil, p_l1_ = nil, p_lk_ = nil, p_up_ = nil;
+    std::map<int, Plane> planes_;
+    std::map<int, Prod> prods_;
+    id<MTLBuffer> upload_ = nil, fin_ = nil, fout_ = nil;
+    size_t upload_cap_ = 0, fin_cap_ = 0, fout_cap_ = 0;
+};
+}  // namespace
+
+namespace ga84 {
+std::unique_ptr<Backend> make_metal_backend() {
+    std::unique_ptr<Ga84Metal> b(new Ga84Metal());
+    if (!b->init()) return nullptr;
+    return std::unique_ptr<Backend>(b.release());
+}
+}  // namespace ga84
+
 
 } // namespace hhsr

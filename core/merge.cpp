@@ -2,6 +2,8 @@
 #include "parallel.h"
 #include "linalg.h"
 #include "grid_offset.h"
+#include "rob84s/rob84s.h"
+#include "rob84s_fetch_shared.h"
 #include "ref_demosaic.h"
 #ifdef __APPLE__
 #include "metal_gpu.h"
@@ -150,12 +152,16 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
     // fetch blends pixels, so it keeps int(lr/ts). (Port + generalisation of 3f8b669.)
     // Metal twin: merge_comp_contrib in HHSRKernels.metal.
     const bool rob_nearest = use_m8 ||
-        !(cfg.merge_robustness_bilinear || cfg.robustness_guide_res_bilinear ||
+        !(cfg.merge_robustness_bilinear || cfg.robustness_guide_res_bilinear || cfg.rob84s_mask_uv ||
           (cfg.gcam_sabre_bilinear_upscale && !cfg.gcam_sabre_raw_res));
     const bool rob_raw_dims = !use_m8 && robustness.h == lr_h && robustness.w == lr_w;
     const bool rob_guide = !use_m8 && !rob_raw_dims && cfg.bayer_mode;
+    // rob84s (Config::rob84s_mask_uv): GCam's sample point (hr + 0.5) / scale - 0.5 and the tile its nearest flow
+    // fetch reads, floor((lr + 0.5 + off) / tile_size) -- the same tile rob84s graded for this pixel.
+    const bool uvc = cfg.rob84s_mask_uv;
     // off: the frame's flow-grid offset (FlowField::tile_off_x / y, raw px; 0 = the plain grid)
     auto seam_tile = [&](f32 lr, int hr, int rob_n, int nt, int off) -> int {
+        if (uvc) return offset_tile(lr + 0.5f, off, tile_size, nt);
         if (!rob_nearest) {
             if (off == 0) return (int)(lr / (f32)tile_size);   // Python int(lr // ts)
             return offset_tile(lr, off, tile_size, nt);
@@ -172,12 +178,24 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
         return offset_tile(raw, off, tile_size, nt);
     };
     const int rob_nh = use_m8 ? rob8->h : robustness.h, rob_nw = use_m8 ? rob8->w : robustness.w;
+    // GCam robustness (rob84s, Config::rob84s_mask_uv): the mask followed by the replica's fetch table, read with
+    // rob84s_fetch (the SABRE replica's merge-shader read of its dilated weight; Metal twin: merge_comp_contrib)
+    std::vector<float> r84;
+    if (uvc && !use_m8 && robustness.c == 1 && robustness.data.size() == (size_t)robustness.h * robustness.w) {
+        const std::vector<float> &tail = rob84s::merge_tail(Ws, (int)std::lround((double)lr_h * (double)scale));
+        if (!tail.empty()) {
+            r84.reserve(robustness.data.size() + tail.size());
+            r84.assign(robustness.data.begin(), robustness.data.end());
+            r84.insert(r84.end(), tail.begin(), tail.end());
+        }
+    }
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         const int hr_i = y0 + local_i;
         for (int hr_j = 0; hr_j < Ws; ++hr_j) {
-            // Python accumulate(): coarse_ref_sub_pos = output_pixel / scale.
-            const f32 lr_x = (f32)hr_j / scale;
-            const f32 lr_y = (f32)hr_i / scale;
+            // Python accumulate(): coarse_ref_sub_pos = output_pixel / scale. rob84s: GCam 8.4's merge samples
+            // at the output pixel's centre, tex_coord * raw size - 0.5 = (hr + 0.5) / scale - 0.5.
+            const f32 lr_x = uvc ? ((f32)hr_j + 0.5f) / scale - 0.5f : (f32)hr_j / scale;
+            const f32 lr_y = uvc ? ((f32)hr_i + 0.5f) / scale - 0.5f : (f32)hr_i / scale;
 
             const int px = seam_tile(lr_x, hr_j, rob_nw, flow.nx, flow.tile_off_x);
             const int py = seam_tile(lr_y, hr_i, rob_nh, flow.ny, flow.tile_off_y);
@@ -236,6 +254,11 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
                 rob_y = (lr_y - 0.5f) / 2.f;
                 rob_x = (lr_x - 0.5f) / 2.f;
             }
+            if (cfg.rob84s_mask_uv) {   // GCam 8.4 merge: texture(rejection_texture, tex_coord), LINEAR
+                const f32 out_w = (f32)Ws, out_h = (f32)lr_h * scale;
+                rob_x = ((f32)hr_j + 0.5f) / out_w * (f32)robustness.w - 0.5f;
+                rob_y = ((f32)hr_i + 0.5f) / out_h * (f32)robustness.h - 0.5f;
+            }
             // Config::merge_robustness_bilinear documents why this is no longer
             // nearest by default, and what the nearest branch was protecting.
             // Per-channel robustness (ISA-style): one weight per R/G/B. A 1ch
@@ -244,7 +267,10 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
             const int rnc = robustness.c;
             // robustness_guide_res_bilinear: the guide-res mask bilinearly
             // upsampled to the merge grid IS this bilinear fetch.
-            if (cfg.merge_robustness_bilinear || cfg.robustness_guide_res_bilinear ||
+            if (!r84.empty()) {   // the replica's exact read (GPU fixed-point coordinate + filtered unorm8)
+                const f32 v = rob84s_fetch(r84.data(), robustness.w, robustness.h, hr_j, hr_i);
+                local_r[0] = local_r[1] = local_r[2] = v;
+            } else if (cfg.merge_robustness_bilinear || cfg.robustness_guide_res_bilinear || cfg.rob84s_mask_uv ||
                 (cfg.gcam_sabre_bilinear_upscale && !cfg.gcam_sabre_raw_res)) {
                 for (int rc = 0; rc < 3; ++rc)
                     local_r[rc] = sample_robustness_bilinear(robustness, rob_y, rob_x, rc);
@@ -281,9 +307,9 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
                 };
                 lr_mov_x = mir(lr_mov_x, (f32)(lr_w - 2));
                 lr_mov_y = mir(lr_mov_y, (f32)(lr_h - 2));
-            } else if (!(lr_mov_x >= 0.f && lr_mov_x < (f32)lr_w &&
-                         lr_mov_y >= 0.f && lr_mov_y < (f32)lr_h)) {
-                continue;
+            } else if (!(lr_mov_x >= (uvc ? -0.5f : 0.f) && lr_mov_x < (f32)lr_w - (uvc ? 0.5f : 0.f) &&
+                         lr_mov_y >= (uvc ? -0.5f : 0.f) && lr_mov_y < (f32)lr_h - (uvc ? 0.5f : 0.f))) {
+                continue;   // rob84s: the frame's pixel extent in centre coordinates is [-0.5, n - 0.5)
             }
 
             f32 ixx = 0.f, ixy = 0.f, iyy = 0.f;
@@ -364,9 +390,11 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         const int hr_i = y0 + local_i;
         for (int hr_j = 0; hr_j < Ws; ++hr_j) {
-            // Python: coarse_ref_sub_pos = output_pixel / scale  (no +0.5)
-            const f32 coarse_x = (f32)hr_j / scale;
-            const f32 coarse_y = (f32)hr_i / scale;
+            // Python: coarse_ref_sub_pos = output_pixel / scale  (no +0.5). rob84s: GCam's (hr + 0.5) / scale - 0.5,
+            // the same point as the comparison frames.
+            const bool uvc = cfg.rob84s_mask_uv;
+            const f32 coarse_x = uvc ? ((f32)hr_j + 0.5f) / scale - 0.5f : (f32)hr_j / scale;
+            const f32 coarse_y = uvc ? ((f32)hr_i + 0.5f) / scale - 0.5f : (f32)hr_i / scale;
 
             const f32 additional_denoise_power = 1.f;
             const int rad = 1;
@@ -476,7 +504,7 @@ bool merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovFiel
 #ifdef _WIN32
     // Windows D3D11 GPU merge (opt-in). Skipped for the Mask8 (merge-res) path --
     // the shader reads a float mask -- so that falls through to the CPU accumulate.
-    if (cfg.merge_backend_d3d11 && (!rob8 || rob8->empty()) && d3d11_merge_available() &&
+    if (cfg.merge_backend_d3d11 && !cfg.rob84s_mask_uv && (!rob8 || rob8->empty()) && d3d11_merge_available() &&
         merge_comp_band_d3d11(comp_raw, flow, covs, robustness, tile_size,
                               num_band, den_band, y0, cfg, frame_id))
         return true;

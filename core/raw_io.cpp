@@ -201,6 +201,61 @@ static bool try_read_dng_noise_profile(const std::string& path, float alpha_rgb[
     return true;
 }
 
+// EXIF ExposureTime (0x829A, RATIONAL) as num / den in double, as the SABRE replica's DNG reader takes it (LibRaw keeps
+// only a float). Walks IFD0, its SubIFDs (330), the EXIF IFD (34665) and the IFD chain; II and MM.
+static bool try_read_exif_exposure_time(const std::string& path, double& exp_s) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr[8];
+    if (std::fread(hdr, 1, 8, f) != 8) { std::fclose(f); return false; }
+    const bool le = (hdr[0] == 'I' && hdr[1] == 'I');
+    if (!le && !(hdr[0] == 'M' && hdr[1] == 'M')) { std::fclose(f); return false; }
+    auto u16 = [&](const uint8_t* p) -> uint32_t {
+        return le ? (uint32_t)(p[0] | (p[1] << 8)) : (uint32_t)((p[0] << 8) | p[1]);
+    };
+    auto u32 = [&](const uint8_t* p) -> uint32_t {
+        return le ? (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)
+                  : ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    };
+    std::vector<uint32_t> queue{u32(hdr + 4)}, visited;
+    bool ok = false;
+    for (size_t qi = 0; qi < queue.size() && qi < 64 && !ok; ++qi) {
+        const uint32_t off = queue[qi];
+        if (off == 0 || std::find(visited.begin(), visited.end(), off) != visited.end()) continue;
+        visited.push_back(off);
+        uint8_t nb[2];
+        if (std::fseek(f, (long)off, SEEK_SET) != 0 || std::fread(nb, 1, 2, f) != 2) continue;
+        const uint32_t nent = u16(nb);
+        if (nent == 0 || nent > 1024) continue;
+        std::vector<uint8_t> ents((size_t)nent * 12u);
+        if (std::fread(ents.data(), 12, nent, f) != nent) continue;
+        uint8_t nx[4];
+        if (std::fread(nx, 1, 4, f) == 4 && u32(nx)) queue.push_back(u32(nx));
+        for (uint32_t i = 0; i < nent && !ok; ++i) {
+            const uint8_t* e = ents.data() + (size_t)i * 12u;
+            const uint32_t tag = u16(e), typ = u16(e + 2), cnt = u32(e + 4), val = u32(e + 8);
+            if (tag == 34665 && cnt >= 1) queue.push_back(val);
+            if (tag == 330 && typ == 4 && cnt >= 1) {
+                if (cnt == 1) queue.push_back(val);
+                else {
+                    std::vector<uint8_t> b((size_t)cnt * 4u);
+                    if (std::fseek(f, (long)val, SEEK_SET) == 0 && std::fread(b.data(), 4, cnt, f) == cnt)
+                        for (uint32_t j = 0; j < cnt; ++j) queue.push_back(u32(b.data() + (size_t)j * 4u));
+                }
+            }
+            if (tag == 0x829A && typ == 5 && cnt == 1) {
+                uint8_t r[8];
+                if (std::fseek(f, (long)val, SEEK_SET) == 0 && std::fread(r, 1, 8, f) == 8 && u32(r + 4) != 0) {
+                    exp_s = (double)u32(r) / (double)u32(r + 4);
+                    ok = exp_s > 0.0;
+                }
+            }
+        }
+    }
+    std::fclose(f);
+    return ok;
+}
+
 static float rawpy_white_level(const LibRaw& raw) {
     const auto& C = raw.imgdata.color;
     const auto& D = C.dng_levels;
@@ -417,6 +472,26 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
     });
     cfg.raw_prewhitened = true;
 
+    // GCam robustness (core/rob84s = the SABRE replica's passes) reads the frame's own sensor values: kept beside the
+    // normalised plane (same geometry, cropped with it below)
+    std::vector<uint16_t> dn;
+    const bool keep_dn = cfg.robustness_enabled && cfg.robustness_gcam_enabled;
+    int dn_w = img.w;
+    if (keep_dn) {
+        dn.resize((size_t)img.h * img.w);
+        parallel_rows(img.h, 0, [&](int y) {
+            std::memcpy(&dn[(size_t)y * img.w], &raw_image[(top + y) * stride + left], (size_t)img.w * 2);
+        });
+    }
+    auto crop_dn = [&](int y0, int x0, int ch, int cw) {
+        if (dn.empty()) return;
+        std::vector<uint16_t> c((size_t)ch * cw);
+        for (int y = 0; y < ch; ++y)
+            std::memcpy(&c[(size_t)y * cw], &dn[(size_t)(y0 + y) * dn_w + x0], (size_t)cw * 2);
+        dn.swap(c);
+        dn_w = cw;
+    };
+
     if (cfg.input_crop_zoom > 1.f) {
         const float z = cfg.input_crop_zoom;
         // Every extent and offset is forced even. That is not tidiness: an odd
@@ -436,6 +511,7 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
                             (size_t)cw * sizeof(f32));
             });
             img = std::move(cropped);
+            crop_dn(y0, x0, ch, cw);
         }
     }
 
@@ -447,7 +523,9 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
             std::memcpy(&cropped.at(y, 0), &img.at(y, 0), (size_t)mw * sizeof(f32));
         });
         img = std::move(cropped);
+        crop_dn(0, 0, mh, mw);
     }
+    if (!dn.empty()) img.dn = std::make_shared<const std::vector<uint16_t>>(std::move(dn));
     return img;
 }
 #endif
@@ -464,6 +542,12 @@ Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
     // exposure metadata for brightness matching within a burst (0 = unknown)
     const double shutter = raw->imgdata.other.shutter, iso = raw->imgdata.other.iso_speed;
     if (shutter > 0.0 && iso > 0.0) img.exposure = (f32)(shutter * iso);
+    // GCam robustness: the exposure time as the DNG's rational (the SABRE replica's X = exposure ms x ISO ratio)
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled) {
+        double t = 0.0;
+        img.shutter_s = try_read_exif_exposure_time(path, t) ? t : shutter;
+        img.iso = iso;
+    }
     raw->recycle();
     return img;
 #else

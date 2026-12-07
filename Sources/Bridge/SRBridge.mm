@@ -694,6 +694,31 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam_sabre_dilate_2x"])      cfg.gcam_sabre_dilate_2x = tuning[@"gcam_sabre_dilate_2x"].boolValue;
     if (tuning[@"gcam_sabre_rejection_only"]) cfg.gcam_sabre_rejection_only = tuning[@"gcam_sabre_rejection_only"].boolValue;
     if (tuning[@"gcam_sabre_flow_bilinear"]) cfg.gcam_sabre_flow_bilinear = tuning[@"gcam_sabre_flow_bilinear"].boolValue;
+    // GCam SABRE robustness (core/rob84s = the SABRE replica's passes): its GPU-model tables + Settings
+    {
+        NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre84_alu" ofType:@"bin"];
+        if (alu) cfg.gcam_rob_alu_path = alu.UTF8String;
+    }
+    if (tuning[@"gcam_rob_unblocker"]) cfg.gcam_rob_unblocker = tuning[@"gcam_rob_unblocker"].boolValue;
+    if (tuning[@"ga84_align_enabled"]) cfg.ga84_align_enabled = tuning[@"ga84_align_enabled"].boolValue;
+    if (tuning[@"ga84_align_tile"]) {
+        const int t = tuning[@"ga84_align_tile"].intValue;
+        cfg.ga84_align_tile = (t == 32 || t == 64) ? t : 16;
+    }
+    if (tuning[@"gcam_rob_mult_rgb"]) cfg.gcam_rob_mult_rgb = tuning[@"gcam_rob_mult_rgb"].floatValue;
+    if (tuning[@"gcam_rob_mult_green"]) cfg.gcam_rob_mult_green = tuning[@"gcam_rob_mult_green"].floatValue;
+    if (tuning[@"gcam_rob_boost"]) cfg.gcam_rob_boost = tuning[@"gcam_rob_boost"].floatValue;
+    if (tuning[@"gcam_rob_boost_var"]) cfg.gcam_rob_boost_var = tuning[@"gcam_rob_boost_var"].floatValue;
+    if (tuning[@"gcam_rob_motion_factor"]) cfg.gcam_rob_motion_factor = tuning[@"gcam_rob_motion_factor"].floatValue;
+    if (tuning[@"gcam_rob_unb_factor"]) cfg.gcam_rob_unb_factor = tuning[@"gcam_rob_unb_factor"].floatValue;
+    if (tuning[@"gcam_rob_unb_scale"]) cfg.gcam_rob_unb_scale = tuning[@"gcam_rob_unb_scale"].floatValue;
+    if (tuning[@"gcam_rob_unb_offset"]) cfg.gcam_rob_unb_offset = tuning[@"gcam_rob_unb_offset"].floatValue;
+    if (tuning[@"gcam_rob_fvs_green"]) cfg.gcam_rob_fvs_green = tuning[@"gcam_rob_fvs_green"].floatValue;
+    if (tuning[@"gcam_rob_fvs_rgb"]) cfg.gcam_rob_fvs_rgb = tuning[@"gcam_rob_fvs_rgb"].floatValue;
+    if (tuning[@"gcam_rob_green_ratio"]) cfg.gcam_rob_green_ratio = tuning[@"gcam_rob_green_ratio"].floatValue;
+    if (tuning[@"gcam_rob_dilate_bias"]) cfg.gcam_rob_dilate_bias = tuning[@"gcam_rob_dilate_bias"].floatValue;
+    if (tuning[@"gcam_rob_dilate_div"]) cfg.gcam_rob_dilate_div = tuning[@"gcam_rob_dilate_div"].floatValue;
+    if (tuning[@"gcam_rob_noise_mult"]) cfg.gcam_rob_noise_mult = tuning[@"gcam_rob_noise_mult"].floatValue;
     if (tuning[@"gcam_structure_match"]) cfg.gcam_structure_match = tuning[@"gcam_structure_match"].boolValue;
     if (tuning[@"gcam_unblocker_enabled"]) cfg.gcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
     if (tuning[@"gcam_unblocker_scale"]) cfg.gcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
@@ -1102,6 +1127,22 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     const int decode_slot = frames_resident ? gpu_slot : -1;
 
     const uint8_t *base = (const uint8_t *)data.bytes;
+    // GCam robustness (core/rob84s = the SABRE replica's passes) reads the frame's own sensor values, shutter and ISO:
+    // kept beside the decoded plane (the final crop window), attached to the returned Image below
+    std::shared_ptr<const std::vector<uint16_t>> keep_dn;
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled && out_h > 0 && out_w > 0) {
+        auto v = std::make_shared<std::vector<uint16_t>>((size_t)out_h * (size_t)out_w);
+        for (int y = 0; y < out_h; ++y)
+            std::memcpy(v->data() + (size_t)y * out_w, base + (size_t)(src_y0 + y) * (size_t)bytes_per_row + (size_t)src_x0 * 2u,
+                        (size_t)out_w * 2u);
+        keep_dn = v;
+    }
+    auto attach_gcam = [&](Image &im) {
+        if (!keep_dn || im.h != out_h || im.w != out_w) return;
+        im.dn = keep_dn;
+        im.shutter_s = frame_shutter;
+        im.iso = frame_iso;
+    };
     if (!metal_decode_raw16_to_float(base, (size_t)data.length, h, w, bytes_per_row,
                                      flat_black, flat_denom, flat_wb,
                                      src_y0, src_x0, out_h, out_w,
@@ -1129,6 +1170,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // plane, still needs these.
     if (img.h == out_h && img.w == out_w) {
         img.exposure = frame_exposure;
+        attach_gcam(img);
         return img;
     }
 
@@ -1161,6 +1203,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         img = std::move(c);
     }
     img.exposure = frame_exposure;
+    attach_gcam(img);
     return img;
 }
 

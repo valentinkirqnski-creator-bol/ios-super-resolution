@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <vector>
+#include <memory>
 #include <string>
 #include <cmath>
 #include <algorithm>
@@ -78,6 +79,13 @@ struct Image {
     // Raw frames only: exposure from the frame's own metadata, shutter seconds x ISO (0 = unknown). Used to
     // match brightness within a burst (Config::exposure_match_enabled).
     f32 exposure = 0.f;
+    // Raw frames while GCam robustness is on (Config::robustness_gcam_enabled): the frame's own sensor values (DN,
+    // h x w, before normalisation and before any exposure gain) and its shutter (s) / ISO -- the inputs of the SABRE
+    // replica's robustness passes (core/rob84s). raw_gain = the exposure-match gain the loader applied (1 = none).
+    std::shared_ptr<const std::vector<uint16_t>> dn;
+    double shutter_s = 0.0;
+    double iso = 0.0;
+    f32 raw_gain = 1.f;
 
     Image() = default;
     Image(int h_, int w_, int c_ = 1) : h(h_), w(w_), c(c_), data((size_t)h_ * w_ * c_, 0.f) {}
@@ -167,6 +175,11 @@ struct FlowField {
     // [tx * ts - tile_off_x, (tx + 1) * ts - tile_off_x), i.e. the tile of raw x is floor((x + tile_off_x) / ts).
     // 0 = the plain grid.
     int tile_off_x = 0, tile_off_y = 0;
+    // "SABRE Alignment and Flow" (Config::ga84_align_enabled): the SABRE replica's flow texture of this frame
+    // (ConvertAlignment layout, sabre_tw x sabre_th RGBA16F bits: xy in texture units, z = 3x3 extent). The GCam
+    // robustness (core/rob84s) reads it as is; dx / dy above are its xy in raw px for the merge. Empty otherwise.
+    std::shared_ptr<const std::vector<uint16_t>> sabre_tex;
+    int sabre_tw = 0, sabre_th = 0;
 
     FlowField() = default;
     FlowField(int ny_, int nx_) : ny(ny_), nx(nx_),
@@ -1031,6 +1044,14 @@ struct Config {
         return (s <= 1) ? raw_tile_size : std::max(8, raw_tile_size / s);
     }
     int  alignment_tile_size = 0; // 0 = SNR auto; otherwise force 8/16/32/64.
+    // "SABRE Alignment and Flow" (inside GCam SABRE Robustness): the FuzeFrame GCam 8.4 SABRE replica's alignment
+    // and flow replace this app's: its tile aligner (core/ga84_align.h, GPU on Apple) with the replica's AlignBurst
+    // setup (grid origin + flow grid of its MergeRaw layout, per-frame grid offset, exposure gain, the frames' own
+    // sensor values) and its ConvertAlignment flow texture, which the GCam robustness reads as is and the merge reads
+    // in raw px. Only with robustness_gcam_enabled. ga84_align_tile: GCam's alignment tile (AlignOptions+0x08; 16 / 32 / 64, GCam picks it from
+    // an SNR curve: 16 in daylight). Only the aligner's schedule changes; the flow grid stays 8 gray px = 16 raw px.
+    bool ga84_align_enabled = false;
+    int  ga84_align_tile = 16;
     // Per-frame flow-grid offset for this app's alignment, as Google Camera 8.4 does (core/grid_offset.h): every
     // comparison frame's 16 px tile grid starts at a different place (GCam's offset tables, in raw px), so the steps a
     // tile's motion vector leaves at tile borders average out instead of stacking into a visible break. The reference
@@ -1877,6 +1898,30 @@ struct Config {
     // bilinear-upsampled by the merge). NOTE: forces the non-resident merge on device
     // (metal_frames_begin refuses residency for raw-res). Requires robustness_gcam_enabled.
     bool  gcam_sabre_raw_res         = true;
+    // Set by the pipeline when the GCam robustness toggle runs core/rob84s: the per-frame mask is GCam's quarter-
+    // resolution dilated weight and the merge reads it as GCam 8.4's merge shader does, bilinear (clamp to edge)
+    // at each OUTPUT pixel's own uv ((x + 0.5) / out_w, (y + 0.5) / out_h). Not a user setting.
+    bool  rob84s_mask_uv             = false;
+    // GCam SABRE robustness Settings (core/rob84s = the SABRE replica's robustness passes). Unblocker on/off (off = the
+    // unblocker map is all zero: it never caps a frame's weight) and the robustness values; every value < 0 = GCam's own
+    // (rob84s.cpp kMultRgb ...). gcam_rob_alu_path: Resources/gcam84/sabre84_alu.bin in the app bundle (empty: the
+    // environment variable ROB84_ALU, PC).
+    bool  gcam_rob_unblocker         = true;
+    float gcam_rob_mult_rgb          = -1.f;   // color_difference_multiplier rgb (GCam 0.07)
+    float gcam_rob_mult_green        = -1.f;   // color_difference_multiplier green-only (0.35)
+    float gcam_rob_boost             = -1.f;   // extra motion robustness boost (6)
+    float gcam_rob_boost_var         = -1.f;   // boost variance threshold (25)
+    float gcam_rob_motion_factor     = -1.f;   // motion threshold factor (1e-4; x 2016 / guide width)
+    float gcam_rob_unb_factor        = -1.f;   // unblocker gate factor (1e-4; x 2016 / guide width)
+    float gcam_rob_unb_scale         = -1.f;   // unblocker scale (0.2)
+    float gcam_rob_unb_offset        = -1.f;   // unblocker offset (0.45)
+    float gcam_rob_fvs_green         = -1.f;   // kFilterVarianceScale green-only (0.211665)
+    float gcam_rob_fvs_rgb           = -1.f;   // kFilterVarianceScale rgb (0.0898866)
+    float gcam_rob_green_ratio       = -1.f;   // guide green-only trigger (3)
+    float gcam_rob_dilate_bias       = -1.f;   // dilate 1 - (sum - bias) / div (0.2)
+    float gcam_rob_dilate_div        = -1.f;   //                                (2)
+    float gcam_rob_noise_mult        = -1.f;   // x the noise LUT (1)
+    std::string gcam_rob_alu_path;
     // GCam path: also write <stem>_reference.dng, the reference frame alone through the same merge (same
     // kernels, robustness settings, output size and DNG encoding). Done as a second pass after the output is
     // written, with the reference fed in as both frames: the copy aligns at zero motion and lands on exactly

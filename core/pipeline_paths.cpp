@@ -22,6 +22,8 @@
 #include "fb_confidence.h"
 #include "burst_consensus.h"
 #include "cref.h"
+#include "ga84_align.h"
+#include "rob84s/rob84s.h"
 #include "grid_offset.h"
 #if defined(__APPLE__)
 #include "metal_gpu.h"
@@ -252,10 +254,19 @@ static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
     // the output row directly (merge reads it 1:1).
     const int out_h = round_away_to_int((f32)raw_h * scale);
     const bool rob_is_output = (rh == out_h);
+    // rob84s (GCam 8.4 robustness): quarter-resolution mask read bilinearly at the output pixel's uv -> rows
+    // floor(v) and floor(v) + 1, v = (out_y + 0.5) / out_h * rh - 0.5
+    const bool rob_is_quarter = bayer_mode && raw_h >= 8 && rh == raw_h / 4;
     for (int local_y = 0; local_y < bh; ++local_y) {
         const int out_y = y0 + local_y;
         const f32 lr_y = (f32)out_y / scale;
         int ry;
+        if (rob_is_quarter) {
+            const f32 v = ((f32)out_y + 0.5f) / (f32)out_h * (f32)rh - 0.5f;
+            const int r0 = std::min(std::max((int)std::floor(v), 0), rh - 1), r1 = std::min(r0 + 1, rh - 1);
+            if (rows[(size_t)r0] || rows[(size_t)r1]) return true;
+            continue;
+        }
         if (rob_is_output)
             ry = std::min(std::max(out_y, 0), rh - 1);
         else if (bayer_mode && !rob_is_raw)
@@ -1316,6 +1327,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                     sat[s] = ok ? c.white_balance[col] / c.white_balance[1] : exp_ref_max[s];
                 }
                 apply_raw_gain(im, g, sat);
+                im.raw_gain = g;   // GCam robustness recovers sensor values through it when it has no copy (Image::dn)
             }
         }
         return im;
@@ -1326,6 +1338,37 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const double t_burst = prof_now_ms();
 
     Config work = cfg;
+    // GCam robustness toggle = the GCam 8.4.167 SABRE robustness (core/rob84s). Only the robustness changes: the
+    // older gcam knobs that reach the merge or the mask are pinned off, and the raw-resolution weight plane is read
+    // 1:1 by the merge (gcam_sabre_raw_res also keeps the frames' host pixels, which rob84s reads).
+    if (work.robustness_enabled && work.robustness_gcam_enabled) {
+        work.gcam_sabre_kernel = false;
+        work.gcam_sabre_merge_res = false;
+        work.gcam_sabre_bilinear_upscale = false;
+        work.gcam_sabre_flow_bilinear = false;
+        work.gcam_unblocker_enabled = false;
+        work.gcam_structure_match = false;
+        work.gcam_sabre_raw_res = true;
+        work.merge_robustness_bilinear = false;
+        work.rob84s_mask_uv = true;
+        // "SABRE Alignment and Flow": the replica's alignment + flow texture replace this app's; nothing else may move
+        // the flow afterwards (global pre-warp, consensus, flow refiners / interpolators), and the flow grid is 16 px
+        if (work.ga84_align_enabled && work.bayer_mode) {
+            work.global_homography_enabled = false;
+            work.isa_prealign_enabled = false;
+            work.gyro_prealign_enabled = false;
+            work.flow_consensus_enabled = false;
+            work.affine_flow_enabled = false;
+            work.dense_flow_enabled = false;
+            work.halftile_refine_enabled = false;
+            work.feat_metric_refine_enabled = false;
+            work.flow_fb_consistency_enabled = false;
+            work.fb_conf_enabled = false;
+            work.fb_consensus_enabled = false;
+            if (!work.bm_tile_sizes.empty()) work.bm_tile_sizes[0] = 16;
+        }
+    }
+    if (!(work.robustness_enabled && work.robustness_gcam_enabled)) work.ga84_align_enabled = false;
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
@@ -1653,6 +1696,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         prof_add_cpu("setup:prealign-ref-thumb", prof_now_ms() - t_pt);
     }
     const int n = frame_count;
+    if (work.ga84_align_enabled && !work.bm_tile_sizes.empty()) work.bm_tile_sizes[0] = 16;   // the replica's flow grid
     const int tile_size = work.bm_tile_sizes.empty() ? 16 : work.bm_tile_sizes[0];
     // Grid the flow consumers (grey->raw regrid, robustness, merge) index at.
     const int cons_ts = tile_size;
@@ -1691,6 +1735,21 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     Image ref_grey_padded = pad_image_circular(ref_grey, work.grey_tile_size(tile_size));
     Pyramid ref_pyr = build_pyramid(ref_grey_padded, work.bm_factors);
     prof_add_cpu("ref:pad+pyramid", prof_now_ms() - t_pyr);
+    // "SABRE Alignment and Flow" (Config::ga84_align_enabled, inside GCam robustness): the FuzeFrame GCam 8.4 replica's
+    // tile aligner with the replica's AlignBurst setup replaces align() for every comparison frame, and its flow is the
+    // replica's ConvertAlignment texture (core/ga84_align.h; GPU on Apple).
+    std::unique_ptr<ga84::Aligner> ga_align;
+    if (work.ga84_align_enabled && work.bayer_mode && tile_size == 16) {
+        const double t_ga = prof_now_ms();
+        std::string ga_why;
+        ga_align = ga84::Aligner::create(ref, work, work.ga84_align_tile, true, &ga_why,
+                                         ga84::replica_geometry(ref.w / 2, ref.h / 2));
+        prof_add_cpu("ref:ga84-pyramid", prof_now_ms() - t_ga);
+        if (ga_align)
+            report(std::string("Alignment: SABRE replica (") + ga_align->backend_name() + ")", 0.07f);
+        else
+            report("SABRE alignment unavailable (" + ga_why + "): this app's alignment is used", 0.07f);
+    }
     if (debug && !ref_pyr.levels.empty()) {
         // Match Python py_pyramid_0: first after pyramid[::-1] = coarsest.
         const Image& coarse = ref_pyr.levels.back();
@@ -2169,8 +2228,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // in. H is stored on the flow and composed back at sample time. Factored
         // into estimate_global_warp so the consensus pre-pass pre-aligns each
         // frame identically (see GlobalWarp).
-        GlobalWarp gw = estimate_global_warp(ref_grey, comp_grey, comp.h, comp.w,
-                                             k, work);
+        GlobalWarp gw = ga_align ? GlobalWarp()
+                                 : estimate_global_warp(ref_grey, comp_grey, comp.h, comp.w, k, work);
         const Image* align_comp = gw.warped ? &gw.warped_grey : &comp_grey;
 #if defined(__APPLE__)
         // When the comp was warped, align_metal must re-upload the warped host
@@ -2186,12 +2245,40 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // different place in every frame; the vectors do not change with the shift. By the frame's position among
         // the comparison frames.
         int ao_x = 0, ao_y = 0;
-        if (grid_offset_supported(work) && !warped && tile_size == 16 && ref_grey.w == comp.w &&
+        if (!ga_align && grid_offset_supported(work) && !warped && tile_size == 16 && ref_grey.w == comp.w &&
             ref_grey.h == comp.h && align_comp->w == comp.w && align_comp->h == comp.h &&
             !ref_grey.data.empty() && align_comp->data.size() >= (size_t)comp.w * (size_t)comp.h)
             gcam_grid_offset_raw(pos + 1, ao_x, ao_y);
         FlowField flow;
-        if (ao_x != 0 || ao_y != 0) {
+        if (ga_align) {
+            // SABRE replica alignment: its per-frame grid offset (GCam's tables, by the frame's position among the
+            // comparison frames; Config::align_grid_offset_enabled) and its exposure normalisation of the frame's gray
+            const double t_ga = prof_now_ms();
+            const Image* ga_src = &comp;
+#if defined(__APPLE__)
+            // the CPU fallback without the loader's sensor values needs host pixels; on the capture path the frame
+            // lives in its GPU slot
+            Image ga_host;
+            const bool have_dn = comp.dn && comp.dn->size() == (size_t)comp.h * (size_t)comp.w;
+            if (!have_dn && std::string(ga_align->backend_name()) == "CPU" &&
+                comp.data.size() < (size_t)comp.h * (size_t)comp.w && metal_fetch_host_raw(ga_host)) {
+                ga_host.exposure = comp.exposure;
+                ga_src = &ga_host;
+            }
+#endif
+            int ga_gx = 0, ga_gy = 0;
+            if (work.align_grid_offset_enabled) {
+                gcam_grid_offset_raw(pos + 1, ga_gx, ga_gy);   // raw px = 2 x gray
+                ga_gx /= 2;
+                ga_gy /= 2;
+            }
+            std::string ga_why;
+            flow = ga_align->align(*ga_src, 16, &ga_why, ga_gx, ga_gy, rob84s::exposure_gain(ref, comp));
+            prof_add_cpu("comp:ga84-align", prof_now_ms() - t_ga);
+            if (flow.ny <= 0 || flow.nx <= 0)
+                report("Frame " + std::to_string(k + 1) + ": SABRE alignment failed (" + ga_why + ")",
+                       0.08f + 0.35f * (float)(pos + 1) / std::max(1, n - 1));
+        } else if (ao_x != 0 || ao_y != 0) {
             auto shifted = [&](const Image& in) {
                 Image o(in.h, in.w, 1);
                 for (int y = 0; y < in.h; ++y) {
@@ -2233,7 +2320,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // apply_consensus_correction only touches tiles that are trusted
         // (redundantly measured) AND disagree beyond the reject threshold, so a
         // clean sub-pixel offset or an unverifiable tile is left untouched.
-        if (work.flow_consensus_enabled && traj_ready &&
+        if (!ga_align && work.flow_consensus_enabled && traj_ready &&
             k >= 0 && k < (int)traj.flow.size() && traj.flow[(size_t)k].ny > 0) {
             apply_consensus_correction(flow, traj.flow[(size_t)k],
                                        traj.trusted[(size_t)k],
@@ -2245,6 +2332,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // raw_coordinate / tile_size and add raw pixels. Convert here, before
         // anything downstream sees it. No-op when the grey is full resolution,
         // so the FFT path is unaffected.
+        if (!ga_align)   // the SABRE replica's flow is already on the raw tile grid (its flow texture's)
         flow = flow_to_raw_tile_grid(flow, comp.h, comp.w,
                                      comp_grey.h, comp_grey.w, cons_ts,
                                      work.r_Mt, work.num_threads,
@@ -2375,7 +2463,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // toggle so every other path keeps its exact flow. Done before the GPU
         // upload below so the resident merge reads the same median field, and
         // before the aligned-grey capture so the refiners see the merged flow.
-        if (work.robustness_gcam_enabled && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
+        // (The SABRE replica's flow texture already holds both of GCam's medians: left as it is.)
+        if (work.robustness_gcam_enabled && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty() && !flow.sabre_tex)
             median3x3_tile_flow(flow);
         Image mask_nn_aligned_grey;
         // (The HF-artifact NN needs only this frame's warped grey -- no consensus, no pre-pass.)

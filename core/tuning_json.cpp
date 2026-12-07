@@ -275,6 +275,23 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("gcam_sabre_dilate_2x"))    cfg.gcam_sabre_dilate_2x = bv("gcam_sabre_dilate_2x");
     if (has("gcam_sabre_rejection_only")) cfg.gcam_sabre_rejection_only = bv("gcam_sabre_rejection_only");
     if (has("gcam_sabre_flow_bilinear")) cfg.gcam_sabre_flow_bilinear = bv("gcam_sabre_flow_bilinear");
+    if (has("gcam_rob_unblocker")) cfg.gcam_rob_unblocker = bv("gcam_rob_unblocker");
+    if (has("ga84_align_enabled")) cfg.ga84_align_enabled = bv("ga84_align_enabled");
+    if (has("ga84_align_tile")) { const int t = iv("ga84_align_tile"); cfg.ga84_align_tile = (t == 32 || t == 64) ? t : 16; }
+    if (has("gcam_rob_mult_rgb")) cfg.gcam_rob_mult_rgb = fv("gcam_rob_mult_rgb");
+    if (has("gcam_rob_mult_green")) cfg.gcam_rob_mult_green = fv("gcam_rob_mult_green");
+    if (has("gcam_rob_boost")) cfg.gcam_rob_boost = fv("gcam_rob_boost");
+    if (has("gcam_rob_boost_var")) cfg.gcam_rob_boost_var = fv("gcam_rob_boost_var");
+    if (has("gcam_rob_motion_factor")) cfg.gcam_rob_motion_factor = fv("gcam_rob_motion_factor");
+    if (has("gcam_rob_unb_factor")) cfg.gcam_rob_unb_factor = fv("gcam_rob_unb_factor");
+    if (has("gcam_rob_unb_scale")) cfg.gcam_rob_unb_scale = fv("gcam_rob_unb_scale");
+    if (has("gcam_rob_unb_offset")) cfg.gcam_rob_unb_offset = fv("gcam_rob_unb_offset");
+    if (has("gcam_rob_fvs_green")) cfg.gcam_rob_fvs_green = fv("gcam_rob_fvs_green");
+    if (has("gcam_rob_fvs_rgb")) cfg.gcam_rob_fvs_rgb = fv("gcam_rob_fvs_rgb");
+    if (has("gcam_rob_green_ratio")) cfg.gcam_rob_green_ratio = fv("gcam_rob_green_ratio");
+    if (has("gcam_rob_dilate_bias")) cfg.gcam_rob_dilate_bias = fv("gcam_rob_dilate_bias");
+    if (has("gcam_rob_dilate_div")) cfg.gcam_rob_dilate_div = fv("gcam_rob_dilate_div");
+    if (has("gcam_rob_noise_mult")) cfg.gcam_rob_noise_mult = fv("gcam_rob_noise_mult");
     if (has("gcam_structure_match")) cfg.gcam_structure_match = bv("gcam_structure_match");
     if (has("gcam_unblocker_enabled")) cfg.gcam_unblocker_enabled = bv("gcam_unblocker_enabled");
     if (has("gcam_unblocker_scale")) cfg.gcam_unblocker_scale = fv("gcam_unblocker_scale");

@@ -371,6 +371,44 @@ struct TuningParams: Equatable, Codable {
     var gcam_structure_match: Bool = false
     /// SABRE Unblocker (GCam path; exclusive with HF artifact rejection). Defaults 8.0 / 0.15 make it act
     /// (GCam's build constants 0.2 / 0.45 are inert: m never exceeds 0.265).
+    /// GCam SABRE Robustness = the SABRE replica's robustness passes (core/rob84s). Unblocker on = GCam's; the values
+    /// below default to GCam's own (sent as -1 = "GCam's" while unchanged, so the default path stays bit-exact).
+    var gcam_rob_unblocker: Bool = true
+    /// "SABRE Alignment and Flow" (inside GCam SABRE Robustness): the SABRE replica's alignment (GPU) and flow replace
+    /// this app's. Sent as "ga84_align_enabled". Off by default.
+    var ga84_align_enabled: Bool = false
+    /// Its alignment tile (GCam's AlignOptions tile: 16 in daylight, 32 / 64 in low light). Sent as "ga84_align_tile".
+    var ga84_align_tile: Int = 16
+    var gcam_rob_mult_rgb: Float = 0.07
+    var gcam_rob_mult_green: Float = 0.35
+    var gcam_rob_boost: Float = 6.0
+    var gcam_rob_boost_var: Float = 25.0
+    var gcam_rob_motion_factor: Float = 0.0001
+    var gcam_rob_unb_factor: Float = 0.0001
+    var gcam_rob_unb_scale: Float = 0.2
+    var gcam_rob_unb_offset: Float = 0.45
+    var gcam_rob_fvs_green: Float = 0.211665
+    var gcam_rob_fvs_rgb: Float = 0.0898866
+    var gcam_rob_green_ratio: Float = 3.0
+    var gcam_rob_dilate_bias: Float = 0.2
+    var gcam_rob_dilate_div: Float = 2.0
+    var gcam_rob_noise_mult: Float = 1.0
+    mutating func resetGcamRobValues() {
+        gcam_rob_mult_rgb = 0.07
+        gcam_rob_mult_green = 0.35
+        gcam_rob_boost = 6.0
+        gcam_rob_boost_var = 25.0
+        gcam_rob_motion_factor = 0.0001
+        gcam_rob_unb_factor = 0.0001
+        gcam_rob_unb_scale = 0.2
+        gcam_rob_unb_offset = 0.45
+        gcam_rob_fvs_green = 0.211665
+        gcam_rob_fvs_rgb = 0.0898866
+        gcam_rob_green_ratio = 3.0
+        gcam_rob_dilate_bias = 0.2
+        gcam_rob_dilate_div = 2.0
+        gcam_rob_noise_mult = 1.0
+    }
     var gcam_unblocker_enabled: Bool = false
     var gcam_unblocker_scale: Float = 8.0
     var gcam_unblocker_offset: Float = 0.15
@@ -645,6 +683,8 @@ struct TuningParams: Equatable, Codable {
         case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
              gcam_unblocker_enabled, gcam_unblocker_scale, gcam_unblocker_offset,
              gcam_structure_match, gcam_structure_tau_strength, gcam_structure_tau_angle, gcam_structure_noise_k, gcam_structure_min_window
+        case ga84_align_enabled, ga84_align_tile
+        case gcam_rob_unblocker, gcam_rob_mult_rgb, gcam_rob_mult_green, gcam_rob_boost, gcam_rob_boost_var, gcam_rob_motion_factor, gcam_rob_unb_factor, gcam_rob_unb_scale, gcam_rob_unb_offset, gcam_rob_fvs_green, gcam_rob_fvs_rgb, gcam_rob_green_ratio, gcam_rob_dilate_bias, gcam_rob_dilate_div, gcam_rob_noise_mult
         case robustness_guide_res_bilinear, merge_robustness_bilinear, robustness_bicubic_guide
         case robustness_perceptual_sqrt
         case hf_artifact_removal_enabled, hf_variance_loss_threshold
@@ -826,6 +866,23 @@ struct TuningParams: Equatable, Codable {
         gcam_sabre_rejection_only = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_rejection_only) ?? gcam_sabre_rejection_only
         gcam_sabre_flow_bilinear = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_flow_bilinear) ?? gcam_sabre_flow_bilinear
         gcam_structure_match = try c.decodeIfPresent(Bool.self, forKey: .gcam_structure_match) ?? gcam_structure_match
+        gcam_rob_unblocker = try c.decodeIfPresent(Bool.self, forKey: .gcam_rob_unblocker) ?? gcam_rob_unblocker
+        ga84_align_enabled = try c.decodeIfPresent(Bool.self, forKey: .ga84_align_enabled) ?? ga84_align_enabled
+        ga84_align_tile = try c.decodeIfPresent(Int.self, forKey: .ga84_align_tile) ?? ga84_align_tile
+        gcam_rob_mult_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_mult_rgb) ?? gcam_rob_mult_rgb
+        gcam_rob_mult_green = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_mult_green) ?? gcam_rob_mult_green
+        gcam_rob_boost = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_boost) ?? gcam_rob_boost
+        gcam_rob_boost_var = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_boost_var) ?? gcam_rob_boost_var
+        gcam_rob_motion_factor = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_motion_factor) ?? gcam_rob_motion_factor
+        gcam_rob_unb_factor = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_unb_factor) ?? gcam_rob_unb_factor
+        gcam_rob_unb_scale = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_unb_scale) ?? gcam_rob_unb_scale
+        gcam_rob_unb_offset = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_unb_offset) ?? gcam_rob_unb_offset
+        gcam_rob_fvs_green = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_fvs_green) ?? gcam_rob_fvs_green
+        gcam_rob_fvs_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_fvs_rgb) ?? gcam_rob_fvs_rgb
+        gcam_rob_green_ratio = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_green_ratio) ?? gcam_rob_green_ratio
+        gcam_rob_dilate_bias = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_dilate_bias) ?? gcam_rob_dilate_bias
+        gcam_rob_dilate_div = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_dilate_div) ?? gcam_rob_dilate_div
+        gcam_rob_noise_mult = try c.decodeIfPresent(Float.self, forKey: .gcam_rob_noise_mult) ?? gcam_rob_noise_mult
         gcam_unblocker_enabled = try c.decodeIfPresent(Bool.self, forKey: .gcam_unblocker_enabled) ?? gcam_unblocker_enabled
         gcam_unblocker_scale = try c.decodeIfPresent(Float.self, forKey: .gcam_unblocker_scale) ?? gcam_unblocker_scale
         gcam_unblocker_offset = try c.decodeIfPresent(Float.self, forKey: .gcam_unblocker_offset) ?? gcam_unblocker_offset
@@ -2608,6 +2665,11 @@ final class CameraModel: NSObject, ObservableObject {
         return true
     }
 
+    /// GCam robustness value for the bridge: -1 (= GCam's own constant, bit-exact) while it is GCam's, else the value.
+    static func gcamRobTuned(_ v: Float, _ gcam: Float) -> NSNumber {
+        return abs(v - gcam) <= 1e-7 * max(1, abs(gcam)) ? NSNumber(value: Float(-1)) : NSNumber(value: v)
+    }
+
     private func processBurst() {
         let rawFrames = capturedRawFrames
         var paths = capturedDNGs.map { $0.path }
@@ -2771,6 +2833,23 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam_sabre_rejection_only": NSNumber(value: tuningParams.gcam_sabre_rejection_only),
             "gcam_sabre_flow_bilinear": NSNumber(value: tuningParams.gcam_sabre_flow_bilinear),
             "gcam_structure_match": NSNumber(value: tuningParams.gcam_structure_match),
+            "gcam_rob_unblocker": NSNumber(value: tuningParams.gcam_rob_unblocker),
+            "ga84_align_enabled": NSNumber(value: tuningParams.ga84_align_enabled),
+            "ga84_align_tile": NSNumber(value: tuningParams.ga84_align_tile),
+            "gcam_rob_mult_rgb": Self.gcamRobTuned(tuningParams.gcam_rob_mult_rgb, 0.07),
+            "gcam_rob_mult_green": Self.gcamRobTuned(tuningParams.gcam_rob_mult_green, 0.35),
+            "gcam_rob_boost": Self.gcamRobTuned(tuningParams.gcam_rob_boost, 6.0),
+            "gcam_rob_boost_var": Self.gcamRobTuned(tuningParams.gcam_rob_boost_var, 25.0),
+            "gcam_rob_motion_factor": Self.gcamRobTuned(tuningParams.gcam_rob_motion_factor, 0.0001),
+            "gcam_rob_unb_factor": Self.gcamRobTuned(tuningParams.gcam_rob_unb_factor, 0.0001),
+            "gcam_rob_unb_scale": Self.gcamRobTuned(tuningParams.gcam_rob_unb_scale, 0.2),
+            "gcam_rob_unb_offset": Self.gcamRobTuned(tuningParams.gcam_rob_unb_offset, 0.45),
+            "gcam_rob_fvs_green": Self.gcamRobTuned(tuningParams.gcam_rob_fvs_green, 0.211665),
+            "gcam_rob_fvs_rgb": Self.gcamRobTuned(tuningParams.gcam_rob_fvs_rgb, 0.0898866),
+            "gcam_rob_green_ratio": Self.gcamRobTuned(tuningParams.gcam_rob_green_ratio, 3.0),
+            "gcam_rob_dilate_bias": Self.gcamRobTuned(tuningParams.gcam_rob_dilate_bias, 0.2),
+            "gcam_rob_dilate_div": Self.gcamRobTuned(tuningParams.gcam_rob_dilate_div, 2.0),
+            "gcam_rob_noise_mult": Self.gcamRobTuned(tuningParams.gcam_rob_noise_mult, 1.0),
             "gcam_unblocker_enabled": NSNumber(value: tuningParams.gcam_unblocker_enabled),
             "gcam_unblocker_scale": NSNumber(value: tuningParams.gcam_unblocker_scale),
             "gcam_unblocker_offset": NSNumber(value: tuningParams.gcam_unblocker_offset),
