@@ -1877,6 +1877,16 @@ struct Config {
     // bilinear-upsampled by the merge). NOTE: forces the non-resident merge on device
     // (metal_frames_begin refuses residency for raw-res). Requires robustness_gcam_enabled.
     bool  gcam_sabre_raw_res         = true;
+    // Output -> input geometry of the merge (all modes; not a user setting). On (default): output pixel hr sits at its
+    // centre, (hr + 0.5) / scale - 0.5 in raw pixel-centre coordinates (raw pixel j at j), the standard resampling
+    // convention: the output covers exactly the input's field of view, both borders sample 0.25 raw px inside the
+    // frame (at 2x), and every output pixel is 0.25 raw px from one raw pixel and 0.75 from the other, so the nearest
+    // read of a raw-resolution mask (and the flow tile taken from that mask pixel) is never a tie. Off: the Python /
+    // IPOL reference's hr / scale (output pixel 0 on raw pixel 0's centre): the grid sits 0.25 raw px off, odd output
+    // rows / columns at 2x land exactly between two raw pixels (ties broken toward + always), and the last output row /
+    // column samples on the frame edge, where e.g. blue has no sample in the 3x3 window (missing blue, a yellow edge).
+    // Identical at scale 1. Kept as a flag only for A/B tests.
+    bool  merge_center_sample        = true;
     // GCam path: also write <stem>_reference.dng, the reference frame alone through the same merge (same
     // kernels, robustness settings, output size and DNG encoding). Done as a second pass after the output is
     // written, with the reference fed in as both frames: the copy aligns at zero motion and lands on exactly

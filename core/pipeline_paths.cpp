@@ -238,7 +238,7 @@ static inline int round_away_to_int(f32 x) {
 
 static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
                                            int y0, int bh, float scale,
-                                           bool bayer_mode, int raw_h) {
+                                           bool bayer_mode, int raw_h, bool center = false) {
     if (rows.empty()) return true;
     const int rh = (int)rows.size();
     // Map the output band row to the mask row the SAME way the merge fetch does
@@ -255,7 +255,8 @@ static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
     const bool rob_is_output = (rh == out_h);
     for (int local_y = 0; local_y < bh; ++local_y) {
         const int out_y = y0 + local_y;
-        const f32 lr_y = (f32)out_y / scale;
+        // the merge's sample row (Config::merge_center_sample: the output pixel's centre)
+        const f32 lr_y = center ? ((f32)out_y + 0.5f) / scale - 0.5f : (f32)out_y / scale;
         int ry;
         if (rob_is_output)
             ry = std::min(std::max(out_y, 0), rh - 1);
@@ -3230,7 +3231,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             for (const CachedCompMeta& meta : cached_meta) {
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode, ref_h))
+                                                    work.scale, work.bayer_mode, ref_h,
+                                                    work.merge_center_sample))
                     continue;
                 if (metal_merge_has_frame(meta.index)) {
                     Image empty;
@@ -3246,7 +3248,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             for (const CachedCompFrame& fc : cached) {
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode, ref_h))
+                                                    work.scale, work.bayer_mode, ref_h,
+                                                    work.merge_center_sample))
                     continue;
                 if (metal_merge_has_frame(fc.index)) {
                     Image empty;
@@ -3339,7 +3342,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             for (const CachedCompMeta& meta : cached_meta) {
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode, ref_h))
+                                                    work.scale, work.bayer_mode, ref_h,
+                                                    work.merge_center_sample))
                     continue;
                 if (!load_streamed_comp_raw(meta.index, comp_scratch)) continue;
                 merge_comp_band(comp_scratch, meta.flow, meta.covs, meta.rob, merge_ts,
@@ -3349,7 +3353,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             for (const CachedCompFrame& fc : cached) {
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode, ref_h))
+                                                    work.scale, work.bayer_mode, ref_h,
+                                                    work.merge_center_sample))
                     continue;
                 merge_comp_band(fc.comp, fc.flow, fc.covs, fc.rob, merge_ts,
                                 num_band, den_band, y0, work, fc.index, &fc.rob8);

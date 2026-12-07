@@ -926,7 +926,7 @@ struct MergeCompParams {
     // the frame's flow-grid offset (raw px; Config::align_grid_offset_enabled): tile of raw x = floor((x + off) / ts)
     int tile_off_x;
     int tile_off_y;
-    uint _pad_to0;
+    uint center_sample;   // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad_to0
     uint _pad_to1;
 };
 
@@ -966,7 +966,7 @@ struct MergeRefParams {
     uint ref_fallback;  // was _pad2
     float fb_lo;        // was _pad3
     float fb_hi;
-    uint _pad4;
+    uint center_sample; // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad4
     uint fb_hard;       // 1 = Config::ref_demosaic_hard: demosaic exactly where no comparison weight. was _pad5
     uint _pad6;         // 128 bytes, a multiple of 16 for setBytes
 };
@@ -1205,8 +1205,11 @@ static inline void merge_comp_contrib(device const float* img,
                                       thread float& n0, thread float& n1, thread float& n2,
                                       thread float& d0, thread float& d1, thread float& d2) {
     int hr_i = int(p.y0 + local_i);
-    float lr_x = float(hr_j) / p.scale;
-    float lr_y = float(hr_i) / p.scale;
+    // Output pixel -> raw pixel-centre coordinates (CPU twin: accumulate_comp). p.center_sample (default): the
+    // output pixel's centre, (hr + 0.5) / scale - 0.5; off: the Python reference's hr / scale.
+    const bool ctr_s = (p.center_sample != 0u);
+    float lr_x = ctr_s ? (float(hr_j) + 0.5f) / p.scale - 0.5f : float(hr_j) / p.scale;
+    float lr_y = ctr_s ? (float(hr_i) + 0.5f) / p.scale - 0.5f : float(hr_i) / p.scale;
 
     // Tile seam (CPU twin: seam_tile in merge.cpp accumulate_comp): the nearest flow
     // tile is the tile of the MASK PIXEL read below, so the last output row/column of a
@@ -1318,15 +1321,18 @@ static inline void merge_comp_contrib(device const float* img,
     if (p.gcam_kernel != 0u) {
         // GCam Merge MirrorUVs: reflect the warped sample into the frame ([1, lr-2])
         // instead of skipping, so border pixels still merge. Reads the real pixel.
+        // [1, lr-2] is GCam's pixel-edge frame; centre coordinates: edge = lr + 0.5 (CPU twin: accumulate_comp)
+        const float e = ctr_s ? 0.5f : 0.f;
+        lr_mov_x += e; lr_mov_y += e;
         float hx2 = float(p.lr_w) - 2.f, hy2 = float(p.lr_h) - 2.f;
         if (lr_mov_x < 1.f) lr_mov_x = 2.f - lr_mov_x;
         if (lr_mov_x > hx2) lr_mov_x = 2.f * hx2 - lr_mov_x;
         if (lr_mov_y < 1.f) lr_mov_y = 2.f - lr_mov_y;
         if (lr_mov_y > hy2) lr_mov_y = 2.f * hy2 - lr_mov_y;
-        lr_mov_x = clamp(lr_mov_x, 1.f, hx2);
-        lr_mov_y = clamp(lr_mov_y, 1.f, hy2);
-    } else if (!(lr_mov_x >= 0.f && lr_mov_x < float(p.lr_w) &&
-                 lr_mov_y >= 0.f && lr_mov_y < float(p.lr_h))) {
+        lr_mov_x = clamp(lr_mov_x, 1.f, hx2) - e;
+        lr_mov_y = clamp(lr_mov_y, 1.f, hy2) - e;
+    } else if (!(lr_mov_x >= (ctr_s ? -0.5f : 0.f) && lr_mov_x < float(p.lr_w) - (ctr_s ? 0.5f : 0.f) &&
+                 lr_mov_y >= (ctr_s ? -0.5f : 0.f) && lr_mov_y < float(p.lr_h) - (ctr_s ? 0.5f : 0.f))) {
         return;
     }
 
@@ -1348,11 +1354,13 @@ static inline void merge_comp_contrib(device const float* img,
                        /*no_invert=*/p.gcam_kernel != 0u);
     }
 
-    // GCam merge: floor anchor + (j+0.5) pixel-centre offset (SampleNeighborhoodRBF).
+    // GCam merge (SampleNeighborhoodRBF, pixel-edge coordinates): floor anchor + (j+0.5) offset; in centre
+    // coordinates (edge = lr + 0.5) that is anchor floor(lr + 0.5), offset j - lr (CPU twin: accumulate_comp).
     bool gk = (p.gcam_kernel != 0u);
-    float ctr = gk ? 0.5f : 0.f;
-    int center_j = gk ? int(floor(lr_mov_x)) : lround_away(lr_mov_x);
-    int center_i = gk ? int(floor(lr_mov_y)) : lround_away(lr_mov_y);
+    float ctr = (gk && !ctr_s) ? 0.5f : 0.f;
+    float anc = ctr_s ? 0.5f : 0.f;
+    int center_j = gk ? int(floor(lr_mov_x + anc)) : lround_away(lr_mov_x);
+    int center_i = gk ? int(floor(lr_mov_y + anc)) : lround_away(lr_mov_y);
 
     float val0 = 0.f, val1 = 0.f, val2 = 0.f;
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
@@ -1506,8 +1514,10 @@ static inline void merge_ref_contrib(device const float* img,
                                      device const half* demo,
                                      float dc0, float dc1, float dc2) {
     int hr_i = int(p.y0 + local_i);
-    float coarse_x = float(hr_j) / p.scale;
-    float coarse_y = float(hr_i) / p.scale;
+    // Same output -> raw mapping as merge_comp_contrib (CPU twin: accumulate_ref)
+    const bool ctr_s = (p.center_sample != 0u);
+    float coarse_x = ctr_s ? (float(hr_j) + 0.5f) / p.scale - 0.5f : float(hr_j) / p.scale;
+    float coarse_y = ctr_s ? (float(hr_i) + 0.5f) / p.scale - 0.5f : float(hr_i) / p.scale;
 
     float local_acc_r = 0.f;
     float additional_denoise_power = 1.f;
@@ -1568,11 +1578,12 @@ static inline void merge_ref_contrib(device const float* img,
                        /*no_invert=*/p.gcam_kernel != 0u);
     }
 
-    // GCam merge: floor anchor + (j+0.5) pixel-centre offset for the base frame too.
+    // GCam merge for the base frame too: centre coordinates -> anchor floor(coarse + 0.5), offset j - coarse.
     bool gk = (p.gcam_kernel != 0u);
-    float ctr = gk ? 0.5f : 0.f;
-    int center_j = gk ? int(floor(coarse_x)) : int(round(coarse_x));
-    int center_i = gk ? int(floor(coarse_y)) : int(round(coarse_y));
+    float ctr = (gk && !ctr_s) ? 0.5f : 0.f;
+    float anc = ctr_s ? 0.5f : 0.f;
+    int center_j = gk ? int(floor(coarse_x + anc)) : int(round(coarse_x));
+    int center_i = gk ? int(floor(coarse_y + anc)) : int(round(coarse_y));
 
     float val0 = 0.f, val1 = 0.f, val2 = 0.f;
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;

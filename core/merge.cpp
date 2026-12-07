@@ -175,9 +175,11 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         const int hr_i = y0 + local_i;
         for (int hr_j = 0; hr_j < Ws; ++hr_j) {
-            // Python accumulate(): coarse_ref_sub_pos = output_pixel / scale.
-            const f32 lr_x = (f32)hr_j / scale;
-            const f32 lr_y = (f32)hr_i / scale;
+            // Output pixel -> raw position in pixel-centre coordinates (raw pixel j at j). Config::merge_center_sample
+            // (default): the output pixel's centre, (hr + 0.5) / scale - 0.5. Off: the Python reference's hr / scale.
+            const bool ctr_s = cfg.merge_center_sample;
+            const f32 lr_x = ctr_s ? ((f32)hr_j + 0.5f) / scale - 0.5f : (f32)hr_j / scale;
+            const f32 lr_y = ctr_s ? ((f32)hr_i + 0.5f) / scale - 0.5f : (f32)hr_i / scale;
 
             const int px = seam_tile(lr_x, hr_j, rob_nw, flow.nx, flow.tile_off_x);
             const int py = seam_tile(lr_y, hr_i, rob_nh, flow.ny, flow.tile_off_y);
@@ -279,11 +281,14 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
                     if (v > hi)  v = 2.f * hi - v;
                     return clampf(v, 1.f, hi);
                 };
-                lr_mov_x = mir(lr_mov_x, (f32)(lr_w - 2));
-                lr_mov_y = mir(lr_mov_y, (f32)(lr_h - 2));
-            } else if (!(lr_mov_x >= 0.f && lr_mov_x < (f32)lr_w &&
-                         lr_mov_y >= 0.f && lr_mov_y < (f32)lr_h)) {
-                continue;
+                // GCam's [1, lr-2] is in its pixel-edge frame (pixel j spans [j, j+1)); with centre sampling the
+                // position is in centre coordinates, edge = lr + 0.5, so mirror there and convert back
+                const f32 e = ctr_s ? 0.5f : 0.f;
+                lr_mov_x = mir(lr_mov_x + e, (f32)(lr_w - 2)) - e;
+                lr_mov_y = mir(lr_mov_y + e, (f32)(lr_h - 2)) - e;
+            } else if (!(lr_mov_x >= (ctr_s ? -0.5f : 0.f) && lr_mov_x < (f32)lr_w - (ctr_s ? 0.5f : 0.f) &&
+                         lr_mov_y >= (ctr_s ? -0.5f : 0.f) && lr_mov_y < (f32)lr_h - (ctr_s ? 0.5f : 0.f))) {
+                continue;   // centre sampling: the frame's pixel extent in centre coordinates is [-0.5, n - 0.5)
             }
 
             f32 ixx = 0.f, ixy = 0.f, iyy = 0.f;
@@ -304,14 +309,15 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
                                /*no_invert=*/cfg.gcam_sabre_kernel);
             }
 
-            // GCam SampleNeighborhoodRBF anchors at floor(coord) and measures the kernel
-            // offset from each neighbour's pixel CENTRE (pos+0.5): offset = (j+0.5) - coord.
-            // Our default path anchors at round() and uses offset = j - coord (a benign
-            // half-pixel). Match GCam exactly on the gcam-kernel path.
+            // GCam SampleNeighborhoodRBF works in pixel-EDGE coordinates: it anchors at floor(coord) and measures
+            // the kernel offset from each neighbour's centre, (j+0.5) - coord. Our position is in pixel-CENTRE
+            // coordinates when centre sampling is on (edge coord = lr + 0.5), so the same rule is anchor
+            // floor(lr + 0.5) and offset j - lr. Off (hr / scale): the old form, lr used as the edge coordinate.
             const bool gk = cfg.gcam_sabre_kernel;
-            const f32 ctr = gk ? 0.5f : 0.f;
-            const int center_j = gk ? (int)std::floor(lr_mov_x) : cuda_round_to_int(lr_mov_x);
-            const int center_i = gk ? (int)std::floor(lr_mov_y) : cuda_round_to_int(lr_mov_y);
+            const f32 ctr = (gk && !ctr_s) ? 0.5f : 0.f;
+            const f32 anc = ctr_s ? 0.5f : 0.f;
+            const int center_j = gk ? (int)std::floor(lr_mov_x + anc) : cuda_round_to_int(lr_mov_x);
+            const int center_i = gk ? (int)std::floor(lr_mov_y + anc) : cuda_round_to_int(lr_mov_y);
 
             f32 val[3] = {0, 0, 0}, acc[3] = {0, 0, 0};
             for (int di = -1; di <= 1; ++di) {
@@ -364,9 +370,11 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
         const int hr_i = y0 + local_i;
         for (int hr_j = 0; hr_j < Ws; ++hr_j) {
-            // Python: coarse_ref_sub_pos = output_pixel / scale  (no +0.5)
-            const f32 coarse_x = (f32)hr_j / scale;
-            const f32 coarse_y = (f32)hr_i / scale;
+            // Same output -> raw mapping as accumulate_comp (Config::merge_center_sample: the pixel centre,
+            // (hr + 0.5) / scale - 0.5; off: the Python reference's coarse_ref_sub_pos = output_pixel / scale).
+            const bool ctr_s = cfg.merge_center_sample;
+            const f32 coarse_x = ctr_s ? ((f32)hr_j + 0.5f) / scale - 0.5f : (f32)hr_j / scale;
+            const f32 coarse_y = ctr_s ? ((f32)hr_i + 0.5f) / scale - 0.5f : (f32)hr_i / scale;
 
             const f32 additional_denoise_power = 1.f;
             const int rad = 1;
@@ -387,12 +395,13 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
                                /*no_invert=*/cfg.gcam_sabre_kernel);
             }
 
-            // Python: center = round(coarse). GCam merge kernel: floor anchor + (j+0.5)
-            // pixel-centre offset (matches SampleNeighborhoodRBF for the base frame too).
+            // Python: center = round(coarse). GCam merge kernel (SampleNeighborhoodRBF, pixel-edge coordinates):
+            // see accumulate_comp -- in centre coordinates anchor floor(coarse + 0.5), offset j - coarse.
             const bool gk = cfg.gcam_sabre_kernel;
-            const f32 ctr = gk ? 0.5f : 0.f;
-            const int center_j = gk ? (int)std::floor(coarse_x) : cuda_round_to_int(coarse_x);
-            const int center_i = gk ? (int)std::floor(coarse_y) : cuda_round_to_int(coarse_y);
+            const f32 ctr = (gk && !ctr_s) ? 0.5f : 0.f;
+            const f32 anc = ctr_s ? 0.5f : 0.f;
+            const int center_j = gk ? (int)std::floor(coarse_x + anc) : cuda_round_to_int(coarse_x);
+            const int center_i = gk ? (int)std::floor(coarse_y + anc) : cuda_round_to_int(coarse_y);
 
             f32 val[3] = {0, 0, 0}, acc[3] = {0, 0, 0};
             f32 dsum[3] = {0, 0, 0}, wsum = 0.f;   // demosaiced-reference fallback
