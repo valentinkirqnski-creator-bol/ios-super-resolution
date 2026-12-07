@@ -1032,11 +1032,13 @@ struct Config {
     }
     int  alignment_tile_size = 0; // 0 = SNR auto; otherwise force 8/16/32/64.
     // Per-frame flow-grid offset for this app's alignment, as Google Camera 8.4 does (core/grid_offset.h): every
-    // comparison frame's 16 px tile grid starts at a different place (GCam's offset tables, in raw px), so the steps a
+    // comparison frame's tile grid starts at a different place (GCam's offset tables as a fraction of the tile, so 16 px
+    // tiles get GCam's exact raw-px offsets and 8 / 32 / 64 the same fraction of their tile), so the steps a
     // tile's motion vector leaves at tile borders average out instead of stacking into a visible break. The reference
     // and comparison greys are shifted by the frame's offset before align(); the flow carries it (FlowField::tile_off)
-    // and the merge and the standard robustness read the flow through it. Needs the full-resolution FFT grey and 16 px
-    // tiles; switches itself off when another flow reader is on (see grid_offset_supported in pipeline_paths.cpp).
+    // and the merge and both robustness paths read the flow through it. Needs the full-resolution FFT grey (any
+    // alignment tile size); switches itself off when another flow reader is on (grid_offset_supported in
+    // pipeline_paths.cpp).
     bool align_grid_offset_enabled = true;
     // Off: alignment matches d5215ec, which had no thumbnail pre-alignment pass.
     // With this false the plan stays empty, so every frame enters align() with a

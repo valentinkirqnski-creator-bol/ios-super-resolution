@@ -1484,7 +1484,7 @@ struct CameraView: View {
                          """)
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Per-frame Grid Offset", isOn: $cam.tuningParams.align_grid_offset_enabled)
-                    Text("On by default. As Google Camera: every frame's 16 px alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). For the full-resolution FFT alignment (the default). Works with the standard robustness and with GCam SABRE Robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on.")
+                    Text("On by default. As Google Camera: every frame's alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables, as a fraction of the tile: GCam's exact offsets at 16 px, the same fraction of a 32 or 64 px tile), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). For the full-resolution FFT alignment (the default). Works with the standard robustness and with GCam SABRE Robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("GCam SABRE Robustness (exact)", isOn: $cam.tuningParams.robustness_gcam_enabled)
                     Text("""
@@ -1497,7 +1497,7 @@ struct CameraView: View {
                             Text("32").tag(32)
                             Text("64").tag(64)
                         }
-                        Text("The alignment tile (the same setting as Alignment Tile Size in Advanced): one motion vector per tile. GCam uses 16 in daylight and 32 or 64 in low light, where larger tiles average more noise and lock on more reliably but follow rotation and parallax less closely. The robustness and the merge read the flow on the same tiles. The per-frame grid offset only applies at 16.")
+                        Text("The alignment tile (the same setting as Alignment Tile Size in Advanced): one motion vector per tile. GCam uses 16 in daylight and 32 or 64 in low light, where larger tiles average more noise and lock on more reliably but follow rotation and parallax less closely. The robustness and the merge read the flow on the same tiles. The per-frame grid offset works at every size (the same fraction of the tile).")
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("Demosaic Reference Where Only It Merged", isOn: $cam.tuningParams.ref_demosaic_hard)
                         Text("A hard rule: wherever no other frame contributed to a pixel, the output there is the reference frame fully demosaiced (edge-directed), instead of the merge rebuilding each colour from that colour's own Bayer samples, which leaves colour fringes, zipper edges and diagonal patterns in flat colours. Every pixel that any other frame contributed to keeps the merge unchanged.")

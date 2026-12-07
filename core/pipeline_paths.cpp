@@ -2237,14 +2237,16 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // starts from zero; otherwise seed from the thumbnail pre-align.
         const bool warped = gw.warped;
         // Config::align_grid_offset_enabled: GCam's per-frame flow-grid offset (core/grid_offset.h). The reference
-        // and comparison greys are shifted by the frame's offset (edge-clamped) so the 16 px tile grid starts at a
+        // and comparison greys are shifted by the frame's offset (edge-clamped) so the tile grid starts at a
         // different place in every frame; the vectors do not change with the shift. By the frame's position among
-        // the comparison frames.
+        // the comparison frames; the offset is the table's fraction of the alignment tile (any of 8 / 16 / 32 / 64,
+        // 16 = GCam's exact values). The flow consumers index the tiles through it at that same tile size (merge_ts
+        // == tile_size here: half-tile refinement switches the offset off).
         int ao_x = 0, ao_y = 0;
-        if (grid_offset_supported(work) && !warped && tile_size == 16 && ref_grey.w == comp.w &&
-            ref_grey.h == comp.h && align_comp->w == comp.w && align_comp->h == comp.h &&
+        if (grid_offset_supported(work) && !warped && tile_size >= 8 && merge_ts == tile_size &&
+            ref_grey.w == comp.w && ref_grey.h == comp.h && align_comp->w == comp.w && align_comp->h == comp.h &&
             !ref_grey.data.empty() && align_comp->data.size() >= (size_t)comp.w * (size_t)comp.h)
-            gcam_grid_offset_raw(pos + 1, ao_x, ao_y);
+            gcam_grid_offset_raw(pos + 1, ao_x, ao_y, tile_size);
         FlowField flow;
         if (ao_x != 0 || ao_y != 0) {
             auto shifted = [&](const Image& in) {
