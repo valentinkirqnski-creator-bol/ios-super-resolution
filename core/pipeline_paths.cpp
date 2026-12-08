@@ -1349,9 +1349,13 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         work.ref_demosaic_hard = false;
         work.blur_drop_enabled = false;
     }
-    // Save Reference pass: the reference alone, demosaiced everywhere -- the hard rule on, and (below) the identical
-    // copy contributes no merge weight, so no pixel has comparison weight and every pixel takes the demosaic.
-    if (work.internal_reference_pass && work.bayer_mode) work.ref_demosaic_hard = true;
+    // Save Reference pass: with a "Demosaic + Bicubic Reference" toggle on (hard or soft rule), the reference alone,
+    // demosaiced everywhere -- the hard rule on, and (below) the identical copy contributes no merge weight, so no
+    // pixel has comparison weight and every pixel takes the demosaic. With both toggles off, the pass is the plain
+    // merge of the reference with its copy (each colour from its own Bayer samples), as before.
+    const bool ref_pass_demosaic = work.internal_reference_pass && work.bayer_mode &&
+                                   (work.ref_demosaic_hard || work.ref_demosaic_fallback);
+    if (ref_pass_demosaic) work.ref_demosaic_hard = true;
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
@@ -1838,7 +1842,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     if (frames_resident) use_online = false;   // never both (see metal_frames_begin)
     // Save Reference pass: no comparison frame merges, and the online accumulator is only allocated by the first
     // comparison flush -- the banded / fused merges handle zero comparison frames.
-    if (work.internal_reference_pass) use_online = false;
+    if (ref_pass_demosaic) use_online = false;
     // Burst consensus scales each frame's mask AFTER every frame is aligned; online would
     // already have merged them. An explicit merge_arch == 2 keeps online (check skipped).
     if (work.fb_consensus_enabled && work.merge_arch != 2) use_online = false;
@@ -2624,7 +2628,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         }
         // Save Reference pass: the comparison frame is the reference's own copy; it merges nothing (see the
         // ref_demosaic_hard setup), through the same no-contribution path as a discarded frame.
-        if (work.internal_reference_pass) rob_has_nonzero = false;
+        if (ref_pass_demosaic) rob_has_nonzero = false;
         // NN mask refiner: darken the mask per the net (Config::rob_mask_nn_
         // enabled). No-op unless the mask is host-resident AND the consensus +
         // this frame's aligned grey were built (CPU/harness path); on device the
@@ -2824,7 +2828,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     if (pref_fut.valid()) (void)pref_fut.get(); // drain unused prefetch
 
     // Save Reference pass: no comparison frame merges by design (the reference alone, demosaiced).
-    if (n_comp_ok < 1 && !work.internal_reference_pass) {
+    if (n_comp_ok < 1 && !ref_pass_demosaic) {
         if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
         char why[256];
         std::snprintf(why, sizeof(why),
