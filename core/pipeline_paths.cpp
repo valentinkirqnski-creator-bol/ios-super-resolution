@@ -1836,6 +1836,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // instead of pushing them through DRAM once per frame. Only an explicit
     // merge_arch == 2 still asks for online.
     if (frames_resident) use_online = false;   // never both (see metal_frames_begin)
+    // Save Reference pass: no comparison frame merges, and the online accumulator is only allocated by the first
+    // comparison flush -- the banded / fused merges handle zero comparison frames.
+    if (work.internal_reference_pass) use_online = false;
     // Burst consensus scales each frame's mask AFTER every frame is aligned; online would
     // already have merged them. An explicit merge_arch == 2 keeps online (check skipped).
     if (work.fb_consensus_enabled && work.merge_arch != 2) use_online = false;
