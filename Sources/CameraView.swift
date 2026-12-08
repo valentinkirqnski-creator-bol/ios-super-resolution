@@ -17,6 +17,9 @@ struct CameraView: View {
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
     @State private var showGallery = false
+    /// Shown once at launch when the previous session crashed or was closed by iOS (CrashLog).
+    @State private var showCrashAlert = false
+    @State private var crashAlertText = ""
     /// Settings > JPEG: the user-imported Google Camera 8.4 library (never bundled) for the GCam 8.4 JPEG finishing.
     @State private var showGcam84LibImporter = false
     @State private var gcam84LibStatus = SRBridge.gcam84LibraryStatus()
@@ -131,12 +134,17 @@ struct CameraView: View {
                 cam.ensureShutterAutoOnLaunch()
                 cam.ensureCaptureDefaultsOnLaunch()   // 48MP · DNG · 8 frames
                 didApplyLaunchShutter = true
+                if let msg = CrashLog.pendingReportMessage() {
+                    crashAlertText = msg
+                    showCrashAlert = true
+                }
             }
             cam.start()
         }
         .onDisappear { cam.stop() }
         .onChange(of: scenePhase) { phase in
             cam.setAppActive(phase == .active)
+            CrashLog.markBackground(phase != .active)
         }
         .onChange(of: showViewer) { open in
             cam.setPreviewSuspended(open)
@@ -164,6 +172,11 @@ struct CameraView: View {
             }
         }
         .sheet(isPresented: $showSettings) { tuningSettingsView }
+        .alert("Crash report saved", isPresented: $showCrashAlert) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(crashAlertText)
+        }
     }
 
     // MARK: - Viewfinder
@@ -1316,6 +1329,18 @@ struct CameraView: View {
         }
     }
 
+    /// Where the crash / kill reports, the activity log and the console output are (CrashLog).
+    private var crashLogSection: some View {
+        Section(header: Text("Debug: Crash Logs")) {
+            Text("Every crash is saved with its exact reason (signal or exception, Swift's error message, the faulting address and the call stack), the app's last activity with memory use, and the console output. When iOS closes the app for running out of memory (which no app can catch), a report is written at the next launch from the last activity. Open Files > On My iPhone > FuzeFrame > CrashLogs and send the newest crash-....txt (plus session-....log and console-....log of the same time).")
+                .font(.footnote).foregroundColor(.secondary)
+            Button("Test: crash the app now", role: .destructive) {
+                CrashLog.breadcrumb("test crash requested from Settings")
+                fatalError("FuzeFrame test crash (Settings > Debug: Crash Logs)")
+            }
+        }
+    }
+
     private var tuningSettingsView: some View {
         NavigationView {
             Form {
@@ -1324,6 +1349,7 @@ struct CameraView: View {
                         Toggle("Shutter Sound", isOn: $cam.shutterSoundEnabled)
                     }
                     gcam84JPEGSection
+                    crashLogSection
                 }
                 Section(header: Text("Unlimited Shooting")) {
                     if store.isUnlocked {

@@ -2,6 +2,11 @@ import SwiftUI
 
 @main
 struct HandheldSRApp: App {
+    init() {
+        // First thing: crash / kill diagnostics to Documents/CrashLogs (Files > On My iPhone > FuzeFrame).
+        CrashLog.install()
+    }
+
     var body: some Scene {
         WindowGroup {
             Group {

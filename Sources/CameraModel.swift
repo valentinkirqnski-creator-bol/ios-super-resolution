@@ -895,7 +895,10 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var isBusy = false
     @Published var isCapturing = false
     @Published var isProcessing = false
-    @Published var statusText = ""
+    @Published var statusText = "" {
+        // Every status line (pipeline stages included) goes to the crash log's activity trail.
+        didSet { CrashLog.breadcrumb(statusText) }
+    }
     /// Sticky NoiseProfile OK/FALLBACK line (not overwritten by Frame N: analyze).
     @Published var noiseDiagText = ""
     @Published var progress: Float = 0
@@ -2647,6 +2650,17 @@ final class CameraModel: NSObject, ObservableObject {
         let algorithmScale: Float = useSelectedOutputScale
             ? outputResolutionMode.algorithmScale
             : 2.0
+        // The burst's settings, for the crash log (built step by step to keep the type checker fast).
+        let crumbFrames = usingDocDNGs ? paths.count : max(rawFrames.count, paths.count)
+        var crumb = "processBurst: " + (usingDocDNGs ? "import" : "capture")
+        crumb += ", frames \(crumbFrames), scale \(algorithmScale), zoom \(cropZoomForCapture)"
+        crumb += ", format \(exportFormat), tile \(tuningParams.alignment_tile_size)"
+        crumb += ", gcamRobustness \(tuningParams.robustness_gcam_enabled)"
+        crumb += ", noiseModel \(tuningParams.gcam_sabre_noise_model)"
+        crumb += ", saveReference \(tuningParams.gcam_save_reference)"
+        crumb += ", demosaic hard \(tuningParams.ref_demosaic_hard) soft \(tuningParams.ref_demosaic_fallback)"
+        crumb += ", gridOffset \(tuningParams.align_grid_offset_enabled)"
+        CrashLog.breadcrumb(crumb)
         let outputName = algorithmScale <= 1.01 ? "handheld_sr_x1.dng" : "handheld_sr_x2.dng"
         let outURL = (burstDir ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent(outputName)

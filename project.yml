@@ -128,3 +128,4 @@ targets:
       - sdk: ImageIO.framework
       - sdk: CoreML.framework
       - sdk: StoreKit.framework
+      - sdk: MetricKit.framework
