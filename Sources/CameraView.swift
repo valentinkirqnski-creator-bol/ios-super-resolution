@@ -1499,9 +1499,16 @@ struct CameraView: View {
                         }
                         Text("The alignment tile (the same setting as Alignment Tile Size in Advanced): one motion vector per tile. GCam uses 16 in daylight and 32 or 64 in low light, where larger tiles average more noise and lock on more reliably but follow rotation and parallax less closely. The robustness and the merge read the flow on the same tiles. The per-frame grid offset works at every size (the same fraction of the tile).")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Demosaic Reference Where Only It Merged", isOn: $cam.tuningParams.ref_demosaic_hard)
-                        Text("A hard rule: wherever no other frame contributed to a pixel, the output there is the reference frame fully demosaiced (edge-directed), instead of the merge rebuilding each colour from that colour's own Bayer samples, which leaves colour fringes, zipper edges and diagonal patterns in flat colours. Every pixel that any other frame contributed to keeps the merge unchanged.")
+                        Toggle("Demosaic + Bicubic Reference Where Only It Merged", isOn: $cam.tuningParams.ref_demosaic_hard)
+                        Text("A hard rule: wherever no other frame contributed to a pixel, the output there is the reference frame fully demosaiced (edge-directed, colour-difference) and resampled to the output grid with a clamped bicubic, instead of the merge rebuilding each colour from that colour's own sparse Bayer samples, which leaves doubled, colour-fringed edges, zipper and blotchy flat areas. Every pixel that any other frame contributed to keeps the merge unchanged.")
                             .font(.footnote).foregroundColor(.secondary)
+                        Toggle("Demosaic + Bicubic Reference Where It Dominates", isOn: $cam.tuningParams.ref_demosaic_fallback)
+                        Text("The soft version of the rule above: blends toward the demosaiced (bicubic-resampled) reference by how much of the pixel's merge weight the reference supplies alone -- none below the first share, fully at the second. Catches pixels where only one or two frames survived, whose red and blue are still mostly the reference's own sparse samples (doubled, colour-fringed edges). With both toggles on, a pixel takes the stronger of the two.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        if cam.tuningParams.ref_demosaic_fallback {
+                            ispRow("Reference share: start blending", $cam.tuningParams.ref_demosaic_share_lo, 0.0...1.0)
+                            ispRow("Reference share: fully demosaiced", $cam.tuningParams.ref_demosaic_share_hi, 0.0...1.0)
+                        }
                         Toggle("Drop Blurry Frames", isOn: $cam.tuningParams.blur_drop_enabled)
                         Text("Like GCam's frame selection, measures each frame's finest detail (green pixel-to-pixel differences in the middle of the frame, minus what noise alone would give, independent of brightness) and drops frames clearly blurrier than the reference: below 80% of its detail. Such frames, from camera shake or a missed focus, would only soften the merge. A frame with 2 px of motion blur measures about 55-65%; sharp frames 95-105%. Dropped frames are not aligned or merged.")
                             .font(.footnote).foregroundColor(.secondary)

@@ -356,6 +356,42 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
     });
 }
 
+// Catmull-Rom weights for the 4 taps x0-1 .. x0+2 at fraction t in [0, 1).
+static inline void catmull_rom_w(f32 t, f32 w[4]) {
+    w[0] = ((-t + 2.f) * t - 1.f) * t * 0.5f;
+    w[1] = ((3.f * t - 5.f) * t * t + 2.f) * 0.5f;
+    w[2] = ((-3.f * t + 4.f) * t + 1.f) * t * 0.5f;
+    w[3] = (t - 1.f) * t * t * 0.5f;
+}
+
+// The demosaiced reference (H x W x 3, pixel j at j) at (y, x) in raw pixel-centre coordinates: Catmull-Rom
+// (bicubic), each channel clamped to the min / max of its 2x2 nearest pixels so sharp edges keep no overshoot.
+// Border taps are clamped to the frame. Metal twin: demo_bicubic_clamped in HHSRKernels.metal.
+static inline void demo_bicubic_clamped(const Image& d, f32 y, f32 x, f32 out[3]) {
+    const f32 fy = std::floor(y), fx = std::floor(x);
+    const int y0 = (int)fy, x0 = (int)fx;
+    f32 wy[4], wx[4];
+    catmull_rom_w(y - fy, wy);
+    catmull_rom_w(x - fx, wx);
+    int ys[4], xs[4];
+    for (int i = 0; i < 4; ++i) {
+        ys[i] = std::min(d.h - 1, std::max(0, y0 - 1 + i));
+        xs[i] = std::min(d.w - 1, std::max(0, x0 - 1 + i));
+    }
+    for (int k = 0; k < 3; ++k) {
+        f32 s = 0.f;
+        for (int i = 0; i < 4; ++i) {
+            f32 r = 0.f;
+            for (int j = 0; j < 4; ++j) r += wx[j] * d.at(ys[i], xs[j], k);
+            s += wy[i] * r;
+        }
+        const f32 a = d.at(ys[1], xs[1], k), b = d.at(ys[1], xs[2], k);
+        const f32 c = d.at(ys[2], xs[1], k), e = d.at(ys[2], xs[2], k);
+        out[k] = std::min(std::max(s, std::min(std::min(a, b), std::min(c, e))),
+                          std::max(std::max(a, b), std::max(c, e)));
+    }
+}
+
 // Alg. 11 — matches handheld_super_resolution/merge.py accumulate_ref().
 static void accumulate_ref(const Image& img, const CovField& covs, const Image* acc_rob,
                            Image& num, Image& den, int y0, const Config& cfg) {
@@ -367,7 +403,7 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
 
     (void)acc_rob;  // Adaptive denoiser removed: the reference merge is a fixed
                     // radius-1 kernel with no accumulated-robustness enlargement.
-    const Image* demo = (cfg.ref_demosaic_fallback && cfg.bayer_mode) ? merge_ref_demosaic() : nullptr;
+    const Image* demo = cfg.ref_demosaic_active() ? merge_ref_demosaic() : nullptr;
     if (demo && (demo->h != lr_h || demo->w != lr_w)) demo = nullptr;
 
     parallel_rows(band_h, cfg.num_threads, [&](int local_i) {
@@ -440,7 +476,7 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
             // Demosaiced-reference fallback: the comparison frames are already in
             // num/den (the reference is always merged last), so the reference's share
             // of this pixel's weight is known. Blend its contribution toward the
-            // kernel-weighted demosaiced RGB, with a common weight A for all three
+            // demosaiced RGB at this sample point, with a common weight A for all three
             // channels so a fully-rejected pixel comes out as exactly that RGB.
             if (demo && nch == 3 && wsum > 0.f) {
                 const f32 sacc = acc[0] + acc[1] + acc[2];
@@ -448,14 +484,17 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
                                   den.at(local_i, hr_j, 2);
                 const f32 share = sacc / std::max(1e-30f, dcomp + sacc);
                 // hard rule (Config::ref_demosaic_hard): fully demosaiced exactly where no comparison frame
-                // contributed any weight, untouched everywhere else
-                const f32 t = cfg.ref_demosaic_hard ? (dcomp <= 0.f ? 1.f : 0.f)
-                                                    : ref_fallback_t(share, cfg.ref_demosaic_share_lo,
-                                                                     cfg.ref_demosaic_share_hi);
+                // contributed any weight; soft rule (ref_demosaic_fallback): by the reference's share. The larger wins.
+                f32 t = (cfg.ref_demosaic_hard && dcomp <= 0.f) ? 1.f : 0.f;
+                if (cfg.ref_demosaic_fallback)
+                    t = std::max(t, ref_fallback_t(share, cfg.ref_demosaic_share_lo, cfg.ref_demosaic_share_hi));
                 if (t > 0.f) {
+                    f32 rgb[3];
+                    if (cfg.ref_demosaic_bicubic) demo_bicubic_clamped(*demo, coarse_y, coarse_x, rgb);
+                    else for (int k = 0; k < 3; ++k) rgb[k] = dsum[k] / wsum;
                     const f32 A = sacc / 3.f;
                     for (int k = 0; k < 3; ++k) {
-                        val[k] = (1.f - t) * val[k] + t * A * (dsum[k] / wsum);
+                        val[k] = (1.f - t) * val[k] + t * A * rgb[k];
                         acc[k] = (1.f - t) * acc[k] + t * A;
                     }
                 }

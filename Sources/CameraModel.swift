@@ -2690,6 +2690,8 @@ final class CameraModel: NSObject, ObservableObject {
             "structure_map_save": NSNumber(value: tuningParams.structure_map_save),
             "cref_enabled": NSNumber(value: tuningParams.cref_enabled),
             "ref_demosaic_fallback": NSNumber(value: tuningParams.ref_demosaic_fallback),
+            "ref_demosaic_share_lo": NSNumber(value: tuningParams.ref_demosaic_share_lo),
+            "ref_demosaic_share_hi": NSNumber(value: tuningParams.ref_demosaic_share_hi),
             "hfnn_enabled": NSNumber(value: tuningParams.hfnn_enabled),
             "hfnn_gate": NSNumber(value: tuningParams.hfnn_gate),
             "hfnn_strictness": NSNumber(value: tuningParams.hfnn_strictness),

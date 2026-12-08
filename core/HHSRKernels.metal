@@ -967,9 +967,47 @@ struct MergeRefParams {
     float fb_lo;        // was _pad3
     float fb_hi;
     uint center_sample; // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad4
-    uint fb_hard;       // 1 = Config::ref_demosaic_hard: demosaic exactly where no comparison weight. was _pad5
+    uint fb_hard;       // bits: 1 = hard rule (Config::ref_demosaic_hard), 2 = soft share rule (ref_demosaic_fallback),
+                        // 4 = clamped Catmull-Rom resampling (ref_demosaic_bicubic). was _pad5
     uint _pad6;         // 128 bytes, a multiple of 16 for setBytes
 };
+
+// Catmull-Rom weights + the clamped bicubic read of the half-RGB demosaic -- twins of catmull_rom_w /
+// demo_bicubic_clamped in merge.cpp.
+inline void catmull_rom_w(float t, thread float* w) {
+    w[0] = ((-t + 2.f) * t - 1.f) * t * 0.5f;
+    w[1] = ((3.f * t - 5.f) * t * t + 2.f) * 0.5f;
+    w[2] = ((-3.f * t + 4.f) * t + 1.f) * t * 0.5f;
+    w[3] = (t - 1.f) * t * t * 0.5f;
+}
+inline float3 demo_bicubic_clamped(device const half* demo, uint h, uint w, float y, float x) {
+    float fy = floor(y), fx = floor(x);
+    int y0 = int(fy), x0 = int(fx);
+    float wy[4], wx[4];
+    catmull_rom_w(y - fy, wy);
+    catmull_rom_w(x - fx, wx);
+    int ys[4], xs[4];
+    for (int i = 0; i < 4; ++i) {
+        ys[i] = clamp(y0 - 1 + i, 0, int(h) - 1);
+        xs[i] = clamp(x0 - 1 + i, 0, int(w) - 1);
+    }
+    float3 s = float3(0.f);
+    for (int i = 0; i < 4; ++i) {
+        float3 r = float3(0.f);
+        for (int j = 0; j < 4; ++j) {
+            uint o = (uint(ys[i]) * w + uint(xs[j])) * 3u;
+            r += wx[j] * float3(float(demo[o]), float(demo[o + 1u]), float(demo[o + 2u]));
+        }
+        s += wy[i] * r;
+    }
+    uint oa = (uint(ys[1]) * w + uint(xs[1])) * 3u, ob = (uint(ys[1]) * w + uint(xs[2])) * 3u;
+    uint oc = (uint(ys[2]) * w + uint(xs[1])) * 3u, oe = (uint(ys[2]) * w + uint(xs[2])) * 3u;
+    float3 a = float3(float(demo[oa]), float(demo[oa + 1u]), float(demo[oa + 2u]));
+    float3 b = float3(float(demo[ob]), float(demo[ob + 1u]), float(demo[ob + 2u]));
+    float3 c = float3(float(demo[oc]), float(demo[oc + 1u]), float(demo[oc + 2u]));
+    float3 e = float3(float(demo[oe]), float(demo[oe + 1u]), float(demo[oe + 2u]));
+    return clamp(s, min(min(a, b), min(c, e)), max(max(a, b), max(c, e)));
+}
 
 // smoothstep(lo, hi, share) -- twin of ref_fallback_t in core/ref_demosaic.h.
 inline float ref_fallback_t(float share, float lo, float hi) {
@@ -1619,14 +1657,18 @@ static inline void merge_ref_contrib(device const float* img,
     if (fb && p.nch == 3u && wsum > 0.f) {
         float sacc = acc0 + acc1 + acc2;
         float share = sacc / max(1e-30f, dc0 + dc1 + dc2 + sacc);
-        // hard rule (fb_hard): fully demosaiced exactly where no comparison frame contributed any weight
-        float t = (p.fb_hard != 0u) ? (((dc0 + dc1 + dc2) <= 0.f) ? 1.f : 0.f)
-                                    : ref_fallback_t(share, p.fb_lo, p.fb_hi);
+        // hard rule (fb_hard bit 1): fully demosaiced exactly where no comparison frame contributed any weight;
+        // soft rule (bit 2): by the reference's share. The larger wins.
+        float t = ((p.fb_hard & 1u) != 0u && (dc0 + dc1 + dc2) <= 0.f) ? 1.f : 0.f;
+        if ((p.fb_hard & 2u) != 0u) t = max(t, ref_fallback_t(share, p.fb_lo, p.fb_hi));
         if (t > 0.f) {
+            float3 rgb = ((p.fb_hard & 4u) != 0u)
+                ? demo_bicubic_clamped(demo, p.lr_h, p.lr_w, coarse_y, coarse_x)
+                : float3(ds0 / wsum, ds1 / wsum, ds2 / wsum);
             float A = sacc / 3.f;
-            val0 = (1.f - t) * val0 + t * A * (ds0 / wsum);
-            val1 = (1.f - t) * val1 + t * A * (ds1 / wsum);
-            val2 = (1.f - t) * val2 + t * A * (ds2 / wsum);
+            val0 = (1.f - t) * val0 + t * A * rgb.x;
+            val1 = (1.f - t) * val1 + t * A * rgb.y;
+            val2 = (1.f - t) * val2 + t * A * rgb.z;
             acc0 = (1.f - t) * acc0 + t * A;
             acc1 = (1.f - t) * acc1 + t * A;
             acc2 = (1.f - t) * acc2 + t * A;

@@ -2091,6 +2091,14 @@ struct Config {
     float blur_drop_ratio = 0.8f;
     float ref_demosaic_share_lo = 0.5f;
     float ref_demosaic_share_hi = 0.9f;
+    // How the demosaiced reference is resampled onto the output grid where the fallback applies. On (default): a
+    // clamped Catmull-Rom (bicubic) interpolation of the full-resolution demosaic at the output pixel's sample point,
+    // each channel clamped to its 2x2 neighbours (sharp, no overshoot halos). Off: weighted by the merge's own 3x3
+    // kernels, which at 2x are so narrow that each output pixel is nearly a copy of the nearest raw pixel (blocky).
+    bool  ref_demosaic_bicubic = true;
+    // The demosaic is built and used when either rule is on: the soft share rule (ref_demosaic_fallback) or the hard
+    // no-comparison-weight rule (ref_demosaic_hard). A pixel's blend toward it is the larger of the two rules' weights.
+    bool ref_demosaic_active() const { return (ref_demosaic_fallback || ref_demosaic_hard) && bayer_mode; }
     // tools/robust_nn: learned refinement R = sigmoid(logit(R0) + delta) of the
     // finished analytic mask, ~2.3k params (core/robust_nn_shared.h + _weights.h).
     // Trained on synthetic RAW bursts with exact ground-truth correspondence,

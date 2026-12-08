@@ -1349,7 +1349,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         work.ref_demosaic_hard = false;
         work.blur_drop_enabled = false;
     }
-    if (work.ref_demosaic_hard && work.bayer_mode) work.ref_demosaic_fallback = true;   // with its hard rule
+    // Save Reference pass: the reference alone, demosaiced everywhere -- the hard rule on, and (below) the identical
+    // copy contributes no merge weight, so no pixel has comparison weight and every pixel takes the demosaic.
+    if (work.internal_reference_pass && work.bayer_mode) work.ref_demosaic_hard = true;
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
@@ -1754,7 +1756,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
 #if defined(__APPLE__)
     metal_clear_ref_demosaic();
 #endif
-    if (work.ref_demosaic_fallback && work.bayer_mode) {
+    if (work.ref_demosaic_active()) {
         const double t_dm = prof_now_ms();
         const Image* src = &ref;
         Image ref_host;
@@ -2617,6 +2619,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             rob_has_nonzero = false;
             prof_add_cpu("frame#discarded-unalignable", 1.0);
         }
+        // Save Reference pass: the comparison frame is the reference's own copy; it merges nothing (see the
+        // ref_demosaic_hard setup), through the same no-contribution path as a discarded frame.
+        if (work.internal_reference_pass) rob_has_nonzero = false;
         // NN mask refiner: darken the mask per the net (Config::rob_mask_nn_
         // enabled). No-op unless the mask is host-resident AND the consensus +
         // this frame's aligned grey were built (CPU/harness path); on device the
@@ -2815,7 +2820,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     if (mps_warm.valid()) mps_warm.get();
     if (pref_fut.valid()) (void)pref_fut.get(); // drain unused prefetch
 
-    if (n_comp_ok < 1) {
+    // Save Reference pass: no comparison frame merges by design (the reference alone, demosaiced).
+    if (n_comp_ok < 1 && !work.internal_reference_pass) {
         if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
         char why[256];
         std::snprintf(why, sizeof(why),
