@@ -1192,6 +1192,7 @@ static hhsr::GcamBaseFrame g_gcam84_base;       // the last burst's base frame (
 static std::string g_gcam84_base_dng;           // the merged DNG that base frame belongs to
 static std::string g_gcam84_base_why;           // why there is no base frame for the last burst
 static std::string g_gcam84_note;               // +gcam84LastJPEGNote
+static bool g_jpeg_builtin = true;              // +setJPEGFinishingBuiltin: (FuzeFrame finishing, no library)
 
 static double FirstDouble(id obj, double fallback) {
     std::vector<double> vals;
@@ -1335,6 +1336,11 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
     g_gcam84_jpeg_requested = requested;
 }
 
++ (void)setJPEGFinishingBuiltin:(BOOL)builtin {
+    std::lock_guard<std::mutex> lk(g_gcam84_mu);
+    g_jpeg_builtin = builtin;
+}
+
 + (void)releaseGcam84BaseFrame {
     Gcam84ResetBase();
 }
@@ -1348,10 +1354,8 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
     std::lock_guard<std::mutex> lk(g_gcam84_mu);
     g_gcam84_note.clear();
     NSString *lib = Gcam84LibraryPath(NO);
-    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
-        g_gcam84_note = "GCam 8.4 library not imported";
-        return NO;
-    }
+    const bool have_lib = lib && [NSFileManager.defaultManager fileExistsAtPath:lib];
+    const bool builtin = g_jpeg_builtin || !have_lib;
     if (dngPath.length == 0 || jpgPath.length == 0) { g_gcam84_note = "no file"; return NO; }
     const std::string dng = dngPath.UTF8String;
     if (!g_gcam84_base.valid() || (dng != g_gcam84_base_dng && dng != Gcam84ReferenceSibling(g_gcam84_base_dng))) {
@@ -1380,13 +1384,19 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
     std::string why;
     bool ok = false;
     try {
-        ok = hhsr::gcam_finish_linear_dng(lib.UTF8String, g_gcam84_base, dng, opt, jpeg, &st, &why);
+        if (builtin) {
+            double ms = 0;
+            ok = hhsr::ff_finish_linear_dng(g_gcam84_base, dng, opt, jpeg, &st.note, &ms, &st.out_w, &st.out_h, &why);
+            st.ms_total = ms;
+        } else {
+            ok = hhsr::gcam_finish_linear_dng(lib.UTF8String, g_gcam84_base, dng, opt, jpeg, &st, &why);
+        }
     } catch (const std::exception &e) {
         ok = false;
-        why = std::string("GCam finishing: ") + e.what();
+        why = std::string(builtin ? "FuzeFrame finishing: " : "GCam finishing: ") + e.what();
     }
     if (!ok || jpeg.empty()) {
-        g_gcam84_note = why.empty() ? std::string("GCam finishing failed") : why;
+        g_gcam84_note = why.empty() ? std::string(builtin ? "FuzeFrame finishing failed" : "GCam finishing failed") : why;
         return NO;
     }
     NSData *d = [NSData dataWithBytes:jpeg.data() length:jpeg.size()];
@@ -1396,7 +1406,10 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
         return NO;
     }
     char b[160];
-    std::snprintf(b, sizeof b, "GCam 8.4 finishing, denoise off (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
+    if (builtin)
+        std::snprintf(b, sizeof b, "FuzeFrame finishing (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
+    else
+        std::snprintf(b, sizeof b, "GCam 8.4 finishing, denoise off (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
     g_gcam84_note = b;
     return YES;
 }

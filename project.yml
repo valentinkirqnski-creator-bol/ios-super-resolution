@@ -83,6 +83,11 @@ targets:
           - "finish/*.cpp"
           - "sabre/sabre84_libimport.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # FuzeFrame finishing for the JPG output (core/ffinish/ff_finish.h): our own exposure, exposure-fusion tone
+      # mapping, colour and sharpening tuned to look like GCam's, no Google data and no library needed.
+      - path: core/ffinish
+        includes:
+          - "ff_finish.cpp"
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

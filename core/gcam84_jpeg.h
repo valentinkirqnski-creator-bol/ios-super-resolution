@@ -105,4 +105,11 @@ bool gcam_finish_linear_dng(const std::string& lib_path, const GcamBaseFrame& ba
                             const GcamJpegOptions& opt, std::vector<uint8_t>& jpeg, f84::FinishStats* stats,
                             std::string* why);
 
+// The same with the FuzeFrame finishing (core/ffinish, no Google library): our own AE + exposure-fusion tone mapping,
+// colour and sharpening tuned to look like GCam 8.4's JPEG, standard JPEG tables. Same inputs and Exif as above
+// (opt.nr_* unused: no denoising). stats_note: the finishing's one-line summary.
+bool ff_finish_linear_dng(const GcamBaseFrame& base, const std::string& dng_path, const GcamJpegOptions& opt,
+                          std::vector<uint8_t>& jpeg, std::string* stats_note, double* ms_total, int* out_w,
+                          int* out_h, std::string* why);
+
 } // namespace hhsr

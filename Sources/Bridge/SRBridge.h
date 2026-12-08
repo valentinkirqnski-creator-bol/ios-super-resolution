@@ -56,6 +56,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// Before processDNGs / processRawFrames: keep the merge's reference frame (its metadata + raw) for the GCam JPEG.
 /// Consumed by the next process call; the base frame is freed by +releaseGcam84BaseFrame or the next process call.
 + (void)setGcam84JPEGRequested:(BOOL)requested;
+/// Which finishing +exportGcam84JPEGFromLinearDNG: runs: YES = the FuzeFrame finishing (built in, no library; also
+/// used whenever the library is not imported), NO = the GCam 8.4 finishing from the imported library.
++ (void)setJPEGFinishingBuiltin:(BOOL)builtin;
 /// The GCam 8.4 JPEG of the merged DNG `dngPath` (the last processed output, or its <stem>_reference.dng) to
 /// `jpgPath`. NO when it cannot run (no library, no base frame, unsupported zoom, ...); +gcam84LastJPEGNote says why.
 /// Peak memory at 48 MP ~1.8 GB (PC): call it after the merge has returned.

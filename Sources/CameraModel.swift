@@ -23,6 +23,24 @@ enum ExportFormat: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+/// Which finishing makes the JPG: FuzeFrame's own (built in, GCam-like look, no library), GCam 8.4's (needs the
+/// imported library; falls back to FuzeFrame's without it), or the standard renderer.
+enum JPEGFinishing: String, CaseIterable, Identifiable, Codable {
+    case fuzeframe
+    case gcam84
+    case standard
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .fuzeframe: return "FuzeFrame"
+        case .gcam84: return "GCam 8.4"
+        case .standard: return "Standard"
+        }
+    }
+}
+
 /// Back wide (1×), ultra-wide (0.5×), or front selfie camera.
 enum CameraSelection: String, CaseIterable, Identifiable {
     case wide
@@ -929,6 +947,15 @@ final class CameraModel: NSObject, ObservableObject {
         return .dng
     }() {
         didSet { UserDefaults.standard.set(exportFormat.rawValue, forKey: "ExportFormat") }
+    }
+    @Published var jpegFinishing: JPEGFinishing = {
+        if let raw = UserDefaults.standard.string(forKey: "JPEGFinishing"),
+           let f = JPEGFinishing(rawValue: raw) {
+            return f
+        }
+        return .fuzeframe
+    }() {
+        didSet { UserDefaults.standard.set(jpegFinishing.rawValue, forKey: "JPEGFinishing") }
     }
     /// Continuous RAW ring buffer: shutter grabs recent frames (no hold-still after tap).
     @Published var zslEnabled: Bool = UserDefaults.standard.bool(forKey: "ZSLEnabled") {
@@ -2886,10 +2913,11 @@ final class CameraModel: NSObject, ObservableObject {
             SRBridge.setGyroSeed([])   // clear any stale seed from a prior burst
         }
 
-        // JPG with the Google Camera 8.4 library imported (Settings): the JPEG comes from our reproduction of GCam
-        // 8.4's finishing (its denoisers off) on this merge, so the bridge keeps the merge's reference frame
-        // (metadata + raw) for it. Without the library, the standard renderer (renderExportJPEG).
-        let gcamJPEG = exportFormat == .jpg && SRBridge.gcam84LibraryInstalled()
+        // JPG through a finishing (Settings > JPEG Finishing): FuzeFrame's own (built in) or our reproduction of GCam
+        // 8.4's (imported library; FuzeFrame's without it). Both need the merge's reference frame (metadata + raw),
+        // which the bridge keeps for this burst. "Standard": the standard renderer (renderExportJPEG).
+        let gcamJPEG = exportFormat == .jpg && jpegFinishing != .standard
+        SRBridge.setJPEGFinishingBuiltin(jpegFinishing != .gcam84 || !SRBridge.gcam84LibraryInstalled())
         SRBridge.setGcam84JPEGRequested(gcamJPEG)
 
         let ok: Bool
@@ -3036,21 +3064,23 @@ final class CameraModel: NSObject, ObservableObject {
         return nil
     }
 
-    /// JPG export of a merged DNG. gcam: GCam 8.4's finishing (core/gcam84_jpeg, denoisers off) from the kept
-    /// reference frame; when it cannot run for this shot, and without the library, the standard renderer above.
+    /// JPG export of a merged DNG. gcam: through a finishing from the kept reference frame (FuzeFrame's built-in
+    /// one or GCam 8.4's, as set by +setJPEGFinishingBuiltin:); when it cannot run for this shot, the standard
+    /// renderer above.
     /// `note` is a short status line for the save message ("" = nothing to say).
     private static func renderJPEG(fromDNG dngURL: URL, gcam: Bool) -> (url: URL?, note: String) {
         guard gcam else {
-            return (renderExportJPEG(fromDNG: dngURL), "standard JPEG (GCam 8.4 library not imported)")
+            return (renderExportJPEG(fromDNG: dngURL), "standard JPEG")
         }
         let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("handheld_sr_gcam84_\(UUID().uuidString).jpg")
+            .appendingPathComponent("handheld_sr_finish_\(UUID().uuidString).jpg")
         if SRBridge.exportGcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path) {
-            return (outURL, "GCam 8.4 finishing")
+            let note = SRBridge.gcam84LastJPEGNote()
+            return (outURL, note.hasPrefix("FuzeFrame") ? "FuzeFrame finishing" : "GCam 8.4 finishing")
         }
         try? FileManager.default.removeItem(at: outURL)
         let why = SRBridge.gcam84LastJPEGNote()
-        return (renderExportJPEG(fromDNG: dngURL), why.isEmpty ? "standard JPEG" : "standard JPEG (GCam: \(why))")
+        return (renderExportJPEG(fromDNG: dngURL), why.isEmpty ? "standard JPEG" : "standard JPEG (finishing: \(why))")
     }
 
     /// Downscaled thumbnail of an on-disk image, decoded straight to `maxSide`
@@ -3100,7 +3130,7 @@ final class CameraModel: NSObject, ObservableObject {
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
                 if gcamJPEG {
-                    DispatchQueue.main.async { self.statusText = "GCam 8.4 finishing\u{2026}" }
+                    DispatchQueue.main.async { self.statusText = "Finishing JPEG\u{2026}" }
                 }
                 let rendered = Self.renderJPEG(fromDNG: url, gcam: gcamJPEG)
                 jpegNote = rendered.note

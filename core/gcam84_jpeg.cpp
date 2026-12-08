@@ -1,6 +1,8 @@
 // See gcam84_jpeg.h.
 #include "gcam84_jpeg.h"
 
+#include "ffinish/ff_finish.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -357,6 +359,38 @@ bool gcam_finish_linear_dng(const std::string& lib_path, const GcamBaseFrame& ba
         }
         gcam_jpeg_add_exif(jpeg, e);
     }
+    return true;
+}
+
+bool ff_finish_linear_dng(const GcamBaseFrame& base, const std::string& dng_path, const GcamJpegOptions& opt,
+                          std::vector<uint8_t>& jpeg, std::string* stats_note, double* ms_total, int* out_w,
+                          int* out_h, std::string* why) {
+    jpeg.clear();
+    if (!base.valid()) return set_why(why, "no base frame");
+    std::vector<uint16_t> rgb;
+    int W = 0, H = 0;
+    LinearDngColorInfo info;
+    if (!load_linear_dng_rgb16_info(dng_path, rgb, W, H, info)) return set_why(why, "cannot read the merged DNG");
+    if (!gcam_merge_from_linear_dng16(rgb, W, H, info, base.meta, why)) return false;
+    ff::Params p;
+    p.jpeg_quality = opt.quality;
+    ff::Stats st;
+    std::string err;
+    if (!ff::finish_jpeg(base.meta, rgb.data(), p, jpeg, &st, err)) {
+        jpeg.clear();
+        return set_why(why, err.empty() ? std::string("FuzeFrame finishing failed") : err);
+    }
+    std::vector<uint16_t>().swap(rgb);
+    if (opt.exif) {
+        GcamJpegExif e = opt.exif_fields;
+        if (e.orientation == 0) e.orientation = info.orientation;
+        if (e.software.empty()) e.software = "FuzeFrame merge + FuzeFrame finishing";
+        gcam_jpeg_add_exif(jpeg, e);
+    }
+    if (stats_note) *stats_note = st.note;
+    if (ms_total) *ms_total = st.ms_total + st.ms_jpeg;
+    if (out_w) *out_w = st.out_w;
+    if (out_h) *out_h = st.out_h;
     return true;
 }
 

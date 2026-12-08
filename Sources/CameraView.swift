@@ -1304,7 +1304,13 @@ struct CameraView: View {
 
     /// JPG output through GCam 8.4's finishing: the user-imported Google Camera 8.4 library (never bundled).
     private var gcam84JPEGSection: some View {
-        Section(header: Text("JPEG: GCam 8.4 Finishing")) {
+        Section(header: Text("JPEG Finishing")) {
+            Picker("Finishing", selection: $cam.jpegFinishing) {
+                ForEach(JPEGFinishing.allCases) { f in Text(f.label).tag(f) }
+            }
+            .pickerStyle(.segmented)
+            Text("FuzeFrame (default): our own finishing, built in, no library: our auto-exposure, HDR tone mapping by exposure fusion, colour and sharpening, tuned to look like Google Camera 8.4's JPEG (not bit-exact). GCam 8.4: our reproduction of Google Camera 8.4.167's finishing, byte for byte, with its denoising off; needs the library below (FuzeFrame's finishing is used without it). Standard: the app's previous renderer. 12 MP at 12MP, 48 MP at 48MP; DNG output is not affected.")
+                .font(.footnote).foregroundColor(.secondary)
             Button("Import Google Camera 8.4 library\u{2026}") { showGcam84LibImporter = true }
                 .fileImporter(isPresented: $showGcam84LibImporter,
                               allowedContentTypes: [.data, .item],
@@ -1322,9 +1328,7 @@ struct CameraView: View {
             Text(gcam84LibStatus)
                 .font(.footnote)
                 .foregroundColor(gcam84LibraryOK ? .secondary : .orange)
-            Text("With the library imported, every JPG is made by our reproduction of Google Camera 8.4.167's finishing (exposure / HDR tone mapping, colour, sharpening, GCam's JPEG encoder) applied to this app's merged image, with GCam's luma and chroma denoising turned off: 12 MP at 12MP, 48 MP at 48MP. Without it, or when it cannot run for a shot, JPGs use the standard renderer and the status line says why. DNG output is not affected.")
-                .font(.footnote).foregroundColor(.secondary)
-            Text("The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 8.4.167 APK, or the APKMirror .apkm bundle once (the library is taken from base.apk inside it); it is checked (md5 f5e5c600\u{2026}) and kept on this device only.")
+            Text("Only for GCam 8.4. The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 8.4.167 APK, or the APKMirror .apkm bundle once (the library is taken from base.apk inside it); it is checked (md5 f5e5c600\u{2026}) and kept on this device only.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
