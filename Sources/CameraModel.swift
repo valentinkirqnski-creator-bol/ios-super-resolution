@@ -2640,7 +2640,10 @@ final class CameraModel: NSObject, ObservableObject {
         // The output-resolution choice only means anything when nothing is
         // cropped away; any zoom is realised as crop-then-2x, which is what the
         // 2x lens button always did and is now what every magnification does.
-        let useSelectedOutputScale = !usingDocDNGs && cropZoomForCapture <= 1.0001
+        // Imported DNGs are never cropped (cropZoomForCapture is 1 for them), so they take the selected
+        // 12MP / 48MP scale like an uncropped capture. (This was `!usingDocDNGs && ...`, which forced every
+        // import to 2x / 48MP regardless of the selection.)
+        let useSelectedOutputScale = cropZoomForCapture <= 1.0001
         let algorithmScale: Float = useSelectedOutputScale
             ? outputResolutionMode.algorithmScale
             : 2.0
