@@ -236,9 +236,17 @@ static inline int round_away_to_int(f32 x) {
     return (int)std::lround(x);
 }
 
+// The merge reads the robustness mask bilinearly (not nearest) -- the same condition as merge.cpp accumulate_comp
+// rob_nearest (merge-res Mask8 masks are always read 1:1 and are handled as rob_is_output).
+static bool robustness_fetch_bilinear(const Config& w) {
+    return w.merge_robustness_bilinear || w.robustness_guide_res_bilinear ||
+           (w.gcam_sabre_bilinear_upscale && !w.gcam_sabre_raw_res);
+}
+
 static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
                                            int y0, int bh, float scale,
-                                           bool bayer_mode, int raw_h, bool center = false) {
+                                           bool bayer_mode, int raw_h, bool center = false,
+                                           bool bilinear = false) {
     if (rows.empty()) return true;
     const int rh = (int)rows.size();
     // Map the output band row to the mask row the SAME way the merge fetch does
@@ -260,7 +268,15 @@ static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
         int ry;
         if (rob_is_output)
             ry = std::min(std::max(out_y, 0), rh - 1);
-        else if (bayer_mode && !rob_is_raw)
+        else if (bilinear) {
+            // bilinear mask fetch (merge.cpp sample_robustness_bilinear): rows floor(y) and floor(y) + 1 of the
+            // clamped mask coordinate both carry weight, so the band can contribute if either is active
+            f32 my = (bayer_mode && !rob_is_raw) ? (lr_y - 0.5f) / 2.f : lr_y;
+            my = std::min(std::max(my, 0.f), (f32)(rh - 1));
+            const int r0 = (int)std::floor(my), r1 = std::min(r0 + 1, rh - 1);
+            if (rows[(size_t)r0] || rows[(size_t)r1]) return true;
+            continue;
+        } else if (bayer_mode && !rob_is_raw)
             ry = std::min(std::max(round_away_to_int((lr_y - 0.5f) / 2.f), 0), rh - 1);
         else
             ry = std::min(std::max(round_away_to_int(lr_y), 0), rh - 1);
@@ -1683,6 +1699,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         }
     }
     const int merge_ts = std::max(1, cons_ts >> halftile_levels);
+    // the merge reads the mask bilinearly: the band skip must test both rows of the bilinear pair
+    const bool rob_fetch_bilinear = robustness_fetch_bilinear(work);
     // Output dimensions are known as soon as the reference is, and the online
     // merge needs its accumulator before the first frame is analyzed.
     const int out_h = (int)std::lround(work.scale * (f32)ref_h);
@@ -3234,7 +3252,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
                                                     work.scale, work.bayer_mode, ref_h,
-                                                    work.merge_center_sample))
+                                                    work.merge_center_sample, rob_fetch_bilinear))
                     continue;
                 if (metal_merge_has_frame(meta.index)) {
                     Image empty;
@@ -3251,7 +3269,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
                                                     work.scale, work.bayer_mode, ref_h,
-                                                    work.merge_center_sample))
+                                                    work.merge_center_sample, rob_fetch_bilinear))
                     continue;
                 if (metal_merge_has_frame(fc.index)) {
                     Image empty;
@@ -3345,7 +3363,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
                                                     work.scale, work.bayer_mode, ref_h,
-                                                    work.merge_center_sample))
+                                                    work.merge_center_sample, rob_fetch_bilinear))
                     continue;
                 if (!load_streamed_comp_raw(meta.index, comp_scratch)) continue;
                 merge_comp_band(comp_scratch, meta.flow, meta.covs, meta.rob, merge_ts,
@@ -3356,7 +3374,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
                                                     work.scale, work.bayer_mode, ref_h,
-                                                    work.merge_center_sample))
+                                                    work.merge_center_sample, rob_fetch_bilinear))
                     continue;
                 merge_comp_band(fc.comp, fc.flow, fc.covs, fc.rob, merge_ts,
                                 num_band, den_band, y0, work, fc.index, &fc.rob8);

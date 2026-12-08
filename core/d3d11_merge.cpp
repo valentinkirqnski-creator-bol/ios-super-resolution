@@ -54,13 +54,10 @@ int rnd(float x){ return (int)floor(x + 0.5f); }  // == std::lround for x >= -0.
 int offset_tile(float v, int off, int n){
     return clamp((int)floor((v + (float)off) / (float)tile_size), 0, n - 1);
 }
-// merge.cpp accumulate_comp seam_tile. seam_mode: 0 = bilinear mask fetch (int(lr / ts)), 1 = raw-res mask,
-// 2 = guide-res mask, 3 = output-res mask
+// merge.cpp accumulate_comp seam_tile. seam_mode: 0 = bilinear mask fetch (tile of the raw pixel the sample point
+// lies in, floor((lr + 0.5 + off) / ts)), 1 = raw-res mask, 2 = guide-res mask, 3 = output-res mask
 int seam_tile(float lr, int hr, int rob_n, int nt, int off){
-    if (seam_mode == 0u) {
-        if (off == 0) return clamp((int)(lr / (float)tile_size), 0, nt - 1);
-        return offset_tile(lr, off, nt);
-    }
+    if (seam_mode == 0u) return offset_tile(lr + 0.5f, off, nt);
     float raw;
     if (seam_mode == 3u) raw = ((float)hr + 0.5f) / scale - 0.5f;
     else if (seam_mode == 2u) {

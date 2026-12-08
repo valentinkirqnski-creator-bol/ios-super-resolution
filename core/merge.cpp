@@ -147,7 +147,13 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
     // tile k -- a thin line of a wrongly placed tile survived exactly at the tile end.
     // Raw-res mask: tile of round(lr); guide mask: of raw 2g+0.5, g = round((lr-0.5)/2);
     // merge-res mask (1:1 output pixel): of raw (hr+0.5)/scale - 0.5. A bilinear mask
-    // fetch blends pixels, so it keeps int(lr/ts). (Port + generalisation of 3f8b669.)
+    // fetch blends pixels: the tile of the raw pixel the sample point lies in. lr is a
+    // pixel-centre coordinate (raw pixel j spans [j - 0.5, j + 0.5)), so that is
+    // floor((lr + 0.5 + off) / ts) -- also the pixel carrying the larger bilinear weight.
+    // (It was int(lr / ts), which put [t*ts - 0.5, t*ts) in tile t - 1: at 2x the first
+    // output row / column of every tile was merged with the previous tile's vector while
+    // 75% of its mask weight came from a pixel graded with tile t's.) (Port +
+    // generalisation of 3f8b669.)
     // Metal twin: merge_comp_contrib in HHSRKernels.metal.
     const bool rob_nearest = use_m8 ||
         !(cfg.merge_robustness_bilinear || cfg.robustness_guide_res_bilinear ||
@@ -156,10 +162,7 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
     const bool rob_guide = !use_m8 && !rob_raw_dims && cfg.bayer_mode;
     // off: the frame's flow-grid offset (FlowField::tile_off_x / y, raw px; 0 = the plain grid)
     auto seam_tile = [&](f32 lr, int hr, int rob_n, int nt, int off) -> int {
-        if (!rob_nearest) {
-            if (off == 0) return (int)(lr / (f32)tile_size);   // Python int(lr // ts)
-            return offset_tile(lr, off, tile_size, nt);
-        }
+        if (!rob_nearest) return offset_tile(lr + 0.5f, off, tile_size, nt);
         f32 raw;
         if (use_m8) {
             raw = ((f32)hr + 0.5f) / scale - 0.5f;

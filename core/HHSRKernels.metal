@@ -1214,16 +1214,12 @@ static inline void merge_comp_contrib(device const float* img,
     // Tile seam (CPU twin: seam_tile in merge.cpp accumulate_comp): the nearest flow
     // tile is the tile of the MASK PIXEL read below, so the last output row/column of a
     // tile is merged with the same vector its mask value (and FB confidence) graded.
-    // A bilinear mask fetch keeps int(lr / tile_size).
+    // A bilinear mask fetch: the tile of the raw pixel the sample point lies in,
+    // floor((lr + 0.5 + off) / ts) (lr is a pixel-centre coordinate).
     int px, py;
     if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
-        if (p.tile_off_x == 0 && p.tile_off_y == 0) {
-            px = int(lr_x / float(p.tile_size));
-            py = int(lr_y / float(p.tile_size));
-        } else {
-            px = offset_tile(lr_x, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
-            py = offset_tile(lr_y, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
-        }
+        px = offset_tile(lr_x + 0.5f, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
+        py = offset_tile(lr_y + 0.5f, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
     } else {
         float rawx, rawy;
         if (p.rob_output_res != 0u) {
