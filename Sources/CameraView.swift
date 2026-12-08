@@ -17,6 +17,9 @@ struct CameraView: View {
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
     @State private var showGallery = false
+    /// Settings > JPEG: the user-imported Google Camera 8.4 library (never bundled) for the GCam 8.4 JPEG finishing.
+    @State private var showGcam84LibImporter = false
+    @State private var gcam84LibStatus = SRBridge.gcam84LibraryStatus()
     /// GCam-style chrome: the chevron in the top pill opens the quick panel (frames,
     /// import, format); PRO shows the ISO / shutter bar over the viewfinder.
     @State private var showQuickPanel = false
@@ -1282,11 +1285,45 @@ struct CameraView: View {
                 }
     }
 
+    private var gcam84LibraryOK: Bool {
+        gcam84LibStatus.contains("md5 OK")
+    }
+
+    /// JPG output through GCam 8.4's finishing: the user-imported Google Camera 8.4 library (never bundled).
+    private var gcam84JPEGSection: some View {
+        Section(header: Text("JPEG: GCam 8.4 Finishing")) {
+            Button("Import Google Camera 8.4 library\u{2026}") { showGcam84LibImporter = true }
+                .fileImporter(isPresented: $showGcam84LibImporter,
+                              allowedContentTypes: [.data, .item],
+                              allowsMultipleSelection: false) { result in
+                    guard case .success(let urls) = result, let url = urls.first else { return }
+                    // An .apkm is ~370 MB (base.apk is inflated in memory): import off the main thread.
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    gcam84LibStatus = "Library: importing\u{2026}"
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let status = SRBridge.importGcam84Library(fromPath: url.path)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        DispatchQueue.main.async { gcam84LibStatus = status }
+                    }
+                }
+            Text(gcam84LibStatus)
+                .font(.footnote)
+                .foregroundColor(gcam84LibraryOK ? .secondary : .orange)
+            Text("With the library imported, every JPG is made by our reproduction of Google Camera 8.4.167's finishing (exposure / HDR tone mapping, colour, sharpening, GCam's JPEG encoder) applied to this app's merged image, with GCam's luma and chroma denoising turned off: 12 MP at 12MP, 48 MP at 48MP. Without it, or when it cannot run for a shot, JPGs use the standard renderer and the status line says why. DNG output is not affected.")
+                .font(.footnote).foregroundColor(.secondary)
+            Text("The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 8.4.167 APK, or the APKMirror .apkm bundle once (the library is taken from base.apk inside it); it is checked (md5 f5e5c600\u{2026}) and kept on this device only.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
     private var tuningSettingsView: some View {
         NavigationView {
             Form {
-                Section(header: Text("Camera")) {
-                    Toggle("Shutter Sound", isOn: $cam.shutterSoundEnabled)
+                Group {
+                    Section(header: Text("Camera")) {
+                        Toggle("Shutter Sound", isOn: $cam.shutterSoundEnabled)
+                    }
+                    gcam84JPEGSection
                 }
                 Section(header: Text("Unlimited Shooting")) {
                     if store.isUnlocked {

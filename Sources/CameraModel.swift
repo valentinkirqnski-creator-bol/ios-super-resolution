@@ -2872,6 +2872,12 @@ final class CameraModel: NSObject, ObservableObject {
             SRBridge.setGyroSeed([])   // clear any stale seed from a prior burst
         }
 
+        // JPG with the Google Camera 8.4 library imported (Settings): the JPEG comes from our reproduction of GCam
+        // 8.4's finishing (its denoisers off) on this merge, so the bridge keeps the merge's reference frame
+        // (metadata + raw) for it. Without the library, the standard renderer (renderExportJPEG).
+        let gcamJPEG = exportFormat == .jpg && SRBridge.gcam84LibraryInstalled()
+        SRBridge.setGcam84JPEGRequested(gcamJPEG)
+
         let ok: Bool
         if !usingDocDNGs && rawFrames.count >= 2 {
             ok = SRBridge.processRawFrames(
@@ -2934,8 +2940,9 @@ final class CameraModel: NSObject, ObservableObject {
                 if FileManager.default.fileExists(atPath: refURL.path) { extraDNGs.append(refURL) }
             }
             saveToPhotos(url: outURL, robustnessMasks: robURLs, extraDNGs: extraDNGs, preview: preview,
-                         burstDir: burstDir)
+                         burstDir: burstDir, gcamJPEG: gcamJPEG)
         } else {
+            SRBridge.releaseGcam84BaseFrame()
             removeBurstDir(burstDir)
             self.burstDir = nil
             finish(success: false,
@@ -3015,6 +3022,23 @@ final class CameraModel: NSObject, ObservableObject {
         return nil
     }
 
+    /// JPG export of a merged DNG. gcam: GCam 8.4's finishing (core/gcam84_jpeg, denoisers off) from the kept
+    /// reference frame; when it cannot run for this shot, and without the library, the standard renderer above.
+    /// `note` is a short status line for the save message ("" = nothing to say).
+    private static func renderJPEG(fromDNG dngURL: URL, gcam: Bool) -> (url: URL?, note: String) {
+        guard gcam else {
+            return (renderExportJPEG(fromDNG: dngURL), "standard JPEG (GCam 8.4 library not imported)")
+        }
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("handheld_sr_gcam84_\(UUID().uuidString).jpg")
+        if SRBridge.exportGcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path) {
+            return (outURL, "GCam 8.4 finishing")
+        }
+        try? FileManager.default.removeItem(at: outURL)
+        let why = SRBridge.gcam84LastJPEGNote()
+        return (renderExportJPEG(fromDNG: dngURL), why.isEmpty ? "standard JPEG" : "standard JPEG (GCam: \(why))")
+    }
+
     /// Downscaled thumbnail of an on-disk image, decoded straight to `maxSide`
     /// via ImageIO so a 48MP JPEG is not fully decoded just to show a thumbnail.
     private static func thumbnailImage(fromFile url: URL, maxSide: Int) -> UIImage? {
@@ -3029,10 +3053,11 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func saveToPhotos(url: URL, robustnessMasks: [URL], extraDNGs: [URL] = [], preview: UIImage?,
-                              burstDir: URL?) {
+                              burstDir: URL?, gcamJPEG: Bool = false) {
         let format = exportFormat
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
+                SRBridge.releaseGcam84BaseFrame()
                 DispatchQueue.main.async {
                     self.lastThumbnail = preview
                     self.finish(success: false,
@@ -3052,19 +3077,27 @@ final class CameraModel: NSObject, ObservableObject {
             // because both render the finished merged DNG the same way (the old
             // in-app `preview` was a flatter, non-tone-mapped pipeline render).
             var ispThumb: UIImage? = preview
+            // Short note on how the JPG was made, appended to the save message.
+            var jpegNote = ""
             if format == .dng {
                 // DNG-only asset: embed tone-mapped JPEG SubIFD so Photos can
                 // thumbnail (ImageIO cannot decode Deflate LinearRaw IFD0), and
                 // reuse that exact render as the in-app thumbnail.
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
-                if let jpg = Self.renderExportJPEG(fromDNG: url) {
+                if gcamJPEG {
+                    DispatchQueue.main.async { self.statusText = "GCam 8.4 finishing\u{2026}" }
+                }
+                let rendered = Self.renderJPEG(fromDNG: url, gcam: gcamJPEG)
+                jpegNote = rendered.note
+                if let jpg = rendered.url {
                     saveURL = jpg
                     tempJPEG = jpg
                     // Decoded back from the JPEG that was actually written, so
                     // the thumbnail cannot drift from the saved file.
                     ispThumb = Self.thumbnailImage(fromFile: jpg, maxSide: 1600) ?? preview
                 } else {
+                    SRBridge.releaseGcam84BaseFrame()
                     DispatchQueue.main.async {
                         self.lastThumbnail = preview
                         self.finish(success: false, message: "JPG export failed")
@@ -3096,11 +3129,14 @@ final class CameraModel: NSObject, ObservableObject {
                 if format == .dng {
                     _ = SRBridge.embedJPEGPreview(inDNG: dng.path, maxSide: 4096)
                     extraFiles.append((dng, true))
-                } else if let jpg = Self.renderExportJPEG(fromDNG: dng) {
+                } else if let jpg = Self.renderJPEG(fromDNG: dng, gcam: gcamJPEG).url {
                     extraFiles.append((jpg, false))
                 }
             }
+            // Every JPEG of this shot is written: free the kept reference frame.
+            SRBridge.releaseGcam84BaseFrame()
             let label = format == .jpg ? "JPG" : "DNG"
+            let noteSuffix = jpegNote.isEmpty ? "" : " \u{00B7} " + jpegNote
             PHPhotoLibrary.shared().performChanges({
                 let req = PHAssetCreationRequest.forAsset()
                 let opts = PHAssetResourceCreationOptions()
@@ -3146,8 +3182,8 @@ final class CameraModel: NSObject, ObservableObject {
                     self.finish(success: success,
                                 message: success
                                     ? (savedMask
-                                       ? "Saved \(label) + \(maskJPEGs.count) robustness mask\(maskJPEGs.count == 1 ? "" : "s") to Photos"
-                                       : "Saved super-res \(label) to Photos")
+                                       ? "Saved \(label) + \(maskJPEGs.count) robustness mask\(maskJPEGs.count == 1 ? "" : "s") to Photos" + noteSuffix
+                                       : "Saved super-res \(label) to Photos" + noteSuffix)
                                     : "Could not save to Photos")
                 }
                 self.removeBurstDir(burstDir)

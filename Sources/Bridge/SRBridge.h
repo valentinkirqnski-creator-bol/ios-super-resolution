@@ -43,6 +43,29 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
                             toPath:(NSString *)jpgPath;
 
+/// GCam 8.4 JPEG (core/gcam84_jpeg.h): our clean-room reproduction of Google Camera 8.4.167's finishing applied to
+/// the merged DNG, GCam's luma / chroma denoisers off, finished at the merge size (12 MP at 1x, 48 MP at 2x).
+/// Google's libgcastartup.so is never bundled: the user imports it once (the .so, the GCam 8.4.167 APK or the
+/// APKMirror .apkm bundle). Checked by md5 (f5e5c600084a1f5cbd2214ad9884e179) and installed to
+/// Application Support/gcam84/ (excluded from backup). Returns the status line ("Library: installed (md5 OK)", ...).
++ (NSString *)importGcam84LibraryFromPath:(NSString *)path;
+/// "Library: installed (md5 OK)" / "Library: not installed" / "Library: wrong file (md5 ...)" (reads the file).
++ (NSString *)gcam84LibraryStatus;
+/// Cheap check: an imported library file exists (the finishing md5-checks it when it loads it).
++ (BOOL)gcam84LibraryInstalled;
+/// Before processDNGs / processRawFrames: keep the merge's reference frame (its metadata + raw) for the GCam JPEG.
+/// Consumed by the next process call; the base frame is freed by +releaseGcam84BaseFrame or the next process call.
++ (void)setGcam84JPEGRequested:(BOOL)requested;
+/// The GCam 8.4 JPEG of the merged DNG `dngPath` (the last processed output, or its <stem>_reference.dng) to
+/// `jpgPath`. NO when it cannot run (no library, no base frame, unsupported zoom, ...); +gcam84LastJPEGNote says why.
+/// Peak memory at 48 MP ~1.8 GB (PC): call it after the merge has returned.
++ (BOOL)exportGcam84JPEGFromLinearDNG:(NSString *)dngPath
+                               toPath:(NSString *)jpgPath;
+/// Result of the last +exportGcam84JPEGFromLinearDNG: call (success summary or the reason it did not run).
++ (NSString *)gcam84LastJPEGNote;
+/// Frees the kept base frame (~25 MB at 12 MP sensors).
++ (void)releaseGcam84BaseFrame;
+
 /// Render the LinearRaw DNG (same look as export JPEG), encode a JPEG preview
 /// (longest side ≤ maxSide), and embed it as a DNG SubIFD so Photos can thumbnail
 /// a DNG-only asset. Lightroom still reads the LinearRaw IFD0.

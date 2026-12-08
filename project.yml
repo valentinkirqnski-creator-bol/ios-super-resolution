@@ -66,6 +66,7 @@ targets:
           - "preset_lut.cpp"
           - "render_isp.cpp"
           - "finish_hdr.cpp"
+          - "gcam84_jpeg.cpp"
           - "metal_gpu.mm"
           - "mps_fft.mm"
           - "debug_utils.mm"
@@ -73,6 +74,15 @@ targets:
           - "neural_flow.mm"
           - "robustness_nn.mm"
           - "HHSRKernels.metal"
+      # GCam 8.4.167 finishing for the JPG output (core/gcam84_jpeg.h; core/gcam84/finish/README.md): our clean-room
+      # reproduction, C++ on the CPU, strict FP (no contraction) so it rounds like the PC reference. Google's data is
+      # read at run time from the user-imported libgcastartup.so, never bundled. sabre/sabre84_libimport.cpp: the
+      # library import (the .so, the GCam 8.4.167 APK or the APKMirror .apkm; md5-checked).
+      - path: core/gcam84
+        includes:
+          - "finish/*.cpp"
+          - "sabre/sabre84_libimport.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

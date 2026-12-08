@@ -3499,7 +3499,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
 
 Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loader_in,
                                   const Config& cfg, const std::string& dng_path,
-                                  const ProgressFn& progress, int maxPreviewDim) {
+                                  const ProgressFn& progress, int maxPreviewDim,
+                                  int* ref_index_out) {
     // <stem>_reference.dng beside the output: removed first so a file from an earlier run (imports reuse
     // one output name) is never saved with this one.
     const fs::path ref_dng = fs::path(dng_path).parent_path() /
@@ -3512,6 +3513,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     int ref_index = 0;
     Image preview = process_burst_loader_to_dng_impl(frame_count, loader_in, main_cfg, dng_path, progress,
                                                      maxPreviewDim, &ref_index);
+    if (ref_index_out) *ref_index_out = ref_index;
     if (preview.h <= 0 || !cfg.robustness_gcam_enabled || !cfg.gcam_save_reference) return preview;
 
     // Save Reference Frame: the reference alone through the same merge. The merge needs a comparison frame,
@@ -3540,14 +3542,14 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
 
 Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg,
                                  const std::string& dng_path, const ProgressFn& progress,
-                                 int maxPreviewDim) {
+                                 int maxPreviewDim, int* ref_index_out) {
     return process_burst_loader_to_dng(
         (int)paths.size(),
         [&](int index, Config& work, bool is_reference, int crop_h, int crop_w) {
             if (index < 0 || index >= (int)paths.size()) return Image();
             return load_raw_frame(paths[(size_t)index], work, is_reference, crop_h, crop_w);
         },
-        cfg, dng_path, progress, maxPreviewDim);
+        cfg, dng_path, progress, maxPreviewDim, ref_index_out);
 }
 
 } // namespace hhsr
