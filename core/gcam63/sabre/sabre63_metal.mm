@@ -58,8 +58,7 @@ public:
         queue_ = [dev_ newCommandQueue];
         if (!queue_) { if (why) *why = "no Metal command queue on " + gpu; return false; }
         NSMutableString *src = [NSMutableString string];
-        if (fast) [src appendString:@"#define SB_FAST 1
-"];
+        if (fast) [src appendString:@"#define SB_FAST 1\n"];
         for (int i = 0; kSabre63MetalSrc[i]; ++i) [src appendString:[NSString stringWithUTF8String:kSabre63MetalSrc[i]]];
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.languageVersion = MTLLanguageVersion2_4;
