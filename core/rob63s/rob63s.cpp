@@ -30,6 +30,7 @@
 #include "../gcam63/sabre/sabre63_alu.h"
 #include "../gcam63/sabre/sabre63_consts.h"
 #include "../gcam63/sabre/sabre63_device.h"
+#include "../grid_offset.h"
 #ifdef __APPLE__
 #include "../gcam63/sabre/sabre63_metal.h"
 #endif
@@ -184,11 +185,6 @@ std::vector<float> g_unorm8;   // the filtered-unorm8 table (ALU blob, SB_ALU_UN
 int g_gw = 0, g_gh = 0;
 std::vector<float> g_tail;
 int g_tail_ow = -1, g_tail_oh = -1, g_tail_gw = -1, g_tail_gh = -1;
-// Config::gcam63_align_enabled: the shot's 6.3 flow-texture layout; merge_tail appends the texel tables for it
-bool g_tex_on = false;
-float g_tex_fso[4] = {0.f, 0.f, 0.f, 0.f};
-int g_tex_tw = 0, g_tex_th = 0;
-bool g_tail_tex = false;   // the current g_tail carries the texel tables
 
 // one device for the process: Metal on Apple (the 6.3 kernels, compiled once at run time with fast math off),
 // else / if that fails the CPU
@@ -485,10 +481,6 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         g_gw = s.GW;
         g_gh = s.GH;
         g_tail_ow = -1;
-        g_tex_on = s.a63;
-        for (int i = 0; i < 4; ++i) g_tex_fso[i] = s.a63 ? s.fso63[i] : 0.0f;
-        g_tex_tw = s.a63 ? s.L63.tw : 0;
-        g_tex_th = s.a63 ? s.L63.th : 0;
     }
     const std::vector<float> tgx = tc_table(s.GW), tgy = tc_table(s.GH);
     s.tgx = D.alloc(tgx.size() * 4); s.tgy = D.alloc(tgy.size() * 4);
@@ -686,8 +678,7 @@ const std::vector<float> &merge_tail(int OW, int OH) {
         return g_tail;
     }
     if (OW == g_tail_ow && OH == g_tail_oh && g_gw == g_tail_gw && g_gh == g_tail_gh) return g_tail;
-    // [OW, OH, unorm8 table, x coordinates, y coordinates] + with the 6.3 aligner [x texels, y texels]
-    g_tail.assign((size_t)2 + ROB63S_UNORM8_N + (size_t)(OW + OH) * (g_tex_on ? 2 : 1), 0.0f);
+    g_tail.assign((size_t)2 + ROB63S_UNORM8_N + OW + OH, 0.0f);
     g_tail[0] = (float)OW;
     g_tail[1] = (float)OH;
     std::memcpy(&g_tail[2], g_unorm8.data(), (size_t)ROB63S_UNORM8_N * 4);
@@ -699,12 +690,6 @@ const std::vector<float> &merge_tail(int OW, int OH) {
     for (int y = 0; y < OH; ++y) {
         const SbFix f = sb_fixcoord(frag_tc(y, OH), g_gh);
         yq[y] = (float)(f.i0 * 256 + f.k);
-    }
-    g_tail_tex = g_tex_on;
-    if (g_tex_on) {   // the flow-texture texel GCam 6.3's merge shader reads at each output column / row (sb_merge_pixel)
-        float *tx = yq + OH, *ty = tx + OW;
-        for (int x = 0; x < OW; ++x) tx[x] = (float)gcam_texel(x, OW, g_tex_fso[0], g_tex_fso[2], g_tex_tw);
-        for (int y = 0; y < OH; ++y) ty[y] = (float)gcam_texel(y, OH, g_tex_fso[1], g_tex_fso[3], g_tex_th);
     }
     g_tail_ow = OW; g_tail_oh = OH; g_tail_gw = g_gw; g_tail_gh = g_gh;
     return g_tail;
@@ -739,7 +724,16 @@ void flow_from_texture(std::shared_ptr<const std::vector<uint16_t>> tex, int tw,
     out = std::move(F);
 }
 
-bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField &out, std::string *why, double *ms) {
+void grid_jitter(int i, int stride, int &jx, int &jy) {
+    if (i <= 0) { jx = jy = 0; return; }   // the base frame: none
+    const float st = (float)stride;
+    const int j = (i - 1) % 10;
+    jx = (int)std::round(hhsr::kGcamGridOffsetX[j] * st);   // frinta + fcvtzs
+    jy = (int)std::round(hhsr::kGcamGridOffsetY[j] * st);
+}
+
+bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField &out, std::string *why, double *ms,
+                 int jitter_index) {
     auto fail = [&](const std::string &w) {
         const std::string m = "GCam 6.3 alignment: " + w;
         if (why) *why = m;
@@ -767,6 +761,18 @@ bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField 
     rf.x0 = s.a63_x0; rf.y0 = s.a63_y0;
     for (int c = 0; c < 4; ++c) rf.black[c] = s.black_site[c];
     rf.gain = align_gain(x0, xk);
+    // GCam 8.4's per-frame grid jitter (gray px of the 6.3 grid's own flow stride): the final flow grid's windows move by
+    // it (gcam63_align.h RawFrame::grid_offset_x / y) and the frame's flow_scale_offset.zw carries it (8.4: + jitter / GW,
+    // GH; added here to 6.3's layout term -offset / GW, GH)
+    int jx = 0, jy = 0;
+    grid_jitter(jitter_index, s.prm63.flow_stride, jx, jy);
+    rf.grid_offset_x = jx;
+    rf.grid_offset_y = jy;
+    float fso[4] = {s.fso63[0], s.fso63[1], s.fso63[2], s.fso63[3]};
+    if (jx != 0 || jy != 0) {
+        fso[2] = (float)(jx - s.L63.ox) * (1.0f / (float)s.GW);
+        fso[3] = (float)(jy - s.L63.oy) * (1.0f / (float)s.GH);
+    }
     std::vector<uint16_t> tex;
     try {   // Aligner::align: align_frame, then ConvertAlignment (scale 1 / gray size, with its median)
         const gcam63::Flow f = gcam63::align_frame(s.bp63, rf, s.prm63, nullptr);
@@ -776,7 +782,7 @@ bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField 
     }
     const int tw = s.L63.tw, th = s.L63.th;
     if (tex.size() != (size_t)tw * th * 4) return fail("flow texture size");
-    flow_from_texture(std::make_shared<const std::vector<uint16_t>>(std::move(tex)), tw, th, s.fso63, s.W, s.H, out);
+    flow_from_texture(std::make_shared<const std::vector<uint16_t>>(std::move(tex)), tw, th, fso, s.W, s.H, out);
     if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
 }
@@ -810,11 +816,24 @@ bool inject_flow(const std::string &dir, int k, const Shot &shot, FlowField &out
     return true;
 }
 
-bool tail_has_texel(int gw, int gh, const float *fso, int tw, int th) {
-    std::lock_guard<std::mutex> lk(g_tail_mu);
-    if (g_tail.empty() || !g_tail_tex || gw != g_tail_gw || gh != g_tail_gh) return false;
-    if (fso && std::memcmp(fso, g_tex_fso, sizeof g_tex_fso) != 0) return false;
-    if (tw > 0 && (tw != g_tex_tw || th != g_tex_th)) return false;
+bool texel_tail(const FlowField &flow, int gw, int gh, std::vector<float> &out) {
+    out.clear();
+    if (!flow.gcam_tex || flow.gcam_tw <= 0 || flow.gcam_th <= 0) return false;
+    int OW = 0, OH = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_tail_mu);
+        if (g_tail.empty() || gw != g_tail_gw || gh != g_tail_gh) return false;
+        OW = g_tail_ow;
+        OH = g_tail_oh;
+        out.reserve(g_tail.size() + (size_t)OW + (size_t)OH);
+        out.assign(g_tail.begin(), g_tail.end());
+    }
+    // the flow-texture texel GCam 6.3's merge shader reads at each output column / row (sb_merge_pixel), through THIS
+    // frame's flow_scale_offset (its grid jitter)
+    out.resize(out.size() + (size_t)OW + (size_t)OH);
+    float *tx = out.data() + (out.size() - (size_t)OW - (size_t)OH), *ty = tx + OW;
+    for (int x = 0; x < OW; ++x) tx[x] = (float)gcam_texel(x, OW, flow.gcam_fso[0], flow.gcam_fso[2], flow.gcam_tw);
+    for (int y = 0; y < OH; ++y) ty[y] = (float)gcam_texel(y, OH, flow.gcam_fso[1], flow.gcam_fso[3], flow.gcam_th);
     return true;
 }
 

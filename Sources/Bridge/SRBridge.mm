@@ -22,6 +22,8 @@
 #include "core/parallel.h"
 #include "core/gcam84_jpeg.h"
 #include "core/gcam84/sabre/sabre84_libimport.h"
+#include "core/gcam84/sabre/sabre84_metal.h"
+#include "core/nightsight84_app.h"
 
 using namespace hhsr;
 
@@ -1231,6 +1233,8 @@ static std::string g_gcam84_base_dng;           // the merged DNG that base fram
 static std::string g_gcam84_base_why;           // why there is no base frame for the last burst
 static std::string g_gcam84_note;               // +gcam84LastJPEGNote
 static bool g_jpeg_builtin = true;              // +setJPEGFinishingBuiltin: (FuzeFrame finishing, no library)
+static bool g_jpeg_night = false;               // +setJPEGFinishingNightSight: (GCam 8.4 Night Sight finishing)
+static std::string g_gcam84_label;              // +gcam84LastJPEGLabel (short text for the save message)
 
 static double FirstDouble(id obj, double fallback) {
     std::vector<double> vals;
@@ -1344,6 +1348,143 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
     return dng.substr(0, dng.size() - 4) + "_reference.dng";
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Night Sight mode (core/nightsight84_app.h): GCam 8.4.167's whole Night Sight shot -- planner on a metering RAW frame,
+// frame selection (ux_mode 4), GCam AWB, hot pixels, the GCam 8.4 SABRE merge (Metal), the Night Sight finishing.
+// Needs the user-imported library (the same file as the GCam 8.4 JPEG) and Resources/gcam84/sabre84_alu.bin.
+
+static std::mutex g_ns_mu;
+static std::string g_ns_note;   // +nightSightLastNote: summary or the reason it failed
+static std::string g_ns_log;    // +nightSightLastLog: the stage log
+
+// A captured frame dictionary (CameraModel.rawFrameDictionary: "data" or a "path" to its .raw16, + metadata / cfa) as
+// a NightSightFrame. `keep` holds the NSData (memory-mapped for a path) while the C++ side reads the pointer.
+static bool NightFrameFromDictionary(NSDictionary *frame, NSMutableArray *keep, hhsr::NightSightFrame &out,
+                                     std::string &why) {
+    if (![frame isKindOfClass:NSDictionary.class]) { why = "bad frame"; return false; }
+    NSData *data = frame[@"data"];
+    if (![data isKindOfClass:NSData.class]) {
+        NSString *path = frame[@"path"];
+        data = [path isKindOfClass:NSString.class]
+                   ? [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil] : nil;
+    }
+    NSNumber *wn = frame[@"width"], *hn = frame[@"height"], *bn = frame[@"bytesPerRow"];
+    if (![data isKindOfClass:NSData.class] || ![wn isKindOfClass:NSNumber.class] || ![hn isKindOfClass:NSNumber.class] ||
+        ![bn isKindOfClass:NSNumber.class]) { why = "a frame's pixels are missing"; return false; }
+    const int w = wn.intValue, h = hn.intValue, bpr = bn.intValue;
+    if (w <= 0 || h <= 0 || bpr < w * 2 || (bpr & 1) || data.length < (NSUInteger)((size_t)bpr * (size_t)h)) {
+        why = "unexpected raw buffer layout";
+        return false;
+    }
+    if (!Gcam84RawMetaFromFrame(frame, out.md, why)) return false;
+    [keep addObject:data];
+    out.raw = (const uint16_t *)data.bytes;
+    out.w = w;
+    out.h = h;
+    out.stride = (size_t)bpr / 2;
+    return true;
+}
+
+// Exif of the JPEG and IFD0 tags of the DNG from a captured frame (no source DNG for captured frames).
+static void NightCaptureOptions(NSDictionary *frame0, const hhsr::NightSightFrame &nf0, hhsr::NightSightOptions &o) {
+    // capture metadata: Exif of the JPEG, IFD0 tags of the DNG (no source DNG for captured frames)
+    Config cfg;
+    FillReferenceMetadataFromRawFrame(frame0, cfg);
+    o.exif_fields.make = cfg.camera_make;
+    o.exif_fields.model = cfg.camera_model;
+    o.exif_fields.datetime = cfg.capture_datetime;
+    o.exif_fields.lens_model = cfg.capture_lens_model;
+    o.exif_fields.f_number = cfg.capture_f_number;
+    o.exif_fields.focal_mm = cfg.capture_focal_length_mm;
+    o.exif_fields.iso = (float)nf0.md.iso;
+    o.exif_fields.exposure_s = (float)nf0.md.exposure_time_s;
+    o.exif_fields.orientation = (cfg.orientation >= 1 && cfg.orientation <= 8) ? cfg.orientation : 0;
+    if (!cfg.camera_make.empty()) o.capture_tags.push_back(sabre84::dng_tag_ascii(271, cfg.camera_make));
+    if (!cfg.camera_model.empty()) {
+        o.capture_tags.push_back(sabre84::dng_tag_ascii(272, cfg.camera_model));
+        o.capture_tags.push_back(sabre84::dng_tag_ascii(
+            50708, (cfg.camera_make.empty() ? std::string() : cfg.camera_make + " ") + cfg.camera_model));
+    }
+    o.capture_tags.push_back(sabre84::dng_tag_short(274, {(uint16_t)std::max(1, std::min(8, cfg.orientation))}));
+    {
+        std::vector<int32_t> m;
+        for (int i = 0; i < 9; ++i) {
+            m.push_back((int32_t)std::lround(nf0.md.color_matrix[i] * 10000.0));
+            m.push_back(10000);
+        }
+        o.capture_tags.push_back(sabre84::dng_tag_srational(50721, m));
+        o.capture_tags.push_back(sabre84::dng_tag_short(50778, {21}));   // D65 (ColorMatrix2 of the capture)
+    }
+    {
+        std::vector<uint32_t> nn;
+        for (int i = 0; i < 3; ++i) {
+            nn.push_back((uint32_t)std::llround(nf0.md.as_shot_neutral[i] * 1000000000.0));
+            nn.push_back(1000000000u);
+        }
+        o.capture_tags.push_back(sabre84::dng_tag_rational(50728, nn));
+    }
+    o.capture_tags.push_back(sabre84::dng_tag_short(50831, {1}));
+}
+
+static UIImage *UIImageFromRGB8(const std::vector<uint8_t> &rgb, int w, int h) {
+    if (w <= 0 || h <= 0 || rgb.size() < (size_t)w * h * 3) return nil;
+    Image im(h, w, 3);
+    for (size_t i = 0; i < im.data.size(); ++i) im.data[i] = (float)rgb[i] / 255.0f;
+    return UIImageFromPreview(im);
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// Astrophotography (core/nightsight84_app.h NightSightStream): the frames are merged as they arrive. The first
+// prefix frames are kept (their .raw16 files) until there are enough to start GCam's stage 1; every later frame is
+// merged and its file deleted at once. All calls on one serial queue (CameraModel's processing queue).
+struct AstroSession {
+    bool active = false, started = false, failed = false;
+    int planned = 0, prefix_n = 8, received = 0;
+    std::string why;
+    hhsr::NightSightOptions opt;
+    std::unique_ptr<hhsr::NightSightStream> stream;
+    hhsr::NightSightResult res;
+    NSMutableArray *prefix = nil;   // frame dictionaries waiting for the stream to start
+};
+static AstroSession g_astro;
+
+static void AstroDeleteFile(NSDictionary *frame) {
+    NSString *path = [frame isKindOfClass:NSDictionary.class] ? frame[@"path"] : nil;
+    if ([path isKindOfClass:NSString.class]) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+}
+
+// starts the stream with the kept prefix frames (>= 2); deletes their files
+static bool AstroStart() {
+    AstroSession &A = g_astro;
+    if (A.started) return true;
+    NSMutableArray *keep = [NSMutableArray array];
+    std::vector<hhsr::NightSightFrame> nf(A.prefix.count);
+    std::string why;
+    bool ok = A.prefix.count >= 2;
+    if (!ok) why = "fewer than 2 frames captured";
+    for (NSUInteger k = 0; ok && k < A.prefix.count; ++k)
+        if (!NightFrameFromDictionary(A.prefix[k], keep, nf[k], why)) { why = "frame " + std::to_string(k) + ": " + why; ok = false; }
+    if (ok) {
+        NightCaptureOptions(A.prefix[0], nf[0], A.opt);
+        A.stream.reset(new hhsr::NightSightStream());
+        try {
+            ok = A.stream->begin(nf, std::max(A.planned, (int)nf.size()), A.opt, A.res);
+        } catch (const std::exception &e) {
+            ok = false;
+            A.res.why = std::string("Astrophotography: ") + e.what();
+        }
+        if (!ok) why = A.res.why;
+    }
+    [keep removeAllObjects];
+    for (NSDictionary *f in A.prefix) AstroDeleteFile(f);
+    [A.prefix removeAllObjects];
+    A.started = true;
+    if (!ok) { A.failed = true; A.why = why.empty() ? std::string("could not start the merge") : why; }
+    return ok;
+}
+
 @implementation SRBridge
 
 + (NSString *)importGcam84LibraryFromPath:(NSString *)path {
@@ -1379,6 +1520,16 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
     g_jpeg_builtin = builtin;
 }
 
++ (void)setJPEGFinishingNightSight:(BOOL)night {
+    std::lock_guard<std::mutex> lk(g_gcam84_mu);
+    g_jpeg_night = night;
+}
+
++ (NSString *)gcam84LastJPEGLabel {
+    std::lock_guard<std::mutex> lk(g_gcam84_mu);
+    return [NSString stringWithUTF8String:g_gcam84_label.c_str()] ?: @"";
+}
+
 + (void)releaseGcam84BaseFrame {
     Gcam84ResetBase();
 }
@@ -1391,9 +1542,14 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
 + (BOOL)exportGcam84JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
     std::lock_guard<std::mutex> lk(g_gcam84_mu);
     g_gcam84_note.clear();
+    g_gcam84_label.clear();
     NSString *lib = Gcam84LibraryPath(NO);
     const bool have_lib = lib && [NSFileManager.defaultManager fileExistsAtPath:lib];
-    const bool builtin = g_jpeg_builtin || !have_lib;
+    // "GCam 8.4 Night Sight" needs the library like "GCam 8.4"; without it the FuzeFrame finishing runs and the save
+    // message says why (never silently)
+    const bool night_no_lib = g_jpeg_night && !have_lib;
+    const bool builtin = (g_jpeg_builtin && !g_jpeg_night) || !have_lib;
+    const bool night = g_jpeg_night && !builtin;
     if (dngPath.length == 0 || jpgPath.length == 0) { g_gcam84_note = "no file"; return NO; }
     const std::string dng = dngPath.UTF8String;
     if (!g_gcam84_base.valid() || (dng != g_gcam84_base_dng && dng != Gcam84ReferenceSibling(g_gcam84_base_dng))) {
@@ -1402,6 +1558,13 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
         return NO;
     }
     hhsr::GcamJpegOptions opt;          // GCam's LumaDenoise / ChromaDenoise off (nr 0), quality 95, no RAISR
+    if (night) {
+        // GCam 8.4 Night Sight finishing: GCam's own denoisers ON (nr 1), as commit 868d09e's Night Sight JPEG (Google's
+        // byte-identical result). Night scenes are where GCam's LumaDenoise / ChromaDenoise do most of the work.
+        opt.night_sight = true;
+        opt.nr_luma = 1.f;
+        opt.nr_chroma = 1.f;
+    }
     // EXIF: ISO / shutter of the base frame itself; for a captured burst also the capture's camera, lens and date
     // (g_capture_meta is filled only from captured frames, so it is not used for DNG input).
     opt.exif_fields.iso = (float)g_gcam84_base.meta.iso;
@@ -1419,6 +1582,7 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
     }
     std::vector<uint8_t> jpeg;
     f84::FinishStats st;
+    hhsr::GcamFinishInfo finfo;
     std::string why;
     bool ok = false;
     try {
@@ -1427,7 +1591,7 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
             ok = hhsr::ff_finish_linear_dng(g_gcam84_base, dng, opt, jpeg, &st.note, &ms, &st.out_w, &st.out_h, &why);
             st.ms_total = ms;
         } else {
-            ok = hhsr::gcam_finish_linear_dng(lib.UTF8String, g_gcam84_base, dng, opt, jpeg, &st, &why);
+            ok = hhsr::gcam_finish_linear_dng(lib.UTF8String, g_gcam84_base, dng, opt, jpeg, &st, &why, &finfo);
         }
     } catch (const std::exception &e) {
         ok = false;
@@ -1443,13 +1607,257 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
         g_gcam84_note = "cannot write the JPEG";
         return NO;
     }
-    char b[160];
-    if (builtin)
-        std::snprintf(b, sizeof b, "FuzeFrame finishing (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
-    else
+    char b[400];
+    if (builtin) {
+        std::snprintf(b, sizeof b, "FuzeFrame finishing (%dx%d, %.1f s)%s", st.out_w, st.out_h, st.ms_total / 1000.0,
+                      night_no_lib ? "; GCam 8.4 Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing)" : "");
+        g_gcam84_label = night_no_lib ? "FuzeFrame finishing (GCam Night Sight needs the GCam 8.4 library)" : "FuzeFrame finishing";
+    } else if (finfo.night_sight) {
+        std::snprintf(b, sizeof b, "GCam 8.4 Night Sight finishing (%dx%d, %.1f s; GCam AWB R %.3f B %.3f)", st.out_w, st.out_h,
+                      st.ms_total / 1000.0, (double)finfo.awb_gains[0], (double)finfo.awb_gains[3]);
+        g_gcam84_label = "GCam 8.4 Night Sight finishing";
+    } else if (night) {
+        std::snprintf(b, sizeof b, "GCam 8.4 finishing (Night Sight's white balance could not run: %s) (%dx%d, %.1f s)",
+                      finfo.night_fallback.c_str(), st.out_w, st.out_h, st.ms_total / 1000.0);
+        g_gcam84_label = "GCam 8.4 finishing (Night Sight AWB unavailable: " + finfo.night_fallback + ")";
+    } else {
         std::snprintf(b, sizeof b, "GCam 8.4 finishing, denoise off (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
+        g_gcam84_label = "GCam 8.4 finishing";
+    }
     g_gcam84_note = b;
     return YES;
+}
+
+
++ (NSDictionary<NSString *, id> *)planNightSightWithMeteringFrame:(NSDictionary<NSString *, id> *)frame
+                                    gyroRadPerSec:(double)gyro
+                                      minExposure:(double)minExposure
+                                      maxExposure:(double)maxExposure
+                                           minISO:(float)minISO
+                                           maxISO:(float)maxISO
+                                          focalPx:(double)focalPx
+                                            astro:(BOOL)astro {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    NSString *lib = Gcam84LibraryPath(NO);
+    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib])
+        return @{@"ok": @NO, @"why": @"Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)"};
+    NSMutableArray *keep = [NSMutableArray array];
+    hhsr::NightSightFrame nf;
+    std::string why;
+    hhsr::GcamBaseFrame base;
+    if (!NightFrameFromDictionary(frame, keep, nf, why) ||
+        !hhsr::gcam_base_from_raw(nf.raw, nf.w, nf.h, nf.stride, nf.md, 1.f, 1.f, "metering frame", base, &why))
+        return @{@"ok": @NO, @"why": [NSString stringWithFormat:@"metering frame: %s", why.c_str()]};
+    hhsr::NightSightPlanRequest req;
+    req.gyro_rad_s = (float)gyro;
+    req.astro = astro;
+    hhsr::NightSightDevice dev;
+    dev.min_exposure_s = minExposure;
+    dev.max_exposure_s = maxExposure;
+    dev.min_iso = minISO;
+    dev.max_iso = maxISO;
+    dev.focal_px = (float)focalPx;
+    hhsr::NightSightPlan plan;
+    bool ok = false;
+    try {
+        ok = hhsr::nightsight84_plan_shot(lib.UTF8String, base, req, dev, plan);
+    } catch (const std::exception &e) {
+        ok = false;
+        plan.why = std::string("planner: ") + e.what();
+    }
+    if (!ok)
+        return @{@"ok": @NO, @"why": [NSString stringWithUTF8String:(plan.why.empty() ? "the planner failed" : plan.why.c_str())] ?: @""};
+    NSMutableArray *frames = [NSMutableArray array];
+    for (const hhsr::NightSightPlannedFrame &f : plan.frames)
+        [frames addObject:@{@"exposure": @(f.exposure_s), @"iso": @(f.iso), @"clamped": @(f.clamped)}];
+    return @{@"ok": @YES,
+             @"note": [NSString stringWithUTF8String:plan.note.c_str()] ?: @"",
+             @"tripod": @(plan.tripod),
+             @"frames": frames};
+}
+
++ (BOOL)processNightSightRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
+                          dngPaths:(NSArray<NSString *> *)dngPaths
+                            toPath:(NSString *)outPath
+                          jpegPath:(NSString *)jpegPath
+                          progress:(void (^)(NSString *, float))progress
+                      previewImage:(UIImage * _Nullable * _Nullable)previewOut {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    g_ns_note.clear();
+    g_ns_log.clear();
+    if (previewOut) *previewOut = nil;
+    NSString *lib = Gcam84LibraryPath(NO);
+    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
+        g_ns_note = "Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)";
+        return NO;
+    }
+    NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre84_alu" ofType:@"bin"];
+    if (alu.length == 0) {
+        g_ns_note = "sabre84_alu.bin is missing from the app bundle";
+        return NO;
+    }
+    hhsr::NightSightOptions o;
+    o.lib_path = lib.UTF8String;
+    o.alu_path = alu.UTF8String;
+    o.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
+    o.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
+    o.software = "FuzeFrame Night Sight (GCam 8.4.167 Night Sight replica: planner, frame selection, AWB, hot pixels, SABRE)";
+    o.make_device = [](std::string *why) { return sabre84::make_metal_device(why); };
+    if (progress) {
+        o.progress = [progress](const std::string &stage, float f) {
+            @autoreleasepool {
+                progress([NSString stringWithUTF8String:stage.c_str()] ?: @"", f);
+            }
+        };
+    }
+    hhsr::NightSightResult r;
+    bool ok = false;
+    try {
+        if (frames.count >= 2) {
+            NSMutableArray *keep = [NSMutableArray array];
+            std::vector<hhsr::NightSightFrame> nf(frames.count);
+            std::string why;
+            for (NSUInteger k = 0; k < frames.count; ++k)
+                if (!NightFrameFromDictionary(frames[k], keep, nf[k], why)) {
+                    g_ns_note = "frame " + std::to_string(k) + ": " + why;
+                    return NO;
+                }
+            NightCaptureOptions(frames[0], nf[0], o);
+            ok = hhsr::nightsight84_run_frames(nf, o, r);
+        } else if (dngPaths.count >= 2) {
+            std::vector<std::string> paths;
+            for (NSString *p in dngPaths) paths.emplace_back(p.UTF8String);
+            ok = hhsr::nightsight84_run_dngs(paths, o, r);
+        } else {
+            g_ns_note = "Night Sight needs at least 2 frames";
+            return NO;
+        }
+    } catch (const std::exception &e) {
+        ok = false;
+        r.why = std::string("Night Sight: ") + e.what();
+    }
+    g_ns_log = r.log;
+    if (!ok) {
+        g_ns_note = r.why.empty() ? std::string("Night Sight failed") : r.why;
+        return NO;
+    }
+    g_ns_note = r.note;
+    if (previewOut) *previewOut = UIImageFromRGB8(r.preview, r.PW, r.PH);
+    return YES;
+}
+
++ (NSString *)beginAstroWithPlannedFrames:(NSInteger)planned
+                             prefixFrames:(NSInteger)prefix
+                                   toPath:(NSString *)outPath
+                                 jpegPath:(NSString *)jpegPath {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    AstroSession &A = g_astro;
+    for (NSDictionary *f in A.prefix) AstroDeleteFile(f);
+    A.stream.reset();
+    A = AstroSession();
+    NSString *lib = Gcam84LibraryPath(NO);
+    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib])
+        return @"Astrophotography needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)";
+    NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre84_alu" ofType:@"bin"];
+    if (alu.length == 0) return @"sabre84_alu.bin is missing from the app bundle";
+    A.active = true;
+    A.planned = (int)std::max<NSInteger>(2, planned);
+    A.prefix_n = (int)std::max<NSInteger>(2, std::min<NSInteger>(prefix, planned));
+    A.prefix = [NSMutableArray array];
+    A.opt.lib_path = lib.UTF8String;
+    A.opt.alu_path = alu.UTF8String;
+    A.opt.sky = true;   // GCam's sky processing (SegmentSky, DarkenSky, sky denoise) in the Night Sight finishing
+    A.opt.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
+    A.opt.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
+    A.opt.software = "FuzeFrame Astrophotography (GCam 8.4.167 Night Sight replica, tripod plan, streaming SABRE merge, sky)";
+    A.opt.make_device = [](std::string *why) { return sabre84::make_metal_device(why); };
+    return @"";
+}
+
++ (BOOL)astroAddFrame:(NSDictionary<NSString *, id> *)frame {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    AstroSession &A = g_astro;
+    if (!A.active || A.failed) { AstroDeleteFile(frame); return NO; }
+    ++A.received;
+    if (!A.started) {
+        [A.prefix addObject:frame];
+        if ((int)A.prefix.count >= A.prefix_n) return AstroStart() ? YES : NO;
+        return YES;
+    }
+    bool ok = false;
+    std::string why;
+    @autoreleasepool {
+        NSMutableArray *keep = [NSMutableArray array];
+        hhsr::NightSightFrame nf;
+        ok = NightFrameFromDictionary(frame, keep, nf, why);
+        if (ok) {
+            try {
+                ok = A.stream->add(nf, &why);
+            } catch (const std::exception &e) {
+                ok = false;
+                why = e.what();
+            }
+        }
+        [keep removeAllObjects];
+    }
+    AstroDeleteFile(frame);
+    if (!ok) { A.failed = true; A.why = "frame " + std::to_string(A.received) + ": " + why; }
+    return ok ? YES : NO;
+}
+
++ (NSInteger)astroFramesMerged {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    return g_astro.stream ? g_astro.stream->frames_merged() : 0;
+}
+
++ (BOOL)finishAstroWithProgress:(void (^)(NSString *, float))progress previewImage:(UIImage * _Nullable * _Nullable)previewOut {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    AstroSession &A = g_astro;
+    g_ns_note.clear();
+    g_ns_log.clear();
+    if (previewOut) *previewOut = nil;
+    if (!A.active) { g_ns_note = "no Astrophotography capture"; return NO; }
+    if (progress)
+        A.opt.progress = [progress](const std::string &stage, float f) {
+            @autoreleasepool { progress([NSString stringWithUTF8String:stage.c_str()] ?: @"", f); }
+        };
+    bool ok = !A.failed && (A.started || AstroStart());
+    if (ok) {
+        try {
+            ok = A.stream->finish(A.res);
+        } catch (const std::exception &e) {
+            ok = false;
+            A.res.why = std::string("Astrophotography: ") + e.what();
+        }
+        if (!ok) A.why = A.res.why;
+    }
+    g_ns_log = A.res.log;
+    if (!ok) g_ns_note = A.why.empty() ? std::string("Astrophotography failed") : A.why;
+    else {
+        g_ns_note = A.res.note;
+        if (previewOut) *previewOut = UIImageFromRGB8(A.res.preview, A.res.PW, A.res.PH);
+    }
+    for (NSDictionary *f in A.prefix) AstroDeleteFile(f);
+    A.stream.reset();
+    A = AstroSession();
+    return ok ? YES : NO;
+}
+
++ (void)abortAstro {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    for (NSDictionary *f in g_astro.prefix) AstroDeleteFile(f);
+    g_astro.stream.reset();
+    g_astro = AstroSession();
+}
+
++ (NSString *)nightSightLastNote {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    return [NSString stringWithUTF8String:g_ns_note.c_str()] ?: @"";
+}
+
++ (NSString *)nightSightLastLog {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    return [NSString stringWithUTF8String:g_ns_log.c_str()] ?: @"";
 }
 
 + (void)setGyroSeed:(NSArray<NSNumber *> *)seed {

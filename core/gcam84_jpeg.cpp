@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "gcam84/finish/f84_dng.h"
+#include "gcam84/finish/n84_finish.h"
 
 namespace hhsr {
 
@@ -329,8 +330,9 @@ void gcam_jpeg_add_exif(std::vector<uint8_t>& jpeg, const GcamJpegExif& x) {
 
 bool gcam_finish_linear_dng(const std::string& lib_path, const GcamBaseFrame& base, const std::string& dng_path,
                             const GcamJpegOptions& opt, std::vector<uint8_t>& jpeg, f84::FinishStats* stats,
-                            std::string* why) {
+                            std::string* why, GcamFinishInfo* finfo) {
     jpeg.clear();
+    if (finfo) *finfo = GcamFinishInfo();
     if (!base.valid()) return set_why(why, "no base frame");
     std::vector<uint16_t> rgb;
     int W = 0, H = 0;
@@ -344,7 +346,28 @@ bool gcam_finish_linear_dng(const std::string& lib_path, const GcamBaseFrame& ba
     meta.nr_chroma = opt.nr_chroma;
     meta.jpeg_quality = opt.quality;
     std::string err;
-    if (!f84::finish84_to_jpeg(lib_path, meta, rgb.data(), jpeg, err, stats)) {
+    bool night = false;
+    if (opt.night_sight) {
+        // 868d09e (sabre84::finish_jpeg(..., night)): GCam's AWB on the base frame; the Night Sight finishing with it,
+        // or the normal finishing when the AWB cannot run on this shot
+        f84::NightAwb awb;
+        std::string aerr;
+        if (f84::night84_awb(lib_path, meta, awb, aerr) && awb.ok) {
+            night = true;
+            if (finfo) {
+                finfo->night_sight = true;
+                for (int c = 0; c < 4; c++) finfo->awb_gains[c] = awb.gains[c];
+                finfo->log_scene_brightness = awb.log_scene_brightness;
+            }
+            if (!f84::night84_to_jpeg(lib_path, meta, rgb.data(), jpeg, err, stats, nullptr, &awb)) {
+                jpeg.clear();
+                return set_why(why, err.empty() ? std::string("GCam Night Sight finishing failed") : err);
+            }
+        } else if (finfo) {
+            finfo->night_fallback = "GCam AWB: " + (aerr.empty() ? std::string("no result") : aerr);
+        }
+    }
+    if (!night && !f84::finish84_to_jpeg(lib_path, meta, rgb.data(), jpeg, err, stats)) {
         jpeg.clear();
         return set_why(why, err.empty() ? std::string("GCam finishing failed") : err);
     }
@@ -353,8 +376,8 @@ bool gcam_finish_linear_dng(const std::string& lib_path, const GcamBaseFrame& ba
         if (e.orientation == 0) e.orientation = info.orientation;
         if (e.software.empty()) {
             char sw[160];
-            std::snprintf(sw, sizeof sw, "FuzeFrame merge + GCam 8.4.167 finishing (luma NR %g, chroma NR %g)",
-                          (double)opt.nr_luma, (double)opt.nr_chroma);
+            std::snprintf(sw, sizeof sw, "FuzeFrame merge + GCam 8.4.167 %sfinishing (luma NR %g, chroma NR %g)",
+                          night ? "Night Sight " : "", (double)opt.nr_luma, (double)opt.nr_chroma);
             e.software = sw;
         }
         gcam_jpeg_add_exif(jpeg, e);

@@ -82,6 +82,32 @@ targets:
         includes:
           - "finish/*.cpp"
           - "sabre/sabre84_libimport.cpp"
+          # Night Sight mode ONLY (Settings > Night Sight, core/nightsight84_app.h; the normal pipeline never calls it):
+          # GCam 8.4.167 SABRE, exact (core/gcam84/sabre/README.md, the engine of git b64aada + the 2026-12-09
+          # force_reference_color_rgb fix in cpu/shot84.cpp): frame selection, MergeOptions, alignment, noise LUTs,
+          # unblocker, guide / rejection / dilate / merge (Metal), resolve. The Metal kernels are NOT a target source:
+          # sabre84_metal.mm compiles sabre84_metal_src.h (generated from sabre/gpu/) at run time with fast math off;
+          # the GPU-model tables are Resources/gcam84/sabre84_alu.bin (our data). wronski/wr84_merge.cpp: only because
+          # the engine links its CPU device (the Wronski merge option is never enabled here). night/: GCam's Night
+          # Sight planner and hot-pixel detection / suppression (C:/Users/valen/gcam84_repro/night/ns/src).
+          - "sabre/sabre84_engine.cpp"
+          - "sabre/sabre84_stream.cpp"   # Astrophotography: the same merge, frame by frame
+          - "sabre/sabre84_io.cpp"
+          - "sabre/sabre84_metal.mm"
+          - "sabre/cpu/rawio.cpp"
+          - "sabre/cpu/shot84.cpp"
+          - "sabre/cpu/mopt84.cpp"
+          - "sabre/cpu/select84.cpp"
+          - "sabre/cpu/gcam84_align.cpp"
+          - "sabre/cpu/unblocker84.cpp"
+          - "sabre/cpu/resolve84.cpp"
+          - "sabre/cpu/png84.cpp"
+          - "sabre/cpu/stress84.cpp"
+          - "wronski/wr84_merge.cpp"
+          - "night/*.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # Night Sight mode glue (core/nightsight84_app.h): the chain of nightsight84.exe on the app's frames.
+      - path: core/nightsight84_app.cpp
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # GCam SABRE Robustness (core/rob63s): GCam 6.3.017 SABRE's exact robustness passes on this app's frames and flow.
       # core/gcam63/sabre = the GCam 6.3 SABRE engine's own files (git f2b29a7): gpu/sb_passes.h over the GPU model

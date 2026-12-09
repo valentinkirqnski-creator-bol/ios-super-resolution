@@ -88,6 +88,11 @@ struct GcamJpegExif {
 struct GcamJpegOptions {
     float nr_luma = 0.f;     // 0 = GCam's LumaDenoise off, 1 = GCam's own strength
     float nr_chroma = 0.f;   // 0 = GCam's ChromaDenoise off, 1 = GCam's own strength
+    // GCam 8.4 Night Sight finishing (gcam84/finish/n84_finish.h night84_to_jpeg): GCam's FFCC AWB on the base frame,
+    // the Night Sight AE (ux_mode 4, night EV boost, HDR ratio limit 17.94), the AWB-method colour look. If the AWB
+    // cannot run on this base frame (e.g. a white level that is not a 10-bit scale), the normal GCam 8.4 finishing runs
+    // instead and GcamFinishInfo says why (as commit 868d09e's sabre84::finish_jpeg).
+    bool night_sight = false;
     int quality = 95;        // GCam's
     bool exif = true;        // add an Exif APP1 (exif_fields); false = the finishing's bytes untouched
     GcamJpegExif exif_fields;
@@ -98,12 +103,20 @@ struct GcamJpegOptions {
 // of the JPEG stay as they are.
 void gcam_jpeg_add_exif(std::vector<uint8_t>& jpeg, const GcamJpegExif& e);
 
-// Reads the merged LinearRaw DNG, converts it and runs the GCam 8.4 finishing (normal, not Night Sight; no RAISR).
-// stats->note gets the finishing's per-shot values. Peak memory at 48 MP: the DNG samples (290 MB) + the
-// finishing (~1.5 GB on the PC).
+// What gcam_finish_linear_dng ran.
+struct GcamFinishInfo {
+    bool night_sight = false;        // the Night Sight finishing ran
+    std::string night_fallback;      // night requested but its AWB could not run: why (the normal finishing ran)
+    float awb_gains[4] = {1, 1, 1, 1};   // Night Sight: GCam's AwbInfo gains (R, Gr, Gb, B)
+    float log_scene_brightness = 0;
+};
+
+// Reads the merged LinearRaw DNG, converts it and runs the GCam 8.4 finishing (normal, or Night Sight with
+// opt.night_sight; no RAISR). stats->note gets the finishing's per-shot values. Peak memory at 48 MP: the DNG samples
+// (290 MB) + the finishing (~1.5 GB on the PC).
 bool gcam_finish_linear_dng(const std::string& lib_path, const GcamBaseFrame& base, const std::string& dng_path,
                             const GcamJpegOptions& opt, std::vector<uint8_t>& jpeg, f84::FinishStats* stats,
-                            std::string* why);
+                            std::string* why, GcamFinishInfo* info = nullptr);
 
 // The same with the FuzeFrame finishing (core/ffinish, no Google library): our own AE + exposure-fusion tone mapping,
 // colour and sharpening tuned to look like GCam 8.4's JPEG, standard JPEG tables. Same inputs and Exif as above

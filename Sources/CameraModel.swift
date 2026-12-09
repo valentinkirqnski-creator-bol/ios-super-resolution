@@ -23,11 +23,13 @@ enum ExportFormat: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-/// Which finishing makes the JPG: FuzeFrame's own (built in, GCam-like look, no library), GCam 8.4's (needs the
-/// imported library; falls back to FuzeFrame's without it), or the standard renderer.
+/// Which finishing makes the JPG: FuzeFrame's own (built in, GCam-like look, no library), GCam 8.4's or GCam 8.4's
+/// Night Sight finishing (both need the imported library; FuzeFrame's runs without it and the save message says why),
+/// or the standard renderer. Raw values are stored in UserDefaults "JPEGFinishing": never rename them.
 enum JPEGFinishing: String, CaseIterable, Identifiable, Codable {
     case fuzeframe
     case gcam84
+    case gcam84night
     case standard
 
     var id: String { rawValue }
@@ -36,9 +38,13 @@ enum JPEGFinishing: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .fuzeframe: return "FuzeFrame"
         case .gcam84: return "GCam 8.4"
+        case .gcam84night: return "GCam 8.4 Night Sight"
         case .standard: return "Standard"
         }
     }
+
+    /// Needs the user-imported Google Camera 8.4 library.
+    var needsGcam84Library: Bool { self == .gcam84 || self == .gcam84night }
 }
 
 /// Back wide (1×), ultra-wide (0.5×), or front selfie camera.
@@ -1037,6 +1043,31 @@ final class CameraModel: NSObject, ObservableObject {
     }() {
         didSet { UserDefaults.standard.set(jpegFinishing.rawValue, forKey: "JPEGFinishing") }
     }
+    /// Night Sight mode (Settings > Night Sight, key "nightsight_mode", default off): the shutter runs Google Camera
+    /// 8.4.167's whole Night Sight shot (core/nightsight84_app.h): GCam's planner on a metering RAW frame, a bracketed
+    /// RAW capture with lens stabilisation at the planned exposures, GCam's frame selection / AWB / hot pixels / SABRE
+    /// merge and the Night Sight finishing. Needs the imported GCam 8.4 library.
+    @Published var nightSightMode: Bool = UserDefaults.standard.bool(forKey: "nightsight_mode") {
+        didSet {
+            UserDefaults.standard.set(nightSightMode, forKey: "nightsight_mode")
+            if !nightSightMode && astroMode { astroMode = false }   // Astrophotography is a Night Sight sub-mode
+        }
+    }
+    /// Astrophotography (Settings > Night Sight > Astrophotography, key "astro_mode", default off): a Night Sight
+    /// sub-mode (turning it on turns Night Sight on). GCam's planner with the tripod schedule and GCam's astro limits,
+    /// the total exposure kept with frames of at most this camera's longest exposure, merged as they arrive
+    /// (NightSightStream), sky processing in the finishing. Needs the phone on a tripod (gyro check before it starts).
+    @Published var astroMode: Bool = UserDefaults.standard.bool(forKey: "astro_mode") {
+        didSet {
+            UserDefaults.standard.set(astroMode, forKey: "astro_mode")
+            if astroMode && !nightSightMode { nightSightMode = true }
+        }
+    }
+    /// Astrophotography capture running (the viewfinder shows astroCountdown and a Cancel button).
+    @Published var astroActive = false
+    @Published var astroCountdown = ""
+    /// Last Settings > Debug: Camera Capability Probe result ("Saved probe-....txt" or why it did not run).
+    @Published var probeStatus = ""
     /// Continuous RAW ring buffer: shutter grabs recent frames (no hold-still after tap).
     @Published var zslEnabled: Bool = UserDefaults.standard.bool(forKey: "ZSLEnabled") {
         didSet {
@@ -1361,7 +1392,26 @@ final class CameraModel: NSObject, ObservableObject {
     private var previewSuspended = false
     private var exposureSyncTimer: Timer?
 
-    private enum CaptureKind { case none, burst, zsl }
+    private enum CaptureKind { case none, burst, zsl, nightMeter }
+    /// Night Sight shot in progress (session queue): the planned frames (exposure s, ISO) the brackets take, and
+    /// the planner's summary for the save message. nightBurstPending hands the burst to processBurst.
+    private var nightActive = false
+    private var nightPlan: [(exposure: Double, iso: Float)] = []
+    private var nightPlanNote = ""
+    private var nightBurstPending = false
+    /// uniqueID of the metering photo's settings: its didFinishCaptureFor must not start a bracket.
+    private var nightMeterID: Int64 = -1
+    /// Astrophotography state (session queue): this shot is astro, frames go to the bridge as they arrive, Cancel.
+    private var nightAstro = false
+    private var astroCapturing = false
+    private var astroEnded = false
+    private var astroCancelRequested = false
+    private var astroStart = Date()
+    private var astroExposure = 1.0
+    private var astroOutURL: URL?
+    private var astroJPEGURL: URL?
+    /// Camera Capability Probe (CameraProbe.swift) running: the shutter and a second probe are refused.
+    var probeRunning = false
     private enum BurstInputMode { case undecided, directRaw, dngFallback }
     private var captureKind: CaptureKind = .none
     private var burstInputMode: BurstInputMode = .undecided
@@ -2299,7 +2349,11 @@ final class CameraModel: NSObject, ObservableObject {
     // MARK: - Capture burst
 
     func captureBurst() {
-        guard !isBusy else { return }
+        guard !isBusy, !probeRunning else { return }
+        if nightSightMode {
+            captureNightSight(astro: astroMode)
+            return
+        }
         flushPendingLensSwitch()
         playShutterSound()
 
@@ -2424,6 +2478,15 @@ final class CameraModel: NSObject, ObservableObject {
             self.frameCaptureTimes.removeAll(keepingCapacity: true)
             self.burstInputMode = .undecided
             self.captureKind = .none
+            self.nightActive = false
+            self.nightBurstPending = false
+            self.nightPlan = []
+            if self.astroCapturing || self.nightAstro {
+                self.astroCapturing = false
+                self.nightAstro = false
+                self.processingQueue.async { SRBridge.abortAstro() }
+                DispatchQueue.main.async { self.astroActive = false; self.astroCountdown = "" }
+            }
             self.removeBurstDir(dir)
             self.ensureReadyBurstDir()
             self.resumeZSLAfterProcessing()
@@ -2567,6 +2630,35 @@ final class CameraModel: NSObject, ObservableObject {
             return false
         }
         cachedRawPixelFormat = rawFormat
+        // Night Sight: brackets of the planned frames (each entry its own exposure / ISO, GCam's BurstSpec clamped to
+        // this device), lens stabilisation on where bracketed capture supports it, up to
+        // maxBracketedCapturePhotoCount per bracket; the next bracket starts from didFinishCaptureFor.
+        if nightActive && !isZSL {
+            let maxN = max(1, photoOutput.maxBracketedCapturePhotoCount)
+            let n = max(1, min(maxN, currentBurstTotal - capturesRequested))
+            guard capturesRequested + n <= nightPlan.count else {
+                abortBurst("Night Sight: capture plan out of range")
+                return false
+            }
+            let items: [AVCaptureBracketedStillImageSettings] = (0..<n).map { i in
+                let p = nightPlan[capturesRequested + i]
+                return AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                    exposureDuration: CMTime(seconds: p.exposure, preferredTimescale: 1_000_000_000),
+                    iso: p.iso)
+            }
+            let bracket = AVCapturePhotoBracketSettings(rawPixelFormatType: rawFormat,
+                                                        processedFormat: nil,
+                                                        bracketedSettings: items)
+            bracket.isLensStabilizationEnabled = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+            bracket.flashMode = .off
+            bracket.photoQualityPrioritization = .speed
+            bracket.isAutoStillImageStabilizationEnabled = false
+            applyRawCaptureLimits(to: bracket)
+            applyShutterSoundSuppression(to: bracket)
+            capturesRequested += n
+            photoOutput.capturePhoto(with: bracket, delegate: self)
+            return true
+        }
         // OIS During Burst (GCam mode). iOS only lets an app turn lens stabilization
         // on explicitly for a BRACKETED capture, so the frames are taken as RAW brackets
         // of up to maxBracketedCapturePhotoCount, each element at exactly the current
@@ -2732,6 +2824,12 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func processBurst() {
+        // Night Sight: a Night Sight capture, or imported DNGs while the mode is on
+        if nightBurstPending || (nightSightMode && importedDNGs.count >= 2) {
+            nightBurstPending = false
+            processNightSight()
+            return
+        }
         let rawFrames = capturedRawFrames
         var paths = capturedDNGs.map { $0.path }
         var usingDocDNGs = false
@@ -3005,7 +3103,8 @@ final class CameraModel: NSObject, ObservableObject {
         // 8.4's (imported library; FuzeFrame's without it). Both need the merge's reference frame (metadata + raw),
         // which the bridge keeps for this burst. "Standard": the standard renderer (renderExportJPEG).
         let gcamJPEG = exportFormat == .jpg && jpegFinishing != .standard
-        SRBridge.setJPEGFinishingBuiltin(jpegFinishing != .gcam84 || !SRBridge.gcam84LibraryInstalled())
+        SRBridge.setJPEGFinishingBuiltin(!jpegFinishing.needsGcam84Library || !SRBridge.gcam84LibraryInstalled())
+        SRBridge.setJPEGFinishingNightSight(jpegFinishing == .gcam84night)
         SRBridge.setGcam84JPEGRequested(gcamJPEG)
 
         let ok: Bool
@@ -3163,6 +3262,8 @@ final class CameraModel: NSObject, ObservableObject {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_finish_\(UUID().uuidString).jpg")
         if SRBridge.exportGcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path) {
+            let label = SRBridge.gcam84LastJPEGLabel()
+            if !label.isEmpty { return (outURL, label) }
             let note = SRBridge.gcam84LastJPEGNote()
             return (outURL, note.hasPrefix("FuzeFrame") ? "FuzeFrame finishing" : "GCam 8.4 finishing")
         }
@@ -3185,7 +3286,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func saveToPhotos(url: URL, robustnessMasks: [URL], extraDNGs: [URL] = [], preview: UIImage?,
-                              burstDir: URL?, gcamJPEG: Bool = false) {
+                              burstDir: URL?, gcamJPEG: Bool = false, nightJPEG: URL? = nil, nightNote: String = "") {
         let format = exportFormat
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -3211,7 +3312,17 @@ final class CameraModel: NSObject, ObservableObject {
             var ispThumb: UIImage? = preview
             // Short note on how the JPG was made, appended to the save message.
             var jpegNote = ""
-            if format == .dng {
+            if let nj = nightJPEG, FileManager.default.fileExists(atPath: nj.path) {
+                // Night Sight: the shot's own JPEG (GCam's Night Sight finishing on the merge). JPG export saves it;
+                // DNG export saves the merge (its IFD0 preview was rendered by the SABRE engine) and the JPEG only
+                // gives the in-app thumbnail.
+                jpegNote = nightNote
+                if format == .jpg {
+                    saveURL = nj
+                    tempJPEG = nj
+                }
+                ispThumb = Self.thumbnailImage(fromFile: nj, maxSide: 1600) ?? preview
+            } else if format == .dng {
                 // DNG-only asset: embed tone-mapped JPEG SubIFD so Photos can
                 // thumbnail (ImageIO cannot decode Deflate LinearRaw IFD0), and
                 // reuse that exact render as the in-app thumbnail.
@@ -3393,6 +3504,14 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             handleZSLPhoto(photo, error: error)
             return
         }
+        if captureKind == .nightMeter {
+            handleNightMeterPhoto(photo, error: error)
+            return
+        }
+        if astroCapturing {
+            handleAstroPhoto(photo, error: error)
+            return
+        }
 
         if let error = error {
             abortBurst("Capture error: \(error.localizedDescription)")
@@ -3455,6 +3574,18 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             if let p = previewNow { self.burstPreviewThumb = p }
         }
 
+        if capturesProcessed == currentBurstTotal && nightActive {
+            let summary = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+                ? "OIS active on \(oisActiveFrames)/\(currentBurstTotal) frames"
+                : "OIS during bracketed capture not supported on this camera"
+            DispatchQueue.main.async { self.oisSummary = summary }
+            nightActive = false
+            nightBurstPending = true
+            unlockAfterBurst()
+            captureKind = .none
+            processingQueue.async { self.processBurst() }
+            return
+        }
         if capturesProcessed == currentBurstTotal {
             if tuningParams.gcam_burst_ois && tuningParams.robustness_gcam_enabled {
                 let summary = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
@@ -3526,6 +3657,14 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                      didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
         sessionQueue.async {
+            if resolvedSettings.uniqueID == self.nightMeterID { return }   // Night Sight's metering frame
+            if self.astroCapturing {
+                if error != nil { self.astroCancelRequested = true }   // keep what was merged so far
+                if self.astroCancelRequested {
+                    if self.capturesProcessed >= self.capturesRequested { self.endAstroCapture() }
+                    return
+                }
+            }
             if self.captureKind == .burst {
                 if error == nil, self.capturesRequested < self.currentBurstTotal {
                     _ = self.captureNextRaw(isZSL: false)
@@ -3546,6 +3685,416 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
     }
 }
 
+// MARK: - Night Sight mode (Settings > Night Sight)
+//
+// Shutter -> one metering RAW frame at the current exposure -> GCam 8.4.167's Night Sight planner on it (our exact
+// Night Sight AE gives the scene's TETs, as nightsight84 --plan-from-dng; gyro speed = motion / tripod input) ->
+// bracketed RAW capture of the planned frames (each entry its own exposure / ISO, lens stabilisation on, as many
+// brackets as needed) -> SRBridge.processNightSightRawFrames (frame selection, GCam AWB, hot pixels, GCam 8.4 SABRE,
+// Night Sight finishing) -> Photos. Everything Google's is read from the imported library; without it the shot is
+// refused with the reason.
+
+extension CameraModel {
+    func captureNightSight(astro: Bool = false) {
+        guard SRBridge.gcam84LibraryInstalled() else {
+            statusText = (astro ? "Astrophotography" : "Night Sight")
+                + " needs the Google Camera 8.4 library: Settings > JPEG Finishing > Import"
+            return
+        }
+        if astro {
+            // GCam's tripod rule: the phone must be still before the long capture starts (mean gyro speed over the last
+            // second below the library's 0.0025 rad/s)
+            guard let w = gyroTracker.meanAngularSpeed(window: 1.0) else {
+                statusText = "Astrophotography: no gyro data yet, try again"
+                return
+            }
+            if w >= 0.0025 {
+                statusText = String(format: "Keep the phone still / use a tripod (%.4f rad/s)", w)
+                return
+            }
+        }
+        flushPendingLensSwitch()
+        playShutterSound()
+        isBusy = true
+        isCapturing = true
+        isProcessing = false
+        progress = 0
+        captureFraction = 0
+        burstPreviewThumb = nil
+        statusText = "Night Sight: metering\u{2026}"
+        sessionQueue.async(qos: .userInteractive) {
+            self.pipelineBusy = true
+            self.pauseZSLForProcessing()
+            if self.cachedRawPixelFormat == nil {
+                self.cachedRawPixelFormat = self.photoOutput.availableRawPhotoPixelFormatTypes.first
+            }
+            guard let rawFormat = self.cachedRawPixelFormat else {
+                self.abortBurst("Night Sight: RAW capture is not supported on this camera")
+                return
+            }
+            self.ensureReadyBurstDir()
+            guard let dir = self.readyBurstDir else {
+                self.abortBurst("Could not create capture folder")
+                return
+            }
+            self.burstDir = dir
+            self.readyBurstDir = nil
+            self.capturedRawFrames.removeAll(keepingCapacity: true)
+            self.capturedDNGs.removeAll(keepingCapacity: true)
+            self.frameCaptureTimes.removeAll(keepingCapacity: true)
+            self.burstInputMode = .undecided
+            self.capturesRequested = 0
+            self.capturesProcessed = 0
+            self.currentBurstTotal = 1
+            self.oisActiveFrames = 0
+            self.pendingBurstPreview = nil
+            self.nightPlan = []
+            self.nightPlanNote = ""
+            self.nightBurstPending = false
+            self.nightActive = true
+            self.nightAstro = astro
+            self.astroCapturing = false
+            self.zslCapturing = false
+            self.captureKind = .nightMeter
+            // the metering frame: one RAW photo at the camera's current exposure (+ a small preview for the thumbnail)
+            let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
+            settings.flashMode = .off
+            settings.photoQualityPrioritization = .speed
+            settings.isAutoStillImageStabilizationEnabled = false
+            if let fmt = settings.availablePreviewPhotoPixelFormatTypes.first {
+                settings.previewPhotoFormat = [kCVPixelBufferPixelFormatTypeKey as String: fmt,
+                                               kCVPixelBufferWidthKey as String: 320,
+                                               kCVPixelBufferHeightKey as String: 320]
+            }
+            self.applyRawCaptureLimits(to: settings)
+            self.applyShutterSoundSuppression(to: settings)
+            self.nightMeterID = settings.uniqueID
+            self.photoOutput.capturePhoto(with: settings, delegate: self)
+        }
+    }
+
+    /// The metering frame arrived (photo delegate queue): plan the burst off the session queue, then capture it.
+    func handleNightMeterPhoto(_ photo: AVCapturePhoto, error: Error?) {
+        if let error = error {
+            abortBurst("Night Sight metering failed: \(error.localizedDescription)")
+            return
+        }
+        guard let dir = burstDir else {
+            abortBurst("Night Sight: no capture folder")
+            return
+        }
+        let url = dir.appendingPathComponent("nightsight_meter.raw16")
+        guard let frame = autoreleasepool(invoking: { rawFrameDictionary(from: photo, writingTo: url) }) else {
+            try? FileManager.default.removeItem(at: url)
+            abortBurst("Night Sight: the metering frame has no usable RAW data")
+            return
+        }
+        if pendingBurstPreview == nil, let pb = photo.previewPixelBuffer {
+            let ci = CIImage(cvPixelBuffer: pb)
+            if let cg = Self.thumbCIContext.createCGImage(ci, from: ci.extent) {
+                pendingBurstPreview = UIImage(cgImage: cg, scale: 1,
+                                              orientation: cameraSelection == .front ? .leftMirrored : .right)
+            }
+        }
+        captureKind = .none
+        let width = (frame["width"] as? NSNumber)?.doubleValue ?? 4032
+        sessionQueue.async {
+            guard let d = self.device else {
+                try? FileManager.default.removeItem(at: url)
+                self.abortBurst("Night Sight: no camera")
+                return
+            }
+            let fmt = d.activeFormat
+            let minE = CMTimeGetSeconds(fmt.minExposureDuration)
+            let maxE = CMTimeGetSeconds(fmt.maxExposureDuration)
+            let fov = Double(fmt.videoFieldOfView) * .pi / 180.0
+            let focalPx = fov > 0 ? (width * 0.5) / tan(fov * 0.5) : 0
+            let gyro = self.gyroTracker.meanAngularSpeed(window: 0.5) ?? -1
+            let minISO = fmt.minISO, maxISO = fmt.maxISO
+            let astro = self.nightAstro
+            DispatchQueue.main.async { self.statusText = "Night Sight: planning\u{2026}" }
+            self.processingQueue.async {
+                let plan = SRBridge.planNightSight(withMeteringFrame: frame, gyroRadPerSec: gyro,
+                                                   minExposure: minE, maxExposure: maxE,
+                                                   minISO: minISO, maxISO: maxISO, focalPx: focalPx,
+                                                   astro: astro)
+                try? FileManager.default.removeItem(at: url)
+                self.sessionQueue.async { self.startNightSightBursts(plan) }
+            }
+        }
+    }
+
+    /// Session queue: the planner's frames -> bracketed RAW captures (captureNextRaw's Night Sight branch).
+    private func startNightSightBursts(_ plan: [String: Any]) {
+        guard nightActive else { return }   // aborted meanwhile
+        let ok = (plan["ok"] as? NSNumber)?.boolValue ?? false
+        let entries = (plan["frames"] as? [Any]) ?? []
+        var frames: [(exposure: Double, iso: Float)] = []
+        for e in entries {
+            guard let d = e as? [String: Any],
+                  let ex = (d["exposure"] as? NSNumber)?.doubleValue,
+                  let iso = (d["iso"] as? NSNumber)?.floatValue else { continue }
+            frames.append((ex, iso))
+        }
+        guard ok, !frames.isEmpty, frames.count == entries.count else {
+            let why = (plan["why"] as? String) ?? "the planner produced no frames"
+            abortBurst("Night Sight: \(why)")
+            return
+        }
+        nightPlan = frames
+        nightPlanNote = (plan["note"] as? String) ?? ""
+        CrashLog.breadcrumb(nightPlanNote)
+        currentBurstTotal = frames.count
+        capturesRequested = 0
+        capturesProcessed = 0
+        oisActiveFrames = 0
+        captureKind = .burst
+        let seconds = frames.reduce(0.0) { $0 + $1.exposure }
+        let n = frames.count
+        if nightAstro {
+            // frames go to the streaming merge as they arrive (the bridge keeps the first 8, then merges each one)
+            guard let dir = burstDir else {
+                abortBurst("Astrophotography: no capture folder")
+                return
+            }
+            let out = dir.appendingPathComponent("astro.dng")
+            let jpg = dir.appendingPathComponent("astro_\(UUID().uuidString).jpg")
+            let err = SRBridge.beginAstro(withPlannedFrames: n, prefixFrames: 8, toPath: out.path, jpegPath: jpg.path)
+            if !err.isEmpty {
+                abortBurst("Astrophotography: " + err)
+                return
+            }
+            astroOutURL = out
+            astroJPEGURL = jpg
+            astroCapturing = true
+            astroEnded = false
+            astroCancelRequested = false
+            astroStart = Date()
+            astroExposure = frames.first?.exposure ?? 1.0
+            let text = astroCountdownText(done: 0, total: n)
+            DispatchQueue.main.async {
+                self.astroActive = true
+                self.astroCountdown = text
+                self.statusText = self.nightPlanNote
+            }
+        }
+        DispatchQueue.main.async {
+            if !self.nightAstro {
+                self.statusText = String(format: "Night Sight: hold still \u{00B7} %d frames, %.1f s", n, seconds)
+            }
+        }
+        // focus and white balance stay where they are for the burst; each bracket entry carries its own exposure
+        if let d = device, (try? d.lockForConfiguration()) != nil {
+            if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
+            if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
+            d.unlockForConfiguration()
+        }
+        captureNextRaw(isZSL: false)
+        ensureReadyBurstDir()
+    }
+
+    /// Processing queue: the Night Sight chain on the captured frames (or on imported DNGs while the mode is on).
+    func processNightSight() {
+        let rawFrames = capturedRawFrames
+        let usingImports = rawFrames.count < 2 && importedDNGs.count >= 2
+        let dngPaths: [String] = usingImports ? importedDNGs.map { $0.path }.sorted() : capturedDNGs.map { $0.path }
+        let capturedFiles = capturedDNGs
+        let rawInputPaths = rawFrames.compactMap { $0["path"] as? String }
+        let burstDir = self.burstDir
+        let dir = burstDir ?? FileManager.default.temporaryDirectory
+        let outURL = dir.appendingPathComponent("nightsight.dng")
+        let jpgURL = dir.appendingPathComponent("nightsight_\(UUID().uuidString).jpg")
+        CrashLog.breadcrumb("processNightSight: " + (usingImports ? "import" : "capture")
+                            + ", frames \(max(rawFrames.count, dngPaths.count)), format \(exportFormat)")
+        DispatchQueue.main.async {
+            self.isCapturing = false
+            self.isProcessing = true
+            self.statusText = "Night Sight: processing\u{2026}"
+            self.progress = 0.15
+        }
+        lastPipelineError = ""
+        let progressBlock: (String, Float) -> Void = { [weak self] _, frac in
+            DispatchQueue.main.async { self?.progress = 0.15 + frac * 0.85 }
+        }
+        var preview: UIImage?
+        let ok = SRBridge.processNightSightRawFrames(rawFrames, dngPaths: dngPaths, toPath: outURL.path,
+                                                     jpegPath: jpgURL.path, progress: progressBlock,
+                                                     previewImage: &preview)
+        let note = SRBridge.nightSightLastNote()
+        CrashLog.breadcrumb("Night Sight: " + note + "\n" + SRBridge.nightSightLastLog())
+        capturedRawFrames.removeAll()
+        capturedDNGs.removeAll()
+        for u in capturedFiles { try? FileManager.default.removeItem(at: u) }
+        for p in rawInputPaths { try? FileManager.default.removeItem(atPath: p) }
+        if ok {
+            let label = note.contains("< 6 frames")
+                ? "GCam 8.4 Night Sight (< 6 frames: SABRE, GCam would use its HDR+ merge)"
+                : "GCam 8.4 Night Sight"
+            saveToPhotos(url: outURL, robustnessMasks: [], preview: preview, burstDir: burstDir,
+                         gcamJPEG: false, nightJPEG: jpgURL, nightNote: label)
+        } else {
+            removeBurstDir(burstDir)
+            self.burstDir = nil
+            finish(success: false, message: "Night Sight: " + (note.isEmpty ? "processing failed" : note))
+        }
+    }
+
+    // MARK: - Astrophotography
+
+    /// "Astrophotography · 37 / 192 frames · 2:35 left" (remaining = remaining frames x the measured time per frame,
+    /// or x the exposure before the first frame).
+    private func astroCountdownText(done: Int, total: Int) -> String {
+        let elapsed = Date().timeIntervalSince(astroStart)
+        let per = done > 0 ? elapsed / Double(done) : astroExposure
+        let left = max(0, Int((Double(total - done) * per).rounded()))
+        return String(format: "Astrophotography \u{00B7} %d / %d frames \u{00B7} %d:%02d left", done, total, left / 60, left % 60)
+    }
+
+    /// One astro frame (photo delegate queue): to a .raw16 file, handed to the streaming merge on the processing queue
+    /// (the bridge deletes the file once merged); never kept in memory.
+    func handleAstroPhoto(_ photo: AVCapturePhoto, error: Error?) {
+        if error == nil, photo.isRawPhoto, let dir = burstDir {
+            let url = dir.appendingPathComponent("astro_\(capturesProcessed).raw16")
+            if let frame = autoreleasepool(invoking: { rawFrameDictionary(from: photo, writingTo: url) }) {
+                processingQueue.async { _ = SRBridge.astroAddFrame(frame) }
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        } else if let error = error {
+            CrashLog.breadcrumb("Astrophotography frame \(capturesProcessed): \(error.localizedDescription)")
+        }
+        if photo.lensStabilizationStatus == .active { oisActiveFrames += 1 }
+        capturesProcessed += 1
+        let done = capturesProcessed, total = currentBurstTotal
+        let text = astroCountdownText(done: done, total: total)
+        DispatchQueue.main.async {
+            self.astroCountdown = text
+            self.captureFraction = Double(done) / Double(max(1, total))
+            self.progress = Float(done) / Float(max(1, total)) * 0.15
+        }
+        if capturesProcessed >= currentBurstTotal ||
+            (astroCancelRequested && capturesProcessed >= capturesRequested) {
+            sessionQueue.async { self.endAstroCapture() }
+        }
+    }
+
+    /// Settings-free Cancel (viewfinder button): no further brackets; the frames merged so far are finished and saved.
+    func cancelAstro() {
+        sessionQueue.async {
+            guard self.astroCapturing else { return }
+            self.astroCancelRequested = true
+            if self.capturesProcessed >= self.capturesRequested { self.endAstroCapture() }
+        }
+    }
+
+    /// Session queue, once: the capture is over (complete, cancelled or a capture error) -> finish on the processing
+    /// queue, after every queued frame.
+    private func endAstroCapture() {
+        guard astroCapturing, !astroEnded else { return }
+        astroEnded = true
+        astroCapturing = false
+        nightActive = false
+        nightAstro = false
+        let n = capturesProcessed, total = currentBurstTotal, ois = oisActiveFrames
+        let summary = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+            ? "OIS active on \(ois)/\(n) frames"
+            : "OIS during bracketed capture not supported on this camera"
+        DispatchQueue.main.async {
+            self.oisSummary = summary
+            self.astroCountdown = n < total ? "Finishing \(n) of \(total) frames\u{2026}" : "Finishing\u{2026}"
+        }
+        unlockAfterBurst()
+        captureKind = .none
+        processingQueue.async { self.processAstroFinish(captured: n, planned: total) }
+    }
+
+    /// Processing queue: normalise / resolve / Night Sight finishing with sky processing -> Photos.
+    private func processAstroFinish(captured: Int, planned: Int) {
+        let burstDir = self.burstDir
+        DispatchQueue.main.async {
+            self.isCapturing = false
+            self.isProcessing = true
+            self.statusText = "Astrophotography: finishing\u{2026}"
+            self.progress = 0.85
+        }
+        lastPipelineError = ""
+        let progressBlock: (String, Float) -> Void = { [weak self] _, frac in
+            DispatchQueue.main.async { self?.progress = 0.85 + frac * 0.15 }
+        }
+        let merged = SRBridge.astroFramesMerged()
+        var preview: UIImage?
+        let ok = SRBridge.finishAstro(withProgress: progressBlock, previewImage: &preview)
+        let note = SRBridge.nightSightLastNote()
+        CrashLog.breadcrumb("Astrophotography: " + note + "\n" + SRBridge.nightSightLastLog())
+        DispatchQueue.main.async { self.astroActive = false; self.astroCountdown = "" }
+        if ok, let out = astroOutURL {
+            let label = "GCam 8.4 Astrophotography (\(merged) of \(planned) frames" + (captured < planned ? ", cancelled)" : ")")
+            saveToPhotos(url: out, robustnessMasks: [], preview: preview, burstDir: burstDir,
+                         gcamJPEG: false, nightJPEG: astroJPEGURL, nightNote: label)
+        } else {
+            removeBurstDir(burstDir)
+            self.burstDir = nil
+            finish(success: false, message: "Astrophotography: " + (note.isEmpty ? "processing failed" : note))
+        }
+    }
+
+    // MARK: - Debug: Camera Capability Probe
+
+    /// Settings > Debug: Camera Capability Probe > Run Probe. Refused while a burst (or another probe) runs. Runs on
+    /// the camera queue (the UI stays live), restores the session afterwards, writes
+    /// Documents/CameraProbe/probe-<yyyyMMdd-HHmmss>.txt and reports "Saved probe-....txt" in probeStatus.
+    func runCapabilityProbe() {
+        guard !isBusy, !probeRunning else {
+            probeStatus = "Busy: a burst or a probe is running; try again when it has finished"
+            return
+        }
+        probeRunning = true
+        isBusy = true
+        probeStatus = "Probing\u{2026} (about a minute; the timing test takes 1 s exposures)"
+        let motion = CameraProbe.MotionInfo(
+            deviceMotionAvailable: gyroTracker.isDeviceMotionAvailable,
+            deviceMotionActive: gyroTracker.isDeviceMotionActive,
+            gyroAvailable: gyroTracker.isGyroAvailable,
+            requestedIntervalSeconds: gyroTracker.requestedIntervalSeconds,
+            measuredRateHz: gyroTracker.measuredRate()?.hz,
+            bufferedSamples: gyroTracker.measuredRate()?.samples ?? 0,
+            meanAngularSpeed: gyroTracker.meanAngularSpeed(window: 1.0))
+        sessionQueue.async {
+            if self.pipelineBusy {
+                DispatchQueue.main.async {
+                    self.probeRunning = false
+                    self.isBusy = false
+                    self.probeStatus = "Busy: a burst is still being processed"
+                }
+                return
+            }
+            self.pipelineBusy = true
+            self.pauseZSLForProcessing()
+            let probe = CameraProbe(session: self.session, photoOutput: self.photoOutput,
+                                    currentInput: self.videoInput,
+                                    rawFormat: self.cachedRawPixelFormat
+                                        ?? self.photoOutput.availableRawPhotoPixelFormatTypes.first,
+                                    configure: { s in
+                                        self.applyRawCaptureLimits(to: s)
+                                        self.applyShutterSoundSuppression(to: s)
+                                    })
+            let result = probe.run(motion: motion)
+            // the camera as the app had it: its input (run() restores it), the RAW limits and modes
+            self.configureRawCaptureLimits()
+            self.refreshExposureRange()
+            self.applyDefaultDeviceModes()
+            self.pipelineBusy = false
+            self.resumeZSLAfterProcessing()
+            if self.isAppActive && !self.previewSuspended { self.startPreviewIfNeeded() }
+            DispatchQueue.main.async {
+                self.probeRunning = false
+                self.isBusy = false
+                self.probeStatus = result
+            }
+        }
+    }
+}
+
 // MARK: - Gyro-seeded pre-alignment (IMU sensor fusion)
 //
 // Buffers device attitude (CMDeviceMotion) while the capture session is live and,
@@ -3558,7 +4107,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
 // still validates against the image), so a miscalibration degrades gracefully.
 final class GyroTracker {
     private let motion = CMMotionManager()
-    private var samples: [(t: Double, q: CMQuaternion)] = []
+    private var samples: [(t: Double, q: CMQuaternion, w: CMRotationRate)] = []
     private let lock = NSLock()
     private let maxSamples = 2000   // ~10s at 200Hz; bounded ring
 
@@ -3577,7 +4126,7 @@ final class GyroTracker {
             guard let self = self, let dm = dm else { return }
             let att = dm.attitude.quaternion
             self.lock.lock()
-            self.samples.append((dm.timestamp, att))
+            self.samples.append((dm.timestamp, att, dm.rotationRate))
             if self.samples.count > self.maxSamples {
                 self.samples.removeFirst(self.samples.count - self.maxSamples)
             }
@@ -3586,6 +4135,47 @@ final class GyroTracker {
     }
 
     func stop() { motion.stopDeviceMotionUpdates() }
+
+    var isDeviceMotionAvailable: Bool { motion.isDeviceMotionAvailable }
+    var isDeviceMotionActive: Bool { motion.isDeviceMotionActive }
+    var isGyroAvailable: Bool { motion.isGyroAvailable }
+    var requestedIntervalSeconds: Double { motion.deviceMotionUpdateInterval }
+
+    /// Mean angular speed (rad/s) over the last `window` seconds from CMDeviceMotion.rotationRate (bias-corrected
+    /// gyro). The rate vectors are first averaged in bins of `bin` samples (~50 ms at 200 Hz) so the gyro's white noise
+    /// does not read as motion; the mean of the bins' magnitudes is returned. nil without samples (Night Sight's tripod /
+    /// motion input; GCam compares its gyro speed with 0.0025 rad/s).
+    func meanAngularSpeed(window: Double = 0.5, bin: Int = 10) -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard let last = samples.last else { return nil }
+        var recent: [CMRotationRate] = []
+        for s in samples.reversed() {
+            if last.t - s.t > window { break }
+            recent.append(s.w)
+        }
+        guard !recent.isEmpty else { return nil }
+        let b = max(1, bin)
+        var sum = 0.0
+        var bins = 0
+        var i = 0
+        while i < recent.count {
+            let j = min(recent.count, i + b)
+            var x = 0.0, y = 0.0, z = 0.0
+            for k in i..<j { x += recent[k].x; y += recent[k].y; z += recent[k].z }
+            let n = Double(j - i)
+            sum += ((x / n) * (x / n) + (y / n) * (y / n) + (z / n) * (z / n)).squareRoot()
+            bins += 1
+            i = j
+        }
+        return sum / Double(bins)
+    }
+
+    /// Measured update rate (Hz) over the buffered samples, and how many there are.
+    func measuredRate() -> (hz: Double, samples: Int)? {
+        lock.lock(); defer { lock.unlock() }
+        guard samples.count >= 2, let a = samples.first, let b = samples.last, b.t > a.t else { return nil }
+        return (Double(samples.count - 1) / (b.t - a.t), samples.count)
+    }
 
     private func attitude(at t: Double) -> CMQuaternion? {
         lock.lock(); defer { lock.unlock() }

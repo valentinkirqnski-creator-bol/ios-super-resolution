@@ -18,13 +18,23 @@ namespace {
 struct NightScope {            // night switches on for the duration of one finishing call
     NightScope(const NightAwb& a) {
         NightOptions& o = night_options();
+        const bool sky = o.sky;
+        const char* dump = o.sky_dump_dir;
         o = NightOptions();
+        o.sky = sky;                    // per-call request (night84 --sky), kept
+        o.sky_dump_dir = dump;
         o.night = true;
         std::memcpy(o.wb, a.gains, 16);
         std::memcpy(o.ccm, a.ccm, 36);
         o.wb_method = a.method;
     }
-    ~NightScope() { night_options() = NightOptions(); }
+    ~NightScope() {
+        const bool sky = night_options().sky;
+        const char* dump = night_options().sky_dump_dir;
+        night_options() = NightOptions();
+        night_options().sky = sky;
+        night_options().sky_dump_dir = dump;
+    }
 };
 }  // namespace
 
@@ -41,7 +51,7 @@ bool night84_to_jpeg(const std::string& lib_path, const ShotMeta& meta, const ui
     if (awb_out) *awb_out = awb;
     if (!awb.ok) { err = "AWB failed"; return false; }
     NightScope scope(awb);
-    return finish84_to_jpeg(lib_path, meta, merge_rgb, jpeg, err, stats, rgb8_out);
+    return finish84_to_jpeg_night(lib_path, meta, merge_rgb, jpeg, err, stats, rgb8_out);
 }
 
 bool night84_frp(const std::string& lib_path, const ShotMeta& meta, const NightAwb& awb, uint8_t blob[0xb10],

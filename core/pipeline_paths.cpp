@@ -1382,9 +1382,10 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     }
     // "GCam 6.3 Alignment (exact)" (Config::gcam63_align_enabled): only with the GCam robustness (rob63s). The comparison
     // frames' flow is then GCam 6.3's own aligner's (rob63s::align_frame) and reaches the robustness and the merge as GCam
-    // 6.3's flow texture, so everything that reads THIS app's tile flow or seeds this app's aligner is pinned off: the
-    // per-frame grid offset (GCam 6.3 has none), the flow refinements, flow consensus / FB confidence, the NN mask
-    // refiners and the global pre-alignment warps.
+    // 6.3's flow texture, so everything that reads THIS app's tile flow or seeds this app's aligner is pinned off: this
+    // app's own per-frame grid offset mechanism (the 6.3 path ALWAYS applies GCam 8.4's grid jitter itself, in the 6.3
+    // aligner and the frame's flow_scale_offset: rob63s::align_frame), the flow refinements, flow consensus / FB
+    // confidence, the NN mask refiners and the global pre-alignment warps.
 #if !defined(__APPLE__)
     // PC verification (environment variable ROB63S_INJECT_DIR): the same path, the 6.3 engine's exported flow textures
     // in place of the aligner's output (rob63s::inject_flow)
@@ -2376,7 +2377,14 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                     asrc = &ahost;
                 }
 #endif
-                a_ok = rob63s::align_frame(*asrc, *ref_stats.rob63s, work, flow, &awhy, &a_ms);
+                // GCam 8.4's per-frame grid jitter, always, by the frame's position among the comparison frames (8.4:
+                // frame index, base 0). PC verification only: environment variable ROB63S_JITTER0 = no jitter
+                // (GCam 6.3's own alignment exactly).
+                int jitter_index = pos + 1;
+#if !defined(__APPLE__)
+                if (std::getenv("ROB63S_JITTER0")) jitter_index = 0;
+#endif
+                a_ok = rob63s::align_frame(*asrc, *ref_stats.rob63s, work, flow, &awhy, &a_ms, jitter_index);
             }
             if (!a_ok) {
                 report("Error: GCam 6.3 Alignment failed on frame " + std::to_string(k + 1) + ": " +
@@ -2385,8 +2393,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 return Image();
             }
             prof_add_cpu("comp:align63", a_ms);
-            std::fprintf(stderr, "[rob63s] frame %d: GCam 6.3 alignment %.1f ms (flow texture %dx%d)\n", k + 1, a_ms,
-                         flow.gcam_tw, flow.gcam_th);
+            std::fprintf(stderr, "[rob63s] frame %d: GCam 6.3 alignment %.1f ms (flow texture %dx%d, fso.zw %.9g %.9g)\n",
+                         k + 1, a_ms, flow.gcam_tw, flow.gcam_th, (double)flow.gcam_fso[2], (double)flow.gcam_fso[3]);
         } else if (ao_x != 0 || ao_y != 0) {
             auto shifted = [&](const Image& in) {
                 Image o(in.h, in.w, 1);

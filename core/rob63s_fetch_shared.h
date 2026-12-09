@@ -11,9 +11,10 @@
 //   r[GW*GH + 2 ...]          65281 floats          filtered unorm8 value of q (SB_ALU_UNORM8)
 //   then OW floats, then OH floats                  fixed-point coordinate q = i0 * 256 + k of each output column / row
 //                                                   (sb_fixcoord(frag_tc(x, OW), GW)), stored as exact floats
-//   with GCam 6.3's aligner (Config::gcam63_align_enabled; rob63s::tail_has_texel) then OW floats, then OH floats:
+//   with GCam 6.3's aligner (Config::gcam63_align_enabled; per frame, rob63s::texel_tail) then OW floats, then OH floats:
 //                                                   the flow-texture texel column / row GCam 6.3's merge shader reads
-//                                                   at each output column / row (sb_merge_pixel:
+//                                                   at each output column / row through THIS frame's flow_scale_offset
+//                                                   (its grid jitter; sb_merge_pixel:
 //                                                   sb_nearest_index(sb_mad(frag_tc(x, OW), fso.x, fso.z), tw), y alike)
 #pragma once
 

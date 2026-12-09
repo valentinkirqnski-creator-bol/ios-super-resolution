@@ -264,6 +264,22 @@ struct CameraView: View {
                         .padding(.horizontal, 16)
                         .allowsHitTesting(false)
                 }
+                if cam.astroActive {
+                    // Astrophotography: countdown + Cancel (keeps and finishes the frames merged so far)
+                    HStack(spacing: 12) {
+                        Text(cam.astroCountdown)
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                        Button("Cancel") { cam.cancelAstro() }
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.orange)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 7)
+                    .background(Capsule().fill(Color.black.opacity(0.6)))
+                    .padding(.horizontal, 16)
+                }
                 Spacer(minLength: 0)
             }
             .padding(.top, 8)
@@ -1308,9 +1324,13 @@ struct CameraView: View {
             Picker("Finishing", selection: $cam.jpegFinishing) {
                 ForEach(JPEGFinishing.allCases) { f in Text(f.label).tag(f) }
             }
-            .pickerStyle(.segmented)
-            Text("FuzeFrame (default): our own finishing, built in, no library: our auto-exposure, HDR tone mapping by exposure fusion, colour and sharpening, tuned to look like Google Camera 8.4's JPEG (not bit-exact). GCam 8.4: our reproduction of Google Camera 8.4.167's finishing, byte for byte, with its denoising off; needs the library below (FuzeFrame's finishing is used without it). Standard: the app's previous renderer. 12 MP at 12MP, 48 MP at 48MP; DNG output is not affected.")
+            .pickerStyle(.menu)
+            Text("FuzeFrame (default): our own finishing, built in, no library: our auto-exposure, HDR tone mapping by exposure fusion, colour and sharpening, tuned to look like Google Camera 8.4's JPEG (not bit-exact). GCam 8.4: our reproduction of Google Camera 8.4.167's finishing, byte for byte, with its denoising off. GCam 8.4 Night Sight: Google Camera 8.4.167's Night Sight finishing on this app's merge, byte for byte: Google's learned white balance (FFCC) on the shot's base frame, the night auto-exposure (night exposure boost, HDR ratio up to 17.94), the night colour look, GCam's own denoising, tone mapping and sharpening. Both GCam options need the library below; without it FuzeFrame's finishing is used and the save message says why. Standard: the app's previous renderer. 12 MP at 12MP, 48 MP at 48MP; DNG output is not affected. (Night Sight mode above always makes its own Night Sight JPEG.)")
                 .font(.footnote).foregroundColor(.secondary)
+            if cam.jpegFinishing.needsGcam84Library && !gcam84LibraryOK {
+                Text("\(cam.jpegFinishing.label) needs the Google Camera 8.4 library: import it below. Until then JPGs use the FuzeFrame finishing.")
+                    .font(.footnote).foregroundColor(.orange)
+            }
             Button("Import Google Camera 8.4 library\u{2026}") { showGcam84LibImporter = true }
                 .fileImporter(isPresented: $showGcam84LibImporter,
                               allowedContentTypes: [.data, .item],
@@ -1333,6 +1353,35 @@ struct CameraView: View {
         }
     }
 
+    /// Night Sight mode: GCam 8.4.167's whole Night Sight shot (CameraModel.captureNightSight).
+    private var nightSightSection: some View {
+        Section(header: Text("Night Sight")) {
+            Toggle("Night Sight", isOn: $cam.nightSightMode)
+            Text("The shutter takes a Google Camera 8.4 Night Sight photo: one RAW frame is metered with GCam's Night Sight auto-exposure, Google's shot planner chooses how many frames and their exposure and gain (from the scene brightness, the hand shake the gyro measures, and a tripod schedule when the phone is still), the frames are captured as RAW brackets with optical stabilisation on, then GCam's frame selection, white balance (FFCC), hot-pixel removal, SABRE merge and Night Sight finishing make the photo. Each frame is limited to this camera's longest exposure (1 s on iPhone 15) and highest ISO. Needs the imported Google Camera 8.4 library (JPEG Finishing below). JPG saves the Night Sight JPEG, DNG saves the merge. Zoom crops and the 12MP/48MP choice do not apply: Night Sight is the full 12 MP frame of the current lens.")
+                .font(.footnote).foregroundColor(.secondary)
+            if cam.nightSightMode && !gcam84LibraryOK {
+                Text("Night Sight needs the Google Camera 8.4 library: import it in JPEG Finishing below. Until then the shutter refuses Night Sight shots.")
+                    .font(.footnote).foregroundColor(.orange)
+            }
+            Toggle("Astrophotography", isOn: $cam.astroMode)
+            Text("A Night Sight mode for the night sky: put the phone on a tripod or a steady surface (the shutter checks the gyro and refuses while the phone moves). Google's planner with its tripod schedule asks for up to 15 exposures of up to 16 s (Google Camera's astrophotography limits); this camera's longest exposure is 1 s, so the same total exposure is taken as more frames (up to 4 minutes), merged one by one as they arrive (SABRE). A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening and sky denoising). Turns Night Sight on. Needs the imported Google Camera 8.4 library.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
+    /// Debug: what this phone's cameras can do (CameraProbe.swift).
+    private var cameraProbeSection: some View {
+        Section(header: Text("Debug: Camera Capability Probe")) {
+            Text("Lists every back camera and format (sizes, exposure and ISO ranges, RAW formats, bracket limits, stabilisation), and times RAW brackets of 1 s and 1/15 s at ISO 100 and the highest ISO, with optical stabilisation on and off (about a minute; nothing is saved to Photos). Hold the phone still. The report is saved to Files > On My iPhone > FuzeFrame > CameraProbe.")
+                .font(.footnote).foregroundColor(.secondary)
+            Button("Run Probe") { cam.runCapabilityProbe() }
+                .disabled(cam.isBusy || cam.probeRunning)
+            if !cam.probeStatus.isEmpty {
+                Text(cam.probeStatus).font(.footnote).foregroundColor(.secondary)
+            }
+        }
+    }
+
     /// Where the crash / kill reports, the activity log and the console output are (CrashLog).
     private var crashLogSection: some View {
         Section(header: Text("Debug: Crash Logs")) {
@@ -1352,8 +1401,10 @@ struct CameraView: View {
                     Section(header: Text("Camera")) {
                         Toggle("Shutter Sound", isOn: $cam.shutterSoundEnabled)
                     }
+                    nightSightSection
                     gcam84JPEGSection
                     crashLogSection
+                    cameraProbeSection
                 }
                 Section(header: Text("Unlimited Shooting")) {
                     if store.isUnlocked {
@@ -1438,7 +1489,7 @@ struct CameraView: View {
 
                 Section(header: Text("Motion Model")) {
                     Toggle("Per-frame Grid Offset", isOn: $cam.tuningParams.align_grid_offset_enabled)
-                    Text("On by default. As Google Camera: every frame's alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables, as a fraction of the tile: GCam's exact offsets at 16 px, the same fraction of a 32 or 64 px tile), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). For the full-resolution FFT alignment (the default). Works with the standard robustness and with GCam SABRE Robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on, and while GCam 6.3 Alignment (exact) is on (GCam 6.3 has no grid offset).")
+                    Text("On by default. As Google Camera: every frame's alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables, as a fraction of the tile: GCam's exact offsets at 16 px, the same fraction of a 32 or 64 px tile), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). For the full-resolution FFT alignment (the default). Works with the standard robustness and with GCam SABRE Robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on. While GCam 6.3 Alignment (exact) is on, this setting does not apply: that path always shifts each frame's grid by GCam 8.4's offsets itself.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("GCam SABRE Robustness (exact)", isOn: $cam.tuningParams.robustness_gcam_enabled)
                     Text("""
@@ -1463,7 +1514,7 @@ struct CameraView: View {
                         Text("GCam 6.3's variance-loss guard: on tiles whose motion is irregular, where most of the reference's detail is fine, repeated texture (which block matching can lock onto at the wrong period), it lowers the comparison frame's weight. On = exactly GCam 6.3 (which always runs it). Off = the rejection mask without it, so fine repeated texture under irregular motion is rejected less.")
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("GCam 6.3 Alignment (exact)", isOn: $cam.tuningParams.gcam63_align)
-                        Text("Aligns the frames with GCam 6.3's own aligner instead of this app's: a half-resolution grey from a 3×3 tent over the Bayer quad sums, a pyramid of block matching and Lucas-Kanade steps on 16, 32 or 64 grey-pixel tiles chosen by GCam's SNR rule (the Alignment Tile Size setting does not apply while this is on), on GCam's tile grid with no per-frame grid offset. The robustness and the merge then use 6.3's flow exactly as GCam 6.3 does, so the masks equal GCam 6.3's end to end (alignment, rejection, dilate, the merge's weight and motion reads). Runs on the CPU, as in GCam. Options that need this app's own alignment (grid offset, flow refinements, NN masks, global pre-alignment) are off while it is on. If GCam's aligner cannot run on a burst, the burst stops with the reason. Off by default.")
+                        Text("Aligns the frames with GCam 6.3's own aligner instead of this app's: a half-resolution grey from a 3×3 tent over the Bayer quad sums, a pyramid of block matching and Lucas-Kanade steps on 16, 32 or 64 grey-pixel tiles chosen by GCam's SNR rule (the Alignment Tile Size setting does not apply while this is on), on GCam's tile grid. Each comparison frame's tile grid is always shifted by a few grey pixels with GCam 8.4's per-frame offsets (8.4's table and rule; GCam 6.3 itself has none), so the small steps a tile's single motion vector leaves at tile borders land in a different place in every frame and average out instead of lining up as stripes or breaks. The robustness and the merge then use 6.3's flow exactly as GCam 6.3 does, through each frame's own offset, so with the offsets at zero the masks equal GCam 6.3's end to end (alignment, rejection, dilate, the merge's weight and motion reads). Runs on the CPU, as in GCam. Options that need this app's own alignment (its grid offset setting, flow refinements, NN masks, global pre-alignment) do not apply while it is on. If GCam's aligner cannot run on a burst, the burst stops with the reason. Off by default.")
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("OIS During Burst", isOn: $cam.tuningParams.gcam_burst_ois)
                         Text("Keeps optical image stabilization working while the burst is taken. iOS only lets an app turn OIS on explicitly for bracketed captures, so the burst is taken as RAW brackets (as many frames per bracket as the camera allows) at exactly the locked exposure and ISO. After the burst the status line shows how many frames the camera reported OIS active for. Cameras without OIS bracket support capture as before. Off by default.")

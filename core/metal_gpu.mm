@@ -5349,7 +5349,20 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
     const size_t affine_b = ap ? flow.affine_jac.size() * sizeof(float) : 0;
     // GCam 6.3 robustness (rob63s): the guide-resolution frame weight is uploaded with its fetch table appended
     // (rob63s_fetch_shared.h), which merge_comp_contrib reads when rob_output_res == 2
+    // With GCam 6.3's flow texture (Config::gcam63_align_enabled) the tail carries this frame's texel tables too
+    // (rob63s::texel_tail: through the frame's own flow_scale_offset / grid jitter; merge_comp_band_metal sets
+    // gcam_texel from the buffer's length). CPU twin: accumulate_comp.
     auto rob_buffer = [&]() -> id<MTLBuffer> {
+        if (rp && rob.c == 1 && rob.data.size() == (size_t)rob.h * (size_t)rob.w) {
+            std::vector<float> tt;
+            if (rob63s::texel_tail(flow, rob.w, rob.h, tt)) {
+                id<MTLBuffer> b = buf(nullptr, rob_b + tt.size() * sizeof(float));
+                if (!b) return nil;
+                memcpy([b contents], rp, rob_b);
+                memcpy((uint8_t*)[b contents] + rob_b, tt.data(), tt.size() * sizeof(float));
+                return b;
+            }
+        }
         if (rp && rob.c == 1 && rob.data.size() == (size_t)rob.h * (size_t)rob.w)
             if (const std::vector<float>* t = rob63s::tail_for_mask(rob.w, rob.h)) {
                 id<MTLBuffer> b = buf(nullptr, rob_b + t->size() * sizeof(float));
@@ -6263,11 +6276,15 @@ bool merge_comp_band_metal(const Image& comp_raw, const FlowField& flow,
          p.rob_w == (uint32_t)std::llround((double)p.lr_w * (double)p.scale)) ? 1u : 0u;
     // GCam 6.3 robustness: the guide-res mask + fetch table (acquire_frame_gpu appended it when rob63s has one)
     if (cfg.rob63s_mask_uv && rob63s::tail_for_mask((int)p.rob_w, (int)p.rob_h)) p.rob_output_res = 2u;
-    // GCam 6.3 Alignment (exact): every comparison frame's flow is GCam 6.3's texture in the shot's layout, so the flow
-    // tile of an output pixel comes from the tail's texel tables (rob63s::tail_has_texel; CPU twin: accumulate_comp)
-    if (p.rob_output_res == 2u && cfg.gcam63_align_enabled &&
-        rob63s::tail_has_texel((int)p.rob_w, (int)p.rob_h, nullptr, (int)p.flow_nx, (int)p.flow_ny))
-        p.gcam_texel = 1u;
+    // GCam 6.3 Alignment (exact): the frame's flow is GCam 6.3's texture, so the flow tile of an output pixel comes from
+    // the texel tables acquire_frame_gpu appended to this frame's mask + tail (rob63s::texel_tail, through the frame's own
+    // flow_scale_offset / grid jitter): present when the buffer is that long. CPU twin: accumulate_comp.
+    if (p.rob_output_res == 2u && cfg.gcam63_align_enabled && b_rob)
+        if (const std::vector<float>* t = rob63s::tail_for_mask((int)p.rob_w, (int)p.rob_h))
+            if (t->size() >= 2u) {
+                const size_t need = ((size_t)p.rob_w * p.rob_h + t->size() + (size_t)(*t)[0] + (size_t)(*t)[1]) * sizeof(float);
+                if ([b_rob length] >= need) p.gcam_texel = 1u;
+            }
     p.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
     p.center_sample = cfg.merge_center_sample ? 1u : 0u;
     // Global pre-align homography: the comp pixels are fetched at comp_pos =

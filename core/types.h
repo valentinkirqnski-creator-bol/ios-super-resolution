@@ -1923,10 +1923,12 @@ struct Config {
     // "GCam 6.3 Alignment (exact)" (tuning key "gcam63_align"; only with the GCam robustness, robustness_gcam_enabled):
     // the comparison frames are aligned by GCam 6.3.017 SABRE's own aligner (core/gcam63/align, rob63s::align_frame) in
     // place of this app's: half-resolution grey from a 3x3 tent over the Bayer quad sums, 16 / 32 / 64 gray-px tiles by
-    // GCam's SNR rule (the alignment tile picker does not apply), the shot's 6.3 tile layout, no grid offset. The
-    // robustness and the merge then read 6.3's flow texture as GCam 6.3 does, so the masks are GCam 6.3's end to end.
-    // The pipeline turns it off without the GCam robustness, and turns off the options that read this app's tile flow
-    // (grid offset, flow refinements, flow consensus / FB confidence, NN mask refiners, global pre-alignment). If the 6.3
+    // GCam's SNR rule (the alignment tile picker does not apply), the shot's 6.3 tile layout, and ALWAYS GCam 8.4's
+    // per-frame grid jitter (its table + rule on the 6.3 flow stride; rob63s::grid_jitter; GCam 6.3 has none). The
+    // robustness and the merge then read 6.3's flow texture as GCam 6.3 does, through each frame's flow_scale_offset;
+    // with the jitter at 0 (PC: ROB63S_JITTER0) the masks are GCam 6.3's end to end. The pipeline turns it off without
+    // the GCam robustness, and turns off the options that read this app's tile flow (its own grid offset mechanism, flow
+    // refinements, flow consensus / FB confidence, NN mask refiners, global pre-alignment). If the 6.3
     // aligner cannot run, the burst fails with the reason (no other aligner stands in). CPU, as GCam (Halide).
     bool  gcam63_align_enabled       = false;
     // Resources/gcam63/sabre63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).

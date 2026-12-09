@@ -16,6 +16,11 @@ struct NightOptions {
     float wb[4] = {1, 1, 1, 1};
     float ccm[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     int wb_method = 1;
+    // sky processing (FinishRawParams+0xb11 = ux_mode 4 && ShotParams.optimize_sky, phenotype camera.cuttle.sky):
+    // SegmentSky + DarkenSky in ProcessLowFrequency, Sky SNR + DenoiseSky + CompositeWithSkyMask in ProcessRaw.
+    // Off on the Pixel 3 / blueline path (and in the oracle unless night84.py --sky).
+    bool sky = false;
+    const char* sky_dump_dir = nullptr;   // TEST: write the sky stage intermediates as .npy here
 };
 
 // process-wide switches (single-threaded use, as the rest of the finishing code)

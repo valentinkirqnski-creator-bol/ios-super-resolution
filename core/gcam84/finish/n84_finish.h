@@ -36,6 +36,12 @@ bool night84_to_jpeg(const std::string& lib_path, const ShotMeta& meta, const ui
                      NightAwb* awb_out = nullptr, const NightAwb* awb_override = nullptr,
                      std::vector<uint8_t>* rgb8_out = nullptr);
 
+// finish84_to_jpeg of gcam84_repro/finish with GCam's sky stages when night_options().sky (n84_finish84.cpp; the
+// shared finish/src/f84_finish.cpp stays linked and untouched).
+bool finish84_to_jpeg_night(const std::string& lib_path, const ShotMeta& meta, const uint16_t* merge_rgb,
+                            std::vector<uint8_t>& jpeg, std::string& err, FinishStats* stats = nullptr,
+                            std::vector<uint8_t>* rgb8_out = nullptr, const int16_t* luma_override = nullptr);
+
 // TEST: the Night Sight FinishRawParams blob (0xb10) + the mask of the bytes we define.
 bool night84_frp(const std::string& lib_path, const ShotMeta& meta, const NightAwb& awb, uint8_t blob[0xb10],
                  uint8_t mask[0xb10], std::string& err);

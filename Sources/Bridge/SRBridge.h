@@ -59,6 +59,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Which finishing +exportGcam84JPEGFromLinearDNG: runs: YES = the FuzeFrame finishing (built in, no library; also
 /// used whenever the library is not imported), NO = the GCam 8.4 finishing from the imported library.
 + (void)setJPEGFinishingBuiltin:(BOOL)builtin;
+/// YES = "GCam 8.4 Night Sight" JPEG finishing (GCam's FFCC AWB + Night Sight AE + its colour look, GCam's own
+/// denoisers on); needs the library like "GCam 8.4": without it the FuzeFrame finishing runs and
+/// +gcam84LastJPEGLabel says why. Falls back to the normal GCam 8.4 finishing (and says so) when GCam's AWB cannot
+/// run on the shot's base frame.
++ (void)setJPEGFinishingNightSight:(BOOL)night;
 /// The GCam 8.4 JPEG of the merged DNG `dngPath` (the last processed output, or its <stem>_reference.dng) to
 /// `jpgPath`. NO when it cannot run (no library, no base frame, unsupported zoom, ...); +gcam84LastJPEGNote says why.
 /// Peak memory at 48 MP ~1.8 GB (PC): call it after the merge has returned.
@@ -66,6 +71,51 @@ NS_ASSUME_NONNULL_BEGIN
                                toPath:(NSString *)jpgPath;
 /// Result of the last +exportGcam84JPEGFromLinearDNG: call (success summary or the reason it did not run).
 + (NSString *)gcam84LastJPEGNote;
+/// Short label of what made the last JPEG ("FuzeFrame finishing", "GCam 8.4 Night Sight finishing", ... with the
+/// reason when a requested finishing could not run), for the save message.
++ (NSString *)gcam84LastJPEGLabel;
+
+/// Night Sight mode (core/nightsight84_app.h): GCam 8.4.167's shot planner on a metering RAW frame (a
+/// rawFrameDictionary from CameraModel), with the device's exposure limits and the gyro's mean angular speed (rad/s,
+/// < 0 = unknown). Returns @{ok, why | note, tripod, frames: [@{exposure (s), iso, clamped}]}. Needs the library.
++ (NSDictionary<NSString *, id> *)planNightSightWithMeteringFrame:(NSDictionary<NSString *, id> *)frame
+                                    gyroRadPerSec:(double)gyro
+                                      minExposure:(double)minExposure
+                                      maxExposure:(double)maxExposure
+                                           minISO:(float)minISO
+                                           maxISO:(float)maxISO
+                                          focalPx:(double)focalPx
+                                            astro:(BOOL)astro;
+/// The Night Sight shot: frame selection (ux_mode 4), GCam AWB, hot pixels, GCam 8.4 SABRE merge (Metal), Night
+/// Sight finishing. Captured frames (rawFrameDictionary) or, when fewer than 2 are given, DNG paths. Writes the merge
+/// to `outPath` (linear DNG) and the Night Sight JPEG to `jpegPath`. NO on failure; +nightSightLastNote says why.
++ (BOOL)processNightSightRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
+                          dngPaths:(NSArray<NSString *> *)dngPaths
+                            toPath:(NSString *)outPath
+                          jpegPath:(NSString *)jpegPath
+                          progress:(nullable void (^)(NSString *stage, float fraction))progress
+                      previewImage:(UIImage * _Nullable * _Nullable)previewOut;
+/// Astrophotography (core/nightsight84_app.h NightSightStream): the frames are merged as they arrive. Begin with the
+/// number of frames the capture will deliver and the output paths; returns "" or the reason it cannot run (library /
+/// resources). Then +astroAddFrame: for every captured frame (rawFrameDictionary with a "path"; the bridge deletes the
+/// file when it is done with it; the first prefixFrames are kept until the merge starts), on ONE serial queue; then
+/// +finishAstroWithProgress: (Cancel = finish early: the frames merged so far). GCam's sky processing is on.
++ (NSString *)beginAstroWithPlannedFrames:(NSInteger)planned
+                             prefixFrames:(NSInteger)prefix
+                                   toPath:(NSString *)outPath
+                                 jpegPath:(NSString *)jpegPath;
++ (BOOL)astroAddFrame:(NSDictionary<NSString *, id> *)frame;
++ (NSInteger)astroFramesMerged;
+/// The merge so far -> DNG (outPath) + the Night Sight JPEG with sky processing (jpegPath). +nightSightLastNote says why
+/// when NO.
++ (BOOL)finishAstroWithProgress:(nullable void (^)(NSString *stage, float fraction))progress
+                   previewImage:(UIImage * _Nullable * _Nullable)previewOut;
+/// Drops an Astrophotography capture (its pending files are deleted).
++ (void)abortAstro;
+/// Summary of the last Night Sight shot, or the reason it failed.
++ (NSString *)nightSightLastNote;
+/// Its stage log (selection, AWB, hot pixels, merge, timings).
++ (NSString *)nightSightLastLog;
 /// Frees the kept base frame (~25 MB at 12 MP sensors).
 + (void)releaseGcam84BaseFrame;
 

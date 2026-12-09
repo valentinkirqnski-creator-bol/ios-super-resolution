@@ -1,7 +1,8 @@
 // gcam63_align.h - independent reimplementation of the burst alignment stage
 // (SABRE / HDR+ "align_raw") of Google Camera 6.3.017 (libgcam_jni.so, arm64).
 // VENDORED from the GCam 6.3 SABRE engine (git f2b29a7 core/gcam63_align.h) for Config::gcam63_align_enabled
-// ("GCam 6.3 Alignment (exact)", core/rob63s); the .cpp runs its row loops on the app's thread pool, same results.
+// ("GCam 6.3 Alignment (exact)", core/rob63s); the .cpp runs its row loops on the app's thread pool, same results;
+// RawFrame::grid_offset_x / y adds GCam 8.4's per-frame grid jitter (0 = GCam 6.3 exactly).
 //
 // Written from the specification in SPEC.md (same directory).  Structure and
 // names are our own; only the algorithm, constants and numeric conventions
@@ -74,6 +75,10 @@ struct RawFrame {
     int x0 = 0, y0 = 0;             // absolute raw origin of data[0] (buffer min, even)
     float black[4] = {0, 0, 0, 0};  // RawImage+0x88: per-CFA-site black levels
     float gain = 1.f;               // RawImage+0x98: per-frame gain (gain is applied about the black level)
+    // APP ADDITION (Config::gcam63_align_enabled): GCam 8.4's per-frame grid jitter (its RawImage grid_offset_x / y,
+    // gray px of the final flow grid; gcam84_align.cpp: the final regrid's base translation is jitter - shift, the
+    // coarser levels do not see it). GCam 6.3 has none: 0 = GCam 6.3 exactly.
+    int grid_offset_x = 0, grid_offset_y = 0;
 };
 
 struct AlignParams {

@@ -4,7 +4,8 @@
 // results: the per-row / per-tile-row loops run on the app's thread pool (hhsr::parallel_rows). Every output element
 // is still computed by exactly the same operations in the same order (each row / tile row reads only the inputs and
 // writes only its own outputs; the scratch buffers are per row); the only reduction across rows (global_estimate's
-// histogram) stays serial. GCam runs this stage on the CPU (Halide) too.
+// histogram) stays serial. GCam runs this stage on the CPU (Halide) too. One addition: RawFrame::grid_offset_x / y, GCam
+// 8.4's per-frame grid jitter on the final flow grid (0 = GCam 6.3 exactly).
 #include "gcam63_align.h"
 
 #include <algorithm>
@@ -720,7 +721,10 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
     if (box[2] < box[0] || box[3] < box[1])
         throw std::runtime_error("flow output grid does not overlap the aligned area (GCam fails the same way)");
     TileField up;
-    upsample_select(cur, S ? T0 / S : 0, g0, ag[0], -shift, -shift, S, tile, 0.f, 0.f, 1.0f, -1.0f, box, up);
+    // (APP ADDITION, GCam 8.4's rule: the frame's grid jitter moves the final flow grid's windows, tdx = jitter - shift;
+    // jitter 0 = GCam 6.3 exactly)
+    upsample_select(cur, S ? T0 / S : 0, g0, ag[0], alt.grid_offset_x - shift, alt.grid_offset_y - shift, S, tile, 0.f,
+                    0.f, 1.0f, -1.0f, box, up);
     if (dump) dump->regrid = up;
     median3x3(up, ox0, oy0, ow, oh, out.field);
     // plane-2 normalisation (AlignBurst): finest entry LK -> x(-1); L1 -> 1/s

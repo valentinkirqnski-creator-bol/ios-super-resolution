@@ -188,14 +188,14 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
     };
     const int rob_nh = use_m8 ? rob8->h : robustness.h, rob_nw = use_m8 ? rob8->w : robustness.w;
     // GCam 6.3's own flow texture (FlowField::gcam_tex: Config::gcam63_align_enabled, rob63s::align_frame; PC
-    // verification rob63s::inject_flow): each output pixel takes the texel GCam 6.3's merge shader reads -- from the
-    // texel tables of the fetch tail (rob63s_texel_x / _y, as merge_comp_contrib on Metal) when they were built for this
-    // texture's layout, else rob63s::gcam_texel through the texture's flow_scale_offset (the same values)
+    // verification rob63s::inject_flow): each output pixel takes the texel GCam 6.3's merge shader reads through THIS
+    // frame's flow_scale_offset (its grid jitter) -- from the frame's texel tables (rob63s::texel_tail, rob63s_texel_x /
+    // _y: the same buffer and code merge_comp_contrib reads on Metal), else rob63s::gcam_texel (the same values)
     const bool gtex = flow.gcam_tex && flow.gcam_tw == flow.nx && flow.gcam_th == flow.ny;
     const int out_h_g = (int)std::lround((double)lr_h * (double)scale);
-    const float* gtex_t = (gtex && r63_tail &&
-                           rob63s::tail_has_texel(robustness.w, robustness.h, flow.gcam_fso, flow.nx, flow.ny))
-                              ? r63_tail->data() : nullptr;
+    std::vector<float> gtex_tail;
+    const float* gtex_t = (gtex && r63_tail && rob63s::texel_tail(flow, robustness.w, robustness.h, gtex_tail))
+                              ? gtex_tail.data() : nullptr;
     std::vector<int> gtex_col;
     if (gtex && !gtex_t) {
         gtex_col.resize((size_t)Ws);
