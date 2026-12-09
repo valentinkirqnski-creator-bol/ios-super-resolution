@@ -442,6 +442,11 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     ProfStage PS;
     s.fast = !cfg.gcam63_rob_exact;
     if (const char *e = std::getenv("ROB63S_EXACT")) s.fast = std::atoi(e) == 0;   // PC: force a variant
+    // The device first: one without the fast kernels (the CPU on the phone, where only the exact passes are built --
+    // Config::gcam63_rob_cpu, or Metal unavailable) runs the EXACT passes, which read the ALU tables, so they must be
+    // loaded. (Deciding "fast" before the device left a 256-byte placeholder for the exact CPU passes: crash.)
+    s.dev = shared_device(s.fast, cfg.gcam63_rob_cpu);
+    if (s.fast && !std::strstr(s.dev->name(), "fast")) s.fast = false;
     sabre63::AluBlob63z blob;
     std::string w;
     const bool load_alu = !s.fast || std::getenv("ROB63S_FORCE_ALU") != nullptr;   // PC experiments: partial fast builds
@@ -530,8 +535,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         if (s.bp63.ent.empty() || !s.bp63.ent[0].active) return fail("GCam 6.3 alignment: the frame is too small to align");
     }
     PS.lap("rob63s:shot:align63-base");
-    // ---- device: Metal on Apple (the 6.3 kernels, fast math off), else the CPU
-    s.dev = shared_device(s.fast, cfg.gcam63_rob_cpu);
+    // ---- device (chosen above): Metal on Apple (the 6.3 kernels), else the CPU
     s.dump_dir = !cfg.rob63s_dump_dir.empty() ? cfg.rob63s_dump_dir
                                               : (std::getenv("ROB63S_DUMP_DIR") ? std::getenv("ROB63S_DUMP_DIR") : "");
     s.device = s.dev->name();
