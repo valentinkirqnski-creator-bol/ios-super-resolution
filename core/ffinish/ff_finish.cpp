@@ -1,5 +1,5 @@
 // FuzeFrame finishing (see ff_finish.h). Our own code and our own numbers only.
-#include "ffinish/ff_finish.h"
+#include "ff_finish.h"
 
 #include <algorithm>
 #include <chrono>
@@ -8,8 +8,8 @@
 #include <cstring>
 #include <sstream>
 
-#include "gcam84/finish/f84_jpeg.h"
-#include "gcam84/finish/f84_par.h"
+#include "../gcam84/finish/f84_jpeg.h"
+#include "../gcam84/finish/f84_par.h"
 
 namespace ff {
 
