@@ -4070,7 +4070,7 @@ extension CameraModel {
         }
         let merged = SRBridge.astroFramesMerged()
         var preview: UIImage?
-        let ok = SRBridge.finishAstro(withProgress: progressBlock, previewImage: &preview)
+        let ok = SRBridge.finishAstro(progress: progressBlock, previewImage: &preview)
         let note = SRBridge.nightSightLastNote()
         CrashLog.breadcrumb("Astrophotography: " + note + "\n" + SRBridge.nightSightLastLog())
         DispatchQueue.main.async { self.astroActive = false; self.astroCountdown = "" }
