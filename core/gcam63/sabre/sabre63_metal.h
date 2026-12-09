@@ -9,6 +9,7 @@ namespace sabre63 {
 
 // Compiles the SABRE kernels (sabre63_metal_src.h) at run time with fast math OFF; nullptr + why on failure
 // (no Metal, compile error, Apple GPU older than family 4).
-std::unique_ptr<SabreDevice> make_metal_device(std::string *why);
+// fast = the SB_FAST kernels (native math, no ALU tables; sb_gpu_model.h), else the exact GPU model
+std::unique_ptr<SabreDevice> make_metal_device(std::string *why, bool fast = false);
 
 }  // namespace sabre63

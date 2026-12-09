@@ -13,6 +13,10 @@
 #pragma STDC FP_CONTRACT OFF
 #endif
 #include "rob63s.h"
+#include "../prof.h"
+#if defined(ROB63S_FAST_CPU)
+#include "rob63s_fastcpu.h"   // PC: the CPU twin of the fast Metal kernels
+#endif
 
 #include <algorithm>
 #include <cfloat>
@@ -46,6 +50,8 @@ using sabre63::SbBuf;
 namespace K = sabre63::consts;
 
 namespace {
+// stage timing (prof.h buckets "rob63s:...")
+struct ProfStage { double t = hhsr::prof_now_ms(); void lap(const char *n) { const double u = hhsr::prof_now_ms(); hhsr::prof_add_cpu(n, u - t); t = u; } };
 
 // ---------------------------------------------------------------- gpu::rtz_f / gpu::frag_tc (sabre63_engine.cpp, verbatim)
 float rtz_f(double v) {
@@ -104,7 +110,9 @@ uint16_t float_to_half_wrap(float v) {
 // ---------------------------------------------------------------- CPU device: the same per-pixel functions, row-parallel
 class CpuDevice63 : public sabre63::SabreDevice {
 public:
-    const char *name() const override { return "CPU"; }
+    explicit CpuDevice63(bool fast = false) : fast_(fast) {}
+    bool fast_ = false;   // the SB_FAST passes (rob63s_fastcpu.cpp; PC builds with ROB63S_FAST_CPU), else the exact ones
+    const char *name() const override { return fast_ ? "CPU (fast)" : "CPU (exact)"; }
     SbBuf alloc(size_t bytes) override {
         void *p = std::calloc(std::max<size_t>(bytes, 16), 1);
         SbBuf b;
@@ -122,6 +130,13 @@ public:
     void guide(const SbGuideP &p, SbBuf alu, SbBuf raw, SbBuf lut, SbBuf tcx, SbBuf tcy, SbBuf g, SbBuf cov) override {
         const sb_u8 *A = (const sb_u8 *)alu.cpu;
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
+#if defined(ROB63S_FAST_CPU)
+        if (fast_) {
+            rob63s_fast::guide(&p, A, (const uint16_t *)raw.cpu, (const float *)lut.cpu, tx, ty, (uint16_t *)g.cpu,
+                               (uint32_t *)cov.cpu);
+            return;
+        }
+#endif
         hhsr::parallel_rows(p.GH, 0, [&](int y) {
             for (int x = 0; x < p.GW; ++x) {
                 sb_u32 g4[4], cc = 0;
@@ -135,6 +150,12 @@ public:
     void baseref(const SbBaseRefP &p, SbBuf alu, SbBuf guide0, SbBuf tcx, SbBuf tcy, SbBuf out) override {
         const sb_u8 *A = (const sb_u8 *)alu.cpu;
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
+#if defined(ROB63S_FAST_CPU)
+        if (fast_) {
+            rob63s_fast::baseref(&p, A, (const uint16_t *)guide0.cpu, tx, ty, (uint16_t *)out.cpu);
+            return;
+        }
+#endif
         hhsr::parallel_rows(p.GH, 0, [&](int y) {
             for (int x = 0; x < p.GW; ++x) {
                 sb_u32 o4[4];
@@ -148,6 +169,13 @@ public:
                 SbBuf tcy, SbBuf rej) override {
         const sb_u8 *A = (const sb_u8 *)alu.cpu;
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
+#if defined(ROB63S_FAST_CPU)
+        if (fast_) {
+            rob63s_fast::reject(&p, A, (const uint16_t *)baseref.cpu, (const uint16_t *)alt.cpu, (const uint16_t *)flow.cpu,
+                                (const uint8_t *)unb.cpu, (const float *)lut.cpu, tx, ty, (uint8_t *)rej.cpu);
+            return;
+        }
+#endif
         hhsr::parallel_rows(p.GH, 0, [&](int y) {
             for (int x = 0; x < p.GW; ++x)
                 ((uint8_t *)rej.cpu)[(size_t)y * p.GW + x] = (uint8_t)sb_reject_pixel(
@@ -158,6 +186,12 @@ public:
     void dilate(const SbDilateP &p, SbBuf alu, SbBuf rej, SbBuf tcx, SbBuf tcy, SbBuf dil) override {
         const sb_u8 *A = (const sb_u8 *)alu.cpu;
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
+#if defined(ROB63S_FAST_CPU)
+        if (fast_) {
+            rob63s_fast::dilate(&p, A, (const uint8_t *)rej.cpu, tx, ty, (uint8_t *)dil.cpu);
+            return;
+        }
+#endif
         hhsr::parallel_rows(p.GH, 0, [&](int y) {
             for (int x = 0; x < p.GW; ++x)
                 ((uint8_t *)dil.cpu)[(size_t)y * p.GW + x] = (uint8_t)sb_dilate_pixel(A, p, (const sb_u8 *)rej.cpu, tx[x], ty[y]);
@@ -186,21 +220,36 @@ int g_gw = 0, g_gh = 0;
 std::vector<float> g_tail;
 int g_tail_ow = -1, g_tail_oh = -1, g_tail_gw = -1, g_tail_gh = -1;
 
-// one device for the process: Metal on Apple (the 6.3 kernels, compiled once at run time with fast math off),
-// else / if that fails the CPU
+// one device per variant for the process: Metal on Apple (the 6.3 kernels, compiled once at run time: exact = the
+// GPU model with fast math off, fast = SB_FAST with fast math), else / if that fails the CPU (the exact passes; the
+// fast ones on the PC with ROB63S_FAST_CPU)
 std::mutex g_dev_mu;
-std::unique_ptr<sabre63::SabreDevice> g_dev;
-sabre63::SabreDevice *shared_device() {
+std::unique_ptr<sabre63::SabreDevice> g_dev[3];   // [0] exact, [1] fast, [2] CPU forced (Config::gcam63_rob_cpu)
+sabre63::SabreDevice *shared_device(bool fast, bool force_cpu = false) {
     std::lock_guard<std::mutex> lk(g_dev_mu);
-    if (g_dev) return g_dev.get();
+    std::unique_ptr<sabre63::SabreDevice> &d = g_dev[force_cpu ? 2 : (fast ? 1 : 0)];
+    if (d) return d.get();
+    if (force_cpu) {   // the exact passes on the CPU (the fast ones too on the PC with ROB63S_FAST_CPU)
+#if defined(ROB63S_FAST_CPU)
+        d.reset(new CpuDevice63(fast));
+#else
+        d.reset(new CpuDevice63(false));
+#endif
+        return d.get();
+    }
 #ifdef __APPLE__
     std::string mw;
-    g_dev = sabre63::make_metal_device(&mw);
-    if (!g_dev) std::fprintf(stderr, "[rob63s] Metal device unavailable (%s); CPU\n", mw.c_str());
+    d = sabre63::make_metal_device(&mw, fast);
+    if (!d) std::fprintf(stderr, "[rob63s] Metal device unavailable (%s); CPU\n", mw.c_str());
 #endif
-    if (!g_dev) g_dev.reset(new CpuDevice63());
-    return g_dev.get();
+#if defined(ROB63S_FAST_CPU)
+    if (!d) d.reset(new CpuDevice63(fast));
+#else
+    if (!d) d.reset(new CpuDevice63(false));
+#endif
+    return d.get();
 }
+
 
 }  // namespace
 
@@ -225,6 +274,9 @@ struct Shot {
     bool dn_loader = false;              // the base frame's sensor values came from the loader (else recovered)
     // device + buffers (the frame passes reuse them; frame_weight runs one frame at a time)
     sabre63::SabreDevice *dev = nullptr; // shared_device(): one per process (the Metal kernels compile once)
+    bool fast = false;                   // !Config::gcam63_rob_exact: the SB_FAST kernels (native math, no ALU tables)
+    std::string dump_dir;                // Config::rob63s_dump_dir / ROB63S_DUMP_DIR: per-frame debug data ("" = none)
+    mutable int dump_idx = 0;            // frames written so far (frameKK.bin, K = 1 ..)
     // Config::gcam63_align_enabled: GCam 6.3's aligner (cpu/shot.cpp setup_shot + sabre63_engine.cpp AlignLayout)
     bool a63 = false;
     sabre63::TileLayout L63{0, 0, 16, 8, 0, 0};   // make_tile_layout(GW, GH, 16, 8): flow texture tw x th
@@ -338,6 +390,7 @@ SbGuideP guide_params(const Shot &s, float x0, float xk) {
     P.force_rgb = s.force_rgb ? 1.0f : 0.0f;
     P.green_ratio = 3.0f;   // GCam shader constant (gvar > 3 * gvn)
     P.W = s.W; P.H = s.H; P.GW = s.GW; P.GH = s.GH;
+    P.skip_cov = 1;   // the merge-kernel covariance is not read here (same guide / rejection / dilate values)
     return P;
 }
 
@@ -386,13 +439,20 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     s.x_fallback = ref.exposure;
     s.flowref = K::kFlowScaleRef / (float)s.GW;
     // ---- ALU tables
-    std::string alu_path = cfg.gcam_rob63_alu_path;
-    if (alu_path.empty())
-        if (const char *e = std::getenv("ROB63_ALU")) alu_path = e;
-    if (alu_path.empty()) return fail("sabre63_alu.bin path not set");
+    ProfStage PS;
+    s.fast = !cfg.gcam63_rob_exact;
+    if (const char *e = std::getenv("ROB63S_EXACT")) s.fast = std::atoi(e) == 0;   // PC: force a variant
     sabre63::AluBlob63z blob;
     std::string w;
-    if (!blob.open(alu_path, &w)) return fail(w);
+    const bool load_alu = !s.fast || std::getenv("ROB63S_FORCE_ALU") != nullptr;   // PC experiments: partial fast builds
+    if (load_alu) {   // the exact GPU model's tables (the fast kernels read none)
+        std::string alu_path = cfg.gcam_rob63_alu_path;
+        if (alu_path.empty())
+            if (const char *e = std::getenv("ROB63_ALU")) alu_path = e;
+        if (alu_path.empty()) return fail("sabre63_alu.bin path not set");
+        if (!blob.open(alu_path, &w)) return fail(w);
+    }
+    PS.lap("rob63s:shot:alu-open");
     // ---- the base frame (sensor values, metadata) as the engine's RawFrame
     sabre63::RawFrame base;
     base.w = s.W; base.h = s.H;
@@ -409,6 +469,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         for (int j = 0; j < 2; ++j) base.cfa[i][j] = std::max(0, std::min(2, (int)cfg.cfa.p[i][j]));
     sabre63::ShotParams shp{};
     for (int c = 0; c < 4; ++c) shp.wb[c] = s.wb[c];
+    PS.lap("rob63s:shot:sensor-values");
     // ---- mean signal level, SNR, force_reference_color_rgb (cpu/shot.cpp)
     {
         const int rect[4] = {0, s.W, 0, s.H};
@@ -418,9 +479,11 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         s.snr = sabre63::estimate_snr(s.msl, ns, no, s.bayer);
         s.force_rgb = s.snr <= K::kForceRgbSnr;
     }
+    PS.lap("rob63s:shot:msl+snr");
     // ---- noise LUT (one per shot), unblocker of the base frame
     const std::vector<float> lut = sabre63::noise_lut(base, shp);
     if (!lut_exact(lut)) return fail("noise LUT outside the exact texture-filter model");
+    PS.lap("rob63s:shot:noise-lut");
     std::vector<sabre63::RawFrame> one(1);
     one[0].w = base.w; one[0].h = base.h; one[0].white = base.white;
     std::memcpy(one[0].black, base.black, sizeof base.black);
@@ -430,6 +493,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::vector<uint8_t> unb = sabre63::unblocker(one, shp, s.uw, s.uh);
     // Config::gcam63_unblocker off: an all-zero map (same size), so the rejection pass's min(1 - unblocker, w) = w
     if (!cfg.gcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
+    PS.lap("rob63s:shot:unblocker");
     // ---- Config::gcam63_align_enabled: GCam 6.3's aligner on the base frame (cpu/shot.cpp setup_shot: TileLayout of
     // the gray (raw / 2) grid with tile 16 / stride 8, align origin -2 x offset, flow_scale_offset; sabre63_engine.cpp:
     // AlignLayout out = tw x th, tile = sabre_align_tile_size(snr); cpu/noise_unb.cpp Aligner::init / wrap: RAW16, the
@@ -465,23 +529,31 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         }
         if (s.bp63.ent.empty() || !s.bp63.ent[0].active) return fail("GCam 6.3 alignment: the frame is too small to align");
     }
+    PS.lap("rob63s:shot:align63-base");
     // ---- device: Metal on Apple (the 6.3 kernels, fast math off), else the CPU
-    s.dev = shared_device();
+    s.dev = shared_device(s.fast, cfg.gcam63_rob_cpu);
+    s.dump_dir = !cfg.rob63s_dump_dir.empty() ? cfg.rob63s_dump_dir
+                                              : (std::getenv("ROB63S_DUMP_DIR") ? std::getenv("ROB63S_DUMP_DIR") : "");
     s.device = s.dev->name();
     sabre63::SabreDevice &D = *s.dev;
     const size_t gpx = (size_t)s.GW * s.GH, rpx = (size_t)s.W * s.H;
-    s.alu = D.alloc(blob.raw_bytes());
+    s.alu = D.alloc(load_alu ? blob.raw_bytes() : (size_t)256);   // fast: a placeholder binding, never read
     if (!s.alu) return fail("out of memory (ALU tables)");
-    if (!blob.inflate_into(s.alu.cpu, s.alu.bytes, &w)) return fail(w);
+    if (load_alu && !blob.inflate_into(s.alu.cpu, s.alu.bytes, &w)) return fail(w);
+    PS.lap("rob63s:shot:device+alu-inflate");
     const sb_u8 *alu_c = (const sb_u8 *)s.alu.cpu;
     {   // the merge's filtered-unorm8 table
         std::lock_guard<std::mutex> lk(g_tail_mu);
         g_unorm8.resize(ROB63S_UNORM8_N);
-        for (int q = 0; q < ROB63S_UNORM8_N; ++q) g_unorm8[(size_t)q] = sb_alu_f32(alu_c, SB_ALU_UNORM8, (sb_u32)q);
+        if (!load_alu)
+            for (int q = 0; q < ROB63S_UNORM8_N; ++q) g_unorm8[(size_t)q] = (float)q * (1.0f / 65280.0f);
+        else
+            for (int q = 0; q < ROB63S_UNORM8_N; ++q) g_unorm8[(size_t)q] = sb_alu_f32(alu_c, SB_ALU_UNORM8, (sb_u32)q);
         g_gw = s.GW;
         g_gh = s.GH;
         g_tail_ow = -1;
     }
+    PS.lap("rob63s:shot:unorm8-table");
     const std::vector<float> tgx = tc_table(s.GW), tgy = tc_table(s.GH);
     s.tgx = D.alloc(tgx.size() * 4); s.tgy = D.alloc(tgy.size() * 4);
     s.lut = D.alloc(40 * 4); s.unb = D.alloc((size_t)std::max(1, s.uw * s.uh));
@@ -495,6 +567,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::memcpy(s.lut.cpu, lut.data(), 160);
     if (s.uw * s.uh > 0) std::memcpy(s.unb.cpu, unb.data(), (size_t)s.uw * s.uh);
     std::memcpy(s.rawk.cpu, one[0].px.data(), rpx * 2);
+    PS.lap("rob63s:shot:alloc+upload");
     // ---- base guide + base reference filter (X_base / X_base: the engine's guide(0))
     float x0 = 1.0f, xk = 1.0f;
     exposure_pair(s, ref, x0, xk);
@@ -510,10 +583,13 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         return fail("GPU: " + w);
     }
     D.release(guide0);
+    PS.lap("rob63s:shot:base-guide(gpu)");
     merge_tail((int)std::lround((double)s.W * (double)cfg.scale), (int)std::lround((double)s.H * (double)cfg.scale));
+    PS.lap("rob63s:shot:merge-tail");
     std::fprintf(stderr, "[rob63s] %s\n", describe(s).c_str());
-    if (const char *dd = std::getenv("ROB63S_DUMP_DIR")) {   // PC verification: the shot's inputs
-        if (FILE *f = std::fopen((std::string(dd) + "/shot.txt").c_str(), "w")) {
+    if (!s.dump_dir.empty()) {   // verification: the shot's inputs
+        if (FILE *f = std::fopen((s.dump_dir + "/shot.txt").c_str(), "w")) {
+            std::fprintf(f, "device %s fast %d | %s\n", s.device.c_str(), (int)s.fast, s.dev->info().c_str());
             std::fprintf(f, "W %d H %d white %d black %.9g %.9g %.9g %.9g\n", s.W, s.H, s.white, s.black_site[0],
                          s.black_site[1], s.black_site[2], s.black_site[3]);
             std::fprintf(f, "neutral %.17g %.17g %.17g noise %.17g %.17g\n", s.neutral[0], s.neutral[1], s.neutral[2],
@@ -541,10 +617,12 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     sabre63::SabreDevice &D = *s.dev;
     const size_t rpx = (size_t)s.W * s.H;
     // ---- sensor values + guide uniforms of this frame
+    ProfStage PS;
     std::vector<uint16_t> dn;
     if (!sensor_values(comp, cfg, dn)) return fail("no sensor values for the frame");
     std::memcpy(s.rawk.cpu, dn.data(), rpx * 2);
     std::vector<uint16_t>().swap(dn);
+    PS.lap("rob63s:frame:sensor-values+upload");
     float x0 = 1.0f, xk = 1.0f;
     exposure_pair(s, comp, x0, xk);
     // ---- flow texture: GCam 6.3's ConvertAlignment format (core/gcam63_align.cpp to_flow_texture) on THIS app's tile
@@ -604,6 +682,7 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
                 o[3] = 0;
             }
     }
+    PS.lap("rob63s:frame:flow-texture");
     // ---- uniforms (cpu/shot.cpp rejection draw + sabre63_engine.cpp)
     SbRejectP R;
     std::memset(&R, 0, sizeof R);
@@ -641,10 +720,10 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     D.commit();
     std::string w;
     if (!D.wait(&w)) return fail("GPU: " + w);
-    if (const char *dd = std::getenv("ROB63S_DUMP_DIR")) {   // PC verification: this frame's flow texture, masks
-        static int fidx = 0;
+    PS.lap("rob63s:frame:guide+reject+dilate(gpu)");
+    if (!s.dump_dir.empty()) {   // verification: this frame's flow texture, masks
         char fn[1024];
-        std::snprintf(fn, sizeof fn, "%s/frame%02d.bin", dd, ++fidx);
+        std::snprintf(fn, sizeof fn, "%s/frame%02d.bin", s.dump_dir.c_str(), ++s.dump_idx);
         if (FILE *f = std::fopen(fn, "wb")) {
             const int hdr[12] = {nx, ny, tile_size, s.GW, s.GH, tw, th, flow.tile_off_x, flow.tile_off_y, s.uw, s.uh,
                                  (int)std::lround(comp.iso)};
@@ -668,6 +747,7 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     Image q(s.GH, s.GW, 1);
     const uint8_t *d8 = (const uint8_t *)s.dil.cpu;
     for (size_t i = 0; i < q.data.size(); ++i) q.data[i] = (float)d8[i] / 255.0f;
+    PS.lap("rob63s:frame:readback");
     return q;
 }
 
@@ -838,6 +918,8 @@ bool texel_tail(const FlowField &flow, int gw, int gh, std::vector<float> &out) 
 }
 
 int gcam_texel(int x, int n, float s, float o, int nt) { return sb_nearest_index(sb_mad(frag_tc(x, n), s, o), nt); }
+
+void prewarm(bool fast) { (void)shared_device(fast); }
 
 std::string last_error() {
     std::lock_guard<std::mutex> lk(g_err_mu);

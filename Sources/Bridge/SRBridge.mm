@@ -24,6 +24,7 @@
 #include "core/gcam84/sabre/sabre84_libimport.h"
 #include "core/gcam84/sabre/sabre84_metal.h"
 #include "core/nightsight84_app.h"
+#include "core/rob63s/rob63s.h"
 
 using namespace hhsr;
 
@@ -710,6 +711,20 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"blur_drop_enabled"]) cfg.blur_drop_enabled = tuning[@"blur_drop_enabled"].boolValue;
     if (tuning[@"gcam_unblocker_enabled"]) cfg.gcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
     if (tuning[@"gcam63_unblocker"]) cfg.gcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
+    if (tuning[@"gcam63_rob_exact"]) cfg.gcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
+    // Debug: GCam Robustness -- the passes on the CPU, and per-burst debug data in Documents/GCamRobustnessDebug/<time>
+    if (tuning[@"gcam63_rob_cpu"]) cfg.gcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
+    if (tuning[@"rob63s_debug_dump"].boolValue) {
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (docs) {
+            NSDateFormatter *df = [NSDateFormatter new];
+            df.dateFormat = @"yyyyMMdd-HHmmss";
+            NSString *dir = [[docs stringByAppendingPathComponent:@"GCamRobustnessDebug"]
+                stringByAppendingPathComponent:[df stringFromDate:[NSDate date]]];
+            if ([NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil])
+                cfg.rob63s_dump_dir = dir.UTF8String;
+        }
+    }
     // GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner (core/gcam63/align) feeds the GCam robustness + merge
     if (tuning[@"gcam63_align"]) cfg.gcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
     // RawLens MFSR Merge (core/rawlens_pipeline.h): the whole burst through RawLens's MFSR; its SPIR-V modules ship
@@ -2105,6 +2120,8 @@ static bool AstroStart() {
     // objects behind a std::once_flag. The first thing to call it was
     // processRawFrames:, i.e. after the shutter had already been pressed.
     (void)hhsr::metal_gpu_init();
+    // GCam robustness: the fast 6.3 kernels' run-time Metal compile (once per process), off the shutter path
+    rob63s::prewarm(true);
 }
 
 // Properties for CGImageDestinationAddImage: the compression quality, plus --

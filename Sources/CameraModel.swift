@@ -368,6 +368,13 @@ struct TuningParams: Equatable, Codable {
     var gcam_save_reference: Bool = false
     /// GCam 6.3 robustness: GCam's unblocker (on = GCam 6.3 exactly). A new key, so no value saved by an older build applies.
     var gcam63_unblocker: Bool = true
+    /// GCam robustness on the exact GPU model (Google's run bit for bit, slow) instead of the fast native kernels (core key
+    /// "gcam63_rob_exact" -> Config::gcam63_rob_exact). Off by default.
+    var gcam63_rob_exact: Bool = false
+    /// Debug: GCam robustness passes on the CPU instead of Metal (key "gcam63_rob_cpu"), and per-burst debug data written to
+    /// Documents/GCamRobustnessDebug (key "rob63s_debug_dump"). Both off by default.
+    var gcam63_rob_cpu: Bool = false
+    var rob63s_debug_dump: Bool = false
     /// GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner feeds the GCam robustness and the merge (core key
     /// "gcam63_align"; only with GCam SABRE Robustness). A new key, so no value saved by an older build applies.
     var gcam63_align: Bool = false
@@ -751,7 +758,7 @@ struct TuningParams: Equatable, Codable {
         case gcam_sabre_green_factor, gcam_sabre_clip_point, gcam_sabre_k_rgb, gcam_sabre_k_green, gcam_sabre_rob_noise
         case gcam_sabre_mult_rgb, gcam_sabre_mult_green, gcam_sabre_boost, gcam_sabre_boost_var_mult, gcam_sabre_motion_thresh
         case gcam_sabre_gpu_guide = "gcam_sabre_gpu_guide_v2"
-        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam63_unblocker, gcam63_align, rawlens_mfsr, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
+        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam63_unblocker, gcam63_rob_exact, gcam63_rob_cpu, rob63s_debug_dump, gcam63_align, rawlens_mfsr, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
              gcam_unblocker_enabled, gcam_unblocker_scale, gcam_unblocker_offset,
              gcam_structure_match, gcam_structure_tau_strength, gcam_structure_tau_angle, gcam_structure_noise_k, gcam_structure_min_window
         case ref_demosaic_hard, blur_drop_enabled
@@ -927,6 +934,9 @@ struct TuningParams: Equatable, Codable {
         gcam_sabre_raw_res = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_raw_res) ?? gcam_sabre_raw_res
         gcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .gcam_save_reference) ?? gcam_save_reference
         gcam63_unblocker = try c.decodeIfPresent(Bool.self, forKey: .gcam63_unblocker) ?? gcam63_unblocker
+        gcam63_rob_exact = try c.decodeIfPresent(Bool.self, forKey: .gcam63_rob_exact) ?? gcam63_rob_exact
+        gcam63_rob_cpu = try c.decodeIfPresent(Bool.self, forKey: .gcam63_rob_cpu) ?? gcam63_rob_cpu
+        rob63s_debug_dump = try c.decodeIfPresent(Bool.self, forKey: .rob63s_debug_dump) ?? rob63s_debug_dump
         gcam63_align = try c.decodeIfPresent(Bool.self, forKey: .gcam63_align) ?? gcam63_align
         rawlens_mfsr = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr) ?? rawlens_mfsr
         gcam_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .gcam_burst_ois) ?? gcam_burst_ois
@@ -3019,6 +3029,9 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam_sabre_raw_res": NSNumber(value: tuningParams.gcam_sabre_raw_res),
             "gcam_save_reference": NSNumber(value: tuningParams.gcam_save_reference),
             "gcam63_unblocker": NSNumber(value: tuningParams.gcam63_unblocker),
+            "gcam63_rob_exact": NSNumber(value: tuningParams.gcam63_rob_exact),
+            "gcam63_rob_cpu": NSNumber(value: tuningParams.gcam63_rob_cpu),
+            "rob63s_debug_dump": NSNumber(value: tuningParams.rob63s_debug_dump),
             "gcam63_align": NSNumber(value: tuningParams.gcam63_align),
             "rawlens_mfsr": NSNumber(value: tuningParams.rawlens_mfsr),
             "gcam_sabre_bilinear_upscale": NSNumber(value: tuningParams.gcam_sabre_bilinear_upscale),

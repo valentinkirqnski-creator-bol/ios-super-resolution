@@ -93,6 +93,9 @@ bool texel_tail(const hhsr::FlowField &flow, int gw, int gh, std::vector<float> 
 
 // why the last init_shot / frame_weight of this process failed ("" after a success), for the app's error message
 std::string last_error();
+// Builds the process's device for the fast (or exact) kernels now -- on Apple the run-time Metal compile of the 6.3
+// kernels -- so the first burst does not pay it. Thread-safe; later calls return at once.
+void prewarm(bool fast);
 
 // the run's values (sizes, SNR, force_rgb, unblocker grid, device), for the log
 std::string describe(const Shot &shot);

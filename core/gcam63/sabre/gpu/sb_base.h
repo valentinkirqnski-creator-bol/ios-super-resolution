@@ -40,6 +40,9 @@ inline float sb_floor(float x) { return metal::floor(x); }
 inline float sb_fabs(float x) { return metal::fabs(x); }
 inline float sb_sqrt_estimate(float x) { return metal::precise::sqrt(x); }
 inline float sb_fma(float a, float b, float c) { return metal::fma(a, b, c); }   // exact (single rounding)
+inline float sb_fast_sqrt(float x) { return metal::sqrt(x); }
+inline float sb_fast_rsqrt(float x) { return metal::rsqrt(x); }
+inline float sb_fast_exp2(float x) { return metal::exp2(x); }
 #else
 #include <cmath>
 #include <cstdint>
@@ -59,6 +62,9 @@ inline float sb_floor(float x) { return std::floor(x); }
 inline float sb_fabs(float x) { return std::fabs(x); }
 inline float sb_sqrt_estimate(float x) { return std::sqrt(x); }
 inline float sb_fma(float a, float b, float c) { return std::fma(a, b, c); }     // exact (single rounding)
+inline float sb_fast_sqrt(float x) { return std::sqrt(x); }
+inline float sb_fast_rsqrt(float x) { return 1.0f / std::sqrt(x); }
+inline float sb_fast_exp2(float x) { return std::exp2(x); }
 #endif
 
 // ------------------------------------------------------------------ IEEE helpers (no contraction, no libm)

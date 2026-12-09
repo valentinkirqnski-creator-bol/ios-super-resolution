@@ -11,8 +11,20 @@
 //     deviation (2-bit tables in the ALU blob);
 //   * GPU exp2 = (float)exp2((double)x) (Q62 fixed-point exp2, proven equal on all 2^32 inputs) + the measured
 //     deviations (blob tables for the binades 2^-25 .. 2^0, the fractional-part rule above 1).
+//
+// SB_FAST (defined before including): the FAST variant for shipping (Config::gcam63_rob_exact off). The passes'
+// code is unchanged; only the GPU-rounding emulation below is replaced by native operations: sqrt / rsqrt /
+// reciprocal / exp2 in hardware, fp16 and unorm stores by the native conversions (Metal), texture filtering by a
+// float bilinear with the same 8-bit sub-texel weights (no fixed-point emulation, no ALU-table reads: the 44 MB
+// blob is not used). Same algorithm and operation order as the exact path; values differ only in the last bits.
 #pragma once
 #include "sb_base.h"
+#if defined(SB_FAST) && !defined(SB_FAST_NO_MATH)
+#define SB_FAST_MATH 1
+#endif
+#if defined(SB_FAST) && !defined(SB_FAST_NO_TEX)
+#define SB_FAST_TEX 1
+#endif
 
 // ------------------------------------------------------------------ ALU blob layout (Resources/sabre63_alu.bin)
 // Built by tools/gcam63_sabre/make_alu_blob.cpp from scratchpad/sabre63_repro/gpu_tables (this PC's measured GPU).
@@ -57,6 +69,9 @@ inline int sb_dev(sb_alu_t alu, sb_u32 diff_off, sb_u32 up_off, sb_u32 idx) {
 
 // ------------------------------------------------------------------ fp16 (gpu::h2f / gpu::f2h)
 inline float sb_h2f(sb_u32 h) {
+#if defined(SB_FAST_TEX) && defined(__METAL_VERSION__)
+    return (float)as_type<half>((ushort)h);
+#endif
     const sb_u32 s = (h & 0x8000u) << 16;
     const sb_u32 e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
     if (e == 0u) {
@@ -69,6 +84,9 @@ inline float sb_h2f(sb_u32 h) {
 }
 // float -> half bits; rtz = round toward zero (saturating to 65504), else round to nearest even
 inline sb_u32 sb_f2h(float f, bool rtz) {
+#if defined(SB_FAST_TEX) && defined(__METAL_VERSION__)
+    return (sb_u32)as_type<ushort>((half)f);
+#endif
     const sb_u32 u = sb_fbits(f);
     const sb_u32 s = (u >> 16) & 0x8000u;
     const sb_u32 a = u & 0x7fffffffu;
@@ -100,8 +118,13 @@ inline sb_u32 sb_rne_pos_int(float t) {   // t >= 0, integral part < 2^23
     if (fr > 0.5f || (fr == 0.5f && (i & 1u))) return i + 1u;
     return i;
 }
+#ifdef SB_FAST_TEX
+inline sb_u32 sb_to_unorm8(float x) { return (sb_u32)(sb_clamp01(x) * 255.0f + 0.5f); }
+inline sb_u32 sb_to_unorm10(float x) { return (sb_u32)(sb_clamp01(x) * 1023.0f + 0.5f); }
+#else
 inline sb_u32 sb_to_unorm8(float x) { return sb_rne_pos_int(sb_h2f(sb_f2h(sb_clamp01(x), true)) * 255.0f); }
 inline sb_u32 sb_to_unorm10(float x) { return sb_rne_pos_int(sb_h2f(sb_f2h(sb_clamp01(x), true)) * 1023.0f); }
+#endif
 
 // v * 2^k for a positive normal v with a possibly subnormal result (round to nearest even), as std::ldexp
 inline float sb_ldexp_rne(float v, int k) {
@@ -184,6 +207,10 @@ inline sb_u32 sb_cr_rsq_tab(sb_u32 idx) {
 // Inputs the passes produce are >= 0 normal or zero; zero / non-finite / subnormal inputs follow the reference's
 // fallbacks (std::sqrt / 1 / std::sqrt / 1 / x) with the results that matter: sqrt(+-0) = +-0, sqrt(<0) = NaN.
 inline float sb_g_sqrt(sb_alu_t alu, float x) {
+#ifdef SB_FAST_MATH
+    (void)alu;
+    return sb_fast_sqrt(x);
+#endif
     const sb_u32 u = sb_fbits(x);
     if (!(x > 0.0f) || (u & 0x7f800000u) == 0x7f800000u) {
         if (x == 0.0f) return x;
@@ -207,6 +234,10 @@ inline float sb_g_sqrt(sb_alu_t alu, float x) {
     return sb_ldexp_exact(sb_bitsf(t), sh);
 }
 inline float sb_g_rsq(sb_alu_t alu, float x) {
+#ifdef SB_FAST_MATH
+    (void)alu;
+    return sb_fast_rsqrt(x);
+#endif
     const sb_u32 u = sb_fbits(x);
     const int e = (int)((u >> 23) & 255u);
     if (!(x > 0.0f) || e == 255 || e == 0) {   // fallback 1 / sqrt(x) (not reached by the passes)
@@ -229,6 +260,10 @@ inline float sb_g_rsq(sb_alu_t alu, float x) {
     return sb_ldexp_exact(sb_bitsf(t), -sh);
 }
 inline float sb_g_rcp(sb_alu_t alu, float x) {
+#ifdef SB_FAST_MATH
+    (void)alu;
+    return 1.0f / x;
+#endif
     const sb_u32 u = sb_fbits(x);
     const int e = (int)((u >> 23) & 255u);
     if (x == 0.0f) return (u >> 31) ? sb_bitsf(0xff800000u) : sb_bitsf(0x7f800000u);
@@ -248,7 +283,11 @@ inline float sb_g_rcp(sb_alu_t alu, float x) {
     const float r = sb_ldexp_rne(sb_bitsf(t), 127 - e);
     return (u >> 31) ? -r : r;
 }
+#ifdef SB_FAST_MATH
+inline float sb_g_div(sb_alu_t alu, float a, float b) { (void)alu; return a / b; }
+#else
 inline float sb_g_div(sb_alu_t alu, float a, float b) { return a * sb_g_rcp(alu, b); }
+#endif
 
 // ------------------------------------------------------------------ exp2
 // Q62 fixed point: 2^(j/32), ln 2, 1/k! (math constants, rounded to nearest)
@@ -359,6 +398,10 @@ inline float sb_g_exp2_pos(sb_alu_t alu, float x, float r) {
     return sb_bitsf(sb_fbits(r) + (up ? 1u : 0xffffffffu));
 }
 inline float sb_g_exp2(sb_alu_t alu, float x) {
+#ifdef SB_FAST_MATH
+    (void)alu;
+    return sb_fast_exp2(x);
+#endif
     const float r = sb_exp2_dr(x);
     if (x > 0.0f) return sb_g_exp2_pos(alu, x, r);
     if (!(x < 0.0f)) return r;
@@ -385,6 +428,15 @@ inline float sb_g_exp2(sb_alu_t alu, float x) {
 // exactly: u = +-M 2^E, so q = RNE(+-M n 2^(E+8) - 128). i0 = q >> 8 (floor), k = q & 255 (fraction k / 256).
 struct SbFix { int i0; int k; };
 inline SbFix sb_fixcoord(float u, int n) {
+#ifdef SB_FAST_TEX
+    {   // the texture unit's 8-bit sub-texel position, in float
+        const int q = (int)sb_floor(sb_mad(u, (float)n, -0.5f) * 256.0f + 0.5f);
+        SbFix r;
+        r.i0 = q >> 8;
+        r.k = q & 255;
+        return r;
+    }
+#endif
     const sb_u32 b = sb_fbits(u);
     const int ex = (int)((b >> 23) & 255u);
     const sb_u32 m = b & 0x7fffffu;
@@ -423,6 +475,12 @@ inline int sb_nearest_index(float u, int n) { return sb_clampi((int)sb_floor(u *
 // ------------------------------------------------------------------ fp16 bilinear (gpu::sample_linear on f16, filt_q16 3)
 // t[i]: the 4 texel values (x0,y0), (x1,y0), (x0,y1), (x1,y1); W[i] their 8.8-bit weight products (sum 65536)
 inline float sb_f16_bilerp(float t0, float t1, float t2, float t3, int W0, int W1, int W2, int W3) {
+#ifdef SB_FAST_TEX
+    {
+        const float k = 1.0f / 65536.0f;
+        return ((t0 * (float)W0 + t1 * (float)W1) + (t2 * (float)W2 + t3 * (float)W3)) * k;
+    }
+#endif
     float tv[4] = {t0, t1, t2, t3};
     int Wv[4] = {W0, W1, W2, W3};
     float mx = 0.0f;
@@ -469,6 +527,13 @@ inline float sb_f16_bilerp(float t0, float t1, float t2, float t3, int W0, int W
 // negative: truncate toward zero. Used only for the 10x1 noise LUT, where the sum of the (<= 2 non-zero) products
 // is exact in 64 bits; *overflow is set when it is not (never on LUT data; the reference's long double would round).
 inline float sb_f32_bilerp(float t0, float t1, float t2, float t3, int W0, int W1, int W2, int W3, SB_THREAD bool &overflow) {
+#ifdef SB_FAST_TEX
+    {
+        (void)overflow;
+        const float k = 1.0f / 65536.0f;
+        return ((t0 * (float)W0 + t1 * (float)W1) + (t2 * (float)W2 + t3 * (float)W3)) * k;
+    }
+#endif
     float tv[4] = {t0, t1, t2, t3};
     int Wv[4] = {W0, W1, W2, W3};
     int emin = 1000, emax = -1000;

@@ -47,7 +47,10 @@ std::string ns_text(NSString *s) {
 
 class MetalDevice : public SabreDevice {
 public:
-    bool init(std::string *why) {
+    // fast: the SB_FAST variant (native math, hardware-style float filtering, no ALU tables; sb_gpu_model.h) compiled
+    // with fast math; else the exact GPU model with fast math off
+    bool init(std::string *why, bool fast) {
+        fast_ = fast;
         dev_ = MTLCreateSystemDefaultDevice();
         if (!dev_) { if (why) *why = "no Metal device (MTLCreateSystemDefaultDevice returned nil)"; return false; }
         const std::string gpu = ns_text(dev_.name);
@@ -55,13 +58,16 @@ public:
         queue_ = [dev_ newCommandQueue];
         if (!queue_) { if (why) *why = "no Metal command queue on " + gpu; return false; }
         NSMutableString *src = [NSMutableString string];
+        if (fast) [src appendString:@"#define SB_FAST 1
+"];
         for (int i = 0; kSabre63MetalSrc[i]; ++i) [src appendString:[NSString stringWithUTF8String:kSabre63MetalSrc[i]]];
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.languageVersion = MTLLanguageVersion2_4;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opt.fastMathEnabled = NO;
+        opt.fastMathEnabled = fast ? YES : NO;
 #pragma clang diagnostic pop
+        if (!fast) {
 #if (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
     (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
         if (@available(iOS 18.0, macOS 15.0, *)) {   // Xcode 16+ SDK
@@ -69,6 +75,7 @@ public:
             opt.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
         }
 #endif
+        }
         NSError *err = nil;
         id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:opt error:&err];
         if (!lib) {
@@ -104,7 +111,7 @@ public:
         std::string w;
         wait(&w);
     }
-    const char *name() const override { return "Metal"; }
+    const char *name() const override { return fast_ ? "Metal (fast)" : "Metal (exact)"; }
 
     SbBuf alloc(size_t bytes) override {
         const size_t n = std::max<size_t>(bytes, 16);
@@ -272,15 +279,16 @@ private:
     std::string notes_;
     long dispatches_ = 0, cbs_ = 0;
     double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;
+    bool fast_ = false;
     id<MTLComputePipelineState> k_guide_ = nil, k_baseref_ = nil, k_reject_ = nil, k_dilate_ = nil, k_accum_ = nil,
                                 k_merge_ = nil, k_norm_ = nil;
 };
 
 }  // namespace
 
-std::unique_ptr<SabreDevice> make_metal_device(std::string *why) {
+std::unique_ptr<SabreDevice> make_metal_device(std::string *why, bool fast) {
     std::unique_ptr<MetalDevice> d(new MetalDevice());
-    if (!d->init(why)) return nullptr;
+    if (!d->init(why, fast)) return nullptr;
     return std::unique_ptr<SabreDevice>(d.release());
 }
 

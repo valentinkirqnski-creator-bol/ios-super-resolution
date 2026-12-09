@@ -1388,6 +1388,18 @@ struct CameraView: View {
         }
     }
 
+    /// Debug: GCam robustness on the CPU / debug data (rob63s), for comparing the phone's masks with Google's.
+    private var robustnessDebugSection: some View {
+        Section(header: Text("Debug: GCam Robustness")) {
+            Toggle("Run GCam Robustness on CPU", isOn: $cam.tuningParams.gcam63_rob_cpu)
+            Text("Runs the GCam SABRE robustness passes on the CPU instead of the GPU (Metal): the same code, slower. Take the same burst once with this on and once off: if only the GPU run's mask looks wrong, the GPU path is at fault. Off by default.")
+                .font(.footnote).foregroundColor(.secondary)
+            Toggle("Save GCam Robustness Debug Data", isOn: $cam.tuningParams.rob63s_debug_dump)
+            Text("For every burst merged with GCam SABRE Robustness, writes the shot parameters and each frame's alignment (flow texture), rejection and dilated masks and exposure gains (about 13 MB per frame at 12 MP) to Files > On My iPhone > FuzeFrame > GCamRobustnessDebug, one folder per burst. Send the folder to compare it with Google's SABRE on the same burst. Off by default; turn it off again afterwards.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
     /// Debug: what this phone's cameras can do (CameraProbe.swift).
     private var cameraProbeSection: some View {
         Section(header: Text("Debug: Camera Capability Probe")) {
@@ -1423,6 +1435,7 @@ struct CameraView: View {
                     nightSightSection
                     gcam84JPEGSection
                     crashLogSection
+                    robustnessDebugSection
                     cameraProbeSection
                 }
                 Section(header: Text("Unlimited Shooting")) {
@@ -1537,6 +1550,9 @@ struct CameraView: View {
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("Unblocker", isOn: $cam.tuningParams.gcam63_unblocker)
                         Text("GCam 6.3's variance-loss guard: on tiles whose motion is irregular, where most of the reference's detail is fine, repeated texture (which block matching can lock onto at the wrong period), it lowers the comparison frame's weight. On = exactly GCam 6.3 (which always runs it). Off = the rejection mask without it, so fine repeated texture under irregular motion is rejected less.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Toggle("Exact GPU Rounding (slow)", isOn: $cam.tuningParams.gcam63_rob_exact)
+                        Text("Off (default): the GCam robustness passes run as native GPU kernels -- the same algorithm and operation order as GCam 6.3's shaders, in the iPhone GPU's own math and texture filtering. Fast and power-efficient; the masks differ from Google's run only by rounding (about 1.4% of mask pixels by one step out of 255; about 1 pixel in 17,000 by more). On: every texture fetch, square root, division and exp2 emulates the GPU Google ran on, from measured tables, so the masks equal Google's run bit for bit -- several times slower. For checking against Google only.")
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("GCam 6.3 Alignment (exact)", isOn: $cam.tuningParams.gcam63_align)
                         Text("Aligns the frames with GCam 6.3's own aligner instead of this app's: a half-resolution grey from a 3×3 tent over the Bayer quad sums, a pyramid of block matching and Lucas-Kanade steps on 16, 32 or 64 grey-pixel tiles chosen by GCam's SNR rule (the Alignment Tile Size setting does not apply while this is on), on GCam's tile grid. Each comparison frame's tile grid is always shifted by a few grey pixels with GCam 8.4's per-frame offsets (8.4's table and rule; GCam 6.3 itself has none), so the small steps a tile's single motion vector leaves at tile borders land in a different place in every frame and average out instead of lining up as stripes or breaks. The robustness and the merge then use 6.3's flow exactly as GCam 6.3 does, through each frame's own offset, so with the offsets at zero the masks equal GCam 6.3's end to end (alignment, rejection, dilate, the merge's weight and motion reads). Runs on the CPU, as in GCam. Options that need this app's own alignment (its grid offset setting, flow refinements, NN masks, global pre-alignment) do not apply while it is on. If GCam's aligner cannot run on a burst, the burst stops with the reason. Off by default.")

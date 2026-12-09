@@ -12,11 +12,13 @@
 #if !defined(SB_SHIM)
 #include <metal_stdlib>
 using namespace metal;
+#if !defined(SB_FAST)   // the exact GPU model: no fast math, no contraction (the fast variant leaves both to the compiler)
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 320
 #pragma METAL fp math_mode(safe)
 #pragma METAL fp contract(off)
 #endif
 #pragma clang fp contract(off)
+#endif
 #endif
 
 #include "sb_passes.h"

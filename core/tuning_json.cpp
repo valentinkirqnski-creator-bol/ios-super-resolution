@@ -280,6 +280,8 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("blur_drop_enabled")) cfg.blur_drop_enabled = bv("blur_drop_enabled");
     if (has("gcam_unblocker_enabled")) cfg.gcam_unblocker_enabled = bv("gcam_unblocker_enabled");
     if (has("gcam63_unblocker")) cfg.gcam63_unblocker = bv("gcam63_unblocker");
+    if (has("gcam63_rob_exact")) cfg.gcam63_rob_exact = bv("gcam63_rob_exact");
+    if (has("gcam63_rob_cpu")) cfg.gcam63_rob_cpu = bv("gcam63_rob_cpu");
     if (has("gcam63_align")) cfg.gcam63_align_enabled = bv("gcam63_align");
     if (has("rawlens_mfsr")) cfg.rawlens_mfsr_enabled = bv("rawlens_mfsr");
     if (has("gcam_unblocker_scale")) cfg.gcam_unblocker_scale = fv("gcam_unblocker_scale");

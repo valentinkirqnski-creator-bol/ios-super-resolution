@@ -29,6 +29,7 @@ struct SbGuideP {
     float force_rgb;
     float green_ratio;        // green-only trigger: gvar > green_ratio * gvn (GCam shader constant 3.0; tunable)
     int W, H, GW, GH;
+    int skip_cov;             // 1: no merge-kernel covariance (cov_code = 0): the robustness alone does not read it
 };
 struct SbBaseRefP {
     float ts[4];   // guide W, H, 1/W, 1/H
@@ -105,6 +106,14 @@ inline void sb_gather_raw(SB_DEV const sb_u16 *raw, int W, int H, float u, float
 // gpu::gather of an R8 texture, values as the reference stores them (code / 255.0f)
 inline void sb_gather_u8(sb_alu_t alu, SB_DEV const sb_u8 *t, int w, int h, float u, float v, SB_THREAD float *out) {
     const SbFix fx = sb_fixcoord(u, w), fy = sb_fixcoord(v, h);
+#ifdef SB_FAST_TEX
+    (void)alu;
+    out[0] = (float)sb_u8_px(t, w, h, fx.i0, fy.i0 + 1) * (1.0f / 255.0f);
+    out[1] = (float)sb_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1) * (1.0f / 255.0f);
+    out[2] = (float)sb_u8_px(t, w, h, fx.i0 + 1, fy.i0) * (1.0f / 255.0f);
+    out[3] = (float)sb_u8_px(t, w, h, fx.i0, fy.i0) * (1.0f / 255.0f);
+    return;
+#endif
     out[0] = sb_alu_f32(alu, SB_ALU_U8TOF, (sb_u32)sb_u8_px(t, w, h, fx.i0, fy.i0 + 1));
     out[1] = sb_alu_f32(alu, SB_ALU_U8TOF, (sb_u32)sb_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1));
     out[2] = sb_alu_f32(alu, SB_ALU_U8TOF, (sb_u32)sb_u8_px(t, w, h, fx.i0 + 1, fy.i0));
@@ -131,7 +140,12 @@ inline float sb_sample_u8(sb_alu_t alu, SB_DEV const sb_u8 *t, int w, int h, flo
     const SbFix fx = sb_fixcoord(u, w), fy = sb_fixcoord(v, h);
     const sb_u32 q = sb_unorm_q(sb_u8_px(t, w, h, fx.i0, fy.i0), sb_u8_px(t, w, h, fx.i0 + 1, fy.i0),
                                 sb_u8_px(t, w, h, fx.i0, fy.i0 + 1), sb_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1), fx.k, fy.k, 8);
+#ifdef SB_FAST_TEX
+    (void)alu;
+    return (float)q * (1.0f / 65280.0f);   // q / (256 * 255)
+#else
     return sb_alu_f32(alu, SB_ALU_UNORM8, q);
+#endif
 }
 inline void sb_sample_cov(sb_alu_t alu, SB_DEV const sb_u32 *t, int w, int h, float u, float v, SB_THREAD float *out) {
     const SbFix fx = sb_fixcoord(u, w), fy = sb_fixcoord(v, h);
@@ -141,7 +155,11 @@ inline void sb_sample_cov(sb_alu_t alu, SB_DEV const sb_u32 *t, int w, int h, fl
         const int s = 10 * ch;
         const sb_u32 q = sb_unorm_q((int)((a >> s) & 1023u), (int)((b >> s) & 1023u), (int)((c >> s) & 1023u),
                                     (int)((d >> s) & 1023u), fx.k, fy.k, 9);
+#ifdef SB_FAST_TEX
+        out[ch] = (float)q * (1.0f / 130944.0f);   // q / (128 * 1023)
+#else
         out[ch] = sb_alu_f32(alu, SB_ALU_UNORM10, q);
+#endif
     }
 }
 // the 10 x 1 RGBA32F noise LUT (lerp_mode 5)
@@ -270,6 +288,11 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
     } else {
         out[0] = avg[0]; out[1] = avg[1]; out[2] = avg[2];
         out[3] = (9.0f / 64.0f) * sb_dot13(rgbvar[0], rgbvar[1], rgbvar[2]);
+    }
+    if (P.skip_cov) {
+        cov_code = 0u;
+        for (int i = 0; i < 4; ++i) guide_h4[i] = sb_f2h(out[i], true);
+        return;
     }
     // structure tensor from the two green planes (16 diagonal derivative sites)
     float st0 = 0.0f, st1 = 0.0f, st2 = 0.0f;

@@ -1625,7 +1625,12 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                               grid_offset_supported(work));
 #endif
     // 460-main block matching circular-pads the reference before pyramid construction.
-    Image ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
+    // GCam 6.3 Alignment (exact) aligns on its own grey (core/gcam63/align) and turns off everything else that reads
+    // this one (this app's aligner, flow refiners, consensus, NN masks, global pre-alignment), so it is built only for
+    // the coarse frame gate (the full-resolution FFT grey is the burst's biggest setup cost otherwise).
+    Image ref_grey;
+    if (!work.gcam63_align_enabled || work.frame_drop_enabled)
+        ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
     debug_dump_bin("cpp_ref_grey", ref_grey.data.data(), ref_grey.data.size());
 
     prof_add_cpu("ref:grey(gpu)", prof_now_ms() - t_ref_grey);

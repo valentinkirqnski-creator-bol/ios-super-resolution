@@ -1920,6 +1920,15 @@ struct Config {
     // (it always runs it); off = an all-zero unblocker map, so the rejection weight is GCam's operator alone
     // (weight = min(1 - unblocker, w) = w).
     bool  gcam63_unblocker           = true;
+    // GCam robustness: run the 6.3 passes on the EXACT GPU model (every texture fetch, sqrt, divide and exp2 emulated
+    // with the measured tables of sabre63_alu.bin: Google's run bit for bit, slow) instead of the FAST kernels (the same
+    // passes in native GPU math with float filtering, no tables; last-bit differences). Off by default (fast).
+    bool  gcam63_rob_exact           = false;
+    // Debug (Settings "Debug: GCam Robustness"): run the 6.3 passes on the CPU instead of Metal (same code; for telling a
+    // GPU problem from an input problem on the phone), and write each burst's robustness data (shot parameters, every
+    // frame's flow texture, rejection and dilated masks, exposure gains) to this folder ("" = none).
+    bool  gcam63_rob_cpu             = false;
+    std::string rob63s_dump_dir;
     // "GCam 6.3 Alignment (exact)" (tuning key "gcam63_align"; only with the GCam robustness, robustness_gcam_enabled):
     // the comparison frames are aligned by GCam 6.3.017 SABRE's own aligner (core/gcam63/align, rob63s::align_frame) in
     // place of this app's: half-resolution grey from a 3x3 tent over the Bayer quad sums, 16 / 32 / 64 gray-px tiles by

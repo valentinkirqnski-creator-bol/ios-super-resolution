@@ -7,6 +7,7 @@
 // histogram) stays serial. GCam runs this stage on the CPU (Halide) too. One addition: RawFrame::grid_offset_x / y, GCam
 // 8.4's per-frame grid jitter on the final flow grid (0 = GCam 6.3 exactly).
 #include "gcam63_align.h"
+#include "../../prof.h"
 
 #include <algorithm>
 #include <cmath>
@@ -659,6 +660,8 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
     size_t n = 0;
     while (n < ent.size() && ent[n].active) ++n;
     // alt gray pyramid over the base ROIs
+    double t_s = hhsr::prof_now_ms();
+    auto lap = [&](const char *nm) { const double u = hhsr::prof_now_ms(); hhsr::prof_add_cpu(nm, u - t_s); t_s = u; };
     std::vector<Gray16> ag;
     ag.push_back(raw_to_gray(alt, alt.gain, prm.white_level, g0.x0, g0.y0, g0.w, g0.h));
     for (size_t u = 1; u < n; ++u)
@@ -666,6 +669,7 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
             const Gray16 &B = bp.gray[ent[u].level];
             ag.push_back(downsample(ag.back(), ent[u - 1].factor, B.x0, B.y0, B.w, B.h));
         }
+    lap("a63:gray+pyramid");
     if (dump) dump->alt_gray = ag;
     // coarse -> fine over the entries
     TileField cur;
@@ -676,6 +680,7 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
         const Gray16 &B = bp.gray[E.level], &A = ag[E.level];
         if (!E.lk) {
             l1_search(B, A, init, E.T, E.n, E.box, cur);
+            lap(i == 0 ? "a63:l1(finest)" : "a63:l1(coarse)");
             if (dump) dump->lk_iter.push_back({});
         } else {
             cur.reset(E.box[0], E.box[1], E.box[2] - E.box[0] + 1, E.box[3] - E.box[1] + 1);
@@ -686,6 +691,7 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
             std::vector<TileField> its;
             for (int it = 0; it < E.n; ++it) {
                 lk_iterate(bp.grad[E.level], bp.prod[i], E.box, A, E.T, cur);
+                lap(i == 0 ? "a63:lk(finest)" : "a63:lk(coarse)");
                 if (dump) its.push_back(cur);
             }
             if (dump) dump->lk_iter.push_back(its);
@@ -706,6 +712,7 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
             const int rate = F.T ? (F.factor * E.T) / F.T : 0;
             upsample_select(cur, rate, bp.gray[F.level], ag[F.level], 0, 0, F.T, F.T, f * gxe, f * gye, f, 1.0f,
                             F.box, init);
+            lap("a63:upsample-select");
         }
     }
     // ---- final regrid onto the flow grid (second UpsampleAlignment call)
@@ -725,8 +732,10 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
     // jitter 0 = GCam 6.3 exactly)
     upsample_select(cur, S ? T0 / S : 0, g0, ag[0], alt.grid_offset_x - shift, alt.grid_offset_y - shift, S, tile, 0.f,
                     0.f, 1.0f, -1.0f, box, up);
+    lap("a63:final-regrid");
     if (dump) dump->regrid = up;
     median3x3(up, ox0, oy0, ow, oh, out.field);
+    lap("a63:median");
     // plane-2 normalisation (AlignBurst): finest entry LK -> x(-1); L1 -> 1/s
     const float s = (alt.gain * 4096.0f) / (float)(prm.white_level + 1);
     const float k2 = E0.lk ? -1.0f : 1.0f / s;
