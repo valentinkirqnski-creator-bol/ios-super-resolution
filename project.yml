@@ -83,6 +83,24 @@ targets:
           - "finish/*.cpp"
           - "sabre/sabre84_libimport.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # GCam SABRE Robustness (core/rob63s): GCam 6.3.017 SABRE's exact robustness passes on this app's frames and flow.
+      # core/gcam63/sabre = the GCam 6.3 SABRE engine's own files (git f2b29a7): gpu/sb_passes.h over the GPU model
+      # gpu/sb_gpu_model.h + Resources/gcam63/sabre63_alu.bin (deflate-compressed, inflated once per burst),
+      # cpu/unblocker, cpu/noise_unb, cpu/preproc; GCam's scalars compiled in (sabre63_consts.h, no library at run
+      # time). Strict FP (no contraction) so the CPU twin rounds like the GPU model. The Metal kernels
+      # (gpu/Sabre63Kernels.metal) are NOT a target source: sabre63_metal.mm compiles sabre63_metal_src.h at run time with
+      # fast math off.
+      - path: core/rob63s
+        includes:
+          - "rob63s.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      - path: core/gcam63/sabre
+        includes:
+          - "cpu/unblocker.cpp"
+          - "cpu/noise_unb.cpp"
+          - "cpu/preproc.cpp"
+          - "sabre63_metal.mm"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # FuzeFrame finishing for the JPG output (core/ffinish/ff_finish.h): our own exposure, exposure-fusion tone
       # mapping, colour and sharpening tuned to look like GCam's, no Google data and no library needed.
       - path: core/ffinish

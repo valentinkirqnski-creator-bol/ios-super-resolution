@@ -360,6 +360,8 @@ struct TuningParams: Equatable, Codable {
     // DEFAULT ON: gcam stats are upsampled+warped to input-frame res; R + §7 run there.
     var gcam_sabre_raw_res: Bool = true
     var gcam_save_reference: Bool = false
+    /// GCam 6.3 robustness: GCam's unblocker (on = GCam 6.3 exactly). A new key, so no value saved by an older build applies.
+    var gcam63_unblocker: Bool = true
     /// GCam mode: request optical image stabilization (OIS) for every burst frame.
     var gcam_burst_ois: Bool = false
     var gcam_sabre_bilinear_upscale: Bool = false
@@ -629,6 +631,79 @@ struct TuningParams: Equatable, Codable {
     /// Legacy name used by the Reset button.
     static let ghostReductionPreset = TuningParams.appDefaults
 
+    /// Options that are no longer in Settings: pinned to their defaults whenever the saved preset is loaded, so a
+    /// value an older build saved cannot stay active with no way to see or change it. The GCam operator and its
+    /// guide always run on the GPU.
+    mutating func pinRemovedSettings() {
+        let d = TuningParams.appDefaults
+        coarsest_search_radius_fixed4 = d.coarsest_search_radius_fixed4
+        coarsest_search_radius_delta = d.coarsest_search_radius_delta
+        frame_drop_enabled = d.frame_drop_enabled
+        structure_map_save = d.structure_map_save
+        kernel_tensor16 = d.kernel_tensor16
+        flow_upsample_candidates = d.flow_upsample_candidates
+        bm_subpixel_enabled = d.bm_subpixel_enabled
+        lk_every_level_enabled = d.lk_every_level_enabled
+        align_ambiguous_fallback_enabled = d.align_ambiguous_fallback_enabled
+        frame_discard_enabled = d.frame_discard_enabled
+        frame_discard_min_fraction = d.frame_discard_min_fraction
+        halftile_refine_enabled = d.halftile_refine_enabled
+        halftile_refine_target_ts = d.halftile_refine_target_ts
+        dense_flow_enabled = d.dense_flow_enabled
+        feat_metric_refine_enabled = d.feat_metric_refine_enabled
+        decimate_dense_align_enabled = d.decimate_dense_align_enabled
+        affine_flow_enabled = d.affine_flow_enabled
+        gcam_structure_match = d.gcam_structure_match
+        gcam_sabre_flow_bilinear = d.gcam_sabre_flow_bilinear
+        gcam_sabre_bilinear_upscale = d.gcam_sabre_bilinear_upscale
+        gcam_sabre_merge_res = d.gcam_sabre_merge_res
+        gcam_sabre_kernel = d.gcam_sabre_kernel
+        gcam_cov_scale = d.gcam_cov_scale
+        robustness_guide_res_bilinear = d.robustness_guide_res_bilinear
+        merge_robustness_bilinear = d.merge_robustness_bilinear
+        robustness_bicubic_guide = d.robustness_bicubic_guide
+        isa_prealign_enabled = d.isa_prealign_enabled
+        gyro_prealign_enabled = d.gyro_prealign_enabled
+        flow_fb_consistency_enabled = d.flow_fb_consistency_enabled
+        flow_consensus_enabled = d.flow_consensus_enabled
+        robustness_per_channel = d.robustness_per_channel
+        robustness_perceptual_sqrt = d.robustness_perceptual_sqrt
+        debug_noise_model_disabled = d.debug_noise_model_disabled
+        rob_mask_nn_enabled = d.rob_mask_nn_enabled
+        exposure_match_enabled = d.exposure_match_enabled
+        robust_nn_enabled = d.robust_nn_enabled
+        robust_nn_v15_enabled = d.robust_nn_v15_enabled
+        fb_conf_enabled = d.fb_conf_enabled
+        fb_consensus_enabled = d.fb_consensus_enabled
+        hfnn_enabled = d.hfnn_enabled
+        mann_enabled = d.mann_enabled
+        motion_geom_reject_enabled = d.motion_geom_reject_enabled
+        edge_misalign_enabled = d.edge_misalign_enabled
+        // The older GCam operator's knobs: "GCam SABRE Robustness" is now GCam 6.3.017 SABRE's exact robustness
+        // (core/rob63s), which none of them tune.
+        gcam_unblocker_enabled = d.gcam_unblocker_enabled
+        gcam_unblocker_scale = d.gcam_unblocker_scale
+        gcam_unblocker_offset = d.gcam_unblocker_offset
+        gcam_sabre_noise_model = d.gcam_sabre_noise_model
+        gcam_sabre_rob_noise = d.gcam_sabre_rob_noise
+        gcam_sabre_boost = d.gcam_sabre_boost
+        gcam_sabre_motion_thresh = d.gcam_sabre_motion_thresh
+        gcam_sabre_boost_var_mult = d.gcam_sabre_boost_var_mult
+        gcam_sabre_green_factor = d.gcam_sabre_green_factor
+        gcam_sabre_mult_rgb = d.gcam_sabre_mult_rgb
+        gcam_sabre_mult_green = d.gcam_sabre_mult_green
+        gcam_sabre_k_rgb = d.gcam_sabre_k_rgb
+        gcam_sabre_k_green = d.gcam_sabre_k_green
+        gcam_sabre_rejection_only = d.gcam_sabre_rejection_only
+        gcam_sabre_dilate_deadzone = d.gcam_sabre_dilate_deadzone
+        gcam_sabre_dilate_2x = d.gcam_sabre_dilate_2x
+        gcam_sabre_min5x5 = d.gcam_sabre_min5x5
+        gcam_sabre_min_window = d.gcam_sabre_min_window
+        gcam_sabre_raw_res = d.gcam_sabre_raw_res
+        gcam_sabre_gpu = true
+        gcam_sabre_gpu_guide = true
+    }
+
     enum CodingKeys: String, CodingKey {
         case r_t, r_s1, r_s2, r_Mt
         case alignment_grey_fft, align_grid_offset_enabled
@@ -664,7 +739,7 @@ struct TuningParams: Equatable, Codable {
         case gcam_sabre_green_factor, gcam_sabre_clip_point, gcam_sabre_k_rgb, gcam_sabre_k_green, gcam_sabre_rob_noise
         case gcam_sabre_mult_rgb, gcam_sabre_mult_green, gcam_sabre_boost, gcam_sabre_boost_var_mult, gcam_sabre_motion_thresh
         case gcam_sabre_gpu_guide = "gcam_sabre_gpu_guide_v2"
-        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
+        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam63_unblocker, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
              gcam_unblocker_enabled, gcam_unblocker_scale, gcam_unblocker_offset,
              gcam_structure_match, gcam_structure_tau_strength, gcam_structure_tau_angle, gcam_structure_noise_k, gcam_structure_min_window
         case ref_demosaic_hard, blur_drop_enabled
@@ -839,6 +914,7 @@ struct TuningParams: Equatable, Codable {
         gcam_sabre_gpu_guide = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_gpu_guide) ?? gcam_sabre_gpu_guide
         gcam_sabre_raw_res = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_raw_res) ?? gcam_sabre_raw_res
         gcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .gcam_save_reference) ?? gcam_save_reference
+        gcam63_unblocker = try c.decodeIfPresent(Bool.self, forKey: .gcam63_unblocker) ?? gcam63_unblocker
         gcam_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .gcam_burst_ois) ?? gcam_burst_ois
         gcam_sabre_bilinear_upscale = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_bilinear_upscale) ?? gcam_sabre_bilinear_upscale
         gcam_sabre_min5x5 = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_min5x5) ?? gcam_sabre_min5x5
@@ -1006,6 +1082,12 @@ final class CameraModel: NSObject, ObservableObject {
                 if let repaired = try? JSONEncoder().encode(params) {
                     UserDefaults.standard.set(repaired, forKey: "TuningParams")
                 }
+            }
+            // Options removed from Settings go back to their defaults (they have no control any more).
+            let before = params
+            params.pinRemovedSettings()
+            if params != before, let pinned = try? JSONEncoder().encode(params) {
+                UserDefaults.standard.set(pinned, forKey: "TuningParams")
             }
             return params
         }
@@ -2813,6 +2895,7 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam_sabre_gpu_guide": NSNumber(value: tuningParams.gcam_sabre_gpu_guide),
             "gcam_sabre_raw_res": NSNumber(value: tuningParams.gcam_sabre_raw_res),
             "gcam_save_reference": NSNumber(value: tuningParams.gcam_save_reference),
+            "gcam63_unblocker": NSNumber(value: tuningParams.gcam63_unblocker),
             "gcam_sabre_bilinear_upscale": NSNumber(value: tuningParams.gcam_sabre_bilinear_upscale),
             "gcam_sabre_min5x5": NSNumber(value: tuningParams.gcam_sabre_min5x5),
             "gcam_sabre_merge_res": NSNumber(value: tuningParams.gcam_sabre_merge_res),

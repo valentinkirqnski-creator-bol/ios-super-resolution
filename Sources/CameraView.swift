@@ -1398,47 +1398,7 @@ struct CameraView: View {
                         Text("32").tag(32)
                         Text("64").tag(64)
                     }
-                    Toggle("Coarsest Search Radius ±4", isOn: $cam.tuningParams.coarsest_search_radius_fixed4)
-                    Text("Fixes the block-match search window at the coarsest pyramid level to ±4 px (9×9 offsets; about ±128 raw px with the default FFT grey). The offset below is ignored while this is on. Off = 4 plus the offset.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-
-                    Stepper(value: $cam.tuningParams.coarsest_search_radius_delta,
-                            in: -5...5,
-                            step: 1) {
-                        HStack {
-                            Text("Coarsest Search Radius")
-                            Spacer()
-                            // The radius actually used: 4 + offset, at least 1 (or 4 when fixed).
-                            Text(coarsestRadiusLabel)
-                        }
-                    }
-                    .disabled(cam.tuningParams.coarsest_search_radius_fixed4)
-                    Text("Offsets the block-match search window at the coarsest (largest-motion) pyramid level, from -5 to +5 around the default of ±4. Raise it to catch bigger inter-frame motion (handheld drift, moving subjects); lower it to tighten the window on near-still bursts and reduce false matches on repeating structure. 0 = default.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-
-                    Toggle("Drop Rotated / Parallax Frames", isOn: $cam.tuningParams.frame_drop_enabled)
-                    Text("Before each comparison frame is aligned, its gradient image is aligned to the reference's with the coarsest-level block matching only (search radius below) and laid over it. If every edge then sits in place, the frame is merged. If edges still do not line up -- the camera rotated or the scene shows parallax -- the frame is dropped from the merge. Off by default.")
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                    if cam.tuningParams.frame_drop_enabled {
-                        Stepper(value: $cam.tuningParams.frame_drop_radius, in: 1...16, step: 1) {
-                            HStack { Text("Gate Search Radius"); Spacer(); Text("±\(cam.tuningParams.frame_drop_radius)") }
-                        }
-                        ispRow("Edge Match Threshold", $cam.tuningParams.frame_drop_tile_score, 0.3...0.95, "%.2f")
-                        ispRow("Allowed Misaligned Tiles (%)", $cam.tuningParams.frame_drop_max_bad_pct, 0.0...25.0, "%.0f")
-                        Stepper(value: $cam.tuningParams.frame_drop_min_frames, in: 2...8, step: 1) {
-                            HStack { Text("Min Frames Merged"); Spacer(); Text("\(cam.tuningParams.frame_drop_min_frames)") }
-                        }
-                        Text("A tile counts as misaligned when its edges correlate below the threshold after the coarse alignment (1 = identical). 0% = any misaligned tile drops the frame. Measured on test images: pure camera shifts up to ~290 px pass; rotation of about 2 degrees or more and parallax of about 40-60 px or more are dropped. The reference is never dropped and at least Min Frames are merged.")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    }
                     Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
-                    Toggle("Structure Map", isOn: $cam.tuningParams.structure_map_save)
-                    Text("Saves a structure-tensor map of every frame, reference included, to Photos: hue = edge orientation, saturation = how edge-like (vs corner/texture), brightness = structure strength (same scale for all frames). Black = flat.")
-                        .font(.footnote).foregroundColor(.secondary)
                 }
 
                 Section(header: Text("Robustness Mask")) {
@@ -1474,98 +1434,18 @@ struct CameraView: View {
                     ispRow("k_shrink", $cam.tuningParams.k_shrink, 0.25...4.0, "%.2f")
                     Text("Shape of the merge kernels along/across edges. 460-main: k_stretch 4, k_shrink 2. Higher stretch elongates kernels along edges; higher shrink narrows them across edges (sharper, noisier).")
                         .font(.footnote).foregroundColor(.secondary)
-                    Toggle("16-Gradient Structure Tensor", isOn: $cam.tuningParams.kernel_tensor16)
-                    Text("Measures edge direction and strength for the merge kernels from 16 gradients per pixel instead of 4: GCam's structure tensor, which takes four gradients (at the blue site, at the red site and along both green diagonals) at each of 2x2 positions on the raw Bayer greens. The kernel shapes are then built exactly as before (k_detail, k_denoise, k_stretch, k_shrink); GCam's own merge kernel is not used. On by default; off = the original 4 gradients of the averaged grey.")
-                        .font(.footnote).foregroundColor(.secondary)
                 }
 
                 Section(header: Text("Motion Model")) {
-                    Toggle("Bilinear Flow Upsample", isOn: Binding(
-                        get: { !cam.tuningParams.flow_upsample_candidates },
-                        set: { cam.tuningParams.flow_upsample_candidates = !$0 }))
-                    Text("""
-                         How the motion field is passed from each coarse pyramid level to the next finer one. OFF (default) = 460-main's candidate upsampling: each finer tile tests three candidate vectors (its own and two neighbours) against the actual pixels and keeps the best — robust at motion edges, but it can snap to a neighbour's vector and produce blocky flow. ON = Python 1.4's plain bilinear resize of the flow field — smooth flow that never re-tests against the image, so coarse-level mistakes are interpolated into the fine levels instead of being corrected. A/B on real bursts; affects the aligner on both the GPU and CPU paths.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Sub-Pixel Block Matching", isOn: $cam.tuningParams.bm_subpixel_enabled)
-                    Text("""
-                         HDR+'s quadratic sub-pixel refinement: after each pyramid level's integer search, a quadratic is fitted to the 3×3 cost surface around the best shift and the flow moves to its analytic minimum (L2 levels only, with positive-definite and ±1 px safeguards). Removes the ±0.5 px per-level quantisation before it is multiplied by the upsample factor on the way to finer levels. The final Lucas–Kanade refinement already provides sub-pixel at the finest level, so expect the effect between levels, mostly on fine texture and larger motion. Runs on both GPU and CPU aligners.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Per-Level LK Refinement", isOn: $cam.tuningParams.lk_every_level_enabled)
-                    Text("""
-                         Refines every pyramid level's block-match result with 3 Lucas–Kanade iterations against that level's pixels (fresh implementation: damped Gauss–Newton, step clamp, and a per-tile gate so no tile can end worse than its seed). Sub-pixel accuracy at each level stops coarse-level errors being multiplied by the upsample factor on the way to finer levels. The finest-level refinement still runs as always; this adds the between-level polish. Runs on both GPU and CPU aligners; the refined flow feeds the mask and merge as usual.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Reject Ambiguous Shifts", isOn: $cam.tuningParams.align_ambiguous_fallback_enabled)
-                    Text("""
-                         ImageStackAlignator's rule: when a tile's best and second-best block-match costs are nearly tied — a flat patch, repeating texture, or a STEADY handheld burst where there is almost no motion and noise picks the winner — apply NO shift and keep the seed instead of trusting a coin-flip match. Measured to halve the scattered wrong tile shifts on near-still bursts (the usual cause of rare tile-edge-shaped dark/colored lines in an otherwise clean output), at ~4% cost on rotating bursts.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Discard Unalignable Frames", isOn: $cam.tuningParams.frame_discard_enabled)
-                    Text("""
-                         Drops a whole comparison frame from the merge when too little of it aligned — the fraction of the robustness mask that's confidently accepted is below the threshold below. Catches a frame ruined by motion blur, a finger over the lens, a scene change, or motion beyond the search range, whose few "accepted" pixels are usually spurious. It reuses the mask pass that already runs (just a count) and routes the drop through the path that already skips a zero-mask frame, so it REMOVES merge work — it adds no RAM and no GPU. The reference and the aligned frames merge as normal. Off by default.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    HStack {
-                        Text("Keep if aligned ≥ \(Int(cam.tuningParams.frame_discard_min_fraction * 100))%")
-                        Slider(value: $cam.tuningParams.frame_discard_min_fraction, in: 0.05...0.6, step: 0.05)
-                    }
-                    Text("""
-                         A frame is kept only if at least this fraction of it is confidently aligned. Lower = more permissive (drops only badly broken frames); higher = stricter. 25% is a sensible default. Only used when Discard Unalignable Frames is on.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Half-Tile Refinement", isOn: $cam.tuningParams.halftile_refine_enabled)
-                    Text("""
-                         After registration finishes, every motion tile is split into four half-size children: each child starts from the tile's affine model at its own centre, keeps the parent's reliability statistics (so the rejection mask doesn't over-fire on the finer grid), and is then re-measured against the pixels with a safety gate — a child with too little texture keeps its seed. The mask and merge then use the finer field. Robustness of the full tile search, spatial resolution of the half tile: helps where motion changes INSIDE a tile (subject edges, depth boundaries); smooth camera motion is already handled exactly by Affine Tile Motion. Works with the CPU and GPU pipelines.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Picker("Refine to", selection: $cam.tuningParams.halftile_refine_target_ts) {
-                        Text("Half (ts/2)").tag(0)
-                        Text("ts=8").tag(8)
-                        Text("ts=4").tag(4)
-                    }
-                    .pickerStyle(.segmented)
-                    Text("""
-                         The target tile size the flow is refined to. "Half" = one split (the original, ts/2). "ts=8"/"ts=4" are absolute targets: the subdivision is chained from your actual Alignment Tile Size down to that size — so ts=4 is ts=4 whether the tile is 16 (2 splits), 32 (3) or 64 (4), and it works with Auto. It's a finer tile LATTICE at full resolution that follows within-tile rotation at the target size, WITHOUT the interpolated waviness of Dense Per-Pixel Flow. The pixel-accurate Lucas-Kanade polish runs while the child tile stays ≥6px, so levels ≥8px are re-measured against pixels and a 4px level carries that refined motion plus the affine gradient (4px is too small to solve reliably on its own, which is what avoids the waviness). Capped at 4 splits. Only used when Half-Tile Refinement is on.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Dense Per-Pixel Flow", isOn: $cam.tuningParams.dense_flow_enabled)
-                    Text("""
-                         The finest motion model: after the tile/affine/half-tile flow is finalized, it seeds a windowed Lucas-Kanade that refines the motion from the ts=16 tile grid down to a dense field (one vector per 2×2 grey block). The analysis window is ~16px (enough texture for a reliable solve), so it resolves motion that varies WITHIN a 16-tile — a rotation gradient, mild parallax, a subject/depth edge — which one vector per tile averages away. The solve runs on a half-resolution copy of the grey so its working set fits device memory (at full resolution it was ~780MB and got skipped mid-burst, so "on" did nothing); the full-resolution grey still drives block match, affine, the mask and the merge, and the merge samples the dense field at full res. Each pixel is solved only where the local structure constrains it (a straight edge keeps its seed in the slide-along direction; a flat patch keeps its seed entirely), bounded near the seed, and kept only where it beats the seed by a clear margin — so it never drifts on noise. Measured on synthetic bursts: inert on already-aligned content, cuts a motion-discontinuity error ~3x. Heaviest motion option; leave off unless a burst still ghosts with Affine + Half-Tile on.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Feature-Metric Alignment (NN)", isOn: $cam.tuningParams.feat_metric_refine_enabled)
-                    Text("""
-                         A tiny learned convolutional network maps the reference and each comparison frame to scene-aware feature planes; a per-tile affine Lucas-Kanade then refines the flow ON THOSE FEATURES instead of raw brightness. The learned features disambiguate handheld tremor, parallax and repetitive/aliased texture that intensity matching locks onto wrongly — measured +16–37% alignment accuracy over the classical refinement on held-out real bursts, with the affine model keeping camera rotation from regressing. Produces the same dense per-pixel field the merge and mask sample (an alternative to Dense Per-Pixel Flow; if both are on, this one wins). Runs on a half-resolution grey so its memory fits the device, and every tile is kept only where it beats the seed photometrically, so it can't make a frame worse. Off by default; try it when a handheld burst still shows fine-edge misalignment with Affine + Half-Tile on.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Half-Res Decimate + Per-Pixel Flow", isOn: $cam.tuningParams.decimate_dense_align_enabled)
-                    Text("""
-                         Runs alignment on the half-resolution Bayer-decimate grey (block matching + tile ICA) and then refines the plain block-match tile vectors — no affine model — to one vector per grey pixel with 3 Lucas-Kanade iterations (windowed, noise-aware conditioning, each pixel bounded to its seed and kept only where it beats the seed). The per-pixel field is stored at half resolution and sampled back to full res by the merge and the mask. This is an alternative to the default full-resolution FFT aligner: it is cheaper (half-res), but because it starts from a lower-resolution base the per-pixel refinement has to recover the precision decimation gave up — so compare it against the default on your own bursts rather than assuming it's sharper. Off by default.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Affine Tile Motion", isOn: $cam.tuningParams.affine_flow_enabled)
-                    Text("""
-                         Experimental. A full local affine (rotation/shear/scale) per tile instead of one translation, so camera rotation, yaw/pitch and smooth parallax align correctly within each tile rather than ghosting at tile seams. The affine is now MEASURED per tile against the pixels (6-parameter Gauss-Newton refinement seeded by the neighbour fit; a tile is kept only if it provably improves), and the robustness mask scores exactly the same affine correspondence the merge fetches — previously the mask used the plain per-tile vector while the merge warped affinely. Does not model sharp depth or moving-object edges — robustness still handles those.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Per-frame Grid Offset", isOn: $cam.tuningParams.align_grid_offset_enabled)
                     Text("On by default. As Google Camera: every frame's alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables, as a fraction of the tile: GCam's exact offsets at 16 px, the same fraction of a 32 or 64 px tile), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). For the full-resolution FFT alignment (the default). Works with the standard robustness and with GCam SABRE Robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("GCam SABRE Robustness (exact)", isOn: $cam.tuningParams.robustness_gcam_enabled)
                     Text("""
-                         Switches the rejection mask ENTIRELY to Google Super Res Zoom's exact ComputeFrameWeight, reimplemented from the recovered shader source. It runs in square-root colour space on a dedicated 4-channel guide: a 1-2-1 blurred RGB colour plus a signed local variance whose sign flags high-frequency “green-only” regions (there it compares the single green channel so fine misalignment can't hide in the RGB average), with clipped highlights poisoned so they never merge. Per channel it subtracts the two-frame noise from the squared difference, clamps at zero, normalizes by the larger of the measured variance and that noise, and rejects as w = exp2(−distance). The comparison frame is warped and bicubic-B-spline sampled inside the pass. It rejects ×6 harder where the per-tile flow's local motion extent is large and the region is textured — the rotation / parallax / moving-object tile ghosts. The per-tile flow is also 3×3-median-cleaned first, and both the mask and the merge read that cleaned flow. By default it runs noise-blind (matching the measured device, the most aggressive setting) on the verified CPU operator — which runs on device. Structural non-matches to GCam (noted in code): the single packed guide variance, the unblocker (zero on-device), per-frame flow-origin shift, and the dilation's 2× downsample. Off by default.
+                         Replaces the robustness mask with Google Camera 6.3.017 SABRE's own, exactly: the same code as our GCam 6.3 reproduction, which matched Google's run bit for bit, run on this app's frames and alignment. Per comparison frame: GCam's guide from the frame's own sensor values (exposure-normalised against the reference), the noise model from the DNG noise profile, the unblocker, the rejection (sqrt colour space, green-only test, ×6 motion boost where the local flow varies) and the 5×5 dilate, all at half the raw resolution with Google's constants. The merge reads each frame's weight the way GCam's merge shader does. Given the same frames and the same flow, every weight is GCam's to the last bit. GCam 6.3's shaders are for BGGR sensors (iPhone main cameras): on another sensor, or if it cannot run, the burst stops with the reason instead of using another mask. Off by default.
                          """)
                         .font(.footnote).foregroundColor(.secondary)
                     if cam.tuningParams.robustness_gcam_enabled {
-                        Picker("Alignment Tile Size", selection: $cam.tuningParams.alignment_tile_size) {
-                            Text("16").tag(16)
-                            Text("32").tag(32)
-                            Text("64").tag(64)
-                        }
-                        Text("The alignment tile (the same setting as Alignment Tile Size in Advanced): one motion vector per tile. GCam uses 16 in daylight and 32 or 64 in low light, where larger tiles average more noise and lock on more reliably but follow rotation and parallax less closely. The robustness and the merge read the flow on the same tiles. The per-frame grid offset works at every size (the same fraction of the tile).")
-                            .font(.footnote).foregroundColor(.secondary)
                         Toggle("Demosaic + Bicubic Reference Where Only It Merged", isOn: $cam.tuningParams.ref_demosaic_hard)
                         Text("A hard rule: wherever no other frame contributed to a pixel, the output there is the reference frame fully demosaiced (edge-directed, colour-difference) and resampled to the output grid with a clamped bicubic, instead of the merge rebuilding each colour from that colour's own sparse Bayer samples, which leaves doubled, colour-fringed edges, zipper and blotchy flat areas. Every pixel that any other frame contributed to keeps the merge unchanged.")
                             .font(.footnote).foregroundColor(.secondary)
@@ -1579,103 +1459,8 @@ struct CameraView: View {
                         Toggle("Drop Blurry Frames", isOn: $cam.tuningParams.blur_drop_enabled)
                         Text("Like GCam's frame selection, measures each frame's finest detail (green pixel-to-pixel differences in the middle of the frame, minus what noise alone would give, independent of brightness) and drops frames clearly blurrier than the reference: below 80% of its detail. Such frames, from camera shake or a missed focus, would only soften the merge. A frame with 2 px of motion blur measures about 55-65%; sharp frames 95-105%. Dropped frames are not aligned or merged.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("SABRE Unblocker", isOn: Binding(
-                            get: { cam.tuningParams.gcam_unblocker_enabled },
-                            set: { v in
-                                cam.tuningParams.gcam_unblocker_enabled = v
-                                if v {
-                                    cam.tuningParams.hf_artifact_removal_enabled = false   // replaces HF rejection
-                                    cam.tuningParams.mann_enabled = false                  // and the misalignment NN
-                                }
-                            }))
-                        Text("GCam's variance-loss guard, replacing HF Artifact Rejection (turning one on turns the other off). Per tile of each comparison frame it compares the variance of the green plane with that of its 3x3 box-blurred copy, noise-gated at 4x the sensor noise: m = sqrt((V_blur - 4 noise) / (V_raw x 128/9)), unblocker = clamp(Scale x (m - Offset), 0, 1). Only where the local motion field is irregular (the same flow threshold as the x6 boost) it caps the keep weight at 1 - unblocker, before the dilate. m is at most 0.265 (all-low-frequency content), so GCam's own constants (Scale 0.2, Offset 0.45) never fire; defaults here are Scale 8.0, Offset 0.15 (starts at m 0.15, full reject at 0.265). Higher Offset = rejects less.")
-                            .font(.footnote).foregroundColor(.secondary)
-                        if cam.tuningParams.gcam_unblocker_enabled {
-                            ispRow("Unblocker Scale", $cam.tuningParams.gcam_unblocker_scale, 0.0...20.0, "%.2f")
-                            ispRow("Unblocker Offset", $cam.tuningParams.gcam_unblocker_offset, 0.0...0.5, "%.3f")
-                        }
-                        Toggle("Structure Match", isOn: $cam.tuningParams.gcam_structure_match)
-                        Text("Also compares the local structure tensor of each comparison frame (at its motion-compensated position) with the reference's: edge direction (weighted by how edge-like both are) and structure strength, counted only where structure is clearly above noise. Mismatches multiply the GCam mask down. Catches moved, appeared or re-textured content and multi-pixel misalignment; a sub-pixel shift of an edge leaves the tensor unchanged, so it does not catch those.")
-                            .font(.footnote).foregroundColor(.secondary)
-                        if cam.tuningParams.gcam_structure_match {
-                            ispRow("Strength tolerance (log ratio)", $cam.tuningParams.gcam_structure_tau_strength, 0.1...3.0, "%.2f")
-                            ispRow("Direction tolerance (sin)", $cam.tuningParams.gcam_structure_tau_angle, 0.05...1.0, "%.2f")
-                            ispRow("Noise gate (x noise)", $cam.tuningParams.gcam_structure_noise_k, 0.0...10.0, "%.1f")
-                            Stepper("Spread window: \(cam.tuningParams.gcam_structure_min_window)", value: $cam.tuningParams.gcam_structure_min_window, in: 1...9, step: 2)
-                        }
-                        Toggle("Motion Field Bilinear Interpolation", isOn: $cam.tuningParams.gcam_sabre_flow_bilinear)
-                        Text("""
-                             To eliminate tile-boundary artifacts under rotation or sub-pixel motion, the per-tile motion vectors are bilinearly interpolated across tile centres into a smooth per-pixel motion field. ON: this one continuous field is used both for sample placement in the merge (kernel regression) and for computing the local colour difference in the robustness model, so the mask grades exactly the samples the merge fetches. Off (default) = both use one vector per tile (GCam's nearest flow texture). Dense / affine motion take precedence when they are on. Requires GCam SABRE Robustness.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Noise Model (Monte-Carlo)", isOn: $cam.tuningParams.gcam_sabre_noise_model)
-                        Text("""
-                             Builds the real noise LUT from the DNG NoiseProfile (shot S + read O per channel) propagated through WB gain, white clip, sqrt and the two-green average by Monte Carlo, then applies it: the guide's green-only decision uses the true green noise, and the operator subtracts (ref+comp) noise before rejecting — the paper's noise-corrected form, which lets the ×6 boost's variance test actually gate and stops calm textured areas from being over-rejected. OFF = noise-blind device match (most aggressive). When ON, the "Robustness Noise" slider below is ignored (the LUT is applied in full).
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        ispRow("Robustness Noise (0=device, 1=paper)", $cam.tuningParams.gcam_sabre_rob_noise, 0.0...1.0, "%.2f")
-                        ispRow("Motion Boost (×)", $cam.tuningParams.gcam_sabre_boost, 1.0...16.0, "%.1f")
-                        ispRow("Motion Boost Threshold (UV)", $cam.tuningParams.gcam_sabre_motion_thresh, 0.0...0.001, "%.5f")
-                        ispRow("Motion Boost Texture Gate (× noise)", $cam.tuningParams.gcam_sabre_boost_var_mult, 1.0...100.0, "%.0f")
-                        Text("The boost only arms where the reference is textured: its local variance must exceed this many times the noise (GCam = 25). Lower = the boost also arms on weaker texture (more rejection in low-contrast areas); higher = only strong texture.")
-                            .font(.footnote).foregroundColor(.secondary)
-                        ispRow("Green-Only Trigger", $cam.tuningParams.gcam_sabre_green_factor, 0.0...8.0, "%.2f")
-                        ispRow("Strictness RGB (mult)", $cam.tuningParams.gcam_sabre_mult_rgb, 0.0...0.5, "%.3f")
-                        ispRow("Strictness Green (mult)", $cam.tuningParams.gcam_sabre_mult_green, 0.0...1.0, "%.3f")
-                        ispRow("Filter Var RGB (k)", $cam.tuningParams.gcam_sabre_k_rgb, 0.0...1.0, "%.4f")
-                        ispRow("Filter Var Green (k)", $cam.tuningParams.gcam_sabre_k_green, 0.0...1.0, "%.4f")
-                        Toggle("Biquadratic Guide Sampling (REJECTION_ONLY)", isOn: $cam.tuningParams.gcam_sabre_rejection_only)
-                        Text("""
-                             GCam's two BaseFrameRefColor/Rejection sampler variants, applied on EVERY path (guide-res, input-frame-res and merge-res). OFF = SampleBicubicAbsolute (the #else cubic B-spline) + the bicubic kFilterVarianceScale pair (0.0899 / 0.2117) — exactly GCam's default. ON = SampleBiquadraticAbsolute (the #ifdef REJECTION_ONLY Dodgson, "slightly sharper alternative to bicubic") + the biquadratic pair (0.0977 / 0.25). Sharper sampling grows the difference d at a given sub-pixel flow error, so slight misalignments reject more — at the cost of a little more over-rejection. Off by default (the exact non-REJECTION_ONLY match); A/B on an imported burst. Requires GCam SABRE Robustness.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        ispRow("Dilation Dead Zone", $cam.tuningParams.gcam_sabre_dilate_deadzone, 0.0...2.0, "%.2f")
-                        Toggle("GCam 2× Dilation Downsample", isOn: $cam.tuningParams.gcam_sabre_dilate_2x)
-                        Text("""
-                             OFF (default) = byte-for-byte GCam: the recovered DilateMask shader is a plain same-resolution 5×5 dilate (gather at ±0.5/±1.5 texels, no 2× on the coordinate). ON adds a 2× downsample to a quarter-Bayer grid so each rejection decision governs a 2×2 block (coarser/blockier) — an earlier RE assumption, kept for A/B. Leave OFF to match GCam exactly; the input-frame-res path forces it off regardless.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Bilinear Upsample Mask to Output (guide-res)", isOn: $cam.tuningParams.gcam_sabre_bilinear_upscale)
-                        Text("""
-                             Keeps R and the 5×5 computed on the ~3 MP guide (the default operator, unchanged), but makes the merge sample that guide-res mask BILINEARLY per output pixel instead of nearest — so each of the ~48 MP output pixels gets its own interpolated rejection weight rather than one weight shared across a ~4×4 block. Zero extra memory (it's interpolated at fetch time, nothing is materialised). This is the lightweight way to get a per-output-pixel mask without the raw-res operator. Ignored when "Mask at Input-Frame Resolution" is on (that already has a per-raw-pixel mask). Off by default (nearest fetch); A/B on an imported burst. Requires GCam SABRE Robustness.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Extra N×N Minimum (darken mask)", isOn: $cam.tuningParams.gcam_sabre_min5x5)
-                        Text("""
-                             Applies one extra HARD N×N local-minimum pass on top of whatever the §7 refinement produced (on either the guide-res, input-frame-res, or merge-res mask): each pixel takes the LOWEST confidence weight in its N×N window. Because the minimum can never exceed the centre weight, turning this on can only DARKEN the mask — never brighten it — growing every rejection into its N×N neighbourhood for a more conservative merge. Use it when ghosts/edges are still being kept. Off by default; A/B on an imported burst. Requires GCam SABRE Robustness.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        HStack {
-                            Text("Min Window Size")
-                            Spacer()
-                            Text("\(cam.tuningParams.gcam_sabre_min_window)×\(cam.tuningParams.gcam_sabre_min_window)")
-                        }
-                        Slider(value: Binding(
-                                   get: { Double(cam.tuningParams.gcam_sabre_min_window) },
-                                   set: { cam.tuningParams.gcam_sabre_min_window = Int($0.rounded()) }),
-                               in: 3...31, step: 1)
-                        Text("""
-                             The size N of the hard local-minimum window used by BOTH the §7 minimum (on the input-frame / merge-res paths) and the "Extra N×N Minimum" pass above. 5 = the paper's literal 5×5. Larger (6, 10, 20…) spreads each rejection across a wider neighbourhood — darker, more conservative, better at sealing ghost edges but over-rejects more good pixels. Same logic, just a bigger window; computed separably so even 31×31 stays fast. Only affects the GCam path.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Mask at Input-Frame Resolution (Alg. 6)", isOn: $cam.tuningParams.gcam_sabre_raw_res)
-                            .onChange(of: cam.tuningParams.gcam_sabre_raw_res) { on in
-                                if on { cam.tuningParams.gcam_sabre_merge_res = false }
-                            }
-                        Text("""
-                             ON BY DEFAULT. The 3×3 statistics are still computed on the ~3 MP guide, but they're then Dodgson-quadratic upsampled (reference unwarped, comparison upsampled AND warped by the flow) to the INPUT-FRAME (raw, ~12 MP) resolution, where R and the §7 refinement run — so the merge gets one robustness weight per raw pixel (≈ per 2×2 output pixels) instead of per ~4×4 block from the guide-res mask. 4× finer than guide-res, better-localized rejection at edges, fits in memory normally (~49 MB/frame, no band-streaming). §7 here is GCam's soft DilateMask at full input-frame res (the guide→quarter 2× downsample is turned off, since we're already finer). The comparison guide is prefiltered to match the reference, so aligned content stays fully kept. Turn OFF to revert to the pure guide-res operator (R + dilate on the ~3 MP guide, bilinear-upsampled by the merge). Note: forces the non-resident merge on device. Requires GCam SABRE Robustness.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Mask at Merge-Output Resolution (48 MP)", isOn: $cam.tuningParams.gcam_sabre_merge_res)
-                            .onChange(of: cam.tuningParams.gcam_sabre_merge_res) { on in
-                                if on { cam.tuningParams.gcam_sabre_raw_res = false }
-                            }
-                        Text("""
-                             Gives every one of the ~48 MP output pixels its own rejection weight, but memory-safely: R and the N×N minimum are computed at the INPUT-FRAME resolution (~12 MP, the same ~49 MB/frame as "Mask at Input-Frame Resolution"), then the merge BILINEARLY upsamples that mask to each output pixel at fetch time. There is never a full 48 MP mask in memory (an earlier version materialised one ~195 MB mask per frame and crashed the app with out-of-memory). Because the statistics are guide-resolution either way, this interpolated per-output weight is numerically almost identical to literally computing R at 48 MP, without the RAM. MUTUALLY EXCLUSIVE with "Mask at Input-Frame Resolution" (turning either on turns the other off); the difference is this one adds the smooth per-output-pixel bilinear upsample. Off by default; A/B on an imported burst. Requires GCam SABRE Robustness.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Drop Rotated / Parallax Frames", isOn: $cam.tuningParams.frame_drop_enabled)
-                        Text("Aligns each comparison frame's gradient image to the reference's with the coarsest-level block matching only (±9) and lays them over each other; if any edge is still out of place (rotation or parallax) the frame is not merged. Same setting as Settings > Advanced, where its threshold and limits are.")
+                        Toggle("Unblocker", isOn: $cam.tuningParams.gcam63_unblocker)
+                        Text("GCam 6.3's variance-loss guard: on tiles whose motion is irregular, where most of the reference's detail is fine, repeated texture (which block matching can lock onto at the wrong period), it lowers the comparison frame's weight. On = exactly GCam 6.3 (which always runs it). Off = the rejection mask without it, so fine repeated texture under irregular motion is rejected less.")
                             .font(.footnote).foregroundColor(.secondary)
                         Toggle("OIS During Burst", isOn: $cam.tuningParams.gcam_burst_ois)
                         Text("Keeps optical image stabilization working while the burst is taken. iOS only lets an app turn OIS on explicitly for bracketed captures, so the burst is taken as RAW brackets (as many frames per bracket as the camera allows) at exactly the locked exposure and ISO. After the burst the status line shows how many frames the camera reported OIS active for. Cameras without OIS bracket support capture as before. Off by default.")
@@ -1683,177 +1468,12 @@ struct CameraView: View {
                         Toggle("Save Reference Frame", isOn: $cam.tuningParams.gcam_save_reference)
                         Text("Saves a second image to Photos with the output: the reference frame on its own, run through the same merge at the same output size (48 MP at 2x) and saved the same way (DNG or JPG). Comparing it with the output shows exactly what the other frames added. With a \"Demosaic + Bicubic Reference\" toggle on it is the reference demosaiced and bicubic-resampled; with both off, the reference rebuilt by the merge from its own Bayer samples. Runs as a second pass after the output is written, so the burst takes longer (roughly one extra frame plus a second merge). Off by default.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Run operator on GPU", isOn: $cam.tuningParams.gcam_sabre_gpu)
-                        if cam.tuningParams.gcam_sabre_gpu {
-                            Toggle("Build Guide on GPU", isOn: $cam.tuningParams.gcam_sabre_gpu_guide)
-                            Text("Builds each comparison frame's GCam guide on the GPU instead of the CPU (same math, same order; can differ from the CPU in the last bit). Much faster. Turn off to use the CPU guide.")
-                                .font(.footnote).foregroundColor(.secondary)
-                        }
-                        Text("""
-                             All defaults are GCam's measured constants, so the toggle alone gives the faithful model. Robustness Noise is kFilterVarianceScale's noise term: 0 matches the device (noise-blind, rejects hardest), 1 is the paper's full noise subtraction (more tolerant of sensor grain). Motion Boost is how much harder irregular-flow textured tiles are rejected (GCam = 6); Motion Boost Threshold is the local-motion-extent (in normalized UV) the flow must vary by before that ×6 boost arms (GCam = 0.00019). It's internally scaled by your raw tile size (× tile_size × 258) so the boost fires at the same flow GRADIENT GCam uses no matter how dense the flow grid is — important because Half-Tile / Dense flow make the tiles finer, which otherwise shrinks the measured motion and silently stops the boost from arming. LOWER it to arm the boost on smaller rotations/parallax (rejects those seams harder, but also fires on flow noise → more over-rejection); 0 = boost everywhere there's any motion variation. The two Strictness multipliers are GCam's 0.07 (RGB) / 0.35 (green-only) color_difference_multiplier — raise them to reject a detected misalignment harder across the board; the two Filter Var k's are 0.0899 / 0.2117. Green-Only Trigger is how much local green variance must exceed the green noise before a region switches to single-green comparison (GCam = 3; LOWER it to push more edges onto the stricter green-only path). Run operator on GPU moves the per-pixel loop to the Metal kernel (guides still build on the host; it falls back to the CPU operator if the kernel is unavailable) — the CPU path is the verified reference, so A/B them if in doubt. Google's constants are sensor-calibrated for the Pixel; tune on real imported bursts.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("GCam Merge Kernel (o_gauss_cov)", isOn: $cam.tuningParams.gcam_sabre_kernel)
-                        Text("""
-                             Builds the MERGE kernel from GCam's ComputeGuideImage structure tensor (ConstructGaussianCovariance) instead of our estimate_kernels — the second output of the guide shader, anisotropic sharpen-along-gradient / widen-along-edge. This is a MERGE change (sharpness/denoising), NOT the rejection mask. The six covariance constants are GCam's realshot2 2× capture and are PER-SHOT in GCam (derived from zoom × ISO), so they're only exact for that regime — re-tune for a different zoom/ISO. GCam's merge consumes the covariance as exp2(-0.5·offsetᵀ·rr·offset); ours uses exp, so the precision is scaled by ln2 and Kernel Scale calibrates the absolute size. Opt-in; A/B on an imported burst. Requires GCam SABRE Robustness.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        ispRow("Kernel Scale (o_gauss_cov)", $cam.tuningParams.gcam_cov_scale, 0.25...4.0, "%.3f")
                     }
-                    Toggle("Paper-Exact R (guide-res → bilinear to merge grid)", isOn: $cam.tuningParams.robustness_guide_res_bilinear)
-                    Text("""
-                         The literal SIGGRAPH step 3: compute the robustness map R at the half-res (~3 MP) guide resolution and bilinearly upsample it to the 48 MP merge grid (the merge fetches R bilinearly). Default instead computes R at raw (12 MP) with a nearest fetch. KNOWN ISSUE: this is the mechanism that previously showed black tile-boundary lines; the cause isn't yet pinned (it is NOT geometry rejection — that's off by default). If you see tile-grid lines, please tell me exactly which other toggles are on and screenshot the mask so I can fix it. Off by default; A/B on an imported burst.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Bilinear Mask Fetch (merge)", isOn: $cam.tuningParams.merge_robustness_bilinear)
-                    Text("""
-                         Makes the merge sample the robustness mask R bilinearly instead of nearest/round — the paper's bilinear upsampling applied at fetch time, so it affects the 0↔1 rejection boundaries only. Softens those boundaries; on our full-resolution mask this was measured to re-admit faint ghosts at rejection edges (the outer ring of a rejected region gets a fractional weight instead of 0), which is why it's off by default. A/B against the default on the same imported burst.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Bicubic Guide Sampling (SABRE)", isOn: $cam.tuningParams.robustness_bicubic_guide)
-                    Text("""
-                         Samples the half-res guide statistics with a cubic B-spline (SABRE's SampleBicubic) when warping them for the robustness comparison, instead of our default Dodgson quadratic. Both are smooth sub-pixel samplers (no blocky nearest fetches); cubic B-spline is slightly higher-order and blurrier. Applied to the reference and comparison stats alike. The paper (Algorithm 6) specifies Dodgson, so this is a SABRE divergence. It's a sampling-smoothness choice — it does not reject sub-pixel misalignment, so don't expect it to remove edge ghosts; A/B it on the same imported burst. Off by default.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Global Homography (large roll)", isOn: $cam.tuningParams.global_homography_enabled)
                     Text("""
                          Experimental. Estimates one global homography per frame and warps it into the reference before alignment, so large camera roll/rotation is brought within the matcher's range before per-tile alignment. Helps heavily rolled handheld bursts; does not fix parallax or moving objects.
                          """)
                         .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Global Pre-Alignment (ISA)", isOn: $cam.tuningParams.isa_prealign_enabled)
-                    Text("ImageStackAlignator-style global pre-registration: an FFT phase-correlation scan estimates each frame's whole-image rotation and shift against the reference, refined to sub-pixel by a rigid Lucas-Kanade step, and warps it in before per-tile block matching. Removes global roll/shift so block matching only cleans up the residual. No gyro (search starts at 0°).")
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.isa_prealign_enabled {
-                        ispRow("Roll Search (±°)", $cam.tuningParams.isa_prealign_rot_range_deg, 0.5...45.0, "%.1f")
-                        Picker("Pre-Align Precision", selection: $cam.tuningParams.isa_prealign_refine_dim) {
-                            Text("Balanced").tag(384)
-                            Text("Precise").tag(640)
-                            Text("Max").tag(1280)
-                        }
-                        Text("Resolution of the sub-pixel rigid refine. Higher = tighter global fit (esp. low light), slower. Balanced is the shipped speed.")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    Toggle("Gyro Pre-Alignment (IMU)", isOn: $cam.tuningParams.gyro_prealign_enabled)
-                    Text("Uses the gyroscope to measure the camera's rotation between frames and seed the global pre-align directly, instead of estimating it from the image. Scene-independent, so it works where image estimation struggles — textureless walls, a moving subject, or motion blur — and handles large/fast rotation. The rigid refine still validates against the image. First pass: live (shutter) bursts only; needs on-device calibration.")
-                        .font(.footnote).foregroundColor(.secondary)
-                }
-
-                Section(header: Text("Forward-Backward Consistency")) {
-                    Toggle("FB Flow Check", isOn: $cam.tuningParams.flow_fb_consistency_enabled)
-                    Text("""
-                         Aligns each frame both ways (reference→frame and frame→reference) and, where the round trip disagrees, replaces that tile's motion vector with the median of its consistent neighbours. Catches bad block matches, occlusions and repeated-pattern lock that a one-way search can't see, improving the optical flow itself. Correctly aligned tiles — including the sub-pixel offsets super-resolution feeds on — are left untouched. Costs roughly double the alignment time.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.flow_fb_consistency_enabled {
-                        ispRow("FB tolerance α", $cam.tuningParams.flow_fb_alpha, 0.0...0.5, "%.3f")
-                        ispRow("FB floor β (px²)", $cam.tuningParams.flow_fb_beta, 0.0...4.0, "%.2f")
-                        Text("Lower α/β flag more aggressively. Defaults keep sub-pixel offsets safe and flag only round-trip errors above ~1.5px.")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                }
-
-                Section(header: Text("Trajectory Consensus")) {
-                    Toggle("Multi-Frame Consensus", isOn: $cam.tuningParams.flow_consensus_enabled)
-                    Text("""
-                         Cheng et al. (cryo-EM motion correction). As well as each frame's shift to the reference, it measures the shift between adjacent frames, then solves each tile's whole trajectory across the burst robustly. Because the direct shift (reference→frame) and the chained shift (reference→previous→frame) must agree, a single block-match blunder — a repeated-pattern mis-lock or an occlusion — stands out and is corrected to the consensus, while real parallax (consistent along both paths) is kept. Only tiles that are both redundantly measured and in clear disagreement are overridden; clean and unverifiable tiles keep their flow. Costs an extra coarse pass over the burst. Works alongside global pre-alignment (gyro/homography): the pre-pass applies the same pre-alignment, so it cleans up the residual field.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.flow_consensus_enabled {
-                        ispRow("Reject above (grey px)", $cam.tuningParams.flow_consensus_reject_px, 1.0...8.0, "%.1f")
-                        Text("A tile is corrected only when its flow and the consensus differ by more than this. Lower corrects more aggressively; too low can erode the sub-pixel offsets super-resolution feeds on.")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                }
-
-                Section(header: Text("Robustness")) {
-                    Toggle("Per-Channel Mask (ISA)", isOn: $cam.tuningParams.robustness_per_channel)
-                    Text("""
-                         Builds a separate robustness mask for each guide colour channel (R, G, B) with per-channel noise statistics and Wiener shrink, the way ImageStackAlignator does, instead of one scalar mask summed across channels. Lets a coloured edge or a single-channel mismatch be rejected on the channel it actually affects. Needs the 3-channel RGB guide, so turning this on automatically switches the robustness guide off the single-channel full-res grey (it would otherwise have nothing to split) onto the half-res RGB guide ISA uses. Off = the 460-main single cross-channel mask.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Perceptual Mask (sqrt)", isOn: $cam.tuningParams.robustness_perceptual_sqrt)
-                    Text("""
-                         Computes the robustness mask in a perceptual space: the guide is mapped through √ before the local std and colour distance, with a matching √-space noise term. √ is the variance-stabilizing transform for the sensor's Poisson-Gaussian noise and also a rough perceptual curve, so one rejection threshold corresponds to one perceived / one-σ error at every brightness instead of being swamped by bright pixels and blind in the shadows. Aims to catch misalignments that are visible but numerically tiny in dark regions. Off by default. (Currently drives the CPU/harness mask; the on-device Metal mask needs the matching shader change — measure first.)
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Disable Noise Model", isOn: $cam.tuningParams.debug_noise_model_disabled)
-                    Text("""
-                         Diagnostic: zeroes the Poisson–Gaussian sensor-noise model as read by the robustness mask ONLY. R is then scored from the raw measured local variance and the raw (un-shrunk) pixel difference, with no noise floor subtracted — so a tile's colour difference is taken at face value instead of being forgiven as "within noise". Isolates whether a mismatch reads small because the noise model excused it or because the content genuinely is that flat. Alignment, kernels and SNR auto-tune are untouched. Leave OFF for normal use.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("NN Mask Refine (new)", isOn: $cam.tuningParams.rob_mask_nn_enabled)
-                    Text("""
-                         The freshly-trained darken-only mask net: a tiny 9-feature model that only attenuates the analytic mask (R·g, g in [0,1] — never trusts more), so the merge stays robust to misaligned tiles and only well-aligned samples contribute to super-resolution. Trained on synthetic bursts with deliberately corrupted alignment vectors; measured +6.4% merged-MSE on held-out synthetic data. Its decisive input is a MULTI-FRAME CONSENSUS — each frame vs the mean of all aligned frames — so enabling it runs a second alignment pass over the burst to build that consensus (opt-in, extra decode+align time). Features come from the full-res grey in the net's own training domain, so no retraining. Runs on device: the mask is refined on the host and handed to the GPU merge (no separate Metal kernel). Off by default.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Match Frame Brightness", isOn: $cam.tuningParams.exposure_match_enabled)
-                    Text("""
-                         Scales every frame to the reference's brightness before aligning, masking and merging, using each frame's own exposure metadata (shutter x ISO). Bursts whose exposure changes mid-burst (auto-exposure on the ZSL ring, imported bursts from other apps, e.g. 1/2000 s and 1/2200 s) otherwise look misaligned everywhere to the robustness masks. Bursts with locked exposure are left untouched. On by default.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Robust NN v21 (GPU)", isOn: $cam.tuningParams.robust_nn_enabled)
-                    Text("""
-                         Learned robustness mask (tools/robust_nn, v21): a per-pixel weight from 0 to 1 per frame that rejects samples whose misalignment would paint a visible ghost or doubled edge, and keeps correctly aligned samples — including aliased ones, which carry the super-resolution detail. It judges a misalignment by whether it would still be visible AFTER the burst is merged. v21 adds training on aliased fine text (perfectly aligned, and the same text misaligned), on whole-camera turns up to ~30° with the global homography, and on perfectly alignable bursts. On held-out bursts vs v17: aliased text wrongly rejected 7.6% vs 18.6% of its weight, at about the same misses on misaligned text (7.6% vs 7.4%); misalignments missed fewer on every other set (e.g. 6.6% vs 7.7% on real-scene bursts, 4.2% vs 7.4% under big rotation), at 0.6-1.5 points more good weight given up there. With Global Homography on, its motion inputs read the motion left after the homography, so large camera rotation no longer reads as misalignment. Same GPU kernel and memory as before. Off by default.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.robust_nn_enabled {
-                        Toggle("Content-aware pixel net (v39)", isOn: $cam.tuningParams.robust_nn_v15_enabled)
-                        Text("""
-                             On top of v21, a small network that also sees the actual pixels of the reference and the aligned frame over a 17x17 neighbourhood, so a doubled, stepped or smeared edge is recognised as a shape rather than from per-pixel statistics. Trained on full 12 MP bursts of the same scene perfectly aligned and with small misalignments (a hand roll of 1-3 degrees that one translation per tile cannot follow, tile slips of 0.1-3 px, slipped small text) with the perfectly aligned twin protected. On held-out bursts vs v21: misaligned pixels kept 53% -> 23% on the roll residual, 35% -> 12% on tile slips, 13% -> 10% on slipped text; perfectly aligned 12 MP frames and aliased text given up 0.1% and 1.8% (v21 0.3% and 6.4%). On the real burst9 it keeps the same weight as v21 on texture and flat areas and rejects more at the misaligned car. Operating point +0.25 folded in; evaluated at Reject Below 0.20 / Trust Above 0.90. About 3x the mask step's GPU time and ~25 MB more memory on a 12 MP burst.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                        HStack {
-                            Text("NN Reject Below")
-                            Spacer()
-                            Text(String(format: "%.2f", cam.tuningParams.robust_nn_reject_below))
-                        }
-                        Slider(value: $cam.tuningParams.robust_nn_reject_below, in: 0.0...0.6, step: 0.05)
-                        HStack {
-                            Text("NN Trust Above")
-                            Spacer()
-                            Text(String(format: "%.2f", cam.tuningParams.robust_nn_accept_above))
-                        }
-                        Slider(value: $cam.tuningParams.robust_nn_accept_above, in: 0.0...1.0, step: 0.05)
-                        Text("""
-                             Optional sharpening of the NN mask: output below "Reject Below" becomes 0 (sample dropped), above "Trust Above" becomes 1, linear in between. Defaults 0.20 / 0.90 give an exact 0-to-1 mask (v22 is tuned for them). Raise Reject Below (e.g. 0.3) to reject borderline misalignments more firmly; lower Trust Above (e.g. 0.7) to keep more samples in flat areas. Trust Above ≤ Reject Below = raw network output.
-                             """)
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                }
-
-                Section(header: Text("Forward-Backward Check")) {
-                    Toggle("Forward-Backward Confidence", isOn: $cam.tuningParams.fb_conf_enabled)
-                    Text("For every tile it measures the motion back from the comparison frame to the reference and checks that the round trip returns to where it started. The round-trip error e becomes a confidence exp(-e²/2τ²) that multiplies the rejection mask after everything else (Wronski or GCam, and the NNs): 0.05 px keeps everything, 0.3 px keeps ~92%, 1.5 px drops to ~14%, 4 px rejects. Only the error ACROSS edges counts (a slide along a straight edge is invisible), and the error sensor noise alone would cause is subtracted, so flat or dim areas are not rejected. Fast: a few sub-pixel steps per tile from the comparison side, no extra images.")
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.fb_conf_enabled {
-                        ispRow("Tolerance τ (px)", $cam.tuningParams.fb_conf_tau_px, 0.0...2.0, "%.2f")
-                        Text("Round-trip error at which the confidence falls to 61%. Lower = stricter. Default 0.75. At 0 every tile with any measurable round-trip error is rejected; only tiles that come back exactly (or whose error is within the noise) are kept.")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Picker("Check Resolution", selection: $cam.tuningParams.fb_conf_subdiv) {
-                            Text("Whole tile (16 px)").tag(1)
-                            Text("2×2 pieces (8 px)").tag(2)
-                            Text("4×4 pieces (4 px)").tag(4)
-                        }
-                        Text("How finely each tile is checked. Each piece is checked with its tile's motion vector, so finer pieces catch the parts of a tile the vector does not fit (a shifted edge at the end of a tile). Finer = more sensitive, slightly noisier. Default 4×4.")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Count Slides Along Edges", isOn: $cam.tuningParams.fb_conf_along_edges)
-                        Text("Also counts the part of the error ALONG an edge (applies to the Burst Consensus check too). Catches tiles that slid along a curved or textured edge, but along a straight, uniform edge that slide cannot be measured, so correctly aligned straight edges get rejected as well. Off = only the across-edge error counts, the along-edge part weighted by how much structure there is along the edge.")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Full Backward Alignment", isOn: $cam.tuningParams.fb_conf_full)
-                        Text("Measures the backward motion with a complete second alignment (comparison → reference) instead of the local check. Also catches wrong matches that look consistent locally (e.g. a slip by one period on a fence), at about twice the alignment time and extra memory.")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                }
-
-                Section(header: Text("Burst Consensus Check")) {
-                    Toggle("Burst Consensus", isOn: $cam.tuningParams.fb_consensus_enabled)
-                    Text("After every frame is aligned, checks each tile's shift in each frame against the OTHER frames of the burst. The camera's own motion is removed per frame; what is left (parallax, a moving object or an alignment error) must follow the smooth path the other frames and the reference trace over time. If the other frames disagree with a frame's shift there, that frame is down-weighted there: confidence exp(-d²/2τ²), multiplied into the rejection mask before the merge. Only disagreement ACROSS edges counts, noise is allowed for, and flat areas are left alone. Uses the motion vectors the alignment already produced: no extra alignment, no extra images. Works together with or without the Forward-Backward check.")
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.fb_consensus_enabled {
-                        ispRow("Consensus Tolerance τ (px)", $cam.tuningParams.fb_consensus_tau_px, 0.0...2.0, "%.2f")
-                        Text("Disagreement at which the confidence falls to 61%. Lower = stricter. Default 0.75.")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
                 }
 
                 Section(header: Text("High-Frequency Rejection")) {
@@ -1867,45 +1487,6 @@ struct CameraView: View {
                                 cam.tuningParams.mann_enabled = false             // and the misalignment NN
                             }
                         }))
-                    Toggle("HF Artifact NN", isOn: Binding(
-                        get: { cam.tuningParams.hfnn_enabled },
-                        set: { v in
-                            cam.tuningParams.hfnn_enabled = v
-                            if v {
-                                cam.tuningParams.hf_artifact_removal_enabled = false   // replaces the rule
-                                cam.tuningParams.mann_enabled = false
-                            }
-                        }))
-                    Toggle("Misalignment Artifact NN", isOn: Binding(
-                        get: { cam.tuningParams.mann_enabled },
-                        set: { v in
-                            cam.tuningParams.mann_enabled = v
-                            if v {   // replaces the HF rule, the HF NN and the SABRE Unblocker
-                                cam.tuningParams.hf_artifact_removal_enabled = false
-                                cam.tuningParams.hfnn_enabled = false
-                                cam.tuningParams.gcam_unblocker_enabled = false
-                            }
-                        }))
-                    Text("A tiny network (~2.6k weights) that runs only on tiles whose motion is irregular (the same flow threshold as GCam's x6 boost). There it low-pass filters the reference, the aligned frame and their difference, measures how much variance the filter removes, and from that plus the local edges decides whether the frame would leave a shifted edge, a doubled / ghosted edge or a stair of slightly offset tiles (the aperture problem). Replaces HF Artifact Rejection, the HF Artifact NN and the SABRE Unblocker. No extra alignment pass. Works with the Wronski and GCam masks. On held-out test bursts (edges, tiles with irregular motion): GCam catches 88% of visible misalignments (mask alone 65%) while wrongly rejecting 38% of good edges (39%); Wronski 88% (27%) at 37% (15%).")
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.mann_enabled {
-                        ispRow("Motion Gate", $cam.tuningParams.mann_gate, 0.25...4.0, "%.2f")
-                        Text("Multiplies the irregular-motion threshold that opens the network. Lower = more tiles are checked. Default 1.0.")
-                            .font(.footnote).foregroundColor(.secondary)
-                        ispRow("Strictness", $cam.tuningParams.mann_strictness, -2.0...2.0, "%.2f")
-                        Text("Shifts the network's decision: + rejects more, - keeps more detail. 0 = trained default (edges: 88% caught / 37% good wrongly rejected); -0.5 ~ 74-80% / 21-26%; -1.0 ~ 54-72% / 10-16%; +0.5 ~ 92% / 50-55%.")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    Text("A tiny network (~1.4k weights) that replaces HF Artifact Rejection: only in fine repeated-pattern areas (fences, grids, brick, fabric, text) it decides whether each frame is misaligned there (wrong period lock, sliding along lines, tile-shaped steps) or correctly aligned fine detail, so well-aligned patterns still merge. Everywhere else the mask is untouched. Uses each frame's own alignment (no extra alignment pass). Works with the Wronski and GCam masks. Inactive until a trained model is built in.")
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.hfnn_enabled {
-                        ispRow("Pattern Gate", $cam.tuningParams.hfnn_gate, 0.1...0.9, "%.2f")
-                        Text("How strongly a spot must be repeated-pattern texture (variance loss) before the network decides there. Lower = more areas. Default 0.35.")
-                            .font(.footnote).foregroundColor(.secondary)
-                        ispRow("Strictness", $cam.tuningParams.hfnn_strictness, -2.0...2.0, "%.2f")
-                        Text("Shifts the network's decision: + rejects more pattern misalignments but also more good pattern detail, - keeps more detail. 0 = the validated balance (on test patterns: GCam catches 82% of visible misalignments, rejecting 20% of good detail; +0.5 ~ 91% / 36%; -0.5 ~ 71% / 12%).")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
                     Text("""
                          Wronski et al. Drops a frame's contribution only where BOTH hold: the reference patch is almost entirely high-frequency (most of its local detail vanishes under a blur, above Variance Loss) AND the per-tile motion is locally irregular (the same r_Mt test that drives the motion prior). Targets the blocky ghosts repetitive fine texture causes — roof tiles, fences, fabric weave, resolution charts — where block matching locks onto the wrong period, while leaving cleanly-tracked detail (hair, fur) and smooth noisy areas untouched. The reference frame stays the fallback. Off by default; it changes which pixels merge.
                          """)
@@ -1917,39 +1498,6 @@ struct CameraView: View {
                         ispRow("Texture SNR", $cam.tuningParams.hf_min_texture_snr, 1.0...30.0, "%.1f")
                         Text("How far above the expected sensor noise a patch's detail must be before it can count as high-frequency texture (signal variance > this × noise variance, from the noise model). Lower = fires on fainter texture and, near 1, on noise itself; higher = only strong texture. Default 4.")
                             .font(.footnote).foregroundColor(.secondary)
-                    }
-                }
-
-                Section(header: Text("Geometry Rejection")) {
-                    Toggle("Reject Misaligned Motion", isOn: $cam.tuningParams.motion_geom_reject_enabled)
-                    Text("""
-                         Rejects pixels where the per-tile motion model is provably a poor fit: the within-tile motion variation (predicted from the flow field's gradient), weighted by the reference edge strength |∇I|, exceeds the threshold. Off by default. Affine-aware: with Affine Tile Motion on, only the residual beyond the measured per-tile warp counts, so the two features compose instead of double-rejecting. Runs on the shipping (raw-resolution) mask on both GPU and CPU.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.motion_geom_reject_enabled {
-                        ispRow("Threshold |∇I|·|E|", $cam.tuningParams.motion_geom_reject_threshold, 0.0...0.06, "%.4f")
-                        Text("Lower = rejects more (0.0045 default; ~0.02 rejects ~15%, 0.06 near-inert).")
-                            .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Exposure-Invariant (relative)", isOn: $cam.tuningParams.motion_geom_relative)
-                        if cam.tuningParams.motion_geom_relative {
-                            ispRow("Relative threshold", $cam.tuningParams.motion_geom_reject_threshold_relative, 0.0...0.2, "%.3f")
-                            Text("Contrast-weighted variant added on top, so the same misalignment is caught at any light level.")
-                                .font(.footnote).foregroundColor(.secondary)
-                        }
-                    }
-                }
-
-                Section(header: Text("Edge Misalignment Rejection")) {
-                    Toggle("Reject Misaligned Edges", isOn: $cam.tuningParams.edge_misalign_enabled)
-                    Text("""
-                         Attenuates the merge weight only where the reference and the aligned comparison frame actually disagree at an edge — a measured sub-pixel shift along the edge normal, or a genuine doubled edge from motion. A correctly aligned edge, however sharp, is kept at full weight, so unlike geometry rejection it never thins or drops clean detail. Targets doubled and thickened edges from hand shake and moving subjects.
-                         """)
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.edge_misalign_enabled {
-                        ispRow("Edge SNR", $cam.tuningParams.edge_misalign_edge_snr, 1.0...12.0, "%.1f")
-                        ispRow("Shift scale (px)", $cam.tuningParams.edge_misalign_shift_z, 0.3...5.0, "%.2f")
-                        ispRow("Ghost scale", $cam.tuningParams.edge_misalign_ghost_z, 0.5...6.0, "%.2f")
-                        ispRow("Min confidence", $cam.tuningParams.edge_misalign_min_conf, 0.0...1.0, "%.2f")
                     }
                 }
             }

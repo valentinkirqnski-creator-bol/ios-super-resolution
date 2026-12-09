@@ -4,7 +4,10 @@
 // reference (grey/pyramid, alignment, robustness, kernels, merge).
 //
 #include "types.h"
+#include <memory>
 #include <vector>
+
+namespace rob63s { struct Shot; }
 #include <complex>
 #include <string>
 
@@ -184,6 +187,10 @@ struct RefStats {
     // Non-zero when the reference tensor lives on the GPU instead (structure_ref_tensor_metal;
     // gcam_struct then carries only h/w/c): the generation the match kernel checks.
     uint64_t gcam_struct_gpu_gen = 0;
+    // GCam robustness toggle (Config::robustness_gcam_enabled): GCam 6.3.017 SABRE's exact robustness (core/rob63s):
+    // the base frame's noise LUT, unblocker, guide + base reference filter. Set only on that path; compute_robustness
+    // then returns its per-frame weight.
+    std::shared_ptr<rob63s::Shot> rob63s;
 }; // guide resolution [h/2, w/2, ch] for Bayer (means_hires/stds_hires: raw [h, w, ch])
 RefStats init_robustness(const Image& ref_raw, const Config& cfg);
 // Eq. 9 for the raw-resolution robustness path: 2x2 min-reduce to the guide

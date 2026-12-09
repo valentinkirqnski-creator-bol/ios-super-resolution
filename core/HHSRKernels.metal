@@ -13,6 +13,8 @@ using namespace metal;
 #include "robust_nn_shared.h"
 // 16-gradient merge-kernel structure tensor (Config::kernel_tensor16), shared with kernels.cpp.
 #include "tensor16_shared.h"
+// GCam robustness (core/rob63s): GCam 6.3's merge-shader read of its dilated frame weight (CPU twin: merge.cpp).
+#include "rob63s_fetch_shared.h"
 
 // Config::align_grid_offset_enabled: tile of coordinate v on a grid shifted by off (raw px), clamped (CPU twin:
 // offset_tile in core/grid_offset.h).
@@ -919,6 +921,8 @@ struct MergeCompParams {
     // 1 = the robustness mask is at the merge-OUTPUT grid (gcam_sabre_merge_res):
     // read it 1:1 (nearest) at the output pixel, bypassing the guide/raw rescale
     // and rob_bilinear. (was implicit padding at struct end.)
+    // 2 = GCam 6.3 robustness (core/rob63s, Config::rob63s_mask_uv): the guide-resolution dilated weight followed by
+    // its fetch table (rob63s_fetch_shared.h), read as GCam 6.3's merge shader does.
     uint rob_output_res;
     // 1 = GCam merge kernel (Config::gcam_sabre_kernel): add the +5e-5 kernel epsilon
     // and MirrorUVs the warped sample at the border instead of skipping it.
@@ -1255,7 +1259,8 @@ static inline void merge_comp_contrib(device const float* img,
     // A bilinear mask fetch: the tile of the raw pixel the sample point lies in,
     // floor((lr + 0.5 + off) / ts) (lr is a pixel-centre coordinate).
     int px, py;
-    if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
+    // GCam 6.3 robustness (rob_output_res == 2) reads its mask bilinearly too: the same tile rule
+    if ((p.rob_bilinear != 0u && p.rob_output_res == 0u) || p.rob_output_res == 2u) {
         px = offset_tile(lr_x + 0.5f, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
         py = offset_tile(lr_y + 0.5f, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
     } else {
@@ -1319,7 +1324,14 @@ static inline void merge_comp_contrib(device const float* img,
     // default path is unchanged.
     const uint rnc = max(p.rob_nch, 1u);
     float local_r0, local_r1, local_r2;
-    if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
+    if (p.rob_output_res == 2u) {
+        // GCam robustness (rob63s): GCam 6.3's merge-shader read of its dilated weight -- the GPU's fixed-point
+        // coordinate of this output pixel + the filtered-unorm8 table, which the host appended after the mask
+        // (rob63s_fetch_shared.h; CPU twin: accumulate_comp). Integer arithmetic and a table lookup: exact under fast math.
+        local_r0 = rob63s_fetch(robustness, int(p.rob_w), int(p.rob_h), int(hr_j), hr_i);
+        local_r1 = local_r0;
+        local_r2 = local_r0;
+    } else if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
         local_r0 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 0u);
         local_r1 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 1u);
         local_r2 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 2u);

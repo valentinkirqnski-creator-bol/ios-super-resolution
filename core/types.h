@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <vector>
+#include <memory>
 #include <string>
 #include <cmath>
 #include <algorithm>
@@ -78,6 +79,14 @@ struct Image {
     // Raw frames only: exposure from the frame's own metadata, shutter seconds x ISO (0 = unknown). Used to
     // match brightness within a burst (Config::exposure_match_enabled).
     f32 exposure = 0.f;
+    // Raw frames while GCam robustness is on (Config::robustness_gcam_enabled): the frame's own sensor values (DN,
+    // h x w, before normalisation and before any exposure gain) and its exposure time (s, the DNG's EXIF rational) /
+    // ISO -- the inputs of GCam 6.3 SABRE's robustness passes (core/rob63s). raw_gain = the exposure-match gain the
+    // loader applied (1 = none).
+    std::shared_ptr<const std::vector<uint16_t>> dn;
+    double shutter_s = 0.0;
+    double iso = 0.0;
+    f32 raw_gain = 1.f;
 
     Image() = default;
     Image(int h_, int w_, int c_ = 1) : h(h_), w(w_), c(c_), data((size_t)h_ * w_ * c_, 0.f) {}
@@ -167,6 +176,13 @@ struct FlowField {
     // [tx * ts - tile_off_x, (tx + 1) * ts - tile_off_x), i.e. the tile of raw x is floor((x + tile_off_x) / ts).
     // 0 = the plain grid.
     int tile_off_x = 0, tile_off_y = 0;
+    // PC verification only (rob63s::inject_flow, environment variable ROB63S_INJECT_DIR): GCam 6.3's own flow texture
+    // for this frame (gcam_tw x gcam_th RGBA16F bits, ConvertAlignment format) and its flow_scale_offset. The GCam
+    // robustness reads it as is, and the CPU merge picks each output pixel's texel with GCam 6.3's merge-shader rule;
+    // dx / dy above hold the texels' vectors in raw px. Empty in the app.
+    std::shared_ptr<const std::vector<uint16_t>> gcam_tex;
+    int gcam_tw = 0, gcam_th = 0;
+    float gcam_fso[4] = {0.f, 0.f, 0.f, 0.f};
 
     FlowField() = default;
     FlowField(int ny_, int nx_) : ny(ny_), nx(nx_),
@@ -1894,6 +1910,24 @@ struct Config {
     // written, with the reference fed in as both frames: the copy aligns at zero motion and lands on exactly
     // the reference's own samples, so every output pixel is the reference's value. Requires robustness_gcam_enabled.
     bool  gcam_save_reference        = false;
+    // GCam SABRE Robustness = GCam 6.3.017 SABRE's exact robustness (core/rob63s; replaces the operator above when
+    // robustness_gcam_enabled). rob63s_mask_uv: set by the pipeline when it runs -- the per-frame mask is GCam 6.3's
+    // dilated weight at guide resolution (raw / 2) and the merge reads it as GCam 6.3's merge shader does
+    // (rob63s_fetch_shared.h). Not a user setting.
+    bool  rob63s_mask_uv             = false;
+    // GCam 6.3 robustness: the unblocker (GCam's variance-loss guard on irregular-motion tiles). On = GCam 6.3 exactly
+    // (it always runs it); off = an all-zero unblocker map, so the rejection weight is GCam's operator alone
+    // (weight = min(1 - unblocker, w) = w).
+    bool  gcam63_unblocker           = true;
+    // Resources/gcam63/sabre63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
+    std::string gcam_rob63_alu_path;
+    // The burst's lowest ISO (GCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's
+    // lower ISO. Set by the burst entry points (DNG paths, captured frames).
+    double gcam_rob_min_iso          = 0.0;
+    // The reference DNG's AsShotNeutral as its exact rationals (GCam's AwbInfo gains are f32(1 / neutral)); set by the
+    // DNG loader for the reference frame. Without it rob63s uses 1 / white_balance.
+    bool   has_as_shot_neutral       = false;
+    double as_shot_neutral[3]        = {1.0, 1.0, 1.0};
     // Set only by the pipeline on that second pass (no profile report, no side files). Not a tuning knob.
     bool  internal_reference_pass    = false;
     // Like gcam_sabre_raw_res, but the guide statistics are Dodgson x2 upscaled +

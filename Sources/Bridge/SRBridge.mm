@@ -698,10 +698,16 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam_sabre_dilate_2x"])      cfg.gcam_sabre_dilate_2x = tuning[@"gcam_sabre_dilate_2x"].boolValue;
     if (tuning[@"gcam_sabre_rejection_only"]) cfg.gcam_sabre_rejection_only = tuning[@"gcam_sabre_rejection_only"].boolValue;
     if (tuning[@"gcam_sabre_flow_bilinear"]) cfg.gcam_sabre_flow_bilinear = tuning[@"gcam_sabre_flow_bilinear"].boolValue;
+    // GCam SABRE robustness (core/rob63s = GCam 6.3.017 SABRE's robustness passes): its GPU-model tables
+    {
+        NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre63_alu" ofType:@"bin"];
+        if (alu) cfg.gcam_rob63_alu_path = alu.UTF8String;
+    }
     if (tuning[@"gcam_structure_match"]) cfg.gcam_structure_match = tuning[@"gcam_structure_match"].boolValue;
     if (tuning[@"ref_demosaic_hard"]) cfg.ref_demosaic_hard = tuning[@"ref_demosaic_hard"].boolValue;
     if (tuning[@"blur_drop_enabled"]) cfg.blur_drop_enabled = tuning[@"blur_drop_enabled"].boolValue;
     if (tuning[@"gcam_unblocker_enabled"]) cfg.gcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
+    if (tuning[@"gcam63_unblocker"]) cfg.gcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     if (tuning[@"gcam_unblocker_scale"]) cfg.gcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
     if (tuning[@"gcam_unblocker_offset"]) cfg.gcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
     if (tuning[@"gcam_structure_tau_strength"]) cfg.gcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;
@@ -903,10 +909,14 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
 
     std::vector<double> neutral;
     CollectNumbers(FirstValueForKeys(dng, @[@"AsShotNeutral"]), neutral);
+    cfg.has_as_shot_neutral = false;
     if (neutral.size() >= 3 && neutral[0] > 0.0 && neutral[1] > 0.0 && neutral[2] > 0.0) {
         cfg.white_balance[0] = (float)(1.0 / neutral[0]);
         cfg.white_balance[1] = (float)(1.0 / neutral[1]);
         cfg.white_balance[2] = (float)(1.0 / neutral[2]);
+        // GCam robustness (core/rob63s): the neutral itself (GCam's white-balance gains are f32(1 / neutral))
+        cfg.has_as_shot_neutral = true;
+        for (int i = 0; i < 3; ++i) cfg.as_shot_neutral[i] = neutral[(size_t)i];
     } else {
         cfg.white_balance[0] = 1.f;
         cfg.white_balance[1] = 1.f;
@@ -1046,6 +1056,14 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     const float frame_iso = FirstNumber(FirstValueForKeys(frame_exif, @[
         (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f);
     const float frame_exposure = (frame_shutter > 0.f && frame_iso > 0.f) ? frame_shutter * frame_iso : 0.f;
+    // GCam robustness (core/rob63s): the exposure time in double and the ISO as GCam 6.3 takes them
+    double frame_shutter_d = 0.0;
+    {
+        std::vector<double> v;
+        CollectNumbers(FirstValueForKeys(frame_exif, @[
+            (__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), v);
+        if (!v.empty() && std::isfinite(v[0]) && v[0] > 0.0) frame_shutter_d = v[0];
+    }
 
     float maxv = cfg.has_black_levels ? cfg.white_level : 65535.f;
     float site_black[2][2];
@@ -1108,6 +1126,22 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     const int decode_slot = frames_resident ? gpu_slot : -1;
 
     const uint8_t *base = (const uint8_t *)data.bytes;
+    // GCam robustness (core/rob63s = GCam 6.3 SABRE's robustness passes) reads the frame's own sensor values, shutter
+    // and ISO: kept beside the decoded plane (the final crop window), attached to the returned Image below
+    std::shared_ptr<const std::vector<uint16_t>> keep_dn;
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled && out_h > 0 && out_w > 0) {
+        auto v = std::make_shared<std::vector<uint16_t>>((size_t)out_h * (size_t)out_w);
+        for (int y = 0; y < out_h; ++y)
+            std::memcpy(v->data() + (size_t)y * out_w, base + (size_t)(src_y0 + y) * (size_t)bytes_per_row + (size_t)src_x0 * 2u,
+                        (size_t)out_w * 2u);
+        keep_dn = v;
+    }
+    auto attach_gcam = [&](Image &im) {
+        if (!keep_dn || im.h != out_h || im.w != out_w) return;
+        im.dn = keep_dn;
+        im.shutter_s = frame_shutter_d > 0.0 ? frame_shutter_d : (double)frame_shutter;
+        im.iso = (double)std::lround((double)frame_iso);
+    };
     if (!metal_decode_raw16_to_float(base, (size_t)data.length, h, w, bytes_per_row,
                                      flat_black, flat_denom, flat_wb,
                                      src_y0, src_x0, out_h, out_w,
@@ -1135,6 +1169,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // plane, still needs these.
     if (img.h == out_h && img.w == out_w) {
         img.exposure = frame_exposure;
+        attach_gcam(img);
         return img;
     }
 
@@ -1167,6 +1202,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         img = std::move(c);
     }
     img.exposure = frame_exposure;
+    attach_gcam(img);
     return img;
 }
 
@@ -1513,6 +1549,19 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
     cfg.num_threads = 0;
     cfg.stream_comp_raw_from_loader = true;
     ApplyTuningParams(tuning, cfg);
+    // GCam robustness (core/rob63s): GCam's exposure normalisation divides every frame's ISO by the burst's lowest
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled) {
+        double mn = 0.0;
+        for (NSDictionary *frame in frames) {
+            if (![frame isKindOfClass:NSDictionary.class]) { mn = 0.0; break; }
+            NSDictionary *fx = EXIFMetadata(DictValue(frame, @"metadata"));
+            const double iso = (double)std::lround((double)FirstNumber(FirstValueForKeys(fx, @[
+                (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f));
+            if (!(iso > 0.0)) { mn = 0.0; break; }
+            mn = mn > 0.0 ? std::min(mn, iso) : iso;
+        }
+        cfg.gcam_rob_min_iso = mn;
+    }
 
     ProgressFn cb = nullptr;
     if (progress) {

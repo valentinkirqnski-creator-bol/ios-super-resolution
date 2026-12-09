@@ -5,6 +5,7 @@
 #include <dispatch/dispatch.h>
 
 #include "metal_gpu.h"
+#include "rob63s/rob63s.h"
 #include "cref.h"
 #include "cref_weights.h"
 #include "hfnn.h"
@@ -1067,6 +1068,9 @@ bool metal_frames_begin(int n_frames, int raw_h, int raw_w, int tile_size,
     // gcam_sabre_merge_res makes the mask even larger (one row per OUTPUT pixel).
     if (cfg.robustness_gcam_enabled && (cfg.gcam_sabre_raw_res || cfg.gcam_sabre_merge_res))
         return false;
+    // GCam 6.3 robustness (core/rob63s): its mask is uploaded per frame with the fetch table appended
+    // (acquire_frame_gpu), which the resident slices do not hold
+    if (cfg.rob63s_mask_uv) return false;
 
     auto& c = ctx();
     g_bf.n = n_frames;
@@ -5001,7 +5005,8 @@ struct MergeCompParamsCPU {
     float    dense_sx = 1.f;
     float    dense_sy = 1.f;
     // 1 = robustness mask at the merge-OUTPUT grid (gcam_sabre_merge_res): read 1:1
-    // (nearest) at the output pixel. Keep last to match MergeCompParams in the metal.
+    // (nearest) at the output pixel. 2 = GCam 6.3 robustness (rob63s): the guide-res mask + its fetch table
+    // (rob63s_fetch_shared.h). Keep last to match MergeCompParams in the metal.
     uint32_t rob_output_res = 0;
     // 1 = GCam merge kernel (gcam_sabre_kernel): +5e-5 kernel epsilon + border MirrorUVs.
     uint32_t gcam_kernel = 0;
@@ -5340,6 +5345,19 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
     const size_t cov_b = covs.cov.size() * sizeof(float);
     const size_t rob_b = rob.data.size() * sizeof(float);
     const size_t affine_b = ap ? flow.affine_jac.size() * sizeof(float) : 0;
+    // GCam 6.3 robustness (rob63s): the guide-resolution frame weight is uploaded with its fetch table appended
+    // (rob63s_fetch_shared.h), which merge_comp_contrib reads when rob_output_res == 2
+    auto rob_buffer = [&]() -> id<MTLBuffer> {
+        if (rp && rob.c == 1 && rob.data.size() == (size_t)rob.h * (size_t)rob.w)
+            if (const std::vector<float>* t = rob63s::tail_for_mask(rob.w, rob.h)) {
+                id<MTLBuffer> b = buf(nullptr, rob_b + t->size() * sizeof(float));
+                if (!b) return nil;
+                memcpy([b contents], rp, rob_b);
+                memcpy((uint8_t*)[b contents] + rob_b, t->data(), t->size() * sizeof(float));
+                return b;
+            }
+        return buf(rp, rob_b);
+    };
 
     auto finish = [&](MergeFrameGpu& e) -> bool {
         b_img = e.b_img;
@@ -5393,7 +5411,7 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
             e.b_img = buf(ip, img_b);
             e.b_flow = buf(fp, flow_b);
             e.b_cov = cov_b ? buf_cov3(cp, cov_b / sizeof(float)) : nil;
-            e.b_rob = buf(rp, rob_b);
+            e.b_rob = rob_buffer();
             e.b_affine = affine_b ? buf(ap, affine_b) : nil;
             e.b_dense = build_dense_fp16(flow);  // nil = absent/over budget -> tile fallback
             e.dense_w = flow.has_dense() ? flow.dense_w : 0;
@@ -5430,7 +5448,7 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
         if (!ensure_sized(e.b_img, img_b) || !copy_into(e.b_img, ip, img_b)) return false;
         e.b_flow = buf(fp, flow_b);
         e.b_cov = cov_b ? buf_cov3(cp, cov_b / sizeof(float)) : nil;
-        e.b_rob = buf(rp, rob_b);
+        e.b_rob = rob_buffer();
         e.b_affine = affine_b ? buf(ap, affine_b) : nil;
         e.b_dense = build_dense_fp16(flow);
         e.dense_w = flow.has_dense() ? flow.dense_w : 0;
@@ -5491,7 +5509,7 @@ static bool acquire_frame_gpu(const Image& img, const FlowField& flow,
     e.b_img = buf(ip, img_b);
     e.b_flow = buf(fp, flow_b);
     e.b_cov = cov_b ? buf_cov3(cp, cov_b / sizeof(float)) : nil;
-    e.b_rob = buf(rp, rob_b);
+    e.b_rob = rob_buffer();
     e.b_affine = affine_b ? buf(ap, affine_b) : nil;
     e.b_dense = build_dense_fp16(flow);
     e.dense_w = flow.has_dense() ? flow.dense_w : 0;
@@ -6241,6 +6259,8 @@ bool merge_comp_band_metal(const Image& comp_raw, const FlowField& flow,
     p.rob_output_res =
         (p.rob_h == (uint32_t)std::llround((double)p.lr_h * (double)p.scale) &&
          p.rob_w == (uint32_t)std::llround((double)p.lr_w * (double)p.scale)) ? 1u : 0u;
+    // GCam 6.3 robustness: the guide-res mask + fetch table (acquire_frame_gpu appended it when rob63s has one)
+    if (cfg.rob63s_mask_uv && rob63s::tail_for_mask((int)p.rob_w, (int)p.rob_h)) p.rob_output_res = 2u;
     p.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
     p.center_sample = cfg.merge_center_sample ? 1u : 0u;
     // Global pre-align homography: the comp pixels are fetched at comp_pos =

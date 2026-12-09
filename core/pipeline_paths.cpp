@@ -23,6 +23,8 @@
 #include "fb_confidence.h"
 #include "burst_consensus.h"
 #include "cref.h"
+#include "rob63s/rob63s.h"
+#include <cstdlib>
 #include "grid_offset.h"
 #if defined(__APPLE__)
 #include "metal_gpu.h"
@@ -246,9 +248,21 @@ static bool robustness_fetch_bilinear(const Config& w) {
 static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
                                            int y0, int bh, float scale,
                                            bool bayer_mode, int raw_h, bool center = false,
-                                           bool bilinear = false) {
+                                           bool bilinear = false, bool rob63s_fetch = false) {
     if (rows.empty()) return true;
     const int rh = (int)rows.size();
+    // GCam 6.3 robustness (Config::rob63s_mask_uv): the merge reads guide rows i0 and i0 + 1 (clamped) of the output
+    // row's fixed-point coordinate (rob63s_fetch_shared.h); the band contributes if either is active
+    if (rob63s_fetch && bayer_mode && rh == raw_h / 2) {
+        const int out_h = round_away_to_int((f32)raw_h * scale);
+        for (int local_y = 0; local_y < bh; ++local_y) {
+            const int i0 = rob63s::fetch_row(y0 + local_y, out_h);
+            if (i0 == -1000) return true;   // no fetch table: never skip
+            const int r0 = std::min(std::max(i0, 0), rh - 1), r1 = std::min(std::max(i0 + 1, 0), rh - 1);
+            if (rows[(size_t)r0] || rows[(size_t)r1]) return true;
+        }
+        return false;
+    }
     // Map the output band row to the mask row the SAME way the merge fetch does
     // (merge.cpp accumulate_comp): decided by the mask's ACTUAL resolution, not a
     // flag. A raw-resolution mask (gcam_sabre_raw_res, or the standard raw-res path)
@@ -1334,6 +1348,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                     sat[s] = ok ? c.white_balance[col] / c.white_balance[1] : exp_ref_max[s];
                 }
                 apply_raw_gain(im, g, sat);
+                im.raw_gain = g;   // GCam robustness recovers sensor values through it when it has no copy (Image::dn)
             }
         }
         return im;
@@ -1348,6 +1363,22 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     if (!(work.robustness_enabled && work.robustness_gcam_enabled)) {
         work.ref_demosaic_hard = false;
         work.blur_drop_enabled = false;
+    }
+    // GCam robustness toggle = GCam 6.3.017 SABRE's exact robustness (core/rob63s). Only the robustness changes: the
+    // older GCam operator's knobs that reach the merge or the flow are pinned off (the 6.3 weight is graded on the tile
+    // flow the merge reads, nearest per tile), and gcam_sabre_raw_res keeps the frames' host pixels / the non-resident
+    // merge, which uploads the 6.3 mask with its fetch table. If rob63s cannot run on this burst, the burst fails (below).
+    work.rob63s_mask_uv = false;
+    if (work.robustness_enabled && work.robustness_gcam_enabled) {
+        work.gcam_sabre_merge_res = false;
+        work.gcam_sabre_bilinear_upscale = false;
+        work.gcam_sabre_flow_bilinear = false;
+        work.gcam_unblocker_enabled = false;
+        work.gcam_structure_match = false;
+        work.gcam_sabre_raw_res = true;
+        work.merge_robustness_bilinear = false;
+        work.robustness_guide_res_bilinear = false;
+        work.rob63s_mask_uv = true;
     }
     // Save Reference pass: with a "Demosaic + Bicubic Reference" toggle on (hard or soft rule), the reference alone,
     // demosaiced everywhere -- the hard rule on, and (below) the identical copy contributes no merge weight, so no
@@ -1787,6 +1818,13 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             std::async(std::launch::async, [&]() { worker_qos(); return estimate_kernels(ref, work); });
         ref_stats = init_robustness(ref, work);
         ref_covs = ref_cov_fut.get();
+    }
+    // GCam robustness is GCam 6.3's (user choice "replace"): if it cannot run, the burst fails with the reason -- no
+    // other operator stands in for it.
+    if (work.rob63s_mask_uv && !ref_stats.rob63s) {
+        const std::string why = rob63s::last_error();
+        report("Error: GCam SABRE Robustness (GCam 6.3) cannot run: " + (why.empty() ? std::string("unknown reason") : why), 1.f);
+        return Image();
     }
     prof_add_cpu("ref:robustness+kernels", prof_now_ms() - t_ref_analyze);
     prof_mark_memory("ref:analyzed");
@@ -2461,6 +2499,19 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // before the aligned-grey capture so the refiners see the merged flow.
         if (work.robustness_gcam_enabled && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
             median3x3_tile_flow(flow);
+#if !defined(__APPLE__)
+        // PC verification only (environment variable ROB63S_INJECT_DIR): this comparison frame's flow is replaced by
+        // GCam 6.3's own (its engine's flow texture + flow_scale_offset, rob63s::inject_flow): the GCam robustness reads
+        // it as is and the merge applies the texel GCam 6.3's merge reads at each output pixel.
+        if (work.rob63s_mask_uv)
+            if (const char* idir = std::getenv("ROB63S_INJECT_DIR")) {
+                std::string iwhy;
+                if (!rob63s::inject_flow(idir, k, comp.w, comp.h, flow, &iwhy)) {
+                    report("Error: ROB63S_INJECT_DIR: " + iwhy, 1.f);
+                    return Image();
+                }
+            }
+#endif
         Image mask_nn_aligned_grey;
         // (The HF-artifact NN needs only this frame's warped grey -- no consensus, no pre-pass.)
         if ((((work.rob_mask_nn_enabled || work.cref_enabled) && mask_nn_consensus.h > 0) ||
@@ -2557,6 +2608,15 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                                                   frames_resident ? k : -1,
                                                   &rob_accept_frac, &rob8);
             covs = cov_fut.get();
+        }
+        // GCam robustness (GCam 6.3, rob63s): a frame it could not grade fails the burst (no other operator stands
+        // in). A frame without alignment contributes nothing, as on every robustness path.
+        if (work.rob63s_mask_uv && (rob.h <= 0 || rob.w <= 0) && flow.ny > 0 && flow.nx > 0) {
+            const std::string why = rob63s::last_error();
+            report("Error: GCam SABRE Robustness (GCam 6.3) failed on frame " + std::to_string(k + 1) + ": " +
+                       (why.empty() ? std::string("unknown reason") : why), 1.f);
+            if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
+            return Image();
         }
         // Consensus refiner (Config::cref_enabled): refine the finished host mask from
         // this frame's warped grey vs the reference and the leave-one-out consensus.
@@ -3265,7 +3325,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
                                                     work.scale, work.bayer_mode, ref_h,
-                                                    work.merge_center_sample, rob_fetch_bilinear))
+                                                    work.merge_center_sample, rob_fetch_bilinear,
+                                                    work.rob63s_mask_uv))
                     continue;
                 if (metal_merge_has_frame(meta.index)) {
                     Image empty;
@@ -3282,7 +3343,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
                                                     work.scale, work.bayer_mode, ref_h,
-                                                    work.merge_center_sample, rob_fetch_bilinear))
+                                                    work.merge_center_sample, rob_fetch_bilinear,
+                                                    work.rob63s_mask_uv))
                     continue;
                 if (metal_merge_has_frame(fc.index)) {
                     Image empty;
@@ -3376,7 +3438,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
                                                     work.scale, work.bayer_mode, ref_h,
-                                                    work.merge_center_sample, rob_fetch_bilinear))
+                                                    work.merge_center_sample, rob_fetch_bilinear,
+                                                    work.rob63s_mask_uv))
                     continue;
                 if (!load_streamed_comp_raw(meta.index, comp_scratch)) continue;
                 merge_comp_band(comp_scratch, meta.flow, meta.covs, meta.rob, merge_ts,
@@ -3387,7 +3450,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
                                                     work.scale, work.bayer_mode, ref_h,
-                                                    work.merge_center_sample, rob_fetch_bilinear))
+                                                    work.merge_center_sample, rob_fetch_bilinear,
+                                                    work.rob63s_mask_uv))
                     continue;
                 merge_comp_band(fc.comp, fc.flow, fc.covs, fc.rob, merge_ts,
                                 num_band, den_band, y0, work, fc.index, &fc.rob8);
@@ -3544,9 +3608,22 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     return preview;
 }
 
-Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg,
+Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg_in,
                                  const std::string& dng_path, const ProgressFn& progress,
                                  int maxPreviewDim, int* ref_index_out) {
+    // GCam robustness (core/rob63s): GCam's exposure normalisation divides every frame's ISO by the burst's lowest
+    // (cpu/shot.cpp setup_shot); the frames are decoded one at a time, so it is read from the files' EXIF up front
+    Config cfg = cfg_in;
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled && cfg.gcam_rob_min_iso <= 0.0) {
+        int mn = 0;
+        for (const std::string& p : paths) {
+            double t = 0.0;
+            int iso = 0;
+            if (!read_exif_exposure_iso(p, &t, &iso) || iso <= 0) { mn = 0; break; }
+            mn = mn == 0 ? iso : std::min(mn, iso);
+        }
+        cfg.gcam_rob_min_iso = (double)mn;
+    }
     return process_burst_loader_to_dng(
         (int)paths.size(),
         [&](int index, Config& work, bool is_reference, int crop_h, int crop_w) {

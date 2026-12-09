@@ -279,6 +279,7 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("ref_demosaic_hard")) cfg.ref_demosaic_hard = bv("ref_demosaic_hard");
     if (has("blur_drop_enabled")) cfg.blur_drop_enabled = bv("blur_drop_enabled");
     if (has("gcam_unblocker_enabled")) cfg.gcam_unblocker_enabled = bv("gcam_unblocker_enabled");
+    if (has("gcam63_unblocker")) cfg.gcam63_unblocker = bv("gcam63_unblocker");
     if (has("gcam_unblocker_scale")) cfg.gcam_unblocker_scale = fv("gcam_unblocker_scale");
     if (has("gcam_unblocker_offset")) cfg.gcam_unblocker_offset = fv("gcam_unblocker_offset");
     if (has("gcam_sabre_kernel"))       cfg.gcam_sabre_kernel = bv("gcam_sabre_kernel");
