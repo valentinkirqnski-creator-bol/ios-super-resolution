@@ -712,6 +712,13 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_unblocker"]) cfg.gcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     // GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner (core/gcam63/align) feeds the GCam robustness + merge
     if (tuning[@"gcam63_align"]) cfg.gcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
+    // RawLens MFSR Merge (core/rawlens_pipeline.h): the whole burst through RawLens's MFSR; its SPIR-V modules ship
+    // in the bundle as the folder "spv".
+    if (tuning[@"rawlens_mfsr"]) cfg.rawlens_mfsr_enabled = tuning[@"rawlens_mfsr"].boolValue;
+    if (cfg.rawlens_mfsr_enabled) {
+        NSString *spv = [[NSBundle mainBundle] pathForResource:@"spv" ofType:nil];
+        if (spv) cfg.rawlens_spv_dir = spv.UTF8String;
+    }
     if (tuning[@"gcam_unblocker_scale"]) cfg.gcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
     if (tuning[@"gcam_unblocker_offset"]) cfg.gcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
     if (tuning[@"gcam_structure_tau_strength"]) cfg.gcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;
@@ -1402,6 +1409,14 @@ static bool NightFrameFromDictionary(NSDictionary *frame, NSMutableArray *keep, 
 }
 
 // Exif of the JPEG and IFD0 tags of the DNG from a captured frame (no source DNG for captured frames).
+// Settings > Night Sight > Noise Reduction (CameraModel.nightSightNR, UserDefaults "nightsight_nr"; NOT GCam): the
+// finishing's luma / chroma denoise strength, 1 = GCam's own, 0 = off. Default 0.05 (almost none).
+static float NightSightNR() {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"nightsight_nr"];
+    const double d = [v isKindOfClass:NSNumber.class] ? [(NSNumber *)v doubleValue] : 0.05;
+    return std::isfinite(d) ? (float)std::min(1.0, std::max(0.0, d)) : 0.05f;
+}
+
 static void NightCaptureOptions(NSDictionary *frame0, const hhsr::NightSightFrame &nf0, hhsr::NightSightOptions &o) {
     // capture metadata: Exif of the JPEG, IFD0 tags of the DNG (no source DNG for captured frames)
     Config cfg;
@@ -1721,6 +1736,7 @@ static bool AstroStart() {
     o.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
     o.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
     o.software = "FuzeFrame Night Sight (GCam 8.4.167 Night Sight replica: planner, frame selection, AWB, hot pixels, SABRE)";
+    o.nr_luma = o.nr_chroma = NightSightNR();
     o.make_device = [](std::string *why) { return sabre84::make_metal_device(why); };
     if (progress) {
         o.progress = [progress](const std::string &stage, float f) {
@@ -1786,6 +1802,7 @@ static bool AstroStart() {
     A.opt.lib_path = lib.UTF8String;
     A.opt.alu_path = alu.UTF8String;
     A.opt.sky = true;   // GCam's sky processing (SegmentSky, DarkenSky, sky denoise) in the Night Sight finishing
+    A.opt.nr_luma = A.opt.nr_chroma = NightSightNR();
     A.opt.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
     A.opt.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
     A.opt.software = "FuzeFrame Astrophotography (GCam 8.4.167 Night Sight replica, tripod plan, streaming SABRE merge, sky)";

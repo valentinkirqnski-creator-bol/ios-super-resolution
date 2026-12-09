@@ -24,6 +24,9 @@
 #include "burst_consensus.h"
 #include "cref.h"
 #include "rob63s/rob63s.h"
+#if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
+#include "rawlens_pipeline.h"
+#endif
 #include <cstdlib>
 #include "grid_offset.h"
 #if defined(__APPLE__)
@@ -1311,6 +1314,12 @@ static Image compute_mask_nn_consensus(const RawFrameLoaderFn& loader,
 }
 
 } // namespace
+
+// RawLens MFSR adapter (rawlens_pipeline.cpp): the same preview sample as every other path.
+void rawlens_preview_store_sample(Image& preview, int py, int px, f32 cn0, f32 cn1, f32 cn2,
+                                  const Config& work, int nch) {
+    preview_store_sample(preview, py, px, cn0, cn1, cn2, work, nch);
+}
 
 static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoaderFn& loader_in,
                                               const Config& cfg, const std::string& dng_path,
@@ -3651,8 +3660,21 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     Config main_cfg = cfg;
     main_cfg.internal_reference_pass = false;
     int ref_index = 0;
-    Image preview = process_burst_loader_to_dng_impl(frame_count, loader_in, main_cfg, dng_path, progress,
-                                                     maxPreviewDim, &ref_index);
+    Image preview;
+#if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
+    // Config::rawlens_mfsr_enabled: the whole burst through RawLens's MFSR (core/rawlens, Vulkan via MoltenVK),
+    // reference = frame 0. If it cannot run, the standard merge below produces the DNG and the status says why.
+    if (cfg.rawlens_mfsr_enabled) {
+        std::string why;
+        preview = process_burst_rawlens_mfsr_to_dng(frame_count, loader_in, main_cfg, dng_path, progress,
+                                                    maxPreviewDim, &why);
+        if (preview.h <= 0 && progress)
+            progress("RawLens MFSR unavailable (" + why + "), using the standard merge", 0.01f);
+    }
+#endif
+    if (preview.h <= 0)
+        preview = process_burst_loader_to_dng_impl(frame_count, loader_in, main_cfg, dng_path, progress,
+                                                   maxPreviewDim, &ref_index);
     if (ref_index_out) *ref_index_out = ref_index;
     if (preview.h <= 0 || !cfg.robustness_gcam_enabled || !cfg.gcam_save_reference) return preview;
 

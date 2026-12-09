@@ -371,6 +371,9 @@ struct TuningParams: Equatable, Codable {
     /// GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner feeds the GCam robustness and the merge (core key
     /// "gcam63_align"; only with GCam SABRE Robustness). A new key, so no value saved by an older build applies.
     var gcam63_align: Bool = false
+    /// RawLens MFSR Merge (core key "rawlens_mfsr" -> Config::rawlens_mfsr_enabled): the whole burst through RawLens's own
+    /// MFSR (core/rawlens_pipeline.h) instead of this app's merge. A new key, so no value saved by an older build applies.
+    var rawlens_mfsr: Bool = false
     /// GCam mode: request optical image stabilization (OIS) for every burst frame.
     var gcam_burst_ois: Bool = false
     var gcam_sabre_bilinear_upscale: Bool = false
@@ -748,7 +751,7 @@ struct TuningParams: Equatable, Codable {
         case gcam_sabre_green_factor, gcam_sabre_clip_point, gcam_sabre_k_rgb, gcam_sabre_k_green, gcam_sabre_rob_noise
         case gcam_sabre_mult_rgb, gcam_sabre_mult_green, gcam_sabre_boost, gcam_sabre_boost_var_mult, gcam_sabre_motion_thresh
         case gcam_sabre_gpu_guide = "gcam_sabre_gpu_guide_v2"
-        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam63_unblocker, gcam63_align, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
+        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam63_unblocker, gcam63_align, rawlens_mfsr, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
              gcam_unblocker_enabled, gcam_unblocker_scale, gcam_unblocker_offset,
              gcam_structure_match, gcam_structure_tau_strength, gcam_structure_tau_angle, gcam_structure_noise_k, gcam_structure_min_window
         case ref_demosaic_hard, blur_drop_enabled
@@ -925,6 +928,7 @@ struct TuningParams: Equatable, Codable {
         gcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .gcam_save_reference) ?? gcam_save_reference
         gcam63_unblocker = try c.decodeIfPresent(Bool.self, forKey: .gcam63_unblocker) ?? gcam63_unblocker
         gcam63_align = try c.decodeIfPresent(Bool.self, forKey: .gcam63_align) ?? gcam63_align
+        rawlens_mfsr = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr) ?? rawlens_mfsr
         gcam_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .gcam_burst_ois) ?? gcam_burst_ois
         gcam_sabre_bilinear_upscale = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_bilinear_upscale) ?? gcam_sabre_bilinear_upscale
         gcam_sabre_min5x5 = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_min5x5) ?? gcam_sabre_min5x5
@@ -1064,6 +1068,12 @@ final class CameraModel: NSObject, ObservableObject {
             if astroMode && !nightSightMode { nightSightMode = true }
             sessionQueue.async { self.updateAstroTicker() }
         }
+    }
+    /// Night Sight noise reduction (Settings > Night Sight, key "nightsight_nr", default 0.05; NOT GCam): GCam's luma and
+    /// chroma denoisers in the Night Sight / astro finishing see the noise x this (1 = Google's own denoise, 0 = off).
+    /// Read by the bridge when a Night Sight shot is finished (SRBridge NightSightNR).
+    @Published var nightSightNR: Double = (UserDefaults.standard.object(forKey: "nightsight_nr") as? NSNumber)?.doubleValue ?? 0.05 {
+        didSet { UserDefaults.standard.set(nightSightNR, forKey: "nightsight_nr") }
     }
     /// Viewfinder state of the astro decision: "Astro ready" / "Keep steady" / "Too bright for astro" ("" = off).
     @Published var astroStatus = ""
@@ -3010,6 +3020,7 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam_save_reference": NSNumber(value: tuningParams.gcam_save_reference),
             "gcam63_unblocker": NSNumber(value: tuningParams.gcam63_unblocker),
             "gcam63_align": NSNumber(value: tuningParams.gcam63_align),
+            "rawlens_mfsr": NSNumber(value: tuningParams.rawlens_mfsr),
             "gcam_sabre_bilinear_upscale": NSNumber(value: tuningParams.gcam_sabre_bilinear_upscale),
             "gcam_sabre_min5x5": NSNumber(value: tuningParams.gcam_sabre_min5x5),
             "gcam_sabre_merge_res": NSNumber(value: tuningParams.gcam_sabre_merge_res),
@@ -3713,8 +3724,8 @@ extension CameraModel {
                 + " needs the Google Camera 8.4 library: Settings > JPEG Finishing > Import"
             return
         }
-        // GCam: an astro shot only with the tripod flag (eam.m() at startShotCapture); otherwise handheld Night Sight
-        let astro = astro && SRBridge.astroTripodFlag()
+        // FORCED (user decision 2026-12-09): with Astrophotography on, EVERY shot is an astro shot (tripod plan, streaming
+        // merge, sky processing). GCam itself only takes one with its tripod flag (eam.m(): steady >= 2 s and dark).
         SRBridge.astroFreeze(true)   // eam.k: the flag is frozen during the capture
         flushPendingLensSwitch()
         playShutterSound()
@@ -3979,9 +3990,8 @@ extension CameraModel {
                                               iso: d.iso, front: front, zoom: zoom, nightSight: nightSightMode,
                                               astroAllowed: astroMode)
         let ready = (r["ready"] as? NSNumber)?.boolValue ?? false
-        let tripod = (r["tripod"] as? NSNumber)?.boolValue ?? false
-        let dark = (r["dark"] as? NSNumber)?.boolValue ?? false
-        let text = !ready ? "Astro: import the GCam 8.4 library" : tripod ? "Astro ready" : dark ? "Keep steady (tripod) for astro" : "Too bright for astro"
+        // Astrophotography is forced on (captureNightSight): no tripod / darkness gate, so no "keep steady" hint
+        let text = !ready ? "Astro: import the GCam 8.4 library" : "Astro on"
         if text != lastAstroStatus {
             lastAstroStatus = text
             DispatchQueue.main.async { self.astroStatus = text }

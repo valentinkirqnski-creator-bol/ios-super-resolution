@@ -268,7 +268,7 @@ struct CameraView: View {
                     // GCam's astro decision (tripod flag + darkness) on the viewfinder
                     Text(cam.astroStatus)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(cam.astroStatus == "Astro ready" ? .yellow : .white.opacity(0.8))
+                        .foregroundColor(cam.astroStatus == "Astro on" ? .yellow : .white.opacity(0.8))
                         .padding(.horizontal, 10).padding(.vertical, 4)
                         .background(Capsule().fill(Color.black.opacity(0.45)))
                         .allowsHitTesting(false)
@@ -1372,8 +1372,18 @@ struct CameraView: View {
                 Text("Night Sight needs the Google Camera 8.4 library: import it in JPEG Finishing below. Until then the shutter refuses Night Sight shots.")
                     .font(.footnote).foregroundColor(.orange)
             }
+            VStack(alignment: .leading) {
+                HStack {
+                    Text("Night Sight Noise Reduction")
+                    Spacer()
+                    Text(String(format: "%.2f", cam.nightSightNR)).foregroundColor(.secondary).monospacedDigit()
+                }
+                Slider(value: $cam.nightSightNR, in: 0.0...1.0, step: 0.01)
+            }
+            Text("How strongly the Night Sight (and astro) finishing denoises: GCam's luma and chroma denoisers are told the noise is this fraction of what it really is. 1 = Google's own Night Sight denoise (smooth, but fine texture and detail are smeared away on noisy shots); 0 = no denoising at all. Default 0.05: almost none, so texture and fine detail stay and the image keeps a fine grain. Everything else in the Night Sight chain is unchanged.")
+                .font(.footnote).foregroundColor(.secondary)
             Toggle("Astrophotography", isOn: $cam.astroMode)
-            Text("Allows Google Camera 8.4's astrophotography (turns Night Sight on). As in Google Camera, a shot becomes an astro shot only when the phone has been on a tripod or a steady surface for about 2 seconds AND the scene is dark (the viewfinder shows \"Astro ready\"); otherwise the shutter takes a normal Night Sight photo. Google's tripod plan, with one change: Google limits each frame to 1/3 s, here frames are as long as this camera allows (1 s on iPhone 15) and the total exposure Google's plan wants is taken as more frames, up to 4 minutes, merged one by one as they arrive. A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening, sky denoising). Needs the imported Google Camera 8.4 library.")
+            Text("Forces Google Camera 8.4's astrophotography on (turns Night Sight on): while this is on, EVERY shot is an astro shot, handheld or on a tripod, dark or bright (the viewfinder shows \"Astro on\"). Google Camera itself only takes one after about 2 seconds steady on a tripod in a dark scene; that gate is skipped here, so use a tripod or a steady surface. Google's tripod plan, with one change: Google limits each frame to 1/3 s, here frames are as long as this camera allows (1 s on iPhone 15) and the total exposure Google's plan wants is taken as more frames, up to 4 minutes, merged one by one as they arrive. A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening, sky denoising). Needs the imported Google Camera 8.4 library.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
@@ -1448,6 +1458,12 @@ struct CameraView: View {
                         }
                     }
                     Text("One-time \(store.displayPrice) purchase. Permanently removes the \(StoreManager.freeTotalLimit)-photo free limit.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
+                Section(header: Text("Merge Engine")) {
+                    Toggle("RawLens MFSR Merge", isOn: $cam.tuningParams.rawlens_mfsr)
+                    Text("Merges the burst with RawLens's MFSR (Wronski et al. handheld multi-frame super-resolution as RawLens builds it) instead of this app's alignment, robustness and merge. Its motion is a smooth B-spline field instead of one vector per tile, frames are rejected softly, every merge kernel is at least 0.64 px wide and red / blue are rebuilt as colour differences from green (1.5x wider at 2x), so fine lines and wires come out single and sharp instead of doubled or thickened. RawLens's app tuning; reference = the first frame; 1x and 2x. The robustness, kernel, alignment and GCam options below do not apply while it is on (Save Robustness Mask does: RawLens's mean keep weight). Runs on the GPU (RawLens's Vulkan compute shaders through MoltenVK). If it cannot run, the burst is merged as usual and the status says why. Off by default.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 

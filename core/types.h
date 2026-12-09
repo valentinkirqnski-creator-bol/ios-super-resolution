@@ -1940,6 +1940,16 @@ struct Config {
     // DNG loader for the reference frame. Without it rob63s uses 1 / white_balance.
     bool   has_as_shot_neutral       = false;
     double as_shot_neutral[3]        = {1.0, 1.0, 1.0};
+    // "RawLens MFSR merge" (tuning key "rawlens_mfsr"): the whole burst through RawLens's own MFSR (core/rawlens,
+    // core/rawlens_pipeline.h; Vulkan via MoltenVK) in place of this app's alignment, robustness and merge: continuous
+    // B-spline motion + soft rejection, minimum kernel width 0.64 px, colour-difference reconstruction (R/B kernels
+    // 1.5x wider at 2x), RawLens app tuning. Reference = frame 0; 1x and 2x (Config::scale). The other merge options
+    // do not apply to it. If it cannot run, the standard merge produces the DNG (the status says why).
+    bool  rawlens_mfsr_enabled       = false;
+    // MFSR alignment tile size: 0 = RawLens's SNR rule (64 / 32 / 16), else 16 / 32 / 64. Not in Settings.
+    int   rawlens_mfsr_tile_size     = 0;
+    // The bundled folder of the MFSR SPIR-V modules (app bundle "spv"; core/rawlens/srp/spv).
+    std::string rawlens_spv_dir;
     // Set only by the pipeline on that second pass (no profile report, no side files). Not a tuning knob.
     bool  internal_reference_pass    = false;
     // Like gcam_sabre_raw_res, but the guide statistics are Dodgson x2 upscaled +

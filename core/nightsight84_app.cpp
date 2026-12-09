@@ -228,6 +228,8 @@ bool finish_stage(std::vector<uint16_t>& rgb, int OW, int OH, const Prefix& P, c
     f84::ShotMeta fm = P.base.meta;
     fm.final_w = 0;
     fm.final_h = 0;
+    fm.nr_luma = opt.nr_luma;       // 1 / 1 = GCam's denoise (the default path is untouched)
+    fm.nr_chroma = opt.nr_chroma;
     f84::FinishStats st;
     f84::NightAwb used;
     std::string err;

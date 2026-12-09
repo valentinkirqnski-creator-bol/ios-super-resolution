@@ -61,6 +61,11 @@ struct NightSightOptions {
     // GCam's sky processing in the finishing (FinishRawParams+0xb11: SegmentSky network, DarkenSky, Sky SNR, sky
     // denoise, composite; core/gcam84/finish/n84_sky*). Astrophotography mode; Night Sight keeps it off (blueline).
     bool sky = false;
+    // FuzeFrame noise-reduction strength of the finishing (NOT GCam; Settings "Night Sight Noise Reduction"): GCam's
+    // LumaDenoise / ChromaDenoise noise variances x this (f84::ShotMeta::nr_luma / nr_chroma). 1 = GCam's own denoise
+    // (exact), 0 = the denoisers off. Everything else in the chain stays exact.
+    float nr_luma = 1.0f;
+    float nr_chroma = 1.0f;
     // TEST (nightsight84_run_dngs): the Astrophotography path (NightSightStream) on the DNGs: the first prefix_frames
     // start the stream, the others arrive one by one
     bool streaming = false;
