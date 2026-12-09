@@ -16,6 +16,7 @@
 #include "gcam84/finish/n84_finish.h"
 #include "gcam84/finish/n84_opts.h"
 #include "gcam84/night/n84_hotpix.h"
+#include "gcam84/night/astro84_java.h"
 #include "gcam84/night/n84_hotpix_lib.h"
 #include "gcam84/night/ns84_lib.h"
 #include "gcam84/sabre/cpu/rawio.h"
@@ -490,6 +491,62 @@ bool NightSightStream::finish(NightSightResult& res) {
     return finish_stage(rgb, er.OW, er.OH, I.P, I.opt, res);
 }
 
+// ---------------------------------------------------------------------------------------------- GCam's Java side
+struct AstroJava::Impl {
+    astro84::StabilityTracker st;
+    astro84::TripodState ts;
+};
+
+bool AstroJava::init(const std::string& lib_path, std::string* why) {
+    ok_ = false;
+    astro84::Stability s;
+    std::string err;
+    const bool ok = astro84::load_stability(lib_path, s, err);
+    ns84lib::release_all();
+    if (!ok) { if (why) *why = err; return false; }
+    const astro84::DeviceConfig dc = astro84::pixel4();
+    tri_ = s.tripod_speed;
+    br_ = s.braced_speed;
+    mh_ = s.max_handheld_ms;
+    thr_rear_ = dc.thr_rear;
+    thr_front_ = dc.thr_front;
+    d_ = std::make_shared<Impl>();
+    ok_ = true;
+    return true;
+}
+
+AstroJava::State AstroJava::frame(const Frame& f) {
+    State o;
+    if (!ok_) return o;
+    const astro84::Facing facing = f.front ? astro84::Facing::FRONT : astro84::Facing::BACK;
+    const float thr = f.front ? thr_front_ : thr_rear_;
+    o.dark = astro84::dark_enough(f.exposure_ns, f.iso, f.boost, thr);
+    astro84::TripodState::Env env;
+    env.cuttle_extended = true;
+    env.astro_pref = f.astro_allowed ? 1 : 0;
+    env.hlv_a = false;
+    env.o = f.zoom;
+    env.now = f.t_ns;
+    if (f.night_sight) {   // gzy lambda gzx -> eam.g (Night Sight only)
+        const astro84::StabilityTracker::Out s = d_->st.step(tri_, br_, f.gyro_rad_s, f.t_ns, f.t_ns);
+        o.tripod_detector = s.tripod;
+        o.braced_detector = s.braced;
+        d_->ts.g(env, f.exposure_ns, f.iso, f.boost, thr, s.tripod, s.braced, facing, true);
+    } else if (!d_->ts.frozen) {
+        d_->ts.r(env, false, false, facing, false, false);   // outside Night Sight eam.r clears the flag
+    }
+    o.tripod = d_->ts.h;
+    o.braced = o.dark && o.braced_detector && !o.tripod;
+    return o;
+}
+
+void AstroJava::freeze(bool frozen) { if (ok_) d_->ts.frozen = frozen; }
+void AstroJava::reset() { if (ok_) d_->st.reset(); }
+bool AstroJava::tripod() const { return ok_ && d_->ts.h; }
+float AstroJava::tripod_speed() const { return tri_; }
+float AstroJava::braced_speed() const { return br_; }
+float AstroJava::max_handheld_ms() const { return mh_; }
+
 // ---------------------------------------------------------------------------------------------- metering + planner
 bool nightsight84_meter(const std::string& lib_path, const GcamBaseFrame& frame, NightSightMetering& m, std::string* why) {
     // nightsight84_cli.cpp ae_tets_from_dng: GCam AWB -> Night Sight AeShotParams -> FinishRawParams' AE results
@@ -523,10 +580,10 @@ bool nightsight84_meter(const std::string& lib_path, const GcamBaseFrame& frame,
 }
 
 bool nightsight84_plan(const std::string& lib_path, const ns84plan::PlanInput& in, ns84plan::PlanResult& out,
-                       std::string* why, float max_exp_override_ms) {
+                       std::string* why, float max_exp_override_ms, const std::string& device) {
     ns84plan::PlanTuning t;
     std::string err;
-    const bool ok = ns84plan::load_plan_tuning(lib_path, t, err);
+    const bool ok = ns84plan::load_plan_tuning(lib_path, t, err, device);
     ns84lib::release_all();
     if (!ok) { if (why) *why = err; return false; }
     if (max_exp_override_ms > 0.0f) t.max_exp_ms = max_exp_override_ms;   // Astrophotography (see the header)
@@ -556,9 +613,9 @@ bool nightsight84_plan_from_metering(const std::string& lib_path, const NightSig
     in.min_iso = dev.min_iso;
     in.max_analog_iso = dev.max_iso;
     in.opt_max_frames = req.max_frames;
-    // tripod: GCam's app decides it from the gyro (PhysicalStabilityThresholds, Java, not reproduced); stand-in: the
-    // mean angular speed against the library's own threshold (Tuning+0x178 = 0.0025 rad/s). Astrophotography: always.
-    out.tripod = req.astro || req.tripod_override || (req.gyro_rad_s >= 0.0f && req.gyro_rad_s < req.tripod_threshold_rad_s);
+    // tripod: GCam's Java side sets device_is_on_tripod only through its tripod flag (AstroJava), which exists only with
+    // astrophotography allowed and makes the shot an astro shot; a Night Sight shot is never a tripod shot.
+    out.tripod = req.astro || req.tripod_override;
     in.tripod = out.tripod;
     // motion: LiveHdr filtered_motion_speed_pix_per_ms is in pixels of the 64 x 48 motion metering image; from the gyro:
     // angular speed x focal length (px of the 4032-wide frame) / 1000 = px / ms at full size, x hypot(64, 48) /
@@ -568,15 +625,8 @@ bool nightsight84_plan_from_metering(const std::string& lib_path, const NightSig
         out.motion_input = (float)(full * std::hypot(64.0, 48.0) / std::hypot(4032.0, 3024.0));
     }
     in.motion_speed = out.motion_input;
-    float max_exp_override = 0.0f;
-    if (req.astro) {
-        // Astrophotography: GCam's tripod schedule with the app-layer astro inputs (header)
-        in.tripod_max_total_ms = req.astro_max_total_ms;
-        in.opt_max_frames = req.astro_frames;
-        max_exp_override = req.astro_max_exp_ms;
-    }
-    if (!nightsight84_plan(lib_path, in, out.plan, &out.why, max_exp_override)) return false;
     if (!req.astro) {
+        if (!nightsight84_plan(lib_path, in, out.plan, &out.why)) return false;
         for (const ns84plan::PlanFrame& f : out.plan.frames) {
             NightSightPlannedFrame p;
             p.plan_exposure_ms = f.exposure_ms;
@@ -591,31 +641,54 @@ bool nightsight84_plan_from_metering(const std::string& lib_path, const NightSig
             p.iso = (float)iso_c;
             out.frames.push_back(p);
         }
-    } else if (!out.plan.frames.empty()) {
-        // Astrophotography on a device whose exposure is capped far below GCam's: keep the TOTAL exposure GCam's plan
-        // wants with more frames of at most the cap, at the planned gain (each frame's TET = cap x gain), within the
-        // astro capture budget:  T = sum of the planned exposures; e = min(planned exposure, device max);
-        // n = ceil(T / e), capped at floor(budget / e), at least 2; ISO = planned gain x device min ISO (capped).
+    } else {
+        // GCam's Java side for a tripod Night Sight shot on the Pixel 4 (ebi.G / ebi.j, astro84_java::build_shot)
+        astro84::ShotInput si;
+        si.mode = 2;
+        si.tripod_h = true;
+        si.lens_facing = 1;
+        si.face_tracked_1s = false;        // no face tracking in this app (ebd): +inf, not the 15000 ms face cap
+        si.zoom = 1.0f;
+        si.max_handheld_ms = req.astro_max_handheld_ms;
+        const astro84::ShotOut so = astro84::build_shot(astro84::pixel4(), si);
+        in.motion_ef_enabled = so.motion_ef_enabled;
+        in.tripod = so.device_on_tripod;
+        in.tripod_max_total_ms = so.tripod_max_total_ms;
+        in.allow_sabre = so.allow_sabre;               // Pixel 4 at 1x: 0 (GCam: spatial merge; we merge with SABRE)
+        in.allow_spatial_rgb = so.allow_spatial_rgb;
+        if (so.set_override0) in.merge_method_override = 0;
+        in.shasta_enabled = so.shasta_enabled;         // 0 on a tripod
+        in.opt_max_frames = so.max_frame_count;        // 15
+        if (so.set_max_exp) in.opt_max_exp_ms = so.max_exp_ms;
+        out.tripod = true;
+        // Google's exact plan, then the deviation's two plans (per-frame cap = device max / no cap)
+        if (!nightsight84_plan(lib_path, in, out.plan_google, &out.why, 0.0f, req.astro_device)) return false;
+        const float dev_max_ms = (float)(dev.max_exposure_s * 1000.0);
+        if (!nightsight84_plan(lib_path, in, out.plan_lifted, &out.why, dev_max_ms, req.astro_device)) return false;
+        if (!nightsight84_plan(lib_path, in, out.plan_uncapped, &out.why, req.astro_uncapped_ms, req.astro_device)) return false;
+        out.plan = out.plan_lifted;
         double T = 0.0;
-        for (const ns84plan::PlanFrame& f : out.plan.frames) T += (double)f.exposure_ms / 1000.0;
-        const ns84plan::PlanFrame& f0 = out.plan.frames[0];
-        const double want_s = (double)f0.exposure_ms / 1000.0;
-        const double e = std::min(std::max(want_s, dev.min_exposure_s), dev.max_exposure_s);
-        long long n = (long long)std::ceil(T / e - 1e-9);
-        const long long cap = (long long)std::floor((double)req.astro_max_total_ms / 1000.0 / e + 1e-9);
-        n = std::max(2LL, std::min(n, std::max(2LL, cap)));
-        const float gain = f0.analog_gain * f0.digital_gain;
-        const double iso = (double)dev.min_iso * (double)gain;
-        const double iso_c = std::min(std::max(iso, (double)dev.min_iso), (double)dev.max_iso);
+        for (const ns84plan::PlanFrame& f : out.plan_uncapped.frames) T += (double)f.exposure_ms / 1000.0;
         out.astro_total_planned_s = T;
-        for (long long k = 0; k < n; ++k) {
-            NightSightPlannedFrame p;
-            p.plan_exposure_ms = f0.exposure_ms;
-            p.plan_gain = gain;
-            p.exposure_s = e;
-            p.iso = (float)iso_c;
-            p.clamped = e != want_s || iso_c != iso;
-            out.frames.push_back(p);
+        if (!out.plan_lifted.frames.empty()) {
+            const ns84plan::PlanFrame& f0 = out.plan_lifted.frames[0];
+            const double want_s = (double)f0.exposure_ms / 1000.0;
+            const double e = std::min(std::max(want_s, dev.min_exposure_s), dev.max_exposure_s);
+            long long n = std::max((long long)out.plan_lifted.frames.size(), (long long)std::ceil(T / e - 1e-9));
+            const long long cap = (long long)std::floor((double)req.astro_budget_ms / 1000.0 / e + 1e-9);
+            n = std::max(2LL, std::min(n, std::max(2LL, cap)));
+            const float gain = f0.analog_gain * f0.digital_gain;
+            const double iso = (double)dev.min_iso * (double)gain;
+            const double iso_c = std::min(std::max(iso, (double)dev.min_iso), (double)dev.max_iso);
+            for (long long k = 0; k < n; ++k) {
+                NightSightPlannedFrame p;
+                p.plan_exposure_ms = f0.exposure_ms;
+                p.plan_gain = gain;
+                p.exposure_s = e;
+                p.iso = (float)iso_c;
+                p.clamped = e != want_s || iso_c != iso;
+                out.frames.push_back(p);
+            }
         }
     }
     char b[320];
@@ -627,13 +700,14 @@ bool nightsight84_plan_from_metering(const std::string& lib_path, const NightSig
                       out.tripod ? "tripod" : (out.plan.motion >= 0 ? "handheld, gyro motion" : "handheld, no motion input"),
                       (double)out.meter.short_tet, (double)out.meter.long_tet, out.meter.iso);
     else
-        std::snprintf(b, sizeof b, "Astro plan: GCam %zu x %.0f ms (gain %.3g, %.1f s in all) -> %zu x %.3f s at ISO %.0f (%.1f s; TET %.1f / %.1f ms at ISO %d)",
-                      out.plan.frames.size(), out.plan.frames.empty() ? 0.0 : (double)out.plan.frames[0].exposure_ms,
-                      out.frames.empty() ? 0.0 : (double)out.frames[0].plan_gain, out.astro_total_planned_s,
-                      out.frames.size(), out.frames.empty() ? 0.0 : out.frames[0].exposure_s,
-                      out.frames.empty() ? 0.0 : (double)out.frames[0].iso,
-                      out.frames.empty() ? 0.0 : out.frames.size() * out.frames[0].exposure_s,
-                      (double)out.meter.short_tet, (double)out.meter.long_tet, out.meter.iso);
+        std::snprintf(b, sizeof b, "Astro plan: GCam (%s) %zu x %.0f ms gain %.3g; frames up to %.0f ms: %.0f ms gain %.3g, total wanted %.1f s -> %zu x %.3f s at ISO %.0f (%.1f s)",
+                      req.astro_device.c_str(), out.plan_google.frames.size(),
+                      out.plan_google.frames.empty() ? 0.0 : (double)out.plan_google.frames[0].exposure_ms,
+                      out.plan_google.frames.empty() ? 0.0 : (double)(out.plan_google.frames[0].analog_gain * out.plan_google.frames[0].digital_gain),
+                      dev.max_exposure_s * 1000.0, out.plan_lifted.frames.empty() ? 0.0 : (double)out.plan_lifted.frames[0].exposure_ms,
+                      out.frames.empty() ? 0.0 : (double)out.frames[0].plan_gain, out.astro_total_planned_s, out.frames.size(),
+                      out.frames.empty() ? 0.0 : out.frames[0].exposure_s, out.frames.empty() ? 0.0 : (double)out.frames[0].iso,
+                      out.frames.empty() ? 0.0 : out.frames.size() * out.frames[0].exposure_s);
     out.note = b;
     out.ok = !out.frames.empty();
     if (!out.ok && out.why.empty()) out.why = "the planner produced no frames";

@@ -132,6 +132,41 @@ private:
     std::unique_ptr<Impl> d;
 };
 
+// ---------------------------------------------------------------------------------------------- GCam's Java side
+// The tripod flag of GCam 8.4.167 (gcam84/night/astro84_java, exact vs the JVM oracle): per viewfinder frame the
+// stability hysteresis (tripod [0, 0.0025] rad/s, braced; 5 frames, >= 2 s, last <= 0.5 s ago; thresholds from the
+// library's PhysicalStabilityParams), the darkness gate eam.g (exposure_ms x ISO x boost > Pixel 4 rear threshold x
+// 0.9) and eam.r (rear camera, Astrophotography allowed, Night Sight, zoom observable >= 1 with a 3 s hold-off; frozen
+// during a capture). Inputs the app supplies: the gyro speed of the frame (GCam computes it natively; here CoreMotion),
+// the viewfinder exposure / ISO (boost 100 = none on iOS), the zoom factor as the observable o.
+class AstroJava {
+public:
+    bool init(const std::string& lib_path, std::string* why);   // stability constants (library), Pixel 4 config
+    bool ready() const { return ok_; }
+    struct Frame {
+        int64_t t_ns = 0;          // frame time (monotonic)
+        float gyro_rad_s = 0;      // gyro speed of the frame
+        int64_t exposure_ns = 0;
+        int iso = 0;
+        int boost = 100;           // POST_RAW_SENSITIVITY_BOOST (100 = x1)
+        bool front = false;
+        float zoom = 1.0f;         // eam.o (taken as the zoom ratio)
+        bool night_sight = true;   // ecb LONG_EXPOSURE (the lambda only runs in Night Sight)
+        bool astro_allowed = true; // pref_camera_astro
+    };
+    struct State { bool tripod = false, braced = false, dark = false, tripod_detector = false, braced_detector = false; };
+    State frame(const Frame& f);          // gzx lambda + eam.g (no-op while frozen)
+    void freeze(bool frozen);             // eam.k (a capture)
+    void reset();                         // gzy.d (detectors) - camera / mode change
+    bool tripod() const;                  // eam.m(): the flag the shutter reads
+    float tripod_speed() const, braced_speed() const, max_handheld_ms() const;
+private:
+    bool ok_ = false;
+    float tri_ = 0, br_ = 0, mh_ = 0, thr_rear_ = 0, thr_front_ = 0;
+    struct Impl;
+    std::shared_ptr<Impl> d_;
+};
+
 // ---------------------------------------------------------------------------------------------- metering + planner
 // GCam's viewfinder AE results are not available here; like nightsight84 --plan-from-dng, the metering input is our exact
 // Night Sight AE (night84 AWB + FinishImage's ComputeAeResults, ux_mode 4) on one RAW frame: final short / long TET in
@@ -145,9 +180,10 @@ struct NightSightMetering {
 bool nightsight84_meter(const std::string& lib_path, const GcamBaseFrame& frame, NightSightMetering& m, std::string* why);
 
 // The planner itself (ns84plan::plan with the library's tuning): the unit-tested entry point (== nightsight84 --plan).
-// max_exp_override_ms > 0: Tuning+0x150 (the per-frame exposure limit, blueline 200 ms) replaced (Astrophotography).
+// device: the GetTuning module of the planner values ("blueline" = Night Sight, "flame" = Astrophotography);
+// max_exp_override_ms > 0: Tuning+0x150 (the per-frame exposure limit) replaced (the Astrophotography deviation).
 bool nightsight84_plan(const std::string& lib_path, const ns84plan::PlanInput& in, ns84plan::PlanResult& out,
-                       std::string* why, float max_exp_override_ms = 0.0f);
+                       std::string* why, float max_exp_override_ms = 0.0f, const std::string& device = "blueline");
 
 // The device side of a plan.
 struct NightSightDevice {
@@ -157,20 +193,21 @@ struct NightSightDevice {
 };
 struct NightSightPlanRequest {
     float gyro_rad_s = -1;          // mean angular speed over the last ~0.5 s (CoreMotion); < 0 = unknown (no motion input)
-    float tripod_threshold_rad_s = 0.0025f;   // GCam's Tuning+0x178 (the library logs gyro speed against it)
     bool tripod_override = false;   // force the tripod schedule (tests)
     float night_factor = -1;        // LiveHdr night_factor: no viewfinder HDR+ here -> -1 (GCam's base capture time)
     int max_frames = -1;            // BuildPayloadBurstSpecOptions max frame count (-1 = GCam's keep count)
-    // Astrophotography: tripod forced, and the app-layer inputs GCam's astro mode gives its planner. The blueline tuning
-    // in libgcastartup.so 8.4.167 limits every frame to Tuning+0x150 = 200 ms and keeps 11 frames, so GCam's own
-    // planner never asks this phone for more than 11 x 200 ms; GCam's astrophotography (Pixel 4 and later: up to 15
-    // exposures of up to 16 s, 4 minutes) is not in this tuning. These three values are those public astro limits (NOT
-    // read from the library): the per-frame limit replaces Tuning+0x150, the frame count is the payload's keep count,
-    // the budget is ShotParams.tripod_max_total_capture_time_ms (the tripod capture-time cap of the planner).
+    // Astrophotography: the shot GCam 8.4.167 takes when its Java side has set the tripod flag (astro84_java, exact):
+    // ShotParams / options of ebi.G / ebi.j for the Pixel 4 (device_is_on_tripod 1, shasta off, max_frame_count 15,
+    // tripod_max_total_capture_time +inf - no face tracking in this app -, motion_ef 1, recompute_ae 1, optimize_sky 1),
+    // the planner with the Pixel 4 ("flame") tuning. Then the ONE deviation (the user's choice): GCam caps every frame
+    // at Tuning+0x150 = 333 ms; here frames are as long as this camera allows and the total exposure is what Google's
+    // tripod TET model wants without the cap, taken as more frames (astro_budget_ms at most). Rule: see
+    // nightsight84_plan_from_metering.
     bool astro = false;
-    float astro_max_exp_ms = 16000.0f;
-    int astro_frames = 15;
-    float astro_max_total_ms = 240000.0f;
+    std::string astro_device = "flame";       // planner tuning (GetTuning module) for astro shots
+    float astro_budget_ms = 240000.0f;        // the deviation's capture budget (4 minutes)
+    float astro_uncapped_ms = 99999.0f;       // "no cap": the tripod TET model's last waypoint exposure
+    float astro_max_handheld_ms = 6000.0f;    // PhysicalStabilityParams max handheld (AstroJava::max_handheld_ms)
 };
 struct NightSightPlannedFrame {
     double exposure_s = 0;          // what the app requests (clamped to the device)
@@ -188,13 +225,17 @@ struct NightSightPlan {
     ns84plan::PlanInput in;
     ns84plan::PlanResult plan;
     std::vector<NightSightPlannedFrame> frames;
-    double astro_total_planned_s = 0;   // astro: the total exposure GCam's plan wants (kept by the device frames)
+    double astro_total_planned_s = 0;   // astro: the total exposure Google's TET model wants without the cap
+    ns84plan::PlanResult plan_google;   // astro: Google's exact plan (15 x <= 333 ms on the flame tuning)
+    ns84plan::PlanResult plan_lifted;   // astro: the same with Tuning+0x150 = this camera's longest exposure
+    ns84plan::PlanResult plan_uncapped; // astro: the same with no per-frame cap (the total it wants)
 };
 bool nightsight84_plan_shot(const std::string& lib_path, const GcamBaseFrame& metering_frame,
                             const NightSightPlanRequest& req, const NightSightDevice& dev, NightSightPlan& out);
-// the same from given metering values (tests). Astrophotography device rule: T = sum of GCam's planned exposures,
-// e = min(planned exposure, device max), n = ceil(T / e) capped at floor(astro budget / e) (>= 2), ISO = planned gain x
-// device min ISO (capped): the total exposure GCam wants, in frames the phone can take.
+// the same from given metering values (tests). Astrophotography device rule (the deviation): plan L = Google's plan
+// with Tuning+0x150 = the device's longest exposure (per-frame exposure e and gain g), plan U = with no per-frame cap
+// (T = its total exposure, 15 frames); capture n = max(frames of L, ceil(T / e)) frames of (e, g), at most
+// floor(astro budget / e).
 bool nightsight84_plan_from_metering(const std::string& lib_path, const NightSightMetering& meter,
                                      const NightSightPlanRequest& req, const NightSightDevice& dev, NightSightPlan& out);
 

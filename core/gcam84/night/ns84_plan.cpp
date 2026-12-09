@@ -1,5 +1,5 @@
-// COPIED unchanged from C:/Users/valen/gcam84_repro/night/ns/src (2026-12-09; nightsight84.exe, bit-exact vs Google) for
-// the app's Night Sight mode (core/nightsight84_app.h).
+// COPIED unchanged from C:/Users/valen/gcam84_repro/night/ns/src/ns84_plan.cpp (2026-12-09 21:1x; bit-exact vs Google / the JVM oracle) for
+// the app's Night Sight / Astrophotography mode (core/nightsight84_app.h).
 // ns84_plan.cpp - see ns84_plan.h.  Our own code written from the observed behaviour / disassembly of
 // GCam 8.4.167 (no Google code); every constant is read from libgcastartup.so at run time (load_plan_tuning).
 // Float arithmetic follows GCam's operation order (single precision, no fused multiply-add: build with
@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstring>
 
 #include "ns84_lib.h"
@@ -38,11 +39,15 @@ static bool fmovf(const Lib& L, uint32_t a, float& f) {
     return true;
 }
 
-bool load_plan_tuning(const std::string& lib_path, PlanTuning& t, std::string& err) {
+bool load_plan_tuning(const std::string& lib_path, PlanTuning& t, std::string& err, const std::string& device) {
     const Lib* L = ns84lib::get(lib_path, err);
     if (!L) return false;
     bool ok = true;
-    ok &= movf(*L, 0x297720c, 0x2977210, t.t0);                       // GetTuning blueline: Tuning+0 = 17.6108
+    const bool pixel4 = device == "flame" || device == "coral";
+    if (!pixel4 && device != "blueline" && device != "crosshatch") { err = "planner tuning: unknown device " + device; return false; }
+    t.device = device;
+    if (pixel4) ok &= movf(*L, 0x2977120, 0x2977124, t.t0);          // GetTuning flame / coral (main sensor): 18.28
+    else ok &= movf(*L, 0x297720c, 0x2977210, t.t0);                  // GetTuning blueline / crosshatch: 17.6108
     {   // Tuning ctor: ldr d0 <- 0x363430 (adrp 0x29742d8 / ldr 0x29742dc) -> +0xd0 (motion metering resolution)
         uint32_t a;
         ok &= L->adrp_ldr_target(0x29742d8, 0x29742dc, a);
@@ -52,7 +57,8 @@ bool load_plan_tuning(const std::string& lib_path, PlanTuning& t, std::string& e
     if (L->u32(0x2976910) != 0x3904027fu) ok = false;   // strb wzr, [x19, #0x100]
     t.apply_dgain = false;
     ok &= movf(*L, 0x2974340, 0, t.max_gain);                         // Tuning+0x10c = 102
-    ok &= movf(*L, 0x2977260, 0, t.max_exp_ms);                       // Tuning+0x150 = 200 (blueline)
+    if (pixel4) ok &= movf(*L, 0x2977104, 0x2977108, t.max_exp_ms);  // Tuning+0x150 = 333 (flame / coral)
+    else ok &= movf(*L, 0x2977260, 0, t.max_exp_ms);                  // Tuning+0x150 = 200 (blueline / crosshatch)
     {   int64_t one = 0; ok &= L->mov_imm(0x29767f8, one); t.fps_snap = one != 0; }   // Tuning+0x154 = 1
     {   // Tuning ctor: ldr q0 <- 0x36beb0 (adrp 0x2974390 / ldr 0x29743a4), stored at +0x184
         uint32_t a; ok &= L->adrp_ldr_target(0x2974390, 0x29743a4, a);
@@ -110,9 +116,11 @@ bool load_plan_tuning(const std::string& lib_path, PlanTuning& t, std::string& e
 }
 
 // ------------------------------------------------------------------------------------------------ absl::Duration
-// rep: hi = seconds (int64), lo = quarter nanoseconds [0, 4e9)
+// rep: hi = seconds (int64), lo = quarter nanoseconds [0, 4e9); infinite = (INT64_MAX / INT64_MIN, ~0u) as in absl
 struct Dur { int64_t hi = 0; uint32_t lo = 0; };
 static const int64_t kTicks = 4000000000LL;
+static bool dur_inf(Dur d) { return d.lo == 0xffffffffu; }
+static Dur dur_infinite(bool neg) { return neg ? Dur{INT64_MIN, 0xffffffffu} : Dur{INT64_MAX, 0xffffffffu}; }
 
 static Dur dur_from_ticks(__int128 t) {
     int64_t hi = (int64_t)(t / kTicks);
@@ -120,8 +128,9 @@ static Dur dur_from_ticks(__int128 t) {
     if (lo < 0) { --hi; lo += kTicks; }
     return {hi, (uint32_t)lo};
 }
-// operator*(Duration, double): absl ScaleDouble<std::multiplies>
+// operator*(Duration, double): infinite in -> infinite out (sign of r xor sign of d); else absl ScaleDouble
 static Dur dur_mul_d(Dur d, double r) {
+    if (dur_inf(d) || !std::isfinite(r)) return dur_infinite(std::signbit(r) != (d.hi < 0));
     const double hi_doub = (double)d.hi * r;
     double lo_doub = (double)d.lo * r;
     double hi_int = 0;
@@ -132,15 +141,26 @@ static Dur dur_mul_d(Dur d, double r) {
     const double lo_frac = std::modf(lo_doub, &lo_int);
     const double x = lo_frac * (double)kTicks;
     int64_t lo64 = (int64_t)(x < 0 ? std::ceil(x - 0.5) : std::floor(x + 0.5));
-    // SafeAddRepHi(hi_int, lo_int) and SafeAddRepHi(hi64, lo64 / kTicks) (finite inputs only)
-    int64_t hi64 = (int64_t)(hi_int + lo_int);
-    hi64 = (int64_t)((double)hi64 + (double)(lo64 / kTicks));
+    // SafeAddRepHi(hi_int, lo_int) and SafeAddRepHi(hi64, lo64 / kTicks)
+    const double c1 = hi_int + lo_int;
+    if (c1 >= 9.2233720368547758e18) return dur_infinite(false);
+    if (c1 <= -9.2233720368547758e18) return dur_infinite(true);
+    int64_t hi64 = (int64_t)c1;
+    const double c2 = (double)hi64 + (double)(lo64 / kTicks);
+    if (c2 >= 9.2233720368547758e18) return dur_infinite(false);
+    if (c2 <= -9.2233720368547758e18) return dur_infinite(true);
+    hi64 = (int64_t)c2;
     lo64 %= kTicks;
     if (lo64 < 0) { --hi64; lo64 += kTicks; }
     return {hi64, (uint32_t)lo64};
 }
-static Dur dur_mul_i(Dur d, int64_t n) { return dur_from_ticks(((__int128)d.hi * kTicks + d.lo) * n); }
+static Dur dur_mul_i(Dur d, int64_t n) {
+    if (dur_inf(d)) return dur_infinite((n < 0) != (d.hi < 0));
+    return dur_from_ticks(((__int128)d.hi * kTicks + d.lo) * n);
+}
 static Dur dur_add(Dur a, Dur b) {
+    if (dur_inf(a)) return a;
+    if (dur_inf(b)) return b;
     int64_t hi = a.hi + b.hi;
     uint32_t lo = a.lo;
     if (lo >= kTicks - b.lo) { ++hi; lo = (uint32_t)(lo - kTicks); }
@@ -148,7 +168,10 @@ static Dur dur_add(Dur a, Dur b) {
     return {hi, lo};
 }
 static bool dur_lt(Dur a, Dur b) { return a.hi != b.hi ? a.hi < b.hi : a.lo < b.lo; }
-static double dur_ms(Dur d) { return ((double)d.hi * 4e9 + (double)d.lo) / 4e6; }
+static double dur_ms(Dur d) {
+    if (dur_inf(d)) return d.hi < 0 ? -INFINITY : INFINITY;
+    return ((double)d.hi * 4e9 + (double)d.lo) / 4e6;
+}
 static const Dur kMs{0, 4000000};
 
 // ------------------------------------------------------------------------------------------------ stages

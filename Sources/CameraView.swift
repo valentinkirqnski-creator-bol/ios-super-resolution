@@ -264,6 +264,15 @@ struct CameraView: View {
                         .padding(.horizontal, 16)
                         .allowsHitTesting(false)
                 }
+                if cam.nightSightMode && cam.astroMode && !cam.isBusy && !cam.astroStatus.isEmpty {
+                    // GCam's astro decision (tripod flag + darkness) on the viewfinder
+                    Text(cam.astroStatus)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(cam.astroStatus == "Astro ready" ? .yellow : .white.opacity(0.8))
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(Capsule().fill(Color.black.opacity(0.45)))
+                        .allowsHitTesting(false)
+                }
                 if cam.astroActive {
                     // Astrophotography: countdown + Cancel (keeps and finishes the frames merged so far)
                     HStack(spacing: 12) {
@@ -1364,7 +1373,7 @@ struct CameraView: View {
                     .font(.footnote).foregroundColor(.orange)
             }
             Toggle("Astrophotography", isOn: $cam.astroMode)
-            Text("A Night Sight mode for the night sky: put the phone on a tripod or a steady surface (the shutter checks the gyro and refuses while the phone moves). Google's planner with its tripod schedule asks for up to 15 exposures of up to 16 s (Google Camera's astrophotography limits); this camera's longest exposure is 1 s, so the same total exposure is taken as more frames (up to 4 minutes), merged one by one as they arrive (SABRE). A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening and sky denoising). Turns Night Sight on. Needs the imported Google Camera 8.4 library.")
+            Text("Allows Google Camera 8.4's astrophotography (turns Night Sight on). As in Google Camera, a shot becomes an astro shot only when the phone has been on a tripod or a steady surface for about 2 seconds AND the scene is dark (the viewfinder shows \"Astro ready\"); otherwise the shutter takes a normal Night Sight photo. Google's tripod plan, with one change: Google limits each frame to 1/3 s, here frames are as long as this camera allows (1 s on iPhone 15) and the total exposure Google's plan wants is taken as more frames, up to 4 minutes, merged one by one as they arrive. A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening, sky denoising). Needs the imported Google Camera 8.4 library.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }

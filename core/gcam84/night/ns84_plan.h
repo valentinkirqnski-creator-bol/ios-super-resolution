@@ -1,5 +1,5 @@
-// COPIED unchanged from C:/Users/valen/gcam84_repro/night/ns/src (2026-12-09; nightsight84.exe, bit-exact vs Google) for
-// the app's Night Sight mode (core/nightsight84_app.h).
+// COPIED unchanged from C:/Users/valen/gcam84_repro/night/ns/src/ns84_plan.h (2026-12-09 21:1x; bit-exact vs Google / the JVM oracle) for
+// the app's Night Sight / Astrophotography mode (core/nightsight84_app.h).
 // ns84_plan.h - GCam 8.4.167 shot planner (Shot::BuildPayloadBurstSpec 0x1ecbb7c), clean-room reproduction:
 // the metering frame's AE results + motion metering + ShotParams (ux_mode, tripod, capture-time caps) +
 // BuildPayloadBurstSpecOptions -> the payload BurstSpec (per-frame exposure time, analog / digital gain, type).
@@ -52,9 +52,13 @@ struct PlanTuning {
     float fit_tol = 0, fit_eps = 0;       // 1.000001 (0x2807e00), 1e-6 (0x2807184)
     int keep_count[4] = {0, 0, 0, 0};     // per merge method 0x1ef4b44 (6, 11, 6, 8)
     float hyp_w = 0, hyp_h = 0;           // 4032, 3024 (motion normalisation, 0x1ecba5c)
+    std::string device;
     bool ok = false;
 };
-bool load_plan_tuning(const std::string& lib_path, PlanTuning& t, std::string& err);
+// device: GetTuning module whose planner values are used: "blueline" / "crosshatch" (Pixel 3, default) or "flame" /
+// "coral" (Pixel 4, main sensor: Tuning+0 = 18.28, Tuning+0x150 = 333 ms; every other planner value equal).
+bool load_plan_tuning(const std::string& lib_path, PlanTuning& t, std::string& err,
+                      const std::string& device = "blueline");
 
 struct TetModel {
     int n = 0;

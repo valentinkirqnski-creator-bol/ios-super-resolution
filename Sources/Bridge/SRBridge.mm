@@ -1354,6 +1354,21 @@ static std::string Gcam84ReferenceSibling(const std::string &dng) {
 // frame selection (ux_mode 4), GCam AWB, hot pixels, the GCam 8.4 SABRE merge (Metal), the Night Sight finishing.
 // Needs the user-imported library (the same file as the GCam 8.4 JPEG) and Resources/gcam84/sabre84_alu.bin.
 
+// GCam 8.4.167's Java side of the tripod flag (core/nightsight84_app.h AstroJava): fed per viewfinder frame from the
+// camera queue; its own lock (the Night Sight processing holds g_ns_mu for seconds).
+static std::mutex g_aj_mu;
+static hhsr::AstroJava g_aj;
+static double g_aj_last_try = -1e9;
+static bool AstroJavaReady(double now_s) {
+    if (g_aj.ready()) return true;
+    if (now_s - g_aj_last_try < 10.0) return false;   // the library read (99 MB) at most every 10 s while it fails
+    g_aj_last_try = now_s;
+    NSString *lib = Gcam84LibraryPath(NO);
+    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) return false;
+    std::string why;
+    return g_aj.init(lib.UTF8String, &why);
+}
+
 static std::mutex g_ns_mu;
 static std::string g_ns_note;   // +nightSightLastNote: summary or the reason it failed
 static std::string g_ns_log;    // +nightSightLastLog: the stage log
@@ -1651,6 +1666,10 @@ static bool AstroStart() {
     hhsr::NightSightPlanRequest req;
     req.gyro_rad_s = (float)gyro;
     req.astro = astro;
+    {
+        std::lock_guard<std::mutex> lk2(g_aj_mu);
+        if (g_aj.ready()) req.astro_max_handheld_ms = g_aj.max_handheld_ms();
+    }
     hhsr::NightSightDevice dev;
     dev.min_exposure_s = minExposure;
     dev.max_exposure_s = maxExposure;
@@ -1848,6 +1867,46 @@ static bool AstroStart() {
     for (NSDictionary *f in g_astro.prefix) AstroDeleteFile(f);
     g_astro.stream.reset();
     g_astro = AstroSession();
+}
+
++ (NSDictionary<NSString *, id> *)astroViewfinderFrameAtTime:(double)seconds
+                                                gyroRadPerSec:(float)gyro
+                                              exposureSeconds:(double)exposure
+                                                          iso:(float)iso
+                                                        front:(BOOL)front
+                                                         zoom:(float)zoom
+                                                   nightSight:(BOOL)nightSight
+                                                 astroAllowed:(BOOL)astroAllowed {
+    std::lock_guard<std::mutex> lk(g_aj_mu);
+    if (!AstroJavaReady(seconds)) return @{@"ready": @NO};
+    hhsr::AstroJava::Frame f;
+    f.t_ns = (int64_t)std::llround(seconds * 1e9);
+    f.gyro_rad_s = gyro;
+    f.exposure_ns = (int64_t)std::llround(exposure * 1e9);
+    f.iso = (int)std::lround(iso);
+    f.boost = 100;   // iOS applies no post-RAW sensitivity boost
+    f.front = front;
+    f.zoom = zoom;
+    f.night_sight = nightSight;
+    f.astro_allowed = astroAllowed;
+    const hhsr::AstroJava::State st = g_aj.frame(f);
+    return @{@"ready": @YES, @"tripod": @(st.tripod), @"dark": @(st.dark), @"braced": @(st.braced),
+             @"tripodDetector": @(st.tripod_detector)};
+}
+
++ (void)astroFreeze:(BOOL)frozen {
+    std::lock_guard<std::mutex> lk(g_aj_mu);
+    g_aj.freeze(frozen);
+}
+
++ (void)astroResetDetectors {
+    std::lock_guard<std::mutex> lk(g_aj_mu);
+    g_aj.reset();
+}
+
++ (BOOL)astroTripodFlag {
+    std::lock_guard<std::mutex> lk(g_aj_mu);
+    return g_aj.tripod() ? YES : NO;
 }
 
 + (NSString *)nightSightLastNote {

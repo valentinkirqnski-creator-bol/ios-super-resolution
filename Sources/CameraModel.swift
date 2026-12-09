@@ -1051,18 +1051,22 @@ final class CameraModel: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(nightSightMode, forKey: "nightsight_mode")
             if !nightSightMode && astroMode { astroMode = false }   // Astrophotography is a Night Sight sub-mode
+            sessionQueue.async { self.updateAstroTicker() }
         }
     }
-    /// Astrophotography (Settings > Night Sight > Astrophotography, key "astro_mode", default off): a Night Sight
-    /// sub-mode (turning it on turns Night Sight on). GCam's planner with the tripod schedule and GCam's astro limits,
-    /// the total exposure kept with frames of at most this camera's longest exposure, merged as they arrive
-    /// (NightSightStream), sky processing in the finishing. Needs the phone on a tripod (gyro check before it starts).
+    /// Astrophotography ALLOWED (Settings > Night Sight > Astrophotography, key "astro_mode", default off; GCam's
+    /// pref_camera_astro). A Night Sight sub-mode (turning it on turns Night Sight on). As in GCam 8.4.167 a shot is an
+    /// astro shot only when GCam's Java side has set its tripod flag (steady for >= 2 s and dark: AstroJava, fed per
+    /// viewfinder frame); otherwise the shutter takes a handheld Night Sight shot.
     @Published var astroMode: Bool = UserDefaults.standard.bool(forKey: "astro_mode") {
         didSet {
             UserDefaults.standard.set(astroMode, forKey: "astro_mode")
             if astroMode && !nightSightMode { nightSightMode = true }
+            sessionQueue.async { self.updateAstroTicker() }
         }
     }
+    /// Viewfinder state of the astro decision: "Astro ready" / "Keep steady" / "Too bright for astro" ("" = off).
+    @Published var astroStatus = ""
     /// Astrophotography capture running (the viewfinder shows astroCountdown and a Cancel button).
     @Published var astroActive = false
     @Published var astroCountdown = ""
@@ -1410,6 +1414,10 @@ final class CameraModel: NSObject, ObservableObject {
     private var astroExposure = 1.0
     private var astroOutURL: URL?
     private var astroJPEGURL: URL?
+    /// The per-viewfinder-frame feed of GCam's Java side (camera queue timer while Night Sight + Astrophotography).
+    private var astroTicker: DispatchSourceTimer?
+    private var astroLastFrame: Double = 0
+    private var lastAstroStatus = ""
     /// Camera Capability Probe (CameraProbe.swift) running: the shutter and a second probe are refused.
     var probeRunning = false
     private enum BurstInputMode { case undecided, directRaw, dngFallback }
@@ -1749,6 +1757,7 @@ final class CameraModel: NSObject, ObservableObject {
         guard selection != activeCameraSelection else { return }
         if selection != .front { lastBackSelection = selection }
         activeCameraSelection = selection
+        SRBridge.astroResetDetectors()   // gzy.d
         DispatchQueue.main.async {
             self.cameraSelection = selection
             self.syncLensModeForCameraSelection(selection)
@@ -2075,6 +2084,7 @@ final class CameraModel: NSObject, ObservableObject {
         guard isAppActive, !previewSuspended, !session.isRunning else { return }
         session.startRunning()
         gyroTracker.start()   // buffer device attitude while the session is live (cheap)
+        updateAstroTicker()
         DispatchQueue.main.async {
             self.isSessionRunning = self.session.isRunning
             self.startAutoExposureSyncIfNeeded()
@@ -2481,6 +2491,7 @@ final class CameraModel: NSObject, ObservableObject {
             self.nightActive = false
             self.nightBurstPending = false
             self.nightPlan = []
+            SRBridge.astroFreeze(false)
             if self.astroCapturing || self.nightAstro {
                 self.astroCapturing = false
                 self.nightAstro = false
@@ -3455,6 +3466,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var lastPipelineError = ""
 
     private func finish(success: Bool, message: String) {
+        SRBridge.astroFreeze(false)
         // The picker opened a security scope on each imported file; release it
         // now that the pipeline is done reading them.
         for url in importedDNGs { url.stopAccessingSecurityScopedResource() }
@@ -3701,18 +3713,9 @@ extension CameraModel {
                 + " needs the Google Camera 8.4 library: Settings > JPEG Finishing > Import"
             return
         }
-        if astro {
-            // GCam's tripod rule: the phone must be still before the long capture starts (mean gyro speed over the last
-            // second below the library's 0.0025 rad/s)
-            guard let w = gyroTracker.meanAngularSpeed(window: 1.0) else {
-                statusText = "Astrophotography: no gyro data yet, try again"
-                return
-            }
-            if w >= 0.0025 {
-                statusText = String(format: "Keep the phone still / use a tripod (%.4f rad/s)", w)
-                return
-            }
-        }
+        // GCam: an astro shot only with the tripod flag (eam.m() at startShotCapture); otherwise handheld Night Sight
+        let astro = astro && SRBridge.astroTripodFlag()
+        SRBridge.astroFreeze(true)   // eam.k: the flag is frozen during the capture
         flushPendingLensSwitch()
         playShutterSound()
         isBusy = true
@@ -3940,6 +3943,50 @@ extension CameraModel {
     }
 
     // MARK: - Astrophotography
+
+    /// Camera queue: runs the viewfinder feed of GCam's Java side while Night Sight + Astrophotography are on.
+    func updateAstroTicker() {
+        let want = nightSightMode && astroMode && isAppActive
+        if want, astroTicker == nil {
+            let t = DispatchSource.makeTimerSource(queue: sessionQueue)
+            t.schedule(deadline: .now(), repeating: .milliseconds(33))
+            t.setEventHandler { [weak self] in self?.astroViewfinderTick() }
+            astroTicker = t
+            t.resume()
+        } else if !want, let t = astroTicker {
+            t.cancel()
+            astroTicker = nil
+            SRBridge.astroResetDetectors()
+            DispatchQueue.main.async { self.astroStatus = "" }
+        }
+    }
+
+    /// One "viewfinder frame" (GCam evaluates every preview frame; the app has no frame callback, so a frame is taken
+    /// every max(exposure, 33 ms), the preview's own cadence): the frame's gyro speed (CoreMotion, bias-corrected rate
+    /// averaged over the frame; GCam computes it natively), the device's current exposure / ISO, the camera, the zoom.
+    private func astroViewfinderTick() {
+        guard let d = device, !pipelineBusy else { return }
+        let now = CACurrentMediaTime()
+        let exposure = CMTimeGetSeconds(d.exposureDuration)
+        let frameTime = max(exposure.isFinite ? exposure : 0.033, 0.033)
+        if now - astroLastFrame < frameTime { return }
+        astroLastFrame = now
+        // one bin over the frame: |mean angular velocity| (the rotation over the frame / its duration)
+        guard let gyro = gyroTracker.meanAngularSpeed(window: frameTime, bin: 1_000_000) else { return }
+        let front = activeCameraSelection == .front
+        let zoom: Float = activeCameraSelection == .ultraWide ? 0.5 : Float(max(1, activeCropZoom))
+        let r = SRBridge.astroViewfinderFrame(atTime: now, gyroRadPerSec: Float(gyro), exposureSeconds: exposure,
+                                              iso: d.iso, front: front, zoom: zoom, nightSight: nightSightMode,
+                                              astroAllowed: astroMode)
+        let ready = (r["ready"] as? NSNumber)?.boolValue ?? false
+        let tripod = (r["tripod"] as? NSNumber)?.boolValue ?? false
+        let dark = (r["dark"] as? NSNumber)?.boolValue ?? false
+        let text = !ready ? "Astro: import the GCam 8.4 library" : tripod ? "Astro ready" : dark ? "Keep steady (tripod) for astro" : "Too bright for astro"
+        if text != lastAstroStatus {
+            lastAstroStatus = text
+            DispatchQueue.main.async { self.astroStatus = text }
+        }
+    }
 
     /// "Astrophotography · 37 / 192 frames · 2:35 left" (remaining = remaining frames x the measured time per frame,
     /// or x the exposure before the first frame).

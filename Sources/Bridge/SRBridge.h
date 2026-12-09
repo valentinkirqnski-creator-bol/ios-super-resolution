@@ -112,6 +112,23 @@ NS_ASSUME_NONNULL_BEGIN
                    previewImage:(UIImage * _Nullable * _Nullable)previewOut;
 /// Drops an Astrophotography capture (its pending files are deleted).
 + (void)abortAstro;
+/// GCam 8.4.167's Java side of the astro decision (core/nightsight84_app.h AstroJava, exact): call once per viewfinder
+/// frame (monotonic time in seconds, the frame's gyro speed, the viewfinder exposure / ISO, front camera, zoom ratio,
+/// Night Sight mode, Astrophotography allowed). Returns @{ready (library read), tripod (GCam's flag), dark (eam.g), braced}.
++ (NSDictionary<NSString *, id> *)astroViewfinderFrameAtTime:(double)seconds
+                                                gyroRadPerSec:(float)gyro
+                                              exposureSeconds:(double)exposure
+                                                          iso:(float)iso
+                                                        front:(BOOL)front
+                                                         zoom:(float)zoom
+                                                   nightSight:(BOOL)nightSight
+                                                 astroAllowed:(BOOL)astroAllowed;
+/// eam.k: no viewfinder updates during a capture.
++ (void)astroFreeze:(BOOL)frozen;
+/// gzy.d: the stability detectors restart (camera / mode change).
++ (void)astroResetDetectors;
+/// eam.m(): GCam's tripod flag now (an Astrophotography shot when YES).
++ (BOOL)astroTripodFlag;
 /// Summary of the last Night Sight shot, or the reason it failed.
 + (NSString *)nightSightLastNote;
 /// Its stage log (selection, AWB, hot pixels, merge, timings).
