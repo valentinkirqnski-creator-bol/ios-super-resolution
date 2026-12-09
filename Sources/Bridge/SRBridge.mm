@@ -708,6 +708,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"blur_drop_enabled"]) cfg.blur_drop_enabled = tuning[@"blur_drop_enabled"].boolValue;
     if (tuning[@"gcam_unblocker_enabled"]) cfg.gcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
     if (tuning[@"gcam63_unblocker"]) cfg.gcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
+    // GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner (core/gcam63/align) feeds the GCam robustness + merge
+    if (tuning[@"gcam63_align"]) cfg.gcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
     if (tuning[@"gcam_unblocker_scale"]) cfg.gcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
     if (tuning[@"gcam_unblocker_offset"]) cfg.gcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
     if (tuning[@"gcam_structure_tau_strength"]) cfg.gcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;

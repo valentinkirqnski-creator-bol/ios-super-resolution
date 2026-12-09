@@ -5,6 +5,8 @@
 // cpu/preproc (mean signal level, EstimateSnr). This file only builds the engine's inputs the way
 // sabre63_engine.cpp run_sabre63 + cpu/shot.cpp setup_shot do (sensor values, uniforms, flow texture).
 // GCam's scalars: core/gcam63/sabre/sabre63_consts.h (read once from libgcam_jni.so 6.3.017; no library at run time).
+// Config::gcam63_align_enabled: the comparison frames' flow is GCam 6.3's own aligner's (core/gcam63/align), driven as
+// sabre63_engine.cpp + cpu/noise_unb.cpp Aligner + cpu/shot.cpp setup_shot drive it (align_frame).
 // Strict FP: no contraction (the CPU twin must round like the GPU model; PC: -ffp-contract=off -fno-fast-math).
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -14,12 +16,15 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <mutex>
 
+#include "../gcam63/align/gcam63_align.h"
 #include "../gcam63/sabre/cpu/noise_unb.h"
 #include "../gcam63/sabre/cpu/preproc.h"
 #include "../gcam63/sabre/sabre63_alu.h"
@@ -179,6 +184,11 @@ std::vector<float> g_unorm8;   // the filtered-unorm8 table (ALU blob, SB_ALU_UN
 int g_gw = 0, g_gh = 0;
 std::vector<float> g_tail;
 int g_tail_ow = -1, g_tail_oh = -1, g_tail_gw = -1, g_tail_gh = -1;
+// Config::gcam63_align_enabled: the shot's 6.3 flow-texture layout; merge_tail appends the texel tables for it
+bool g_tex_on = false;
+float g_tex_fso[4] = {0.f, 0.f, 0.f, 0.f};
+int g_tex_tw = 0, g_tex_th = 0;
+bool g_tail_tex = false;   // the current g_tail carries the texel tables
 
 // one device for the process: Metal on Apple (the 6.3 kernels, compiled once at run time with fast math off),
 // else / if that fails the CPU
@@ -219,6 +229,14 @@ struct Shot {
     bool dn_loader = false;              // the base frame's sensor values came from the loader (else recovered)
     // device + buffers (the frame passes reuse them; frame_weight runs one frame at a time)
     sabre63::SabreDevice *dev = nullptr; // shared_device(): one per process (the Metal kernels compile once)
+    // Config::gcam63_align_enabled: GCam 6.3's aligner (cpu/shot.cpp setup_shot + sabre63_engine.cpp AlignLayout)
+    bool a63 = false;
+    sabre63::TileLayout L63{0, 0, 16, 8, 0, 0};   // make_tile_layout(GW, GH, 16, 8): flow texture tw x th
+    int a63_tile = 0;                             // sabre_align_tile_size(snr): 16 / 32 / 64 gray px
+    int a63_x0 = 0, a63_y0 = 0;                   // the frames' raw origin for the aligner: -2 x (layout offset)
+    float fso63[4] = {0, 0, 0, 0};                // the shot's flow_scale_offset (rejection + merge draws)
+    gcam63::AlignParams prm63;
+    gcam63::BasePyramid bp63;                     // the base frame's pyramid (Aligner::init)
     mutable std::mutex mu;
     SbBuf alu, tgx, tgy, unb, lut, baseref, alt, cov, rej, dil, rawk, flow;
     int uw = 0, uh = 0;
@@ -289,6 +307,14 @@ void exposure_pair(const Shot &s, const Image &im, float &x0, float &xk) {
     }
     if (s.x_fallback > 0.f && im.exposure > 0.f) { x0 = s.x_fallback; xk = im.exposure; return; }
     x0 = xk = 1.0f;
+}
+
+// the aligner's exposure normalisation of a frame (rawio.h compute_shot_params exp_gain): X_base / X_k, 1 when the two
+// are 4x or more apart
+float align_gain(float x0, float xk) {
+    float g = x0 / xk;
+    if (std::max(g, 1.0f / g) >= 4.0f) g = 1.0f;
+    return g;
 }
 
 // the guide uniforms of a frame (cpu/shot.cpp guide(k) + sabre63_engine.cpp guide_params)
@@ -408,6 +434,41 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::vector<uint8_t> unb = sabre63::unblocker(one, shp, s.uw, s.uh);
     // Config::gcam63_unblocker off: an all-zero map (same size), so the rejection pass's min(1 - unblocker, w) = w
     if (!cfg.gcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
+    // ---- Config::gcam63_align_enabled: GCam 6.3's aligner on the base frame (cpu/shot.cpp setup_shot: TileLayout of
+    // the gray (raw / 2) grid with tile 16 / stride 8, align origin -2 x offset, flow_scale_offset; sabre63_engine.cpp:
+    // AlignLayout out = tw x th, tile = sabre_align_tile_size(snr); cpu/noise_unb.cpp Aligner::init / wrap: RAW16, the
+    // CFA-site black levels, white, base gain X_base / X_base)
+    if (cfg.gcam63_align_enabled) {
+        s.a63 = true;
+        s.L63 = sabre63::make_tile_layout(s.GW, s.GH, 16, 8);
+        const sabre63::TileLayout &L = s.L63;
+        s.a63_x0 = -2 * L.ox;
+        s.a63_y0 = -2 * L.oy;
+        s.a63_tile = sabre63::sabre_align_tile_size(s.snr);
+        const float fGW = (float)s.GW, fGH = (float)s.GH;
+        s.fso63[0] = fGW / (float)(L.stride * (L.tw + 1));
+        s.fso63[1] = fGH / (float)(L.stride * (L.th + 1));
+        s.fso63[2] = (float)(-L.ox) * (1.0f / fGW);
+        s.fso63[3] = (float)(-L.oy) * (1.0f / fGH);
+        s.prm63 = gcam63::AlignParams();
+        s.prm63.max_displacement = 256; s.prm63.flow_stride = 8; s.prm63.tile_size = s.a63_tile;
+        s.prm63.lk_iters_finest = 2; s.prm63.lk_iters_coarser = 3; s.prm63.white_level = s.white;
+        s.prm63.out_w = L.tw; s.prm63.out_h = L.th; s.prm63.out_x0 = 0; s.prm63.out_y0 = 0;
+        gcam63::RawFrame rf;
+        rf.format = gcam63::RawFormat::RAW16;
+        rf.data = one[0].px.data(); rf.width = s.W; rf.height = s.H;
+        rf.x0 = s.a63_x0; rf.y0 = s.a63_y0;
+        for (int c = 0; c < 4; ++c) rf.black[c] = s.black_site[c];
+        float bx0 = 1.0f, bxk = 1.0f;
+        exposure_pair(s, ref, bx0, bxk);
+        rf.gain = align_gain(bx0, bx0);
+        try {
+            s.bp63 = gcam63::build_base(rf, s.prm63);
+        } catch (const std::exception &e) {
+            return fail(std::string("GCam 6.3 alignment (base frame): ") + e.what());
+        }
+        if (s.bp63.ent.empty() || !s.bp63.ent[0].active) return fail("GCam 6.3 alignment: the frame is too small to align");
+    }
     // ---- device: Metal on Apple (the 6.3 kernels, fast math off), else the CPU
     s.dev = shared_device();
     s.device = s.dev->name();
@@ -424,6 +485,10 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         g_gw = s.GW;
         g_gh = s.GH;
         g_tail_ow = -1;
+        g_tex_on = s.a63;
+        for (int i = 0; i < 4; ++i) g_tex_fso[i] = s.a63 ? s.fso63[i] : 0.0f;
+        g_tex_tw = s.a63 ? s.L63.tw : 0;
+        g_tex_th = s.a63 ? s.L63.th : 0;
     }
     const std::vector<float> tgx = tc_table(s.GW), tgy = tc_table(s.GH);
     s.tgx = D.alloc(tgx.size() * 4); s.tgy = D.alloc(tgy.size() * 4);
@@ -621,7 +686,8 @@ const std::vector<float> &merge_tail(int OW, int OH) {
         return g_tail;
     }
     if (OW == g_tail_ow && OH == g_tail_oh && g_gw == g_tail_gw && g_gh == g_tail_gh) return g_tail;
-    g_tail.assign((size_t)2 + ROB63S_UNORM8_N + OW + OH, 0.0f);
+    // [OW, OH, unorm8 table, x coordinates, y coordinates] + with the 6.3 aligner [x texels, y texels]
+    g_tail.assign((size_t)2 + ROB63S_UNORM8_N + (size_t)(OW + OH) * (g_tex_on ? 2 : 1), 0.0f);
     g_tail[0] = (float)OW;
     g_tail[1] = (float)OH;
     std::memcpy(&g_tail[2], g_unorm8.data(), (size_t)ROB63S_UNORM8_N * 4);
@@ -633,6 +699,12 @@ const std::vector<float> &merge_tail(int OW, int OH) {
     for (int y = 0; y < OH; ++y) {
         const SbFix f = sb_fixcoord(frag_tc(y, OH), g_gh);
         yq[y] = (float)(f.i0 * 256 + f.k);
+    }
+    g_tail_tex = g_tex_on;
+    if (g_tex_on) {   // the flow-texture texel GCam 6.3's merge shader reads at each output column / row (sb_merge_pixel)
+        float *tx = yq + OH, *ty = tx + OW;
+        for (int x = 0; x < OW; ++x) tx[x] = (float)gcam_texel(x, OW, g_tex_fso[0], g_tex_fso[2], g_tex_tw);
+        for (int y = 0; y < OH; ++y) ty[y] = (float)gcam_texel(y, OH, g_tex_fso[1], g_tex_fso[3], g_tex_th);
     }
     g_tail_ow = OW; g_tail_oh = OH; g_tail_gw = g_gw; g_tail_gh = g_gh;
     return g_tail;
@@ -651,7 +723,65 @@ int fetch_row(int y, int OH) {
     return qy >> 8;
 }
 
-bool inject_flow(const std::string &dir, int k, int W, int H, FlowField &out, std::string *why) {
+void flow_from_texture(std::shared_ptr<const std::vector<uint16_t>> tex, int tw, int th, const float fso[4], int W, int H,
+                       FlowField &out) {
+    FlowField F(th, tw);
+    for (int y = 0; y < th; ++y)
+        for (int x = 0; x < tw; ++x) {
+            const uint16_t *t = &(*tex)[((size_t)y * tw + x) * 4];
+            F.flow[((size_t)y * tw + x) * 2 + 0] = sb_h2f(t[0]) * (float)W;   // texture units -> raw px
+            F.flow[((size_t)y * tw + x) * 2 + 1] = sb_h2f(t[1]) * (float)H;
+        }
+    F.gcam_tex = std::move(tex);
+    F.gcam_tw = tw;
+    F.gcam_th = th;
+    for (int i = 0; i < 4; ++i) F.gcam_fso[i] = fso[i];
+    out = std::move(F);
+}
+
+bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField &out, std::string *why, double *ms) {
+    auto fail = [&](const std::string &w) {
+        const std::string m = "GCam 6.3 alignment: " + w;
+        if (why) *why = m;
+        set_error(m);
+        std::fprintf(stderr, "[rob63s] %s\n", m.c_str());
+        return false;
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!s.a63) return fail("not set up for this burst");
+    if (comp.w != s.W || comp.h != s.H) return fail("frame size differs from the reference");
+    // the frame's sensor values: the loader's copy as is (no copy), else recovered
+    const size_t n = (size_t)s.W * s.H;
+    std::vector<uint16_t> rec;
+    const uint16_t *px = nullptr;
+    if (comp.dn && comp.dn->size() == n) px = comp.dn->data();
+    else {
+        if (!sensor_values(comp, cfg, rec) || rec.size() != n) return fail("no sensor values for the frame");
+        px = rec.data();
+    }
+    float x0 = 1.0f, xk = 1.0f;
+    exposure_pair(s, comp, x0, xk);
+    gcam63::RawFrame rf;   // cpu/noise_unb.cpp Aligner::wrap
+    rf.format = gcam63::RawFormat::RAW16;
+    rf.data = px; rf.width = s.W; rf.height = s.H;
+    rf.x0 = s.a63_x0; rf.y0 = s.a63_y0;
+    for (int c = 0; c < 4; ++c) rf.black[c] = s.black_site[c];
+    rf.gain = align_gain(x0, xk);
+    std::vector<uint16_t> tex;
+    try {   // Aligner::align: align_frame, then ConvertAlignment (scale 1 / gray size, with its median)
+        const gcam63::Flow f = gcam63::align_frame(s.bp63, rf, s.prm63, nullptr);
+        tex = gcam63::to_flow_texture(f, 1.0f / (float)f.gray_w, 1.0f / (float)f.gray_h, true);
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
+    const int tw = s.L63.tw, th = s.L63.th;
+    if (tex.size() != (size_t)tw * th * 4) return fail("flow texture size");
+    flow_from_texture(std::make_shared<const std::vector<uint16_t>>(std::move(tex)), tw, th, s.fso63, s.W, s.H, out);
+    if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool inject_flow(const std::string &dir, int k, const Shot &shot, FlowField &out, std::string *why) {
     auto fail = [&](const std::string &w) {
         if (why) *why = w;
         return false;
@@ -666,6 +796,8 @@ bool inject_flow(const std::string &dir, int k, int W, int H, FlowField &out, st
         if (!ok || d2[0] <= 0 || d2[1] <= 0) return fail("bad fso file");
     }
     const int tw = d2[0], th = d2[1];
+    if (!shot.a63 || tw != shot.L63.tw || th != shot.L63.th || std::memcmp(fso, shot.fso63, sizeof fso) != 0)
+        return fail("frame " + std::to_string(k) + ": the texture's grid / flow_scale_offset is not this shot's 6.3 layout");
     auto tex = std::make_shared<std::vector<uint16_t>>((size_t)tw * th * 4);
     {
         FILE *f = std::fopen((dir + "/flow_f" + std::to_string(k) + ".u16").c_str(), "rb");
@@ -674,18 +806,15 @@ bool inject_flow(const std::string &dir, int k, int W, int H, FlowField &out, st
         std::fclose(f);
         if (!ok) return fail("short flow texture");
     }
-    FlowField F(th, tw);
-    for (int y = 0; y < th; ++y)
-        for (int x = 0; x < tw; ++x) {
-            const uint16_t *t = &(*tex)[((size_t)y * tw + x) * 4];
-            F.flow[((size_t)y * tw + x) * 2 + 0] = sb_h2f(t[0]) * (float)W;   // texture units -> raw px
-            F.flow[((size_t)y * tw + x) * 2 + 1] = sb_h2f(t[1]) * (float)H;
-        }
-    F.gcam_tex = tex;
-    F.gcam_tw = tw;
-    F.gcam_th = th;
-    for (int i = 0; i < 4; ++i) F.gcam_fso[i] = fso[i];
-    out = std::move(F);
+    flow_from_texture(std::move(tex), tw, th, fso, shot.W, shot.H, out);
+    return true;
+}
+
+bool tail_has_texel(int gw, int gh, const float *fso, int tw, int th) {
+    std::lock_guard<std::mutex> lk(g_tail_mu);
+    if (g_tail.empty() || !g_tail_tex || gw != g_tail_gw || gh != g_tail_gh) return false;
+    if (fso && std::memcmp(fso, g_tex_fso, sizeof g_tex_fso) != 0) return false;
+    if (tw > 0 && (tw != g_tex_tw || th != g_tex_th)) return false;
     return true;
 }
 
@@ -705,7 +834,16 @@ std::string describe(const Shot &s) {
                   s.device.c_str(), s.dn_loader ? "from the loader" : "recovered", s.W, s.H, s.white, s.black_site[0], s.wb[0],
                   s.wb[1], s.wb[3], s.noise_s, s.noise_o, (double)s.msl, (double)s.snr, (int)s.force_rgb, s.uw, s.uh, s.exp_ref,
                   s.iso_ref, s.min_iso);
-    return b;
+    std::string d = b;
+    if (s.a63) {
+        std::snprintf(b, sizeof b,
+                      " | GCam 6.3 alignment: tile %d gray px, flow texture %dx%d, layout offset (%d, %d), "
+                      "flow_scale_offset %.9g %.9g %.9g %.9g, %zu pyramid entries",
+                      s.a63_tile, s.L63.tw, s.L63.th, s.L63.ox, s.L63.oy, (double)s.fso63[0], (double)s.fso63[1],
+                      (double)s.fso63[2], (double)s.fso63[3], s.bp63.ent.size());
+        d += b;
+    }
+    return d;
 }
 
 }  // namespace rob63s

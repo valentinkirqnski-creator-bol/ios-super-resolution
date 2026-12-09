@@ -931,7 +931,10 @@ struct MergeCompParams {
     int tile_off_x;
     int tile_off_y;
     uint center_sample;   // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad_to0
-    uint _pad_to1;
+    // 1 = GCam 6.3's own flow texture (Config::gcam63_align_enabled; needs rob_output_res == 2): the flow tile of an
+    // output pixel is the texel GCam 6.3's merge shader reads, from the texel tables after the fetch table
+    // (rob63s_fetch_shared.h rob63s_texel_x / _y). was _pad_to1
+    uint gcam_texel;
 };
 
 struct MergeRefParams {
@@ -1259,6 +1262,13 @@ static inline void merge_comp_contrib(device const float* img,
     // A bilinear mask fetch: the tile of the raw pixel the sample point lies in,
     // floor((lr + 0.5 + off) / ts) (lr is a pixel-centre coordinate).
     int px, py;
+    if (p.rob_output_res == 2u && p.gcam_texel != 0u) {
+        // GCam 6.3's flow texture (Config::gcam63_align_enabled): the texel GCam 6.3's merge shader reads at this output
+        // pixel (the host's tables after the fetch table; CPU twin: accumulate_comp)
+        device const float* t63 = robustness + p.rob_w * p.rob_h;
+        px = rob63s_texel_x(t63, int(hr_j));
+        py = rob63s_texel_y(t63, hr_i);
+    } else
     // GCam 6.3 robustness (rob_output_res == 2) reads its mask bilinearly too: the same tile rule
     if ((p.rob_bilinear != 0u && p.rob_output_res == 0u) || p.rob_output_res == 2u) {
         px = offset_tile(lr_x + 0.5f, p.tile_off_x, int(p.tile_size), int(p.flow_nx));

@@ -1,5 +1,6 @@
-// preproc.cpp - see preproc.h. VENDORED from git f2b29a7 core/gcam63/sabre/cpu/preproc.cpp: mean_signal_level and
-// estimate_snr unchanged except LIB.f32(0x170700) -> consts::kMissingSignalLevel (the value read from the library).
+// preproc.cpp - see preproc.h. VENDORED from git f2b29a7 core/gcam63/sabre/cpu/preproc.cpp: mean_signal_level,
+// estimate_snr, make_tile_layout and sabre_align_tile_size unchanged except the library reads -> sabre63_consts.h
+// (LIB.f32(0x170700) -> kMissingSignalLevel; the tile-size curve points -> kAlignTile*, the values read from it).
 #include "preproc.h"
 
 #include <algorithm>
@@ -59,6 +60,71 @@ float estimate_snr(float msl, const float S[4], const float O[4], int bayer) {
     if (s < 0.0f) s = consts::kMissingSignalLevel;   // missing mean signal level, no unapplied gain (LIB 0x170700)
     const float var = offset + scale * s;
     return s / std::sqrt(var);
+}
+
+namespace {
+// C-style division and arithmetic halving helpers (round toward zero, then floor for the halving)
+inline int half_floor(int v) { return (v < 0 ? v + 1 : v) >> 1; }
+inline int div0(int a, int b) { return b ? a / b : 0; }
+// centred offsets of a tile grid of tw x th tiles over a gray image of gw x gh
+void centre_offsets(TileLayout &t, int gw, int gh) {
+    const int ovl = t.stride - t.tile;   // negative overlap
+    t.ox = half_floor(gw + ovl - t.tw * t.stride);
+    t.oy = half_floor(gh + ovl - t.th * t.stride);
+}
+// round the offsets to multiples of (ax, ay), away from the grid centre half a step
+void align_offsets(TileLayout &t, int ax, int ay) {
+    const int sx = t.ox < 0 ? -1 : 1, sy = t.oy < 0 ? -1 : 1;
+    t.ox = div0(t.ox + half_floor(sx * ax), ax) * ax;
+    t.oy = div0(t.oy + half_floor(sy * ay), ay) * ay;
+}
+}  // namespace
+
+TileLayout make_tile_layout(int gw, int gh, int tile, int stride) {
+    TileLayout t{0, 0, tile, stride, 0, 0};
+    const int ovl = stride - tile;
+    const int pad = tile - ((ovl == 0 || stride < tile) ? 1 : 0);
+    t.tw = std::max(1, div0(gw + pad + 3, stride));
+    t.th = std::max(1, div0(gh + pad + 1, stride));
+    centre_offsets(t, gw, gh);
+    // first-pass alignment (x to 4 with a +-2 bias, y to 2 with a +-1 bias)
+    {
+        const int dx = gw + ovl - t.tw * stride, dy = gh + ovl - t.th * stride;
+        const int bx = dx > -2 ? 2 : -2, by = dy > -2 ? 1 : -1;
+        int ux = bx + half_floor(dx), uy = by + half_floor(dy);
+        ux = (ux < 0 ? ux + 3 : ux) & ~3;
+        uy = (uy < 0 ? uy + 1 : uy) & ~1;
+        t.ox = ux; t.oy = uy;
+    }
+    if (t.th & 1) {   // SABRE needs an even number of tile rows
+        t.th += 1;
+        centre_offsets(t, gw, gh);
+        align_offsets(t, 4, 2);
+    }
+    return t;
+}
+
+int sabre_align_tile_size(float snr) {
+    struct Pt { float x; int32_t y; };
+    std::vector<Pt> c = {
+        {consts::kAlignTileX0, consts::kAlignTileY0},
+        {consts::kAlignTileX1, consts::kAlignTileY1},
+        {consts::kAlignTileX2, consts::kAlignTileY2},
+        {consts::kAlignTileX3, consts::kAlignTileY3},
+    };
+    std::sort(c.begin(), c.end(), [](const Pt &a, const Pt &b) { return a.x < b.x; });
+    int32_t v;
+    if (c.front().x >= snr) v = c.front().y;
+    else if (c.back().x <= snr) v = c.back().y;
+    else {
+        size_t p = 0;
+        while (p < c.size() && !(c[p].x > snr)) ++p;          // first point with x > snr
+        const float t = (snr - c[p - 1].x) / (c[p].x - c[p - 1].x);
+        const float a = (1.0f - t) * (float)c[p - 1].y, b = t * (float)c[p].y;
+        v = (int32_t)std::lroundf(a + b);
+    }
+    const int sh = (int)std::floor(std::log2((double)v));
+    return 1 << sh;
 }
 
 }  // namespace sabre63

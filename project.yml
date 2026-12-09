@@ -101,6 +101,13 @@ targets:
           - "cpu/preproc.cpp"
           - "sabre63_metal.mm"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # GCam 6.3 Alignment (exact) (Config::gcam63_align_enabled): GCam 6.3.017 SABRE's own aligner, vendored from the 6.3
+      # engine (git f2b29a7 core/gcam63_align.cpp; bit-exact vs GCam under emulation). Bit-exactness needs IEEE float, no
+      # contraction of a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).
+      - path: core/gcam63/align
+        includes:
+          - "gcam63_align.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # FuzeFrame finishing for the JPG output (core/ffinish/ff_finish.h): our own exposure, exposure-fusion tone
       # mapping, colour and sharpening tuned to look like GCam's, no Google data and no library needed.
       - path: core/ffinish

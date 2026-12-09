@@ -187,12 +187,17 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
         return offset_tile(raw, off, tile_size, nt);
     };
     const int rob_nh = use_m8 ? rob8->h : robustness.h, rob_nw = use_m8 ? rob8->w : robustness.w;
-    // PC verification (FlowField::gcam_tex, rob63s::inject_flow): GCam 6.3's own flow texture; each output pixel takes
-    // the texel GCam 6.3's merge shader reads (rob63s::gcam_texel through the texture's flow_scale_offset)
+    // GCam 6.3's own flow texture (FlowField::gcam_tex: Config::gcam63_align_enabled, rob63s::align_frame; PC
+    // verification rob63s::inject_flow): each output pixel takes the texel GCam 6.3's merge shader reads -- from the
+    // texel tables of the fetch tail (rob63s_texel_x / _y, as merge_comp_contrib on Metal) when they were built for this
+    // texture's layout, else rob63s::gcam_texel through the texture's flow_scale_offset (the same values)
     const bool gtex = flow.gcam_tex && flow.gcam_tw == flow.nx && flow.gcam_th == flow.ny;
     const int out_h_g = (int)std::lround((double)lr_h * (double)scale);
+    const float* gtex_t = (gtex && r63_tail &&
+                           rob63s::tail_has_texel(robustness.w, robustness.h, flow.gcam_fso, flow.nx, flow.ny))
+                              ? r63_tail->data() : nullptr;
     std::vector<int> gtex_col;
-    if (gtex) {
+    if (gtex && !gtex_t) {
         gtex_col.resize((size_t)Ws);
         for (int x = 0; x < Ws; ++x) gtex_col[(size_t)x] = rob63s::gcam_texel(x, Ws, flow.gcam_fso[0], flow.gcam_fso[2], flow.nx);
     }
@@ -205,9 +210,11 @@ static void accumulate_comp(const Image& img, const FlowField& flow, const CovFi
             const f32 lr_x = ctr_s ? ((f32)hr_j + 0.5f) / scale - 0.5f : (f32)hr_j / scale;
             const f32 lr_y = ctr_s ? ((f32)hr_i + 0.5f) / scale - 0.5f : (f32)hr_i / scale;
 
-            const int px = gtex ? gtex_col[(size_t)hr_j] : seam_tile(lr_x, hr_j, rob_nw, flow.nx, flow.tile_off_x);
-            const int py = gtex ? rob63s::gcam_texel(hr_i, out_h_g, flow.gcam_fso[1], flow.gcam_fso[3], flow.ny)
-                                : seam_tile(lr_y, hr_i, rob_nh, flow.ny, flow.tile_off_y);
+            const int px = gtex_t ? rob63s_texel_x(gtex_t, hr_j)
+                         : gtex   ? gtex_col[(size_t)hr_j] : seam_tile(lr_x, hr_j, rob_nw, flow.nx, flow.tile_off_x);
+            const int py = gtex_t ? rob63s_texel_y(gtex_t, hr_i)
+                         : gtex   ? rob63s::gcam_texel(hr_i, out_h_g, flow.gcam_fso[1], flow.gcam_fso[3], flow.ny)
+                                  : seam_tile(lr_y, hr_i, rob_nh, flow.ny, flow.tile_off_y);
             // Bilinear between tile centres: block matching gives one vector
             // per tile, and consuming it nearest makes the warp piecewise
             // constant, which rotation turns into a visible tile grid. The

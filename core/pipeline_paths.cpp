@@ -1380,6 +1380,34 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         work.robustness_guide_res_bilinear = false;
         work.rob63s_mask_uv = true;
     }
+    // "GCam 6.3 Alignment (exact)" (Config::gcam63_align_enabled): only with the GCam robustness (rob63s). The comparison
+    // frames' flow is then GCam 6.3's own aligner's (rob63s::align_frame) and reaches the robustness and the merge as GCam
+    // 6.3's flow texture, so everything that reads THIS app's tile flow or seeds this app's aligner is pinned off: the
+    // per-frame grid offset (GCam 6.3 has none), the flow refinements, flow consensus / FB confidence, the NN mask
+    // refiners and the global pre-alignment warps.
+#if !defined(__APPLE__)
+    // PC verification (environment variable ROB63S_INJECT_DIR): the same path, the 6.3 engine's exported flow textures
+    // in place of the aligner's output (rob63s::inject_flow)
+    if (work.rob63s_mask_uv && std::getenv("ROB63S_INJECT_DIR")) work.gcam63_align_enabled = true;
+#endif
+    if (!work.rob63s_mask_uv || !work.bayer_mode) work.gcam63_align_enabled = false;
+    if (work.gcam63_align_enabled) {
+        work.align_grid_offset_enabled = false;
+        work.affine_flow_enabled = false;
+        work.dense_flow_enabled = false;
+        work.halftile_refine_enabled = false;
+        work.feat_metric_refine_enabled = false;
+        work.flow_consensus_enabled = false;
+        work.fb_conf_enabled = false;
+        work.fb_consensus_enabled = false;
+        work.rob_mask_nn_enabled = false;
+        work.cref_enabled = false;
+        work.hfnn_enabled = false;
+        work.mann_enabled = false;
+        work.global_homography_enabled = false;
+        work.isa_prealign_enabled = false;
+        work.gyro_prealign_enabled = false;
+    }
     // Save Reference pass: with a "Demosaic + Bicubic Reference" toggle on (hard or soft rule), the reference alone,
     // demosaiced everywhere -- the hard rule on, and (below) the identical copy contributes no merge weight, so no
     // pixel has comparison weight and every pixel takes the demosaic. With both toggles off, the pass is the plain
@@ -1750,9 +1778,15 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         if (i != ref_index) comp_indices.push_back(i);
     }
 
+    // GCam 6.3 Alignment (exact): this app's aligner does not run; the reference pyramid is built only for the coarse
+    // frame gate
+    const bool a63 = work.gcam63_align_enabled;
     const double t_pyr = prof_now_ms();
-    Image ref_grey_padded = pad_image_circular(ref_grey, work.grey_tile_size(tile_size));
-    Pyramid ref_pyr = build_pyramid(ref_grey_padded, work.bm_factors);
+    Pyramid ref_pyr;
+    if (!a63 || work.frame_drop_enabled) {
+        Image ref_grey_padded = pad_image_circular(ref_grey, work.grey_tile_size(tile_size));
+        ref_pyr = build_pyramid(ref_grey_padded, work.bm_factors);
+    }
     prof_add_cpu("ref:pad+pyramid", prof_now_ms() - t_pyr);
     if (debug && !ref_pyr.levels.empty()) {
         // Match Python py_pyramid_0: first after pyramid[::-1] = coarsest.
@@ -2209,7 +2243,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             prof_add_cpu("debug:structure-map", prof_now_ms() - t_sm);
         }
         const double t_comp_grey = prof_now_ms();
-        Image comp_grey = compute_grey(comp, work.bayer_mode, work.grey_method);
+        // (GCam 6.3 Alignment: the 6.3 aligner builds its own grey from the sensor values; this one only for the gate)
+        Image comp_grey = (a63 && !gate_on) ? Image() : compute_grey(comp, work.bayer_mode, work.grey_method);
         prof_add_cpu("comp:grey", prof_now_ms() - t_comp_grey);
         debug_dump_bin("cpp_mov_grey_" + std::to_string(pos),
                        comp_grey.data.data(), comp_grey.data.size());
@@ -2247,7 +2282,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             ++gate_kept;
         }
         PrealignTransform init;
-        if (prealign_inline && prealign_ref_thumb.w > 0 && comp.h > 0 && comp.w > 0) {
+        if (!a63 && prealign_inline && prealign_ref_thumb.w > 0 && comp.h > 0 && comp.w > 0) {
             // comp is already decoded and still resident -- this is the whole
             // point. Thumbnail plus the NCC search, no decode.
             const double t_pa = prof_now_ms();
@@ -2313,7 +2348,46 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             !ref_grey.data.empty() && align_comp->data.size() >= (size_t)comp.w * (size_t)comp.h)
             gcam_grid_offset_raw(pos + 1, ao_x, ao_y, tile_size);
         FlowField flow;
-        if (ao_x != 0 || ao_y != 0) {
+        if (a63) {
+            // GCam 6.3 Alignment (exact): GCam 6.3's own aligner on this frame's sensor values against the reference
+            // (rob63s::align_frame), its flow texture as the FlowField the robustness and the merge read. No fallback:
+            // a frame it cannot align fails the burst with the reason.
+            std::string awhy;
+            double a_ms = 0.0;
+            bool a_ok = false;
+#if !defined(__APPLE__)
+            // PC verification only (environment variable ROB63S_INJECT_DIR): the 6.3 engine's own exported flow texture
+            // for this frame in place of the aligner's output, through the same flow_from_texture
+            if (const char* idir = std::getenv("ROB63S_INJECT_DIR"))
+                a_ok = rob63s::inject_flow(idir, k, *ref_stats.rob63s, flow, &awhy);
+            else
+#endif
+            {
+                // the frame's pixels on the host (as the GCam robustness takes them, compute_robustness)
+                const Image* asrc = &comp;
+#if defined(__APPLE__)
+                Image ahost;
+                const bool have_dn = comp.dn && comp.dn->size() == (size_t)comp.h * (size_t)comp.w;
+                if (!have_dn && comp.data.size() < (size_t)comp.h * (size_t)comp.w && metal_fetch_host_raw(ahost)) {
+                    ahost.exposure = comp.exposure;
+                    ahost.shutter_s = comp.shutter_s;
+                    ahost.iso = comp.iso;
+                    ahost.raw_gain = comp.raw_gain;
+                    asrc = &ahost;
+                }
+#endif
+                a_ok = rob63s::align_frame(*asrc, *ref_stats.rob63s, work, flow, &awhy, &a_ms);
+            }
+            if (!a_ok) {
+                report("Error: GCam 6.3 Alignment failed on frame " + std::to_string(k + 1) + ": " +
+                           (awhy.empty() ? std::string("unknown reason") : awhy), 1.f);
+                if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
+                return Image();
+            }
+            prof_add_cpu("comp:align63", a_ms);
+            std::fprintf(stderr, "[rob63s] frame %d: GCam 6.3 alignment %.1f ms (flow texture %dx%d)\n", k + 1, a_ms,
+                         flow.gcam_tw, flow.gcam_th);
+        } else if (ao_x != 0 || ao_y != 0) {
             auto shifted = [&](const Image& in) {
                 Image o(in.h, in.w, 1);
                 for (int y = 0; y < in.h; ++y) {
@@ -2367,10 +2441,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // raw_coordinate / tile_size and add raw pixels. Convert here, before
         // anything downstream sees it. No-op when the grey is full resolution,
         // so the FFT path is unaffected.
-        flow = flow_to_raw_tile_grid(flow, comp.h, comp.w,
-                                     comp_grey.h, comp_grey.w, cons_ts,
-                                     work.r_Mt, work.num_threads,
-                                     work.grey_tile_size(cons_ts));
+        if (!a63)   // (GCam 6.3's flow texture is already in raw px per texel)
+            flow = flow_to_raw_tile_grid(flow, comp.h, comp.w,
+                                         comp_grey.h, comp_grey.w, cons_ts,
+                                         work.r_Mt, work.num_threads,
+                                         work.grey_tile_size(cons_ts));
         // Carry the global transform (lr/raw coords) so the merge and robustness
         // compose it back: comp_pos = H * (lr + flow).
         if (gw.warped) {
@@ -2497,21 +2572,10 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // toggle so every other path keeps its exact flow. Done before the GPU
         // upload below so the resident merge reads the same median field, and
         // before the aligned-grey capture so the refiners see the merged flow.
-        if (work.robustness_gcam_enabled && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
+        // (Not on GCam 6.3's flow texture: its ConvertAlignment medians are in it already, and the texture is what the
+        // robustness reads.)
+        if (work.robustness_gcam_enabled && !a63 && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
             median3x3_tile_flow(flow);
-#if !defined(__APPLE__)
-        // PC verification only (environment variable ROB63S_INJECT_DIR): this comparison frame's flow is replaced by
-        // GCam 6.3's own (its engine's flow texture + flow_scale_offset, rob63s::inject_flow): the GCam robustness reads
-        // it as is and the merge applies the texel GCam 6.3's merge reads at each output pixel.
-        if (work.rob63s_mask_uv)
-            if (const char* idir = std::getenv("ROB63S_INJECT_DIR")) {
-                std::string iwhy;
-                if (!rob63s::inject_flow(idir, k, comp.w, comp.h, flow, &iwhy)) {
-                    report("Error: ROB63S_INJECT_DIR: " + iwhy, 1.f);
-                    return Image();
-                }
-            }
-#endif
         Image mask_nn_aligned_grey;
         // (The HF-artifact NN needs only this frame's warped grey -- no consensus, no pre-pass.)
         if ((((work.rob_mask_nn_enabled || work.cref_enabled) && mask_nn_consensus.h > 0) ||

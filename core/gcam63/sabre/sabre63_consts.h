@@ -3,7 +3,7 @@
 // The 6.3 engine this code comes from (git f2b29a7, core/gcam63/sabre) read them at run time from Google's
 // libgcam_jni.so (6.3.017 arm64, md5 6e0c8ea2fa3a28e2f913458ea2b0bc16) by virtual address (cpu/libdata.h). They were
 // read ONCE from that file (tools/gcam63_sabre/read_consts63.py) and are compiled in here, so the robustness needs no
-// library at run time. Only these scalars: no tables, no alignment or finishing data.
+// library at run time. Only these scalars: no tables, no finishing data; the alignment tile-size curve (4 points) for the 6.3 aligner.
 // The float bit patterns are given so a reader can check them; every literal below rounds to exactly that pattern.
 #pragma once
 
@@ -29,6 +29,19 @@ constexpr float kUnblockerOffset = 0.45f;       // GCam 6.3.017 value (vaddr 0x1
 constexpr float kForceRgbSnr = 10.0f;           // GCam 6.3.017 value (vaddr 0x144c650, bits 0x41200000)
 // EstimateSnr: signal level used when the mean signal level is missing (< 0; mean_signal_level never returns that)
 constexpr float kMissingSignalLevel = 0.18f;    // GCam 6.3.017 value (vaddr 0x170700, bits 0x3e3851ec)
+
+// ---- "GCam 6.3 Alignment (exact)" (Config::gcam63_align_enabled): the alignment tile-size curve (AlignOptions tile,
+// sabre_align_tile_size), piecewise linear over the EstimateSnr value: 4 points (x, tile). Read once from the same
+// library (git f2b29a7 cpu/libdata.h kTile* addresses; rob63_test/align63/consts/rd.cpp, md5 checked). x0 and x2 are
+// the engine's nextafterf(value, 0) of the stored 0.5 / 2.7.
+constexpr float kAlignTileX0 = 0.49999997f;     // nextafterf(fmov #0.5 at 0x148f56c, 0), bits 0x3effffff
+constexpr int kAlignTileY0 = 32;                // GCam 6.3.017 value (vaddr 0x171a20)
+constexpr float kAlignTileX1 = 0.5f;            // GCam 6.3.017 value (vaddr 0x171a24, bits 0x3f000000)
+constexpr int kAlignTileY1 = 64;                // GCam 6.3.017 value (mov w8 at 0x148f588)
+constexpr float kAlignTileX2 = 2.69999981f;     // nextafterf(2.7f at 0x17071c, 0), bits 0x402ccccc
+constexpr int kAlignTileY2 = 64;                // GCam 6.3.017 value (vaddr 0x170d40)
+constexpr float kAlignTileX3 = 2.70000005f;     // GCam 6.3.017 value (vaddr 0x170d44, bits 0x402ccccd)
+constexpr int kAlignTileY3 = 16;                // GCam 6.3.017 value (mov w8 at 0x148f5b0)
 
 }  // namespace consts
 }  // namespace sabre63

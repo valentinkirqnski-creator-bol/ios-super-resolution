@@ -16,6 +16,16 @@
 //                           filtered-unorm8 rule (rob63s_fetch_shared.h).
 // Device: Metal on Apple (the 6.3 kernels, compiled at run time with fast math off), else the CPU (the same per-pixel
 // functions). GCam's 6.3 shaders are the BGGR variant only (as the engine): other CFAs return nullptr from init_shot.
+//
+// "GCam 6.3 Alignment (exact)" (Config::gcam63_align_enabled, only with the GCam robustness): the comparison frames are
+// aligned by GCam 6.3.017 SABRE's own aligner (core/gcam63/align, vendored from the 6.3 engine, git f2b29a7) instead of
+// this app's, as the engine drives it (sabre63_engine.cpp run_sabre63 + cpu/noise_unb.cpp Aligner): base = this app's
+// reference frame, the sensor values (Image::dn), the shot's TileLayout (make_tile_layout(raw/2, 16, 8): flow texture
+// tw x th, raw origin -2 x layout offset), GCam's SNR-based alignment tile (16 / 32 / 64 gray px), the exposure
+// normalisation gain X_base / X_k (1 when >= 4x apart), no grid offset. Its flow texture + flow_scale_offset reach the
+// rejection as they are (frame_weight) and the merge reads each output pixel's vector from the texel GCam 6.3's merge
+// shader reads (the texel tables merge_tail appends; rob63s_fetch_shared.h rob63s_texel_x / _y). On the CPU, as GCam
+// (Halide); its row loops run on the app's thread pool (same results).
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -49,13 +59,27 @@ const std::vector<float> *tail_for_mask(int gw, int gh);
 // rows i0 and i0 + 1, clamped). -1000 when there is no tail for OH. For the merge's band skip.
 int fetch_row(int y, int OH);
 
-// PC verification only: GCam 6.3's own flow for comparison frame k, as the 6.3 engine exported it (dir/flow_f<k>.u16 =
-// its flow texture, dir/fso_f<k>.bin = int tw, th + float flow_scale_offset[4]), as a FlowField for a W x H frame:
-// gcam_tex / gcam_tw / gcam_th / gcam_fso = the texture as is, dx / dy = each texel's vector in raw px
-// (half -> float, x W or x H), no grid offset. False (+ why) when the files are missing or malformed.
-bool inject_flow(const std::string &dir, int k, int W, int H, hhsr::FlowField &out, std::string *why = nullptr);
+// Config::gcam63_align_enabled: comparison frame comp aligned to the shot's base frame by GCam 6.3's aligner, as a
+// FlowField (flow_from_texture). False (+ why, also last_error()) when it cannot run (the pipeline then fails the
+// burst: no other aligner stands in). ms: the alignment's wall time.
+bool align_frame(const hhsr::Image &comp, const Shot &shot, const hhsr::Config &cfg, hhsr::FlowField &out,
+                 std::string *why = nullptr, double *ms = nullptr);
+// The FlowField of a GCam 6.3 flow texture (tw x th RGBA16F bits, ConvertAlignment format) + its flow_scale_offset, for a
+// W x H frame: gcam_tex / gcam_tw / gcam_th / gcam_fso = the texture as is, dx / dy = each texel's vector in raw px
+// (half -> float, x W or x H), no grid offset. The one path align_frame and inject_flow both take.
+void flow_from_texture(std::shared_ptr<const std::vector<uint16_t>> tex, int tw, int th, const float fso[4], int W, int H,
+                       hhsr::FlowField &out);
+// PC verification only (environment variable ROB63S_INJECT_DIR, pipeline): GCam 6.3's own flow for comparison frame k,
+// as the 6.3 engine exported it (dir/flow_f<k>.u16 = its flow texture, dir/fso_f<k>.bin = int tw, th + float
+// flow_scale_offset[4]), in place of align_frame's: the same flow_from_texture. Its grid and flow_scale_offset must be
+// the shot's 6.3 layout (the merge's texel tables). False (+ why) when the files are missing, malformed or differ.
+bool inject_flow(const std::string &dir, int k, const Shot &shot, hhsr::FlowField &out, std::string *why = nullptr);
 // GCam 6.3's flow-texture texel of output pixel x of n (sb_merge_pixel: sb_nearest_index(sb_mad(frag_tc(x, n), s, o), nt))
 int gcam_texel(int x, int n, float s, float o, int nt);
+// The merge's texel tables (Config::gcam63_align_enabled): true when the tail for a gw x gh mask (tail_for_mask) carries
+// them (after the coordinates, rob63s_fetch_shared.h), built for a tw x th texture with flow_scale_offset fso. nullptr
+// fso / tw <= 0: any layout.
+bool tail_has_texel(int gw, int gh, const float *fso = nullptr, int tw = 0, int th = 0);
 
 // why the last init_shot / frame_weight of this process failed ("" after a success), for the app's error message
 std::string last_error();

@@ -176,10 +176,11 @@ struct FlowField {
     // [tx * ts - tile_off_x, (tx + 1) * ts - tile_off_x), i.e. the tile of raw x is floor((x + tile_off_x) / ts).
     // 0 = the plain grid.
     int tile_off_x = 0, tile_off_y = 0;
-    // PC verification only (rob63s::inject_flow, environment variable ROB63S_INJECT_DIR): GCam 6.3's own flow texture
-    // for this frame (gcam_tw x gcam_th RGBA16F bits, ConvertAlignment format) and its flow_scale_offset. The GCam
-    // robustness reads it as is, and the CPU merge picks each output pixel's texel with GCam 6.3's merge-shader rule;
-    // dx / dy above hold the texels' vectors in raw px. Empty in the app.
+    // GCam 6.3's own flow texture for this frame (Config::gcam63_align_enabled: rob63s::align_frame; PC verification:
+    // rob63s::inject_flow, environment variable ROB63S_INJECT_DIR): gcam_tw x gcam_th RGBA16F bits (ConvertAlignment
+    // format) and its flow_scale_offset. The GCam robustness reads it as is, and the merge (CPU and Metal) picks each
+    // output pixel's texel with GCam 6.3's merge-shader rule; dx / dy above hold the texels' vectors in raw px. Empty
+    // with this app's own alignment.
     std::shared_ptr<const std::vector<uint16_t>> gcam_tex;
     int gcam_tw = 0, gcam_th = 0;
     float gcam_fso[4] = {0.f, 0.f, 0.f, 0.f};
@@ -1919,6 +1920,15 @@ struct Config {
     // (it always runs it); off = an all-zero unblocker map, so the rejection weight is GCam's operator alone
     // (weight = min(1 - unblocker, w) = w).
     bool  gcam63_unblocker           = true;
+    // "GCam 6.3 Alignment (exact)" (tuning key "gcam63_align"; only with the GCam robustness, robustness_gcam_enabled):
+    // the comparison frames are aligned by GCam 6.3.017 SABRE's own aligner (core/gcam63/align, rob63s::align_frame) in
+    // place of this app's: half-resolution grey from a 3x3 tent over the Bayer quad sums, 16 / 32 / 64 gray-px tiles by
+    // GCam's SNR rule (the alignment tile picker does not apply), the shot's 6.3 tile layout, no grid offset. The
+    // robustness and the merge then read 6.3's flow texture as GCam 6.3 does, so the masks are GCam 6.3's end to end.
+    // The pipeline turns it off without the GCam robustness, and turns off the options that read this app's tile flow
+    // (grid offset, flow refinements, flow consensus / FB confidence, NN mask refiners, global pre-alignment). If the 6.3
+    // aligner cannot run, the burst fails with the reason (no other aligner stands in). CPU, as GCam (Halide).
+    bool  gcam63_align_enabled       = false;
     // Resources/gcam63/sabre63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
     std::string gcam_rob63_alu_path;
     // The burst's lowest ISO (GCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's

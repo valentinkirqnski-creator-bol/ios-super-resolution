@@ -5013,7 +5013,9 @@ struct MergeCompParamsCPU {
     // the frame's flow-grid offset (FlowField::tile_off_x / y, raw px). Keep in lockstep with the Metal struct.
     int32_t tile_off_x = 0, tile_off_y = 0;
     uint32_t center_sample = 0;   // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad_to0
-    uint32_t _pad_to1 = 0;
+    // 1 = GCam 6.3's own flow texture (Config::gcam63_align_enabled, with rob_output_res == 2): flow tile = the texel
+    // GCam 6.3's merge shader reads (rob63s_fetch_shared.h texel tables). was _pad_to1
+    uint32_t gcam_texel = 0;
 };
 static_assert(sizeof(MergeCompParamsCPU) == 208, "MergeCompParamsCPU layout");
 
@@ -6261,6 +6263,11 @@ bool merge_comp_band_metal(const Image& comp_raw, const FlowField& flow,
          p.rob_w == (uint32_t)std::llround((double)p.lr_w * (double)p.scale)) ? 1u : 0u;
     // GCam 6.3 robustness: the guide-res mask + fetch table (acquire_frame_gpu appended it when rob63s has one)
     if (cfg.rob63s_mask_uv && rob63s::tail_for_mask((int)p.rob_w, (int)p.rob_h)) p.rob_output_res = 2u;
+    // GCam 6.3 Alignment (exact): every comparison frame's flow is GCam 6.3's texture in the shot's layout, so the flow
+    // tile of an output pixel comes from the tail's texel tables (rob63s::tail_has_texel; CPU twin: accumulate_comp)
+    if (p.rob_output_res == 2u && cfg.gcam63_align_enabled &&
+        rob63s::tail_has_texel((int)p.rob_w, (int)p.rob_h, nullptr, (int)p.flow_nx, (int)p.flow_ny))
+        p.gcam_texel = 1u;
     p.gcam_kernel = cfg.gcam_sabre_kernel ? 1u : 0u;
     p.center_sample = cfg.merge_center_sample ? 1u : 0u;
     // Global pre-align homography: the comp pixels are fetched at comp_pos =
