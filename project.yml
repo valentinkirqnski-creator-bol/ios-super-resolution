@@ -121,6 +121,16 @@ targets:
       # Low Light mode glue (core/lowlight84_app.h): the chain of lowlight84.exe on the app's frames.
       - path: core/lowlight84_app.cpp
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # RCam 7.1.015 Low Light / Astrophotography finishing (core/rcam71_jpeg.h; Settings > Low Light > Finishing
+      # "RCam 7.1"): our reproduction of 7.1.015's finishing, byte-identical to its code on the PC, C++ on the CPU, strict
+      # FP (no contraction; explicit fmaf where Google fuses). Google's data is read at run time from the user-imported
+      # 7.1.015 libgcastartup.so (md5 7c27ee64...), never bundled.
+      - path: core/rcam71
+        includes:
+          - "finish/*.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      - path: core/rcam71_jpeg.cpp
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # RCam MFM Robustness (core/rob63s): RCam 6.3.017 MFM's exact robustness passes on this app's frames and flow.
       # core/rcam63/mfm = the RCam 6.3 MFM engine's own files (git f2b29a7): gpu/sb_passes.h over the GPU model
       # gpu/sb_gpu_model.h + Resources/rcam63/mfm63_alu.bin (deflate-compressed, inflated once per burst),

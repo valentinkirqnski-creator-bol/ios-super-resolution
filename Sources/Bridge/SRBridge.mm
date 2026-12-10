@@ -21,6 +21,7 @@
 #include "core/dng_writer.h"
 #include "core/parallel.h"
 #include "core/rcam84_jpeg.h"
+#include "core/rcam71_jpeg.h"
 #include "core/rcam84/mfm/mfm84_libimport.h"
 #include "core/rcam84/mfm/mfm84_metal.h"
 #include "core/lowlight84_app.h"
@@ -1252,6 +1253,26 @@ static NSString *Rcam84LibraryPath(BOOL create_dir) {
     return [dir URLByAppendingPathComponent:@"libgcastartup.so"].path;
 }
 
+// Settings > Low Light > Import Google Camera 7.1 library: libgcastartup.so 7.1.015 (core/rcam71_jpeg.h), only for
+// the Low Light / Astrophotography finishing. Never bundled; kept next to the 8.4 library, excluded from backup.
+static NSString *Rcam71LibraryPath(BOOL create_dir) {
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
+                     .firstObject URLByAppendingPathComponent:@"rcam71" isDirectory:YES];
+    if (!dir) return nil;
+    if (create_dir) [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:@"libgcastartup.so"].path;
+}
+
+// Settings > Low Light > Finishing (CameraModel.lowLightFinishing, UserDefaults "lowlight_finishing": "v71" default,
+// "v84"): the imported 7.1 library's path when the 7.1 finishing is chosen and imported, "" = the 8.4 finishing.
+static std::string LowLightFinish71Lib() {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"lowlight_finishing"];
+    if ([v isKindOfClass:NSString.class] && [(NSString *)v isEqualToString:@"v84"]) return std::string();
+    NSString *p = Rcam71LibraryPath(NO);
+    if (!p || ![NSFileManager.defaultManager fileExistsAtPath:p]) return std::string();
+    return std::string(p.UTF8String);
+}
+
 static std::mutex g_rcam84_mu;
 static bool g_rcam84_jpeg_requested = false;   // +setRcam84JPEGRequested:, consumed by the next process call
 static hhsr::RcamBaseFrame g_rcam84_base;       // the last burst's base frame (empty unless requested and kept)
@@ -1559,6 +1580,28 @@ static bool AstroStart() {
     return p && [NSFileManager.defaultManager fileExistsAtPath:p];
 }
 
++ (NSString *)importRcam71LibraryFromPath:(NSString *)path {
+    NSString *dst = Rcam71LibraryPath(YES);
+    if (!dst || path.length == 0) return @"Library: not installed";
+    std::string status;
+    if (hhsr::rcam71_import_library(path.UTF8String, dst.UTF8String, &status)) {
+        NSURL *u = [NSURL fileURLWithPath:dst];
+        [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [NSString stringWithFormat:@"Library: %s", status.c_str()];
+}
+
++ (NSString *)rcam71LibraryStatus {
+    NSString *p = Rcam71LibraryPath(NO);
+    if (!p) return @"Library: not installed";
+    return [NSString stringWithFormat:@"Library: %s", hhsr::rcam71_library_status(p.UTF8String).c_str()];
+}
+
++ (BOOL)rcam71LibraryInstalled {
+    NSString *p = Rcam71LibraryPath(NO);
+    return p && [NSFileManager.defaultManager fileExistsAtPath:p];
+}
+
 + (void)setRcam84JPEGRequested:(BOOL)requested {
     std::lock_guard<std::mutex> lk(g_rcam84_mu);
     g_rcam84_jpeg_requested = requested;
@@ -1756,6 +1799,7 @@ static bool AstroStart() {
     o.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
     o.software = "FuzeFrame Night Sight (GCam 8.4.167 Night Sight replica: planner, frame selection, AWB, hot pixels, SABRE)";
     o.nr_luma = o.nr_chroma = LowLightNR();
+    o.lib71_path = LowLightFinish71Lib();   // RCam 7.1 finishing (Settings > Low Light > Finishing)
     o.make_device = [](std::string *why) { return mfm84::make_metal_device(why); };
     if (progress) {
         o.progress = [progress](const std::string &stage, float f) {
@@ -1822,6 +1866,7 @@ static bool AstroStart() {
     A.opt.alu_path = alu.UTF8String;
     A.opt.sky = true;   // RCam's sky processing (SegmentSky, DarkenSky, sky denoise) in the Low Light finishing
     A.opt.nr_luma = A.opt.nr_chroma = LowLightNR();
+    A.opt.lib71_path = LowLightFinish71Lib();   // RCam 7.1 finishing (Settings > Low Light > Finishing)
     A.opt.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
     A.opt.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
     A.opt.software = "FuzeFrame Astrophotography (GCam 8.4.167 Night Sight replica, tripod plan, streaming SABRE merge, sky)";

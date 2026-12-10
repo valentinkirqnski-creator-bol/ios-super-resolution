@@ -47,6 +47,23 @@ enum JPEGFinishing: String, CaseIterable, Identifiable, Codable {
     var needsRcam84Library: Bool { self == .rcam84 || self == .rcam84night }
 }
 
+/// Settings > Low Light > Finishing: which RCam finishing makes the Low Light / Astrophotography JPEG (the merge is
+/// RCam 8.4's either way). v71 (default): RCam 7.1.015's own finishing (core/rcam71_jpeg.h), used when its library is
+/// imported, else v84 runs. Read by the bridge (SRBridge LowLightFinish71Lib, key "lowlight_finishing").
+enum LowLightFinishing: String, CaseIterable, Identifiable {
+    case v71
+    case v84
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .v71: return "GCam 7.1"
+        case .v84: return "GCam 8.4"
+        }
+    }
+}
+
 /// Back wide (1×), ultra-wide (0.5×), or front selfie camera.
 enum CameraSelection: String, CaseIterable, Identifiable {
     case wide
@@ -1092,6 +1109,17 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var lowLightNR: Double = (UserDefaults.standard.object(forKey: "nightsight_nr") as? NSNumber)?.doubleValue ?? 0.05 {
         didSet { UserDefaults.standard.set(lowLightNR, forKey: "nightsight_nr") }
     }
+    /// Low Light / Astrophotography finishing (Settings > Low Light > Finishing, key "lowlight_finishing", default
+    /// RCam 7.1): read by the bridge when a Low Light shot is finished; 7.1 needs its own imported library.
+    @Published var lowLightFinishing: LowLightFinishing = {
+        if let raw = UserDefaults.standard.string(forKey: "lowlight_finishing"),
+           let f = LowLightFinishing(rawValue: raw) {
+            return f
+        }
+        return .v71
+    }() {
+        didSet { UserDefaults.standard.set(lowLightFinishing.rawValue, forKey: "lowlight_finishing") }
+    }
     /// Viewfinder state of the astro decision: "Astro ready" / "Keep steady" / "Too bright for astro" ("" = off).
     @Published var astroStatus = ""
     /// Astrophotography capture running (the viewfinder shows astroCountdown and a Cancel button).
@@ -1122,6 +1150,9 @@ final class CameraModel: NSObject, ObservableObject {
         let verKey = "TuningParamsDefaultsVersion"
         if UserDefaults.standard.integer(forKey: verKey) < defaultsVersion {
             UserDefaults.standard.set(defaultsVersion, forKey: verKey)
+            // A fresh preset already has Save Robustness Mask off: the one-time switch-off below must not undo a
+            // choice made from here on.
+            UserDefaults.standard.set(true, forKey: "TuningParamsSaveMaskOffOnce")
             let params = TuningParams.appDefaults
             if let data = try? JSONEncoder().encode(params) {
                 UserDefaults.standard.set(data, forKey: "TuningParams")
@@ -1147,6 +1178,19 @@ final class CameraModel: NSObject, ObservableObject {
                 params.dng_codec = TuningParams.appDefaults.dng_codec
                 if let repaired = try? JSONEncoder().encode(params) {
                     UserDefaults.standard.set(repaired, forKey: "TuningParams")
+                }
+            }
+            // Save Robustness Mask is off by default, but a preset saved while it was on (its default when the
+            // toggle was added, fbac8dd) keeps loading it on. Switch it off once, and only it; turning it on
+            // afterwards sticks.
+            let maskOffKey = "TuningParamsSaveMaskOffOnce"
+            if !UserDefaults.standard.bool(forKey: maskOffKey) {
+                UserDefaults.standard.set(true, forKey: maskOffKey)
+                if params.robustness_save_mask {
+                    params.robustness_save_mask = false
+                    if let repaired = try? JSONEncoder().encode(params) {
+                        UserDefaults.standard.set(repaired, forKey: "TuningParams")
+                    }
                 }
             }
             // Options removed from Settings go back to their defaults (they have no control any more).

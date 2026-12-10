@@ -136,16 +136,25 @@ bool read_file(const std::string &path, std::vector<uint8_t> &b) {
 }  // namespace
 
 std::string rcam84_library_status(const std::string &path, bool *ok) {
+    return library_status_md5(path, kLibRcam84Md5, ok);
+}
+
+LibImportResult import_rcam84_library(const std::string &src, const std::string &dst, std::string *status) {
+    return import_library_md5(src, dst, kLibRcam84Md5, "GCam 8.4.167", status);
+}
+
+std::string library_status_md5(const std::string &path, const char *md5, bool *ok) {
     if (ok) *ok = false;
     std::vector<uint8_t> b;
     if (!read_file(path, b)) return "not installed";
     const std::string m = md5_hex(b.data(), b.size());
-    if (m != kLibRcam84Md5) return "wrong file (md5 " + m + ")";
+    if (m != md5) return "wrong file (md5 " + m + ")";
     if (ok) *ok = true;
     return "installed (md5 OK)";
 }
 
-LibImportResult import_rcam84_library(const std::string &src, const std::string &dst, std::string *status) {
+LibImportResult import_library_md5(const std::string &src, const std::string &dst, const char *md5, const char *what,
+                                   std::string *status) {
     auto st = [&](const std::string &s) { if (status) *status = s; };
     FILE *f = std::fopen(src.c_str(), "rb");
     if (!f) { st("not imported: cannot open the file"); return LibImportResult::Error; }
@@ -169,7 +178,7 @@ LibImportResult import_rcam84_library(const std::string &src, const std::string 
     }
     if (!ok) { st("not imported: " + why); return why.rfind("no ", 0) == 0 ? LibImportResult::NotFound : LibImportResult::Error; }
     const std::string m = md5_hex(lib.data(), lib.size());
-    if (m != kLibRcam84Md5) { st("wrong file (md5 " + m + ", expected GCam 8.4.167 " + kLibRcam84Md5 + ")"); return LibImportResult::WrongFile; }
+    if (m != md5) { st("wrong file (md5 " + m + ", expected " + what + " " + md5 + ")"); return LibImportResult::WrongFile; }
     const std::string tmp = dst + ".tmp";
     FILE *o = std::fopen(tmp.c_str(), "wb");
     bool w = o && std::fwrite(lib.data(), 1, lib.size(), o) == lib.size();

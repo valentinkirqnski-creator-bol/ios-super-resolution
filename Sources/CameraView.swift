@@ -23,6 +23,9 @@ struct CameraView: View {
     /// Settings > JPEG: the user-imported Google Camera 8.4 library (never bundled) for the RCam 8.4 JPEG finishing.
     @State private var showRcam84LibImporter = false
     @State private var rcam84LibStatus = SRBridge.rcam84LibraryStatus()
+    /// Settings > Low Light: the user-imported Google Camera 7.1 library (never bundled) for its Low Light finishing.
+    @State private var showRcam71LibImporter = false
+    @State private var rcam71LibStatus = SRBridge.rcam71LibraryStatus()
     /// RCam-style chrome: the chevron in the top pill opens the quick panel (frames,
     /// import, format); PRO shows the ISO / shutter bar over the viewfinder.
     @State private var showQuickPanel = false
@@ -1327,6 +1330,10 @@ struct CameraView: View {
         rcam84LibStatus.contains("md5 OK")
     }
 
+    private var rcam71LibraryOK: Bool {
+        rcam71LibStatus.contains("md5 OK")
+    }
+
     /// JPG output through RCam 8.4's finishing: the user-imported Google Camera 8.4 library (never bundled).
     private var rcam84JPEGSection: some View {
         Section(header: Text("JPEG Finishing")) {
@@ -1384,6 +1391,35 @@ struct CameraView: View {
                 .font(.footnote).foregroundColor(.secondary)
             Toggle("Astrophotography", isOn: $cam.astroMode)
             Text("Forces Google Camera 8.4's astrophotography on (turns Night Sight on): while this is on, EVERY shot is an astro shot, handheld or on a tripod, dark or bright (the viewfinder shows \"Astro on\"). Google Camera itself only takes one after about 2 seconds steady on a tripod in a dark scene; that gate is skipped here, so use a tripod or a steady surface. Google's tripod plan, with one change: Google limits each frame to 1/3 s, here frames are as long as this camera allows (1 s on iPhone 15) and the total exposure Google's plan wants is taken as more frames, up to 4 minutes, merged one by one as they arrive. A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening, sky denoising). Needs the imported Google Camera 8.4 library.")
+                .font(.footnote).foregroundColor(.secondary)
+            Picker("Night Sight Finishing", selection: $cam.lowLightFinishing) {
+                ForEach(LowLightFinishing.allCases) { f in Text(f.label).tag(f) }
+            }
+            .pickerStyle(.menu)
+            Text("Which Google Camera finishing turns the Night Sight and astro merge into the JPEG; the merge itself is GCam 8.4's either way. GCam 7.1 (default): Google Camera 7.1.015's own Night Sight finishing, byte for byte: its white balance, night auto-exposure, denoising, tone mapping, dehaze, sky segmentation and sky darkening (7.1 does its sky processing on every Night Sight shot, not only astro), JPEG quality 95. The Night Sight Noise Reduction slider does not apply to it: Google's own denoising is used. Needs the Google Camera 7.1 library below; without it GCam 8.4's finishing is used. GCam 8.4: Google Camera 8.4.167's Night Sight finishing, as before.")
+                .font(.footnote).foregroundColor(.secondary)
+            if cam.lowLightFinishing == .v71 && !rcam71LibraryOK {
+                Text("GCam 7.1 finishing needs the Google Camera 7.1 library: import it below. Until then Night Sight shots use GCam 8.4's finishing.")
+                    .font(.footnote).foregroundColor(.orange)
+            }
+            Button("Import Google Camera 7.1 library\u{2026}") { showRcam71LibImporter = true }
+                .fileImporter(isPresented: $showRcam71LibImporter,
+                              allowedContentTypes: [.data, .item],
+                              allowsMultipleSelection: false) { result in
+                    guard case .success(let urls) = result, let url = urls.first else { return }
+                    // The APK is ~120 MB: import off the main thread.
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    rcam71LibStatus = "Library: importing\u{2026}"
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let status = SRBridge.importRcam71Library(fromPath: url.path)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        DispatchQueue.main.async { rcam71LibStatus = status }
+                    }
+                }
+            Text(rcam71LibStatus)
+                .font(.footnote)
+                .foregroundColor(rcam71LibraryOK ? .secondary : .orange)
+            Text("Only for the GCam 7.1 Night Sight finishing. The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 7.1.015 APK, or an APKMirror .apkm bundle once; it is checked (md5 7c27ee64\u{2026}) and kept on this device only.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }

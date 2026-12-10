@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "rcam71_jpeg.h"
 #include "rcam84/finish/f84_ae.h"
 #include "rcam84/finish/f84_lib.h"
 #include "rcam84/finish/n84_finish.h"
@@ -233,21 +234,42 @@ bool finish_stage(std::vector<uint16_t>& rgb, int OW, int OH, const Prefix& P, c
     f84::FinishStats st;
     f84::NightAwb used;
     std::string err;
-    // RCam's sky processing (FinishRawParams+0xb11 = ux_mode 4 && optimize_sky): per call, restored afterwards
-    f84::night_options().sky = opt.sky;
-    const bool ok = f84::night84_to_jpeg(opt.lib_path, fm, rgb.data(), res.jpeg, err, &st, &used, &P.awb);
-    f84::night_options().sky = false;
-    if (!ok) return fail(res, "Night Sight finishing: " + (err.empty() ? std::string("failed") : err));
-    res.out_w = st.out_w;
-    res.out_h = st.out_h;
-    if (!st.note.empty()) logf(res, "[finish] %s", st.note.c_str());
+    // RCam 7.1.015's finishing (opt.lib71_path; core/rcam71_jpeg.h): the same merge and base frame
+    res.finished71 = false;
+    res.finish71_fallback.clear();
+    if (!opt.lib71_path.empty()) {
+        Rcam71Result r71;
+        std::string why71;
+        if (rcam71_lowlight_jpeg(opt.lib71_path, fm, rgb.data(), res.jpeg, &why71, &r71)) {
+            res.finished71 = true;
+            res.out_w = OW;
+            res.out_h = OH;
+            logf(res, "[finish] %s", r71.note.c_str());
+        } else {
+            res.finish71_fallback = why71;
+            logf(res, "[finish] GCam 7.1 finishing could not run (%s): GCam 8.4 finishing instead", why71.c_str());
+        }
+    }
+    if (!res.finished71) {
+        // RCam's sky processing (FinishRawParams+0xb11 = ux_mode 4 && optimize_sky): per call, restored afterwards
+        f84::night_options().sky = opt.sky;
+        const bool ok = f84::night84_to_jpeg(opt.lib_path, fm, rgb.data(), res.jpeg, err, &st, &used, &P.awb);
+        f84::night_options().sky = false;
+        if (!ok) return fail(res, "Night Sight finishing: " + (err.empty() ? std::string("failed") : err));
+        res.out_w = st.out_w;
+        res.out_h = st.out_h;
+        if (!st.note.empty()) logf(res, "[finish] %s", st.note.c_str());
+    }
     if (opt.keep_merge) res.merge.swap(rgb);
     std::vector<uint16_t>().swap(rgb);
     if (opt.exif) {
         RcamJpegExif e = opt.exif_fields;
         if (e.software.empty())
-            e.software = opt.sky ? "FuzeFrame Astrophotography: GCam 8.4.167 Night Sight replica, sky processing"
-                                 : "FuzeFrame Night Sight: GCam 8.4.167 Night Sight replica";
+            e.software = res.finished71
+                             ? (opt.sky ? "FuzeFrame Astrophotography: GCam 8.4.167 merge, GCam 7.1.015 Night Sight finishing"
+                                        : "FuzeFrame Night Sight: GCam 8.4.167 merge, GCam 7.1.015 Night Sight finishing")
+                             : (opt.sky ? "FuzeFrame Astrophotography: GCam 8.4.167 Night Sight replica, sky processing"
+                                        : "FuzeFrame Night Sight: GCam 8.4.167 Night Sight replica");
         rcam_jpeg_add_exif(res.jpeg, e);
     }
     if (!opt.jpeg_path.empty() && !write_bytes(opt.jpeg_path, res.jpeg)) return fail(res, "cannot write the JPEG");
@@ -258,6 +280,8 @@ bool finish_stage(std::vector<uint16_t>& rgb, int OW, int OH, const Prefix& P, c
                   (double)P.awb.gains[3], res.hot_pixels,
                   res.rcam_uses_mfm ? "" : ", < 6 frames: SABRE instead of GCam's HDR+ merge");
     res.note = b;
+    if (res.finished71) res.note += "; GCam 7.1 finishing";
+    else if (!res.finish71_fallback.empty()) res.note += "; GCam 7.1 finishing could not run (" + res.finish71_fallback + "): GCam 8.4 finishing";
     logf(res, "[time] select %.0f ms, awb %.0f ms, hot pixels %.0f ms, merge %.0f ms, finishing %.0f ms", res.ms_select,
          res.ms_awb, res.ms_hot, res.ms_merge, res.ms_finish);
     res.ok = true;

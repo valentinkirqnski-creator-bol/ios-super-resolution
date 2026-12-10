@@ -66,6 +66,12 @@ struct LowLightOptions {
     // (exact), 0 = the denoisers off. Everything else in the chain stays exact.
     float nr_luma = 1.0f;
     float nr_chroma = 1.0f;
+    // RCam 7.1.015's finishing instead of 8.4's (Settings > Low Light > Finishing "RCam 7.1", the default once the
+    // 7.1 library is imported; core/rcam71_jpeg.h): the imported 7.1 libgcastartup.so, "" = the RCam 8.4 Low Light
+    // finishing above. The merge and everything before it stay RCam 8.4's. 7.1 runs its sky stages in both modes
+    // (`sky` is the 8.4 switch) and its own denoise (nr_luma / nr_chroma unused). When 7.1 cannot run on a shot the
+    // 8.4 finishing runs instead and LowLightResult::finish71_fallback says why.
+    std::string lib71_path;
     // TEST (lowlight84_run_dngs): the Astrophotography path (LowLightStream) on the DNGs: the first prefix_frames
     // start the stream, the others arrive one by one
     bool streaming = false;
@@ -96,6 +102,8 @@ struct LowLightResult {
     std::vector<uint8_t> preview;   // the engine's DNG preview (PW x PH x 3 sRGB)
     int PW = 0, PH = 0;
     // finishing
+    bool finished71 = false;            // RCam 7.1.015's finishing made the JPEG (opt.lib71_path)
+    std::string finish71_fallback;      // 7.1 requested but could not run: why (RCam 8.4's finishing ran)
     std::vector<uint8_t> jpeg;
     int out_w = 0, out_h = 0;
     double ms_select = 0, ms_awb = 0, ms_hot = 0, ms_merge = 0, ms_finish = 0;

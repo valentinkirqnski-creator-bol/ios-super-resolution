@@ -53,6 +53,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)rcam84LibraryStatus;
 /// Cheap check: an imported library file exists (the finishing md5-checks it when it loads it).
 + (BOOL)rcam84LibraryInstalled;
+/// RCam 7.1.015's Low Light / Astrophotography finishing (core/rcam71_jpeg.h): Google Camera 7.1.015's
+/// libgcastartup.so, imported once like the 8.4 library (the .so, the 7.1.015 APK or an .apkm), checked by md5
+/// (7c27ee64010d96106f4673ebcb68b5b1) and installed to Application Support/rcam71/ (excluded from backup). Used by the
+/// Low Light and Astrophotography modes when Settings > Low Light > Finishing is "RCam 7.1" (UserDefaults
+/// "lowlight_finishing" "v71", the default; "v84" = RCam 8.4's finishing); without it they finish with RCam 8.4.
++ (NSString *)importRcam71LibraryFromPath:(NSString *)path;
++ (NSString *)rcam71LibraryStatus;
++ (BOOL)rcam71LibraryInstalled;
 /// Before processDNGs / processRawFrames: keep the merge's reference frame (its metadata + raw) for the RCam JPEG.
 /// Consumed by the next process call; the base frame is freed by +releaseRcam84BaseFrame or the next process call.
 + (void)setRcam84JPEGRequested:(BOOL)requested;

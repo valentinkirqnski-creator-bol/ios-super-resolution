@@ -20,4 +20,11 @@ LibImportResult import_rcam84_library(const std::string &src_path, const std::st
 // status of an installed library: "installed (md5 OK)", "not installed" or "wrong file (md5 ...)"
 std::string rcam84_library_status(const std::string &path, bool *ok = nullptr);
 
+// The same two for another build of the library (the RCam 7.1.015 Low Light finishing, core/rcam71_jpeg.h): accepted
+// only with md5 `md5` (lower-case hex); `what` names the build in the "wrong file" status. The .so, an APK or an .apkm,
+// exactly as above.
+LibImportResult import_library_md5(const std::string &src_path, const std::string &dst_path, const char *md5,
+                                   const char *what, std::string *status);
+std::string library_status_md5(const std::string &path, const char *md5, bool *ok = nullptr);
+
 }  // namespace mfm84
