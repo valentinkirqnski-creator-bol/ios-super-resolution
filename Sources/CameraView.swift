@@ -147,6 +147,23 @@ struct CameraView: View {
                     .allowsHitTesting(false)
             }
 
+            if cam.astroActive {
+                VStack(spacing: 6) {
+                    Text(cam.astroRemainingText)
+                        .font(.system(size: 64, weight: .thin, design: .rounded).monospacedDigit())
+                    Text(cam.astroFramesTaken > 0
+                         ? "\(cam.astroFramesTaken) frames · tap ✕ to stop and save"
+                         : "Keep the phone still · tap ✕ to stop")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white.opacity(0.8))
+                }
+                .foregroundColor(.white)
+                .shadow(color: .black.opacity(0.5), radius: 8)
+                .frame(width: width, height: height)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
             if cam.isCountingDown {
                 Text("\(cam.countdownRemaining)")
                     .font(.system(size: 92, weight: .thin, design: .rounded).monospacedDigit())
@@ -722,13 +739,19 @@ struct CameraView: View {
         Button(action: {
             // A tap during the self-timer countdown cancels it.
             if cam.isCountingDown { cam.cancelSelfTimer(); return }
+            // A tap during an astro capture (the X) stops it; what was captured is merged and saved.
+            if cam.astroActive { cam.stopAstro(); return }
             if cam.isBusy { return }
             // Out of free captures: don't shoot, offer the unlock instead.
             if outOfFreeCaptures { showPaywall = true; return }
             // Arm the self-timer (fires immediately when the timer is off), then
             // shoot + count the capture once the countdown reaches zero.
             cam.startSelfTimer {
-                cam.captureBurst()
+                if cam.astroEnabled {
+                    cam.captureAstro()
+                } else {
+                    cam.captureBurst()
+                }
                 store.registerCapture()
             }
         }) {
@@ -747,6 +770,22 @@ struct CameraView: View {
                         .font(.system(size: 22, weight: .semibold))
                         .foregroundColor(.white.opacity(0.8))
                 }
+                if cam.astroActive {
+                    // Astro capture: the ring fills over the chosen total time; the X stops the capture early.
+                    Circle()
+                        .trim(from: 0, to: max(0.01, CGFloat(cam.astroProgress)))
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: 78, height: 78)
+                        .animation(.linear(duration: 0.25), value: cam.astroProgress)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(.black.opacity(0.75))
+                } else if cam.astroEnabled && !cam.isBusy && !outOfFreeCaptures {
+                    Image(systemName: "moon.stars.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(.black.opacity(0.6))
+                }
                 if cam.isProcessing {
                     // Progress reads on the control the user is waiting on,
                     // rather than only in the status line above.
@@ -761,7 +800,8 @@ struct CameraView: View {
         }
         // Kept tappable when out of free captures so the tap can open the paywall;
         // it will not start a capture in that state (handled in the action).
-        .disabled(cam.isBusy)
+        // Kept tappable during an astro capture: the tap is the stop.
+        .disabled(cam.isBusy && !cam.astroActive)
     }
 
     /// Free-tier status: remaining count, or an unlock prompt once the daily
@@ -1170,6 +1210,23 @@ struct CameraView: View {
                         }
                     }
                     Text("One-time \(store.displayPrice) purchase. Permanently removes the \(StoreManager.freeTotalLimit)-photo free limit.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
+                Section(header: Text("Astrophotography")) {
+                    Toggle(isOn: $cam.astroEnabled) {
+                        settingsRowLabel("Astrophotography") {
+                            Image(systemName: "moon.stars")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Picker("Total time", selection: $cam.astroTotalSeconds) {
+                        ForEach(CameraModel.astroTotalChoices, id: \.self) { s in
+                            Text(s < 60 ? "\(s) s" : "\(s / 60) min").tag(s)
+                        }
+                    }
+                    .disabled(!cam.astroEnabled)
+                    Text("For a tripod or a steady surface. The shutter takes long exposures for the total time and merges them as they arrive; tap the shutter again (✕) to stop early and save what was captured.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 

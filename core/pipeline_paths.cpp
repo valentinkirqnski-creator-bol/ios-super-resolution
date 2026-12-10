@@ -1999,6 +1999,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     //   rob_zero   : a real mask was computed and every pixel in it is <= 0,
     //                i.e. the algorithm rejected the whole frame.
     int skip_rob_empty = 0, skip_rob_zero = 0, comp_seen = 0;
+    // Comparison frames the loader delivered: the saved mask's normaliser. A streamed (astrophotography) capture
+    // plans more frames than it may take, and the frames it never took arrive empty and are skipped.
+    int comp_loaded = 0;
     const int online_fuse = kOnlineFuse;
 
     cached.reserve(use_online ? 0 : (size_t)std::max(0, n - 1));
@@ -2170,6 +2173,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             prof_add_cpu("comp:decode(sync)", prof_now_ms() - t_decode);
         }
         if (comp.h <= 0) continue;
+        ++comp_loaded;
         debug_dump_bin("cpp_raw_comp_" + std::to_string(pos),
                        comp.data.data(), comp.data.size());
         if (debug) {
@@ -3621,14 +3625,14 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // downsampling it back to raw.
         const int rob_tgt_h = work.gcam_sabre_merge_res ? acc_rob.h : ref.h;
         const int rob_tgt_w = work.gcam_sabre_merge_res ? acc_rob.w : ref.w;
-        if (write_robustness_mask_pgm(acc_rob, n - 1, dng_path, "", rob_tgt_h, rob_tgt_w))
+        if (write_robustness_mask_pgm(acc_rob, comp_loaded, dng_path, "", rob_tgt_h, rob_tgt_w))
             report("Wrote robustness mask", 0.985f);
         // Same normalisation as the combined mask, so the three are directly
         // comparable: a pixel is bright in exactly one of _s1 and _s2, at the
         // value it contributed to the combined one.
         if (want_s_masks && have_acc_rob_split) {
-            write_robustness_mask_pgm(acc_rob_s1, n - 1, dng_path, "_s1", rob_tgt_h, rob_tgt_w);
-            write_robustness_mask_pgm(acc_rob_s2, n - 1, dng_path, "_s2", rob_tgt_h, rob_tgt_w);
+            write_robustness_mask_pgm(acc_rob_s1, comp_loaded, dng_path, "_s1", rob_tgt_h, rob_tgt_w);
+            write_robustness_mask_pgm(acc_rob_s2, comp_loaded, dng_path, "_s2", rob_tgt_h, rob_tgt_w);
             report("Wrote s1/s2 robustness masks", 0.986f);
         }
     }

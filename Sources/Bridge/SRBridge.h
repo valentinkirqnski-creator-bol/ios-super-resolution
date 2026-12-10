@@ -29,6 +29,19 @@ NS_ASSUME_NONNULL_BEGIN
                 progress:(nullable void (^)(NSString *stage, float fraction))progress
              previewImage:(UIImage * _Nullable * _Nullable)previewOut;
 
+// Astrophotography: the processRawFrames algorithm, merging while the capture runs. `provider(index)` is called on
+// worker threads, in increasing index order (frame 0 first, on the calling thread); it blocks until that frame
+// dictionary exists and returns nil once the capture has ended without it (those frames are skipped). Runs until
+// every planned index has been asked for, so return nil promptly once the capture is over.
++ (BOOL)processRawFrameStream:(NSInteger)plannedFrames
+                     provider:(NSDictionary<NSString *, id> * _Nullable (^)(NSInteger index))provider
+                       toPath:(NSString *)outPath
+                        scale:(float)scale
+                     cropZoom:(float)cropZoom
+                 tuningParams:(NSDictionary<NSString *, NSNumber *> *)tuning
+                     progress:(nullable void (^)(NSString *stage, float fraction))progress
+                 previewImage:(UIImage * _Nullable * _Nullable)previewOut;
+
 /// Decode our LinearRaw Deflate DNG and write a calibrated sRGB JPEG.
 /// Uses the same renderer as the embedded DNG preview. No CI sharpen or NR.
 /// GCam 8.4 finishing for JPEG output: when the tuning has "gcam84_finish_jpeg" = YES, processDNGs / processRawFrames

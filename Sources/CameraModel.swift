@@ -524,6 +524,50 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
+    // MARK: Astrophotography
+
+    /// Astrophotography mode: the shutter starts a long tripod capture (long exposures for `astroTotalSeconds`)
+    /// merged with the burst algorithm while it runs; a second tap stops it early and saves what was captured.
+    /// Persisted; default off.
+    @Published var astroEnabled: Bool = UserDefaults.standard.bool(forKey: "AstroMode") {
+        didSet { UserDefaults.standard.set(astroEnabled, forKey: "AstroMode") }
+    }
+    /// Total capture time of an astro shot, in seconds (Settings). Persisted; default 1 minute.
+    @Published var astroTotalSeconds: Int = {
+        let v = UserDefaults.standard.integer(forKey: "AstroTotalSeconds")
+        return CameraModel.astroTotalChoices.contains(v) ? v : 60
+    }() {
+        didSet { UserDefaults.standard.set(astroTotalSeconds, forKey: "AstroTotalSeconds") }
+    }
+    static let astroTotalChoices = [15, 30, 60, 120, 180, 240]
+    /// Upper bound on the frames one astro shot asks the merge for (short exposures in bright scenes).
+    static let astroMaxFrames = 600
+    /// True from the astro shutter press until the capture ends: the shutter shows the progress ring and the X.
+    @Published var astroActive = false
+    /// Capture progress of the running astro shot (0...1) and the time left in whole seconds.
+    @Published var astroProgress: Double = 0
+    @Published var astroRemaining: Int = 0
+    @Published var astroFramesTaken = 0
+    private var astroTicker: Timer?
+    private var astroStartDate: Date?
+    private var astroTotal: Double = 0
+    // Session-queue state of the running astro capture.
+    /// True while the astro capture takes frames. captureKind stays .astro until the shot is finished (finish /
+    /// resumeZSLAfterProcessing), so a frame landing after a forced end is still routed to handleAstroPhoto.
+    private var astroRunning = false
+    private var astroStopRequested = false
+    private var astroDeadline = Date.distantPast
+    private var astroExposure: Double = 0
+    private var astroRequested = 0
+    private var astroPlanned = 0
+    private var astroCaptureFailed = false
+    // Handed between the capture callbacks and the merge's frame provider (guarded by astroCond).
+    private let astroCond = NSCondition()
+    private var astroFrames: [Int: [String: Any]] = [:]
+    private var astroDelivered = 0
+    private var astroAsked = 0
+    private var astroEnded = false
+
     @Published var zslBufferReady = 0
     @Published var tuningParams: TuningParams = {
         // Bump when app defaults change so existing installs pick up the new preset once.
@@ -820,7 +864,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var previewSuspended = false
     private var exposureSyncTimer: Timer?
 
-    private enum CaptureKind { case none, burst, zsl }
+    private enum CaptureKind { case none, burst, zsl, astro }
     private enum BurstInputMode { case undecided, directRaw, dngFallback }
     private var captureKind: CaptureKind = .none
     private var burstInputMode: BurstInputMode = .undecided
@@ -848,6 +892,13 @@ final class CameraModel: NSObject, ObservableObject {
     func setAppActive(_ active: Bool) {
         sessionQueue.async {
             self.isAppActive = active
+            // Leaving the app during an astro shot ends the capture; what was taken is merged and saved.
+            if !active && self.astroRunning {
+                self.astroStopRequested = true
+                self.sessionQueue.asyncAfter(deadline: .now() + self.astroExposure + 3.0) {
+                    if self.astroRunning { self.astroEndCapture() }
+                }
+            }
             guard !self.pipelineBusy else { return }
             if active && !self.previewSuspended {
                 self.startPreviewIfNeeded()
@@ -1898,6 +1949,335 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Astrophotography
+
+    /// "m:ss" of the time left in the running astro shot.
+    var astroRemainingText: String {
+        let r = max(0, astroRemaining)
+        return String(format: "%d:%02d", r / 60, r % 60)
+    }
+
+    /// Starts an astro shot: frames at one locked long exposure for `astroTotalSeconds`, each handed to the merge
+    /// (the burst algorithm, SRBridge.processRawFrameStream) as soon as it is captured, so memory and disk stay flat
+    /// however long the shot is. `stopAstro` ends it early; the frames taken so far are merged and saved.
+    func captureAstro() {
+        guard !isBusy else { return }
+        flushPendingLensSwitch()
+        playShutterSound()
+        let total = Double(max(1, astroTotalSeconds))
+        isBusy = true
+        isCapturing = true
+        isProcessing = false
+        progress = 0
+        astroActive = true
+        astroProgress = 0
+        astroRemaining = Int(total)
+        astroFramesTaken = 0
+        astroTotal = total
+        astroStartDate = nil
+        statusText = ""
+        UIApplication.shared.isIdleTimerDisabled = true
+        // A manual shutter / ISO is the user's own per-frame exposure; on auto the frames are planned from metering.
+        let manualShutter: Double? = shutterIsAuto ? nil : durationFromSlider(shutterSlider)
+        let manualISO: Float? = isoIsAuto ? nil : isoValue
+        let tuning = makeTuningDict()
+        let saveMask = tuningParams.robustness_save_mask
+        let selectedScale = outputResolutionMode.algorithmScale
+
+        sessionQueue.async(qos: .userInteractive) {
+            self.pipelineBusy = true
+            self.pauseZSLForProcessing()
+            if self.cachedRawPixelFormat == nil {
+                self.cachedRawPixelFormat = self.photoOutput.availableRawPhotoPixelFormatTypes.first
+            }
+            guard self.cachedRawPixelFormat != nil, let d = self.device else {
+                self.astroAbortBeforeStart("RAW capture not supported on this camera")
+                return
+            }
+            self.ensureReadyBurstDir()
+            guard let dir = self.readyBurstDir else {
+                self.astroAbortBeforeStart("Could not create capture folder")
+                return
+            }
+            self.burstDir = dir
+            self.readyBurstDir = nil
+            self.capturedRawFrames.removeAll()
+            self.capturedDNGs.removeAll()
+
+            // Per-frame exposure: the metered total exposure (shutter x ISO) at the lowest ISO, as long as the
+            // device allows; what the device cannot take in shutter goes into the ISO. One exposure for the shot.
+            let minS = max(CMTimeGetSeconds(d.activeFormat.minExposureDuration), 1e-6)
+            let maxS = max(CMTimeGetSeconds(d.activeFormat.maxExposureDuration), minS)
+            let minISO = Double(d.activeFormat.minISO)
+            let maxISO = Double(d.activeFormat.maxISO)
+            let tet = max(CMTimeGetSeconds(d.exposureDuration), minS) * max(Double(d.iso), minISO)
+            var e = manualShutter ?? (tet / max(minISO, 1))
+            e = min(maxS, max(minS, min(e, total)))
+            let iso = Float(min(maxISO, max(minISO, manualISO.map { Double($0) } ?? (tet / e))))
+            let planned = min(Self.astroMaxFrames, max(2, Int((total / e).rounded(.up)) + 1))
+
+            self.astroCond.lock()
+            self.astroFrames.removeAll()
+            self.astroDelivered = 0
+            self.astroAsked = 0
+            self.astroEnded = false
+            self.astroCond.unlock()
+            self.astroStopRequested = false
+            self.astroCaptureFailed = false
+            self.astroRequested = 0
+            self.astroPlanned = planned
+            self.astroExposure = e
+            self.captureKind = .astro
+            self.astroRunning = true
+
+            let cropZoom = Float(max(1, self.activeCropZoom))
+            let scale: Float = cropZoom <= 1.0001 ? selectedScale : 2.0
+            let outURL = dir.appendingPathComponent(scale <= 1.01 ? "handheld_sr_x1.dng" : "handheld_sr_x2.dng")
+
+            // One-shot: the exposure callback and its fallback both land here (sessionQueue).
+            var started = false
+            let begin: () -> Void = {
+                if started { return }
+                started = true
+                let now = Date()
+                self.astroDeadline = now.addingTimeInterval(total)
+                DispatchQueue.main.async { self.astroStartTicker(at: now) }
+                self.processingQueue.async {
+                    self.runAstroMerge(planned: planned, outURL: outURL, scale: scale, cropZoom: cropZoom,
+                                       tuning: tuning, saveMask: saveMask, burstDir: dir)
+                }
+                self.astroScheduleNext()
+            }
+            guard (try? d.lockForConfiguration()) != nil else {
+                begin()
+                return
+            }
+            if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
+            if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
+            if d.isExposureModeSupported(.custom) {
+                d.setExposureModeCustom(duration: CMTimeMakeWithSeconds(e, preferredTimescale: 1_000_000_000),
+                                        iso: iso) { [weak self] _ in
+                    self?.sessionQueue.async { begin() }
+                }
+                // Same reason as lockForBurst: never start in the middle of the exposure change.
+                self.sessionQueue.asyncAfter(deadline: .now() + 2.0 + 2.0 * e) { begin() }
+            } else {
+                if d.isExposureModeSupported(.locked) { d.exposureMode = .locked }
+                self.sessionQueue.async { begin() }
+            }
+            d.unlockForConfiguration()
+        }
+    }
+
+    /// Second shutter tap during an astro shot: no new frames; the one being exposed finishes, then everything
+    /// captured so far is merged and saved.
+    func stopAstro() {
+        guard astroActive else { return }
+        sessionQueue.async {
+            guard self.astroRunning else { return }
+            self.astroStopRequested = true
+            // Normally the frame in flight ends the capture (didFinishCaptureFor); this covers a lost callback.
+            let wait = self.astroExposure + 3.0
+            self.sessionQueue.asyncAfter(deadline: .now() + wait) {
+                if self.astroRunning && self.astroStopRequested { self.astroEndCapture() }
+            }
+        }
+    }
+
+    /// sessionQueue: request the next frame, or end the capture.
+    private func astroScheduleNext() {
+        guard astroRunning else { return }
+        // A frame started in the last half exposure would run past the chosen time.
+        let timeUp = astroRequested >= 2 &&
+            Date().addingTimeInterval(astroExposure * 0.5) >= astroDeadline
+        if astroStopRequested || astroCaptureFailed || astroRequested >= astroPlanned || timeUp {
+            astroEndCapture()
+            return
+        }
+        astroCond.lock()
+        let backlog = astroDelivered - 1 - astroAsked
+        astroCond.unlock()
+        if backlog > 4 {
+            // The merge is behind (short exposures in a bright scene): wait for it rather than piling up frames.
+            sessionQueue.asyncAfter(deadline: .now() + 0.1) { self.astroScheduleNext() }
+            return
+        }
+        guard let rawFormat = cachedRawPixelFormat else {
+            astroCaptureFailed = true
+            astroEndCapture()
+            return
+        }
+        astroRequested += 1
+        let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
+        settings.flashMode = .off
+        settings.photoQualityPrioritization = .speed
+        settings.isAutoStillImageStabilizationEnabled = false
+        applyRawCaptureLimits(to: settings)
+        applyShutterSoundSuppression(to: settings)
+        photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+
+    /// sessionQueue: the capture is over (time up, stopped, or a capture error). The merge gets every frame
+    /// delivered so far and nil for the rest.
+    private func astroEndCapture() {
+        guard astroRunning else { return }
+        astroRunning = false
+        astroCond.lock()
+        let taken = astroDelivered
+        astroCond.unlock()
+        // UI first, so anything the merge thread posts after seeing astroEnded comes later on the main queue.
+        DispatchQueue.main.async {
+            self.astroStopTicker()
+            self.astroActive = false
+            self.isCapturing = false
+            self.isProcessing = true
+            self.statusText = taken >= 2 ? "Merging \(taken) frames…" : ""
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        astroCond.lock()
+        astroEnded = true
+        astroCond.broadcast()
+        astroCond.unlock()
+        unlockAfterBurst()
+    }
+
+    private func astroAbortBeforeStart(_ message: String) {
+        resumeZSLAfterProcessing()
+        DispatchQueue.main.async {
+            self.astroStopTicker()
+            self.astroActive = false
+            self.isBusy = false
+            self.isCapturing = false
+            self.isProcessing = false
+            self.statusText = message
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+    }
+
+    /// Photo callback for an astro frame: written to disk and handed to the merge.
+    private func handleAstroPhoto(_ photo: AVCapturePhoto, error: Error?) {
+        guard error == nil, photo.isRawPhoto, let dir = burstDir else {
+            sessionQueue.async { self.astroCaptureFailed = true }
+            return
+        }
+        astroCond.lock()
+        let idx = astroDelivered
+        let ended = astroEnded
+        astroCond.unlock()
+        if ended { return }   // a frame after a forced end: the merge has already been told there are no more
+        let url = dir.appendingPathComponent("astro_\(idx).raw16")
+        let frame = autoreleasepool { rawFrameDictionary(from: photo, writingTo: url) }
+        guard let frame else {
+            try? FileManager.default.removeItem(at: url)
+            sessionQueue.async { self.astroCaptureFailed = true }
+            return
+        }
+        astroCond.lock()
+        if astroEnded {
+            astroCond.unlock()
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        astroFrames[idx] = frame
+        astroDelivered = idx + 1
+        astroCond.broadcast()
+        astroCond.unlock()
+        DispatchQueue.main.async { self.astroFramesTaken = idx + 1 }
+    }
+
+    /// The merge's frame provider (worker threads): blocks until frame `idx` is captured; nil once the capture
+    /// ended without it.
+    private func astroWaitFrame(_ idx: Int) -> [String: Any]? {
+        astroCond.lock()
+        defer { astroCond.unlock() }
+        if idx > astroAsked { astroAsked = idx }
+        while astroFrames[idx] == nil && !astroEnded { astroCond.wait() }
+        // The merge reads frames in order with one frame of prefetch, so everything before idx - 1 is done with
+        // (frame 0, the reference, stays until the end).
+        for k in Array(astroFrames.keys) where k > 0 && k < idx - 1 {
+            if let p = astroFrames[k]?["path"] as? String { try? FileManager.default.removeItem(atPath: p) }
+            astroFrames[k] = nil
+        }
+        return astroFrames[idx]
+    }
+
+    /// processingQueue: the merge of one astro shot, running from the first frame to the end of the capture.
+    private func runAstroMerge(planned: Int, outURL: URL, scale: Float, cropZoom: Float,
+                               tuning: [String: NSNumber], saveMask: Bool, burstDir: URL) {
+        lastPipelineError = ""
+        var preview: UIImage?
+        let progressBlock: (String, Float) -> Void = { [weak self] stage, frac in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.progress = 0.15 + frac * 0.85
+                if stage.hasPrefix("Error") { self.lastPipelineError = stage }
+            }
+        }
+        let ok = SRBridge.processRawFrameStream(
+            planned,
+            provider: { [weak self] idx in self?.astroWaitFrame(idx) },
+            toPath: outURL.path,
+            scale: scale,
+            cropZoom: cropZoom,
+            tuningParams: tuning,
+            progress: progressBlock,
+            previewImage: &preview
+        )
+        // A merge that failed early returns while the camera is still capturing: stop it and wait for the end.
+        sessionQueue.async {
+            if self.astroRunning {
+                self.astroStopRequested = true
+                let wait = self.astroExposure + 3.0
+                self.sessionQueue.asyncAfter(deadline: .now() + wait) {
+                    if self.astroRunning { self.astroEndCapture() }
+                }
+            }
+        }
+        astroCond.lock()
+        while !astroEnded { astroCond.wait() }
+        let taken = astroDelivered
+        for f in astroFrames.values {
+            if let p = f["path"] as? String { try? FileManager.default.removeItem(atPath: p) }
+        }
+        astroFrames.removeAll()
+        astroCond.unlock()
+
+        if ok && taken >= 2 {
+            let mask = URL(fileURLWithPath: outURL.deletingPathExtension().path + "_robustness.pgm")
+            let masks = saveMask && FileManager.default.fileExists(atPath: mask.path) ? [mask] : []
+            saveToPhotos(url: outURL, robustnessMasks: masks, preview: preview, burstDir: burstDir)
+        } else {
+            removeBurstDir(burstDir)
+            self.burstDir = nil
+            finish(success: false,
+                   message: taken < 2 ? "Astrophotography: stopped before 2 frames were captured"
+                                      : (lastPipelineError.isEmpty ? "Astrophotography merge failed" : lastPipelineError))
+        }
+    }
+
+    private func astroStartTicker(at start: Date) {
+        guard astroActive else { return }
+        astroStartDate = start
+        astroTicker?.invalidate()
+        astroTicker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.astroTick()
+        }
+        astroTick()
+    }
+
+    private func astroTick() {
+        guard let s = astroStartDate, astroTotal > 0 else { return }
+        let elapsed = Date().timeIntervalSince(s)
+        astroProgress = min(1, max(0, elapsed / astroTotal))
+        astroRemaining = max(0, Int((astroTotal - elapsed).rounded(.up)))
+    }
+
+    private func astroStopTicker() {
+        astroTicker?.invalidate()
+        astroTicker = nil
+        astroStartDate = nil
+    }
+
     private func abortBurst(_ message: String) {
         sessionQueue.async {
             let dir = self.burstDir
@@ -2179,50 +2559,9 @@ final class CameraModel: NSObject, ObservableObject {
         return true
     }
 
-    private func processBurst() {
-        let rawFrames = capturedRawFrames
-        var paths = capturedDNGs.map { $0.path }
-        var usingDocDNGs = false
-
-        // DNGs the user picked explicitly. This used to scan Documents and
-        // silently take over whenever it found two or more, which meant a
-        // stray file changed what the shutter did.
-        if importedDNGs.count >= 2 {
-            paths = importedDNGs.map { $0.path }.sorted()
-            usingDocDNGs = true
-        }
-
-        let burstDir = self.burstDir
-        guard rawFrames.count >= 2 || paths.count >= 2 else {
-            removeBurstDir(burstDir)
-            self.burstDir = nil
-            finish(success: false, message: "Not enough frames captured")
-            return
-        }
-        // Documents debug DNGs: no centre-crop, to match the full-frame Python run.
-        let cropZoomForCapture: Float = usingDocDNGs ? 1 : Float(max(1, activeCropZoom))
-        // The output-resolution choice only means anything when nothing is
-        // cropped away; any zoom is realised as crop-then-2x, which is what the
-        // 2x lens button always did and is now what every magnification does.
-        let useSelectedOutputScale = !usingDocDNGs && cropZoomForCapture <= 1.0001
-        // HDR mode runs the HDR+ pipeline at native resolution — the 12/48 choice
-        // does not apply, so the scale is forced to 1 regardless.
-        let algorithmScale: Float = hdrMode
-            ? 1.0
-            : (useSelectedOutputScale ? outputResolutionMode.algorithmScale : 2.0)
-        let outputName = algorithmScale <= 1.01 ? "handheld_sr_x1.dng" : "handheld_sr_x2.dng"
-        let outURL = (burstDir ?? FileManager.default.temporaryDirectory)
-            .appendingPathComponent(outputName)
-
-        DispatchQueue.main.async {
-            self.isCapturing = false
-            self.isProcessing = true
-            self.statusText = "Processing…"
-            self.noiseDiagText = ""
-            self.progress = 0.15
-        }
-
-        let tuningDict: [String: NSNumber] = [
+    /// The tuning dictionary every merge sends to the bridge (bursts and astrophotography).
+    private func makeTuningDict() -> [String: NSNumber] {
+        return [
             "r_t": NSNumber(value: tuningParams.r_t),
             "r_s1": NSNumber(value: tuningParams.r_s1),
             "r_s2": NSNumber(value: tuningParams.r_s2),
@@ -2291,6 +2630,52 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam84_finish_jpeg": NSNumber(value: false),   // GCam 8.4 finishing removed from Settings: JPG uses the app's finish
             "gcam84_nightsight": NSNumber(value: tuningParams.gcam84_nightsight),
         ]
+    }
+
+    private func processBurst() {
+        let rawFrames = capturedRawFrames
+        var paths = capturedDNGs.map { $0.path }
+        var usingDocDNGs = false
+
+        // DNGs the user picked explicitly. This used to scan Documents and
+        // silently take over whenever it found two or more, which meant a
+        // stray file changed what the shutter did.
+        if importedDNGs.count >= 2 {
+            paths = importedDNGs.map { $0.path }.sorted()
+            usingDocDNGs = true
+        }
+
+        let burstDir = self.burstDir
+        guard rawFrames.count >= 2 || paths.count >= 2 else {
+            removeBurstDir(burstDir)
+            self.burstDir = nil
+            finish(success: false, message: "Not enough frames captured")
+            return
+        }
+        // Documents debug DNGs: no centre-crop, to match the full-frame Python run.
+        let cropZoomForCapture: Float = usingDocDNGs ? 1 : Float(max(1, activeCropZoom))
+        // The output-resolution choice only means anything when nothing is
+        // cropped away; any zoom is realised as crop-then-2x, which is what the
+        // 2x lens button always did and is now what every magnification does.
+        let useSelectedOutputScale = !usingDocDNGs && cropZoomForCapture <= 1.0001
+        // HDR mode runs the HDR+ pipeline at native resolution — the 12/48 choice
+        // does not apply, so the scale is forced to 1 regardless.
+        let algorithmScale: Float = hdrMode
+            ? 1.0
+            : (useSelectedOutputScale ? outputResolutionMode.algorithmScale : 2.0)
+        let outputName = algorithmScale <= 1.01 ? "handheld_sr_x1.dng" : "handheld_sr_x2.dng"
+        let outURL = (burstDir ?? FileManager.default.temporaryDirectory)
+            .appendingPathComponent(outputName)
+
+        DispatchQueue.main.async {
+            self.isCapturing = false
+            self.isProcessing = true
+            self.statusText = "Processing…"
+            self.noiseDiagText = ""
+            self.progress = 0.15
+        }
+
+        let tuningDict = makeTuningDict()
 
         var preview: UIImage?
         let inputURLs = capturedDNGs
@@ -2615,6 +3000,10 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             handleZSLPhoto(photo, error: error)
             return
         }
+        if captureKind == .astro {
+            handleAstroPhoto(photo, error: error)
+            return
+        }
 
         if let error = error {
             abortBurst("Capture error: \(error.localizedDescription)")
@@ -2722,6 +3111,11 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                      didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
         sessionQueue.async {
+            if self.captureKind == .astro {
+                if error != nil { self.astroCaptureFailed = true }
+                self.astroScheduleNext()
+                return
+            }
             if self.captureKind == .burst {
                 if error == nil, self.capturesRequested < self.currentBurstTotal {
                     _ = self.captureNextRaw(isZSL: false)

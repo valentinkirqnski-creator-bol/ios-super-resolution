@@ -2039,6 +2039,79 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     return YES;
 }
 
++ (BOOL)processRawFrameStream:(NSInteger)plannedFrames
+                     provider:(NSDictionary<NSString *, id> * _Nullable (^)(NSInteger index))provider
+                       toPath:(NSString *)outPath
+                        scale:(float)scale
+                     cropZoom:(float)cropZoom
+                 tuningParams:(NSDictionary<NSString *, NSNumber *> *)tuning
+                     progress:(void (^)(NSString *, float))progress
+                 previewImage:(UIImage * _Nullable * _Nullable)previewOut {
+    if (plannedFrames < 2 || !provider) return NO;
+    if (previewOut) *previewOut = nil;
+    g_gcam84_finish_note.clear();
+    if (!metal_gpu_init()) return NO;
+
+    // Astrophotography: the same algorithm as processRawFrames (SabreProfile), fed frame by frame while the camera
+    // is still capturing. The provider blocks until frame `index` exists and returns nil once the capture has ended
+    // without it; the merge skips such frames (an empty comparison frame contributes nothing), so a capture stopped
+    // early merges exactly the frames it took.
+    Config cfg;
+    cfg.scale = scale;
+    cfg.input_crop_zoom = std::max(1.f, cropZoom);
+    cfg.bayer_mode = true;
+    cfg.bake_srgb = false;
+    cfg.use_gpu = false;
+    cfg.num_threads = 0;
+    cfg.stream_comp_raw_from_loader = true;
+    ApplyTuningParams(tuning, cfg);
+    ApplySabreProfile(cfg);   // the 81860f1 algorithm with the fixed settings (SabreProfile)
+    cfg.hdr_mode = false;     // astro always merges with the burst algorithm
+    // The online merge: every frame goes into the accumulator as soon as it is analysed and is then dropped, so
+    // memory stays flat however long the capture runs (the banded merge keeps every frame's flow / mask / weights
+    // and reloads every frame per band).
+    cfg.merge_arch = 2;
+    cfg.gcam_save_reference = false;
+    // GCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
+    NSDictionary *first = provider(0);
+    if (![first isKindOfClass:NSDictionary.class]) return NO;
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled) {
+        NSDictionary *fx = EXIFMetadata(DictValue(first, @"metadata"));
+        const double iso = (double)std::lround((double)FirstNumber(FirstValueForKeys(fx, @[
+            (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f));
+        cfg.gcam_rob_min_iso = iso > 0.0 ? iso : 0.0;
+    }
+
+    ProgressFn cb = nullptr;
+    if (progress) {
+        cb = [progress](const std::string &stage, float f) {
+            @autoreleasepool {
+                progress([NSString stringWithUTF8String:stage.c_str()], f);
+            }
+        };
+    }
+
+    NSDictionary<NSString *, id> * _Nullable (^heldProvider)(NSInteger) = provider;
+    RawFrameLoaderFn loader =
+        [heldProvider, first](int index, Config& work, bool is_reference, int crop_h, int crop_w) {
+            @autoreleasepool {
+                NSDictionary *frame = index == 0 ? first : heldProvider((NSInteger)index);
+                if (![frame isKindOfClass:NSDictionary.class]) return Image();
+                return DecodeRawFrameDictionary(frame, work, is_reference, crop_h, crop_w, index);
+            }
+        };
+
+    Image preview;
+    @autoreleasepool {
+        preview = process_burst_loader_to_dng(
+            (int)plannedFrames, loader, cfg, std::string(outPath.UTF8String), cb, 256);
+    }
+    if (preview.w <= 0) return NO;
+    g_capture_meta_path = outPath.UTF8String;
+    if (previewOut) *previewOut = UIImageFromPreview(preview);
+    return YES;
+}
+
 + (void)prewarmFFTWidth:(NSInteger)width height:(NSInteger)height {
     hhsr::mps_fft_prewarm((int)height, (int)width);
 }
