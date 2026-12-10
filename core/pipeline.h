@@ -39,16 +39,20 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
 
 // Low-memory mobile path: reads frames from disk one at a time, caches per-frame
 // analysis to temp files, streams the output DNG. Peak RAM ≈ 1 ref + 1 comp frame.
+// ref_index_out (optional): the frame the merge used as its reference (global
+// pre-alignment may choose one other than frame 0), e.g. the base frame of the
+// GCam 8.4 JPEG finishing (gcam84_jpeg.h).
 Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg,
                                  const std::string& dng_path, const ProgressFn& progress,
-                                 int maxPreviewDim = 512);
+                                 int maxPreviewDim = 512, int* ref_index_out = nullptr);
 
 // Same low-memory mobile path, but frames are supplied by a caller-owned loader.
 // This lets iOS feed RAW pixel buffers directly while preserving the exact same
 // alignment, robustness, merge, and DNG output stages.
 Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loader,
                                   const Config& cfg, const std::string& dng_path,
-                                  const ProgressFn& progress, int maxPreviewDim = 512);
+                                  const ProgressFn& progress, int maxPreviewDim = 512,
+                                  int* ref_index_out = nullptr);
 
 // Write accumulated robustness as 8-bit PGM (mean R over comps → gray).
 // Path: replace ".dng" with "_robustness<name_suffix>.pgm", or append that.

@@ -1,5 +1,6 @@
 #include "stages.h"
 #include "grid_offset.h"
+#include "rob63s/rob63s.h"
 #include "robustness_nn.h"
 #include "robustness_refine_shared.h"
 #include "rob_mask_nn.h"
@@ -2657,6 +2658,28 @@ static void gcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const 
 
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
     if (!cfg.robustness_enabled) return RefStats();
+    // GCam robustness toggle: GCam 6.3.017 SABRE's exact robustness (core/rob63s) instead of every other mask path.
+    // If it cannot run (non-BGGR sensor, missing ALU tables, ...) the pipeline fails the burst with the reason.
+    if (cfg.robustness_gcam_enabled) {
+        RefStats st;
+        const Image* src = &ref_raw;
+        Image host;
+#ifdef __APPLE__
+        const bool have_dn = ref_raw.dn && ref_raw.dn->size() == (size_t)ref_raw.h * (size_t)ref_raw.w;
+        if (!have_dn && ref_raw.data.size() < (size_t)ref_raw.h * (size_t)ref_raw.w && metal_fetch_host_raw(host)) {
+            host.exposure = ref_raw.exposure;
+            host.shutter_s = ref_raw.shutter_s;
+            host.iso = ref_raw.iso;
+            host.raw_gain = ref_raw.raw_gain;
+            src = &host;
+        }
+#endif
+        std::string why;
+        st.rob63s = rob63s::init_shot(*src, cfg, &why);
+        if (!st.rob63s) std::fprintf(stderr, "[rob63s] GCam 6.3 robustness unavailable: %s\n", why.c_str());
+        // No fallback to another operator: without st.rob63s the pipeline fails the burst with rob63s::last_error().
+        return st;
+    }
 #ifdef __APPLE__
     // Metal GPU only — same math as the CPU path below (golden reference).
     RefStats gpu = init_robustness_metal(ref_raw, cfg);
@@ -4742,6 +4765,24 @@ bool apply_robustness_refinement(Image& R, const Image& comp_raw,
 Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                          const FlowField& flow, int tile_size, const Config& cfg,
                          Image* s_select_out, Mask8* out8) {
+    // GCam robustness toggle: GCam 6.3.017 SABRE's per-frame weight (core/rob63s), guide resolution, read by the merge
+    // as GCam 6.3's merge shader does (Config::rob63s_mask_uv). Nothing is applied on top.
+    if (cfg.robustness_gcam_enabled && ref_stats.rob63s) {
+        if (s_select_out) *s_select_out = Image();
+        const Image* src = &comp_raw;
+        Image host;
+#ifdef __APPLE__
+        const bool have_dn = comp_raw.dn && comp_raw.dn->size() == (size_t)comp_raw.h * (size_t)comp_raw.w;
+        if (!have_dn && comp_raw.data.size() < (size_t)comp_raw.h * (size_t)comp_raw.w && metal_fetch_host_raw(host)) {
+            host.exposure = comp_raw.exposure;
+            host.shutter_s = comp_raw.shutter_s;
+            host.iso = comp_raw.iso;
+            host.raw_gain = comp_raw.raw_gain;
+            src = &host;
+        }
+#endif
+        return rob63s::frame_weight(*src, *ref_stats.rob63s, flow, tile_size, cfg);
+    }
     bool refined_on_gpu = false;
     Image R = compute_robustness_core(comp_raw, ref_stats, flow, tile_size, cfg,
                                       s_select_out, &refined_on_gpu, out8);

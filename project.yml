@@ -50,6 +50,7 @@ targets:
           - "pipeline_paths.cpp"
           - "structure_map.cpp"
           - "frame_gate.cpp"
+          - "blur_gate.cpp"
           - "cref.cpp"
           - "ref_demosaic.cpp"
           - "hfnn.cpp"
@@ -78,6 +79,34 @@ targets:
           - "neural_flow.mm"
           - "robustness_nn.mm"
           - "HHSRKernels.metal"
+          # RawLens MFSR Merge glue (Config::rawlens_mfsr_enabled, never set in this app): core/rawlens is not vendored
+          # here, so it builds as the stub that reports "MFSR engine not built"; pipeline_paths.cpp links to it.
+          - "rawlens_pipeline.cpp"
+      # The burst algorithm (commit 81860f1, FuzeFrame fuzeframe-c78-gcam-options): GCam SABRE Robustness (core/rob63s =
+      # GCam 6.3.017 SABRE's exact robustness passes, native fast Metal kernels), GCam 6.3's unblocker, GCam 6.3 Alignment
+      # (exact) with GCam 8.4's per-frame grid offsets. Settings fixed in SRBridge.mm SabreProfile().
+      # core/gcam63/sabre = the GCam 6.3 SABRE engine's own files: gpu/sb_passes.h over the GPU model gpu/sb_gpu_model.h +
+      # Resources/gcam63/sabre63_alu.bin (deflate-compressed; only the exact path reads it), cpu/unblocker, cpu/noise_unb,
+      # cpu/preproc; GCam's scalars compiled in (sabre63_consts.h). The Metal kernels are NOT a target source:
+      # sabre63_metal.mm compiles sabre63_metal_src.h at run time. Strict FP (no contraction) so the CPU code rounds
+      # like the reference.
+      - path: core/rob63s
+        includes:
+          - "rob63s.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      - path: core/gcam63/sabre
+        includes:
+          - "cpu/unblocker.cpp"
+          - "cpu/noise_unb.cpp"
+          - "cpu/preproc.cpp"
+          - "sabre63_metal.mm"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner. Bit-exactness needs IEEE float, no contraction of
+      # a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).
+      - path: core/gcam63/align
+        includes:
+          - "gcam63_align.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

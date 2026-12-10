@@ -20,6 +20,93 @@
 
 namespace hhsr {
 
+// GCam robustness (core/rob63s): the DNG tags GCam 6.3 SABRE takes from a frame, as the 6.3 engine's reader
+// (core/gcam63/sabre/cpu/rawio.cpp) reads them: EXIF ExposureTime (0x829A, RATIONAL) as num / den in double, EXIF
+// ISOSpeedRatings (0x8827, SHORT) and AsShotNeutral (0xC628, 3 RATIONALs) as num / den. LibRaw keeps only floats.
+// Walks IFD0, its SubIFDs (330), the EXIF IFD (34665) and the IFD chain, IFD0 first; II and MM.
+struct DngGcamTags {
+    double exp_s = 0.0;
+    int iso = 0;
+    double neutral[3] = {0.0, 0.0, 0.0};
+    bool has_exp = false, has_iso = false, has_neutral = false;
+};
+static bool read_dng_gcam_tags(const std::string& path, DngGcamTags& t) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr[8];
+    if (std::fread(hdr, 1, 8, f) != 8) { std::fclose(f); return false; }
+    const bool le = (hdr[0] == 'I' && hdr[1] == 'I');
+    if (!le && !(hdr[0] == 'M' && hdr[1] == 'M')) { std::fclose(f); return false; }
+    auto u16 = [&](const uint8_t* p) -> uint32_t {
+        return le ? (uint32_t)(p[0] | (p[1] << 8)) : (uint32_t)((p[0] << 8) | p[1]);
+    };
+    auto u32 = [&](const uint8_t* p) -> uint32_t {
+        return le ? (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)
+                  : ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+    };
+    std::vector<uint32_t> queue{u32(hdr + 4)}, visited;
+    for (size_t qi = 0; qi < queue.size() && qi < 64; ++qi) {
+        const uint32_t off = queue[qi];
+        if (off == 0 || std::find(visited.begin(), visited.end(), off) != visited.end()) continue;
+        visited.push_back(off);
+        uint8_t nb[2];
+        if (std::fseek(f, (long)off, SEEK_SET) != 0 || std::fread(nb, 1, 2, f) != 2) continue;
+        const uint32_t nent = u16(nb);
+        if (nent == 0 || nent > 1024) continue;
+        std::vector<uint8_t> ents((size_t)nent * 12u);
+        if (std::fread(ents.data(), 12, nent, f) != nent) continue;
+        uint8_t nx[4];
+        if (std::fread(nx, 1, 4, f) == 4 && u32(nx)) queue.push_back(u32(nx));
+        for (uint32_t i = 0; i < nent; ++i) {
+            const uint8_t* e = ents.data() + (size_t)i * 12u;
+            const uint32_t tag = u16(e), typ = u16(e + 2), cnt = u32(e + 4), val = u32(e + 8);
+            if (tag == 34665 && cnt >= 1) queue.push_back(val);
+            if (tag == 330 && typ == 4 && cnt >= 1) {
+                if (cnt == 1) queue.push_back(val);
+                else {
+                    std::vector<uint8_t> b((size_t)cnt * 4u);
+                    if (std::fseek(f, (long)val, SEEK_SET) == 0 && std::fread(b.data(), 4, cnt, f) == cnt)
+                        for (uint32_t j = 0; j < cnt; ++j) queue.push_back(u32(b.data() + (size_t)j * 4u));
+                }
+            }
+            if (tag == 0x829A && typ == 5 && cnt == 1 && !t.has_exp) {
+                uint8_t r[8];
+                if (std::fseek(f, (long)val, SEEK_SET) == 0 && std::fread(r, 1, 8, f) == 8 && u32(r + 4) != 0) {
+                    t.exp_s = (double)u32(r) / (double)u32(r + 4);
+                    t.has_exp = t.exp_s > 0.0;
+                }
+            }
+            if (tag == 0x8827 && typ == 3 && cnt >= 1 && !t.has_iso) {   // SHORT, first value inline
+                t.iso = (int)u16(e + 8);
+                t.has_iso = t.iso > 0;
+            }
+            if (tag == 0xC628 && typ == 5 && cnt == 3 && !t.has_neutral) {
+                uint8_t r[24];
+                if (std::fseek(f, (long)val, SEEK_SET) == 0 && std::fread(r, 1, 24, f) == 24) {
+                    bool ok = true;
+                    for (int c = 0; c < 3; ++c) {
+                        const uint32_t den = u32(r + 8 * c + 4);
+                        if (den == 0) { ok = false; break; }
+                        t.neutral[c] = (double)u32(r + 8 * c) / (double)den;
+                        ok = ok && t.neutral[c] > 0.0;
+                    }
+                    t.has_neutral = ok;
+                }
+            }
+        }
+    }
+    std::fclose(f);
+    return t.has_exp || t.has_iso || t.has_neutral;
+}
+
+bool read_exif_exposure_iso(const std::string& path, double* exp_s, int* iso) {
+    DngGcamTags t;
+    if (!read_dng_gcam_tags(path, t)) return false;
+    if (exp_s) *exp_s = t.has_exp ? t.exp_s : 0.0;
+    if (iso) *iso = t.has_iso ? t.iso : 0;
+    return t.has_exp && t.has_iso;
+}
+
 std::vector<Image> synth_burst(int h, int w, int n, unsigned seed) {
     // Ensure even dimensions for the Bayer quads.
     h &= ~1; w &= ~1;
@@ -417,6 +504,26 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
     });
     cfg.raw_prewhitened = true;
 
+    // GCam robustness (core/rob63s = GCam 6.3 SABRE's robustness passes) reads the frame's own sensor values: kept
+    // beside the normalised plane (same geometry, cropped with it below)
+    std::vector<uint16_t> dn;
+    const bool keep_dn = cfg.robustness_enabled && cfg.robustness_gcam_enabled;
+    int dn_w = img.w;
+    if (keep_dn) {
+        dn.resize((size_t)img.h * img.w);
+        parallel_rows(img.h, 0, [&](int y) {
+            std::memcpy(&dn[(size_t)y * img.w], &raw_image[(top + y) * stride + left], (size_t)img.w * 2);
+        });
+    }
+    auto crop_dn = [&](int y0, int x0, int ch, int cw) {
+        if (dn.empty()) return;
+        std::vector<uint16_t> c((size_t)ch * cw);
+        for (int y = 0; y < ch; ++y)
+            std::memcpy(&c[(size_t)y * cw], &dn[(size_t)(y0 + y) * dn_w + x0], (size_t)cw * 2);
+        dn.swap(c);
+        dn_w = cw;
+    };
+
     if (cfg.input_crop_zoom > 1.f) {
         const float z = cfg.input_crop_zoom;
         // Every extent and offset is forced even. That is not tidiness: an odd
@@ -436,6 +543,7 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
                             (size_t)cw * sizeof(f32));
             });
             img = std::move(cropped);
+            crop_dn(y0, x0, ch, cw);
         }
     }
 
@@ -447,7 +555,9 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
             std::memcpy(&cropped.at(y, 0), &img.at(y, 0), (size_t)mw * sizeof(f32));
         });
         img = std::move(cropped);
+        crop_dn(0, 0, mh, mw);
     }
+    if (!dn.empty()) img.dn = std::make_shared<const std::vector<uint16_t>>(std::move(dn));
     return img;
 }
 #endif
@@ -464,6 +574,18 @@ Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
     // exposure metadata for brightness matching within a burst (0 = unknown)
     const double shutter = raw->imgdata.other.shutter, iso = raw->imgdata.other.iso_speed;
     if (shutter > 0.0 && iso > 0.0) img.exposure = (f32)(shutter * iso);
+    // GCam robustness (core/rob63s): exposure time and ISO as GCam 6.3's reader takes them (EXIF rational / SHORT), and
+    // the reference's AsShotNeutral rationals (GCam's white-balance gains are f32(1 / neutral))
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled) {
+        DngGcamTags t;
+        read_dng_gcam_tags(path, t);
+        img.shutter_s = t.has_exp ? t.exp_s : shutter;
+        img.iso = t.has_iso ? (double)t.iso : iso;
+        if (is_reference) {
+            cfg.has_as_shot_neutral = t.has_neutral;
+            for (int c = 0; c < 3; ++c) cfg.as_shot_neutral[c] = t.has_neutral ? t.neutral[c] : 1.0;
+        }
+    }
     raw->recycle();
     return img;
 #else

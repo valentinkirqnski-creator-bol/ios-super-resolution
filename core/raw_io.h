@@ -25,6 +25,10 @@ std::vector<Image> load_raw_burst(const std::vector<std::string>& paths, Config&
 Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
                      int crop_h = 0, int crop_w = 0);
 
+// A DNG's EXIF ExposureTime (s, the rational) and ISOSpeedRatings, as GCam 6.3 SABRE's reader takes them (GCam
+// robustness, core/rob63s). False when either is missing.
+bool read_exif_exposure_iso(const std::string& path, double* exp_s, int* iso);
+
 // Brightness matching within a burst (Config::exposure_match_enabled): per-2x2-CFA-site median and maximum of
 // a raw frame's inner 3/4 (the maxima cap brightened pixels at the reference's saturation), and in-place scaling
 // of a comparison frame by one exposure gain.

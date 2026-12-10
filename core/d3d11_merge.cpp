@@ -19,10 +19,10 @@ struct Params {
     uint32_t tile_size, iso, bayer, use_homography;
     uint32_t rob_is_output, rob_is_raw, rob_bilinear, nch;
     float    scale; uint32_t cfa0, cfa1, cfa2;
-    uint32_t cfa3; float pad0, pad1, pad2;
+    uint32_t cfa3, center_sample; int32_t tile_off_x, tile_off_y;
     float    hmat0, hmat1, hmat2, hmat3;
     float    hmat4, hmat5, hmat6, hmat7;
-    float    hmat8; float pad3, pad4, pad5;
+    float    hmat8; uint32_t seam_mode; float pad4, pad5;
 };
 static_assert(sizeof(Params) == 160, "Params must be 16-byte-row aligned");
 
@@ -36,10 +36,10 @@ cbuffer Params : register(b0) {
     uint tile_size; uint iso; uint bayer; uint use_homography;
     uint rob_is_output; uint rob_is_raw; uint rob_bilinear; uint nch;
     float scale; uint cfa0; uint cfa1; uint cfa2;
-    uint cfa3; float pad0; float pad1; float pad2;
+    uint cfa3; uint center_sample; int tile_off_x; int tile_off_y;
     float hmat0; float hmat1; float hmat2; float hmat3;
     float hmat4; float hmat5; float hmat6; float hmat7;
-    float hmat8; float pad3; float pad4; float pad5;
+    float hmat8; uint seam_mode; float pad4; float pad5;
 };
 StructuredBuffer<float>   img  : register(t0);
 StructuredBuffer<float>   flow : register(t1);
@@ -49,6 +49,23 @@ RWStructuredBuffer<float> numb : register(u0);
 RWStructuredBuffer<float> denb : register(u1);
 
 int rnd(float x){ return (int)floor(x + 0.5f); }  // == std::lround for x >= -0.5
+
+// grid_offset.h offset_tile
+int offset_tile(float v, int off, int n){
+    return clamp((int)floor((v + (float)off) / (float)tile_size), 0, n - 1);
+}
+// merge.cpp accumulate_comp seam_tile. seam_mode: 0 = bilinear mask fetch (tile of the raw pixel the sample point
+// lies in, floor((lr + 0.5 + off) / ts)), 1 = raw-res mask, 2 = guide-res mask, 3 = output-res mask
+int seam_tile(float lr, int hr, int rob_n, int nt, int off){
+    if (seam_mode == 0u) return offset_tile(lr + 0.5f, off, nt);
+    float raw;
+    if (seam_mode == 3u) raw = ((float)hr + 0.5f) / scale - 0.5f;
+    else if (seam_mode == 2u) {
+        int g = clamp((int)floor((lr - 0.5f) / 2.0f + 0.5f), 0, rob_n - 1);
+        raw = 2.0f * (float)g + 0.5f;
+    } else raw = (float)clamp((int)floor(lr + 0.5f), 0, rob_n - 1);
+    return offset_tile(raw, off, nt);
+}
 
 float rob_nearest(float ry, float rx, uint ch){
     int iy = clamp((int)floor(ry + 0.5f), 0, (int)rob_h - 1);
@@ -77,13 +94,15 @@ void main(uint3 gid : SV_DispatchThreadID){
     if (gid.x >= Ws || gid.y >= band_h) return;
     uint hr_j = gid.x; uint local_i = gid.y;
     int  hr_i = (int)y0 + (int)local_i;
-    float lr_x = (float)hr_j / scale;
-    float lr_y = (float)hr_i / scale;
+    // output pixel -> raw pixel-centre coordinates (merge.cpp accumulate_comp): centre sampling (default)
+    // (hr + 0.5) / scale - 0.5, off hr / scale
+    bool ctr_s = (center_sample != 0u);
+    float lr_x = ctr_s ? ((float)hr_j + 0.5f) / scale - 0.5f : (float)hr_j / scale;
+    float lr_y = ctr_s ? ((float)hr_i + 0.5f) / scale - 0.5f : (float)hr_i / scale;
 
-    int px = (int)(lr_x / (float)tile_size);
-    int py = (int)(lr_y / (float)tile_size);
-    px = clamp(px, 0, (int)flow_nx - 1);
-    py = clamp(py, 0, (int)flow_ny - 1);
+    // flow tile = tile of the mask pixel read below (merge.cpp seam_tile), through the frame's grid offset
+    int px = seam_tile(lr_x, (int)hr_j, (int)rob_w, (int)flow_nx, tile_off_x);
+    int py = seam_tile(lr_y, hr_i, (int)rob_h, (int)flow_ny, tile_off_y);
     float flowx = flow[((uint)py * flow_nx + (uint)px) * 2u + 0u];
     float flowy = flow[((uint)py * flow_nx + (uint)px) * 2u + 1u];
 
@@ -109,7 +128,9 @@ void main(uint3 gid : SV_DispatchThreadID){
         float hy = (hmat3 * lr_mov_x + hmat4 * lr_mov_y + hmat5) * iwq;
         lr_mov_x = hx; lr_mov_y = hy;
     }
-    if (!(lr_mov_x >= 0.0f && lr_mov_x < (float)lr_w && lr_mov_y >= 0.0f && lr_mov_y < (float)lr_h)) return;
+    // frame extent: [0, n) for hr / scale, [-0.5, n - 0.5) in centre coordinates
+    float lo = ctr_s ? -0.5f : 0.0f;
+    if (!(lr_mov_x >= lo && lr_mov_x < (float)lr_w + lo && lr_mov_y >= lo && lr_mov_y < (float)lr_h + lo)) return;
 
     float ixx = 0.0f, ixy = 0.0f, iyy = 0.0f;
     if (iso == 0u) {
@@ -283,6 +304,7 @@ bool merge_comp_band_d3d11(const Image& comp_raw, const FlowField& flow, const C
     // Unsupported configurations -> let the caller run the CPU accumulate.
     if (flow.has_dense() || (cfg.affine_flow_enabled && flow.has_affine())) return false;
     if (cfg.gcam_flow_bilinear_active()) return false;   // bilinear flow not ported -> CPU
+    if (cfg.gcam_sabre_kernel) return false;             // GCam merge kernel (floor anchor, mirror) not ported -> CPU
     if (robustness.c > 1) return false;                 // per-channel R not ported yet
     if (comp_raw.h <= 0 || comp_raw.w <= 0) return false;  // no resident raw pixels
     if (robustness.h <= 0 || robustness.w <= 0) return false;
@@ -346,6 +368,10 @@ bool merge_comp_band_d3d11(const Image& comp_raw, const FlowField& flow, const C
     p.scale = cfg.scale;
     p.cfa0 = (uint32_t)cfg.cfa.p[0][0]; p.cfa1 = (uint32_t)cfg.cfa.p[0][1];
     p.cfa2 = (uint32_t)cfg.cfa.p[1][0]; p.cfa3 = (uint32_t)cfg.cfa.p[1][1];
+    p.center_sample = cfg.merge_center_sample ? 1u : 0u;
+    p.tile_off_x = flow.tile_off_x; p.tile_off_y = flow.tile_off_y;
+    // merge.cpp seam_tile modes (nearest mask fetch -> tile of the mask pixel read)
+    p.seam_mode = rob_bilinear ? 0u : rob_is_output ? 3u : rob_is_raw ? 1u : cfg.bayer_mode ? 2u : 1u;
     const float* h = flow.global_h;
     p.hmat0 = h[0]; p.hmat1 = h[1]; p.hmat2 = h[2];
     p.hmat3 = h[3]; p.hmat4 = h[4]; p.hmat5 = h[5];

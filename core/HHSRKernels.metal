@@ -13,6 +13,8 @@ using namespace metal;
 #include "robust_nn_shared.h"
 // 16-gradient merge-kernel structure tensor (Config::kernel_tensor16), shared with kernels.cpp.
 #include "tensor16_shared.h"
+// GCam robustness (core/rob63s): GCam 6.3's merge-shader read of its dilated frame weight (CPU twin: merge.cpp).
+#include "rob63s_fetch_shared.h"
 
 // Config::align_grid_offset_enabled: tile of coordinate v on a grid shifted by off (raw px), clamped (CPU twin:
 // offset_tile in core/grid_offset.h).
@@ -919,6 +921,8 @@ struct MergeCompParams {
     // 1 = the robustness mask is at the merge-OUTPUT grid (gcam_sabre_merge_res):
     // read it 1:1 (nearest) at the output pixel, bypassing the guide/raw rescale
     // and rob_bilinear. (was implicit padding at struct end.)
+    // 2 = GCam 6.3 robustness (core/rob63s, Config::rob63s_mask_uv): the guide-resolution dilated weight followed by
+    // its fetch table (rob63s_fetch_shared.h), read as GCam 6.3's merge shader does.
     uint rob_output_res;
     // 1 = GCam merge kernel (Config::gcam_sabre_kernel): add the +5e-5 kernel epsilon
     // and MirrorUVs the warped sample at the border instead of skipping it.
@@ -926,8 +930,11 @@ struct MergeCompParams {
     // the frame's flow-grid offset (raw px; Config::align_grid_offset_enabled): tile of raw x = floor((x + off) / ts)
     int tile_off_x;
     int tile_off_y;
-    uint _pad_to0;
-    uint _pad_to1;
+    uint center_sample;   // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad_to0
+    // 1 = GCam 6.3's own flow texture (Config::gcam63_align_enabled; needs rob_output_res == 2): the flow tile of an
+    // output pixel is the texel GCam 6.3's merge shader reads, from the texel tables after the fetch table
+    // (rob63s_fetch_shared.h rob63s_texel_x / _y). was _pad_to1
+    uint gcam_texel;
 };
 
 struct MergeRefParams {
@@ -966,10 +973,48 @@ struct MergeRefParams {
     uint ref_fallback;  // was _pad2
     float fb_lo;        // was _pad3
     float fb_hi;
-    uint _pad4;
-    uint _pad5;
+    uint center_sample; // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad4
+    uint fb_hard;       // bits: 1 = hard rule (Config::ref_demosaic_hard), 2 = soft share rule (ref_demosaic_fallback),
+                        // 4 = clamped Catmull-Rom resampling (ref_demosaic_bicubic). was _pad5
     uint _pad6;         // 128 bytes, a multiple of 16 for setBytes
 };
+
+// Catmull-Rom weights + the clamped bicubic read of the half-RGB demosaic -- twins of catmull_rom_w /
+// demo_bicubic_clamped in merge.cpp.
+inline void catmull_rom_w(float t, thread float* w) {
+    w[0] = ((-t + 2.f) * t - 1.f) * t * 0.5f;
+    w[1] = ((3.f * t - 5.f) * t * t + 2.f) * 0.5f;
+    w[2] = ((-3.f * t + 4.f) * t + 1.f) * t * 0.5f;
+    w[3] = (t - 1.f) * t * t * 0.5f;
+}
+inline float3 demo_bicubic_clamped(device const half* demo, uint h, uint w, float y, float x) {
+    float fy = floor(y), fx = floor(x);
+    int y0 = int(fy), x0 = int(fx);
+    float wy[4], wx[4];
+    catmull_rom_w(y - fy, wy);
+    catmull_rom_w(x - fx, wx);
+    int ys[4], xs[4];
+    for (int i = 0; i < 4; ++i) {
+        ys[i] = clamp(y0 - 1 + i, 0, int(h) - 1);
+        xs[i] = clamp(x0 - 1 + i, 0, int(w) - 1);
+    }
+    float3 s = float3(0.f);
+    for (int i = 0; i < 4; ++i) {
+        float3 r = float3(0.f);
+        for (int j = 0; j < 4; ++j) {
+            uint o = (uint(ys[i]) * w + uint(xs[j])) * 3u;
+            r += wx[j] * float3(float(demo[o]), float(demo[o + 1u]), float(demo[o + 2u]));
+        }
+        s += wy[i] * r;
+    }
+    uint oa = (uint(ys[1]) * w + uint(xs[1])) * 3u, ob = (uint(ys[1]) * w + uint(xs[2])) * 3u;
+    uint oc = (uint(ys[2]) * w + uint(xs[1])) * 3u, oe = (uint(ys[2]) * w + uint(xs[2])) * 3u;
+    float3 a = float3(float(demo[oa]), float(demo[oa + 1u]), float(demo[oa + 2u]));
+    float3 b = float3(float(demo[ob]), float(demo[ob + 1u]), float(demo[ob + 2u]));
+    float3 c = float3(float(demo[oc]), float(demo[oc + 1u]), float(demo[oc + 2u]));
+    float3 e = float3(float(demo[oe]), float(demo[oe + 1u]), float(demo[oe + 2u]));
+    return clamp(s, min(min(a, b), min(c, e)), max(max(a, b), max(c, e)));
+}
 
 // smoothstep(lo, hi, share) -- twin of ref_fallback_t in core/ref_demosaic.h.
 inline float ref_fallback_t(float share, float lo, float hi) {
@@ -1205,22 +1250,29 @@ static inline void merge_comp_contrib(device const float* img,
                                       thread float& n0, thread float& n1, thread float& n2,
                                       thread float& d0, thread float& d1, thread float& d2) {
     int hr_i = int(p.y0 + local_i);
-    float lr_x = float(hr_j) / p.scale;
-    float lr_y = float(hr_i) / p.scale;
+    // Output pixel -> raw pixel-centre coordinates (CPU twin: accumulate_comp). p.center_sample (default): the
+    // output pixel's centre, (hr + 0.5) / scale - 0.5; off: the Python reference's hr / scale.
+    const bool ctr_s = (p.center_sample != 0u);
+    float lr_x = ctr_s ? (float(hr_j) + 0.5f) / p.scale - 0.5f : float(hr_j) / p.scale;
+    float lr_y = ctr_s ? (float(hr_i) + 0.5f) / p.scale - 0.5f : float(hr_i) / p.scale;
 
     // Tile seam (CPU twin: seam_tile in merge.cpp accumulate_comp): the nearest flow
     // tile is the tile of the MASK PIXEL read below, so the last output row/column of a
     // tile is merged with the same vector its mask value (and FB confidence) graded.
-    // A bilinear mask fetch keeps int(lr / tile_size).
+    // A bilinear mask fetch: the tile of the raw pixel the sample point lies in,
+    // floor((lr + 0.5 + off) / ts) (lr is a pixel-centre coordinate).
     int px, py;
-    if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
-        if (p.tile_off_x == 0 && p.tile_off_y == 0) {
-            px = int(lr_x / float(p.tile_size));
-            py = int(lr_y / float(p.tile_size));
-        } else {
-            px = offset_tile(lr_x, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
-            py = offset_tile(lr_y, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
-        }
+    if (p.rob_output_res == 2u && p.gcam_texel != 0u) {
+        // GCam 6.3's flow texture (Config::gcam63_align_enabled): the texel GCam 6.3's merge shader reads at this output
+        // pixel (the host's tables after the fetch table; CPU twin: accumulate_comp)
+        device const float* t63 = robustness + p.rob_w * p.rob_h;
+        px = rob63s_texel_x(t63, int(hr_j));
+        py = rob63s_texel_y(t63, hr_i);
+    } else
+    // GCam 6.3 robustness (rob_output_res == 2) reads its mask bilinearly too: the same tile rule
+    if ((p.rob_bilinear != 0u && p.rob_output_res == 0u) || p.rob_output_res == 2u) {
+        px = offset_tile(lr_x + 0.5f, p.tile_off_x, int(p.tile_size), int(p.flow_nx));
+        py = offset_tile(lr_y + 0.5f, p.tile_off_y, int(p.tile_size), int(p.flow_ny));
     } else {
         float rawx, rawy;
         if (p.rob_output_res != 0u) {
@@ -1282,7 +1334,14 @@ static inline void merge_comp_contrib(device const float* img,
     // default path is unchanged.
     const uint rnc = max(p.rob_nch, 1u);
     float local_r0, local_r1, local_r2;
-    if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
+    if (p.rob_output_res == 2u) {
+        // GCam robustness (rob63s): GCam 6.3's merge-shader read of its dilated weight -- the GPU's fixed-point
+        // coordinate of this output pixel + the filtered-unorm8 table, which the host appended after the mask
+        // (rob63s_fetch_shared.h; CPU twin: accumulate_comp). Integer arithmetic and a table lookup: exact under fast math.
+        local_r0 = rob63s_fetch(robustness, int(p.rob_w), int(p.rob_h), int(hr_j), hr_i);
+        local_r1 = local_r0;
+        local_r2 = local_r0;
+    } else if (p.rob_bilinear != 0u && p.rob_output_res == 0u) {
         local_r0 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 0u);
         local_r1 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 1u);
         local_r2 = sample_robustness_bilinear(robustness, p.rob_h, p.rob_w, rob_y, rob_x, rnc, 2u);
@@ -1318,15 +1377,18 @@ static inline void merge_comp_contrib(device const float* img,
     if (p.gcam_kernel != 0u) {
         // GCam Merge MirrorUVs: reflect the warped sample into the frame ([1, lr-2])
         // instead of skipping, so border pixels still merge. Reads the real pixel.
+        // [1, lr-2] is GCam's pixel-edge frame; centre coordinates: edge = lr + 0.5 (CPU twin: accumulate_comp)
+        const float e = ctr_s ? 0.5f : 0.f;
+        lr_mov_x += e; lr_mov_y += e;
         float hx2 = float(p.lr_w) - 2.f, hy2 = float(p.lr_h) - 2.f;
         if (lr_mov_x < 1.f) lr_mov_x = 2.f - lr_mov_x;
         if (lr_mov_x > hx2) lr_mov_x = 2.f * hx2 - lr_mov_x;
         if (lr_mov_y < 1.f) lr_mov_y = 2.f - lr_mov_y;
         if (lr_mov_y > hy2) lr_mov_y = 2.f * hy2 - lr_mov_y;
-        lr_mov_x = clamp(lr_mov_x, 1.f, hx2);
-        lr_mov_y = clamp(lr_mov_y, 1.f, hy2);
-    } else if (!(lr_mov_x >= 0.f && lr_mov_x < float(p.lr_w) &&
-                 lr_mov_y >= 0.f && lr_mov_y < float(p.lr_h))) {
+        lr_mov_x = clamp(lr_mov_x, 1.f, hx2) - e;
+        lr_mov_y = clamp(lr_mov_y, 1.f, hy2) - e;
+    } else if (!(lr_mov_x >= (ctr_s ? -0.5f : 0.f) && lr_mov_x < float(p.lr_w) - (ctr_s ? 0.5f : 0.f) &&
+                 lr_mov_y >= (ctr_s ? -0.5f : 0.f) && lr_mov_y < float(p.lr_h) - (ctr_s ? 0.5f : 0.f))) {
         return;
     }
 
@@ -1348,11 +1410,13 @@ static inline void merge_comp_contrib(device const float* img,
                        /*no_invert=*/p.gcam_kernel != 0u);
     }
 
-    // GCam merge: floor anchor + (j+0.5) pixel-centre offset (SampleNeighborhoodRBF).
+    // GCam merge (SampleNeighborhoodRBF, pixel-edge coordinates): floor anchor + (j+0.5) offset; in centre
+    // coordinates (edge = lr + 0.5) that is anchor floor(lr + 0.5), offset j - lr (CPU twin: accumulate_comp).
     bool gk = (p.gcam_kernel != 0u);
-    float ctr = gk ? 0.5f : 0.f;
-    int center_j = gk ? int(floor(lr_mov_x)) : lround_away(lr_mov_x);
-    int center_i = gk ? int(floor(lr_mov_y)) : lround_away(lr_mov_y);
+    float ctr = (gk && !ctr_s) ? 0.5f : 0.f;
+    float anc = ctr_s ? 0.5f : 0.f;
+    int center_j = gk ? int(floor(lr_mov_x + anc)) : lround_away(lr_mov_x);
+    int center_i = gk ? int(floor(lr_mov_y + anc)) : lround_away(lr_mov_y);
 
     float val0 = 0.f, val1 = 0.f, val2 = 0.f;
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
@@ -1506,8 +1570,10 @@ static inline void merge_ref_contrib(device const float* img,
                                      device const half* demo,
                                      float dc0, float dc1, float dc2) {
     int hr_i = int(p.y0 + local_i);
-    float coarse_x = float(hr_j) / p.scale;
-    float coarse_y = float(hr_i) / p.scale;
+    // Same output -> raw mapping as merge_comp_contrib (CPU twin: accumulate_ref)
+    const bool ctr_s = (p.center_sample != 0u);
+    float coarse_x = ctr_s ? (float(hr_j) + 0.5f) / p.scale - 0.5f : float(hr_j) / p.scale;
+    float coarse_y = ctr_s ? (float(hr_i) + 0.5f) / p.scale - 0.5f : float(hr_i) / p.scale;
 
     float local_acc_r = 0.f;
     float additional_denoise_power = 1.f;
@@ -1568,11 +1634,12 @@ static inline void merge_ref_contrib(device const float* img,
                        /*no_invert=*/p.gcam_kernel != 0u);
     }
 
-    // GCam merge: floor anchor + (j+0.5) pixel-centre offset for the base frame too.
+    // GCam merge for the base frame too: centre coordinates -> anchor floor(coarse + 0.5), offset j - coarse.
     bool gk = (p.gcam_kernel != 0u);
-    float ctr = gk ? 0.5f : 0.f;
-    int center_j = gk ? int(floor(coarse_x)) : int(round(coarse_x));
-    int center_i = gk ? int(floor(coarse_y)) : int(round(coarse_y));
+    float ctr = (gk && !ctr_s) ? 0.5f : 0.f;
+    float anc = ctr_s ? 0.5f : 0.f;
+    int center_j = gk ? int(floor(coarse_x + anc)) : int(round(coarse_x));
+    int center_i = gk ? int(floor(coarse_y + anc)) : int(round(coarse_y));
 
     float val0 = 0.f, val1 = 0.f, val2 = 0.f;
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
@@ -1612,12 +1679,18 @@ static inline void merge_ref_contrib(device const float* img,
     if (fb && p.nch == 3u && wsum > 0.f) {
         float sacc = acc0 + acc1 + acc2;
         float share = sacc / max(1e-30f, dc0 + dc1 + dc2 + sacc);
-        float t = ref_fallback_t(share, p.fb_lo, p.fb_hi);
+        // hard rule (fb_hard bit 1): fully demosaiced exactly where no comparison frame contributed any weight;
+        // soft rule (bit 2): by the reference's share. The larger wins.
+        float t = ((p.fb_hard & 1u) != 0u && (dc0 + dc1 + dc2) <= 0.f) ? 1.f : 0.f;
+        if ((p.fb_hard & 2u) != 0u) t = max(t, ref_fallback_t(share, p.fb_lo, p.fb_hi));
         if (t > 0.f) {
+            float3 rgb = ((p.fb_hard & 4u) != 0u)
+                ? demo_bicubic_clamped(demo, p.lr_h, p.lr_w, coarse_y, coarse_x)
+                : float3(ds0 / wsum, ds1 / wsum, ds2 / wsum);
             float A = sacc / 3.f;
-            val0 = (1.f - t) * val0 + t * A * (ds0 / wsum);
-            val1 = (1.f - t) * val1 + t * A * (ds1 / wsum);
-            val2 = (1.f - t) * val2 + t * A * (ds2 / wsum);
+            val0 = (1.f - t) * val0 + t * A * rgb.x;
+            val1 = (1.f - t) * val1 + t * A * rgb.y;
+            val2 = (1.f - t) * val2 + t * A * rgb.z;
             acc0 = (1.f - t) * acc0 + t * A;
             acc1 = (1.f - t) * acc1 + t * A;
             acc2 = (1.f - t) * acc2 + t * A;

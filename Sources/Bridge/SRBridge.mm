@@ -23,6 +23,7 @@
 #include "core/hdrplus/hdrplus.h"
 #include "core/gcam84/fz84_finish.h"
 #include "core/gcam84/sabre/sabre84_libimport.h"
+#include "core/rob63s/rob63s.h"
 
 using namespace hhsr;
 
@@ -717,7 +718,19 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam_sabre_rejection_only"]) cfg.gcam_sabre_rejection_only = tuning[@"gcam_sabre_rejection_only"].boolValue;
     if (tuning[@"gcam_sabre_flow_bilinear"]) cfg.gcam_sabre_flow_bilinear = tuning[@"gcam_sabre_flow_bilinear"].boolValue;
     if (tuning[@"gcam_structure_match"]) cfg.gcam_structure_match = tuning[@"gcam_structure_match"].boolValue;
+    if (tuning[@"ref_demosaic_hard"]) cfg.ref_demosaic_hard = tuning[@"ref_demosaic_hard"].boolValue;
+    if (tuning[@"blur_drop_enabled"]) cfg.blur_drop_enabled = tuning[@"blur_drop_enabled"].boolValue;
     if (tuning[@"gcam_unblocker_enabled"]) cfg.gcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
+    // GCam SABRE robustness (core/rob63s = GCam 6.3.017 SABRE's robustness passes): its GPU-model tables
+    {
+        NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre63_alu" ofType:@"bin"];
+        if (alu) cfg.gcam_rob63_alu_path = alu.UTF8String;
+    }
+    if (tuning[@"gcam63_unblocker"]) cfg.gcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
+    if (tuning[@"gcam63_rob_exact"]) cfg.gcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
+    if (tuning[@"gcam63_rob_cpu"]) cfg.gcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
+    // GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner (core/gcam63/align) feeds the GCam robustness + merge
+    if (tuning[@"gcam63_align"]) cfg.gcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
     if (tuning[@"gcam_unblocker_scale"]) cfg.gcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
     if (tuning[@"gcam_unblocker_offset"]) cfg.gcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
     if (tuning[@"gcam_structure_tau_strength"]) cfg.gcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;
@@ -788,18 +801,17 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
 }
 
 // ----------------------------------------------------------------------------------------------------------------------
-// SABRE profile: this branch runs the burst algorithm of commit c78f4f5 (FuzeFrame 88759c3 line + per-frame grid offset)
-// in place of the Wronski et al. pipeline, with these settings fixed: 16-Gradient Structure Tensor ON, GCam SABRE
-// Robustness (exact) ON, SABRE Unblocker OFF, Noise Model (Monte-Carlo) ON, GCam 2x Dilation Downsample OFF, Bilinear
-// Upsample Mask to Output (guide-res) OFF, Extra NxN Minimum ON with Min Window Size 5x5, Mask at Input-Frame Resolution
-// (Alg. 6) ON, Mask at Merge-Output Resolution OFF, Run operator on GPU ON, Build Guide on GPU ON. Every other algorithm
-// value is c78f4f5's app default (its TuningParams, through the same ApplyTuningParams mapping). Applied after the app's
-// own tuning, so it overrides the algorithm keys; the JPG look, DNG options and debug saves stay the app's.
+// SABRE profile: this branch runs the burst algorithm of commit 81860f1 (FuzeFrame, branch fuzeframe-c78-gcam-options)
+// in place of the Wronski et al. pipeline, with these settings fixed: Per-frame Grid Offset ON, GCam SABRE Robustness
+// (exact) ON (core/rob63s: GCam 6.3.017 SABRE's robustness passes as the native fast Metal kernels), Unblocker ON (GCam
+// 6.3's), Exact GPU Rounding OFF, GCam 6.3 Alignment (exact) ON. Every other algorithm value is 81860f1's app default
+// (its TuningParams, through the same ApplyTuningParams mapping). Applied after the app's own tuning, so it overrides the
+// algorithm keys; the JPG look, DNG options and debug saves (Save Robustness Mask) stay the app's. 12 MP = 1x, 48 MP = 2x.
 static NSDictionary<NSString *, NSNumber *> *SabreProfile() {
     static NSDictionary<NSString *, NSNumber *> *d = @{
         @"affine_flow_enabled": @NO,
         @"align_ambiguous_fallback_enabled": @NO,
-        @"align_grid_offset_enabled": @YES,
+        @"align_grid_offset_enabled": @YES,   // fixed setting
         @"align_match_14": @NO,
         @"alignment_grey_fft": @YES,
         @"alignment_tile_size": @(16),
@@ -847,28 +859,28 @@ static NSDictionary<NSString *, NSNumber *> *SabreProfile() {
         @"gcam_green_k": @(0.0f),
         @"gcam_irr_gate": @(0.5f),
         @"gcam_mult": @(1.0f),
-        @"gcam_sabre_bilinear_upscale": @NO,   // fixed setting
+        @"gcam_sabre_bilinear_upscale": @NO,
         @"gcam_sabre_boost": @(6.0f),
         @"gcam_sabre_boost_var_mult": @(25.0f),
         @"gcam_sabre_clip_point": @(1.0f),
-        @"gcam_sabre_dilate_2x": @NO,   // fixed setting
+        @"gcam_sabre_dilate_2x": @NO,
         @"gcam_sabre_dilate_deadzone": @(0.2f),
         @"gcam_sabre_dilate_div": @(2.0f),
         @"gcam_sabre_flow_bilinear": @NO,
-        @"gcam_sabre_gpu": @YES,   // fixed setting
-        @"gcam_sabre_gpu_guide": @YES,   // fixed setting
+        @"gcam_sabre_gpu": @YES,
+        @"gcam_sabre_gpu_guide": @YES,
         @"gcam_sabre_green_factor": @(3.0f),
         @"gcam_sabre_k_green": @(0.211665f),
         @"gcam_sabre_k_rgb": @(0.0898866f),
         @"gcam_sabre_kernel": @NO,
-        @"gcam_sabre_merge_res": @NO,   // fixed setting
-        @"gcam_sabre_min5x5": @YES,   // fixed setting
-        @"gcam_sabre_min_window": @(5),   // fixed setting
+        @"gcam_sabre_merge_res": @NO,
+        @"gcam_sabre_min5x5": @NO,
+        @"gcam_sabre_min_window": @(5),
         @"gcam_sabre_motion_thresh": @(0.00019236641f),
         @"gcam_sabre_mult_green": @(0.35f),
         @"gcam_sabre_mult_rgb": @(0.07f),
-        @"gcam_sabre_noise_model": @YES,   // fixed setting
-        @"gcam_sabre_raw_res": @YES,   // fixed setting
+        @"gcam_sabre_noise_model": @NO,
+        @"gcam_sabre_raw_res": @YES,
         @"gcam_sabre_rejection_only": @NO,
         @"gcam_sabre_rob_noise": @(0.0f),
         @"gcam_structure_match": @NO,
@@ -878,9 +890,13 @@ static NSDictionary<NSString *, NSNumber *> *SabreProfile() {
         @"gcam_structure_tau_strength": @(0.7f),
         @"gcam_tex_gate": @(1.5f),
         @"gcam_thresh": @(0.5f),
-        @"gcam_unblocker_enabled": @NO,   // fixed setting
+        @"gcam_unblocker_enabled": @NO,
         @"gcam_unblocker_offset": @(0.15f),
         @"gcam_unblocker_scale": @(8.0f),
+        @"gcam63_align": @YES,   // fixed setting
+        @"gcam63_rob_cpu": @NO,
+        @"gcam63_rob_exact": @NO,   // fixed setting
+        @"gcam63_unblocker": @YES,   // fixed setting
         @"global_homography_enabled": @NO,
         @"global_prealignment_choose_reference": @NO,
         @"global_prealignment_enabled": @NO,
@@ -907,7 +923,7 @@ static NSDictionary<NSString *, NSNumber *> *SabreProfile() {
         @"k_shrink": @(1.0f),
         @"k_stretch": @(3.0f),
         @"kernel_selection_linear": @YES,
-        @"kernel_tensor16": @YES,   // fixed setting
+        @"kernel_tensor16": @YES,
         @"lk_every_level_enabled": @NO,
         @"mann_enabled": @NO,
         @"mann_gate": @(1.0f),
@@ -924,7 +940,9 @@ static NSDictionary<NSString *, NSNumber *> *SabreProfile() {
         @"r_s2": @(12.0f),
         @"r_t": @(0.12f),
         @"real_rgb_guide": @NO,
+        @"blur_drop_enabled": @NO,
         @"ref_demosaic_fallback": @NO,
+        @"ref_demosaic_hard": @NO,
         @"ref_demosaic_share_hi": @(0.9f),
         @"ref_demosaic_share_lo": @(0.5f),
         @"rob_mask_nn_enabled": @NO,
@@ -1081,10 +1099,14 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
 
     std::vector<double> neutral;
     CollectNumbers(FirstValueForKeys(dng, @[@"AsShotNeutral"]), neutral);
+    cfg.has_as_shot_neutral = false;
     if (neutral.size() >= 3 && neutral[0] > 0.0 && neutral[1] > 0.0 && neutral[2] > 0.0) {
         cfg.white_balance[0] = (float)(1.0 / neutral[0]);
         cfg.white_balance[1] = (float)(1.0 / neutral[1]);
         cfg.white_balance[2] = (float)(1.0 / neutral[2]);
+        // GCam robustness (core/rob63s): the neutral itself (GCam's white-balance gains are f32(1 / neutral))
+        cfg.has_as_shot_neutral = true;
+        for (int i = 0; i < 3; ++i) cfg.as_shot_neutral[i] = neutral[(size_t)i];
     } else {
         cfg.white_balance[0] = 1.f;
         cfg.white_balance[1] = 1.f;
@@ -1224,6 +1246,14 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     const float frame_iso = FirstNumber(FirstValueForKeys(frame_exif, @[
         (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f);
     const float frame_exposure = (frame_shutter > 0.f && frame_iso > 0.f) ? frame_shutter * frame_iso : 0.f;
+    // GCam robustness (core/rob63s): the exposure time in double and the ISO as GCam 6.3 takes them
+    double frame_shutter_d = 0.0;
+    {
+        std::vector<double> v;
+        CollectNumbers(FirstValueForKeys(frame_exif, @[
+            (__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), v);
+        if (!v.empty() && std::isfinite(v[0]) && v[0] > 0.0) frame_shutter_d = v[0];
+    }
 
     float maxv = cfg.has_black_levels ? cfg.white_level : 65535.f;
     float site_black[2][2];
@@ -1286,6 +1316,22 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     const int decode_slot = frames_resident ? gpu_slot : -1;
 
     const uint8_t *base = (const uint8_t *)data.bytes;
+    // GCam robustness (core/rob63s = GCam 6.3 SABRE's robustness passes) reads the frame's own sensor values, shutter
+    // and ISO: kept beside the decoded plane (the final crop window), attached to the returned Image below
+    std::shared_ptr<const std::vector<uint16_t>> keep_dn;
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled && out_h > 0 && out_w > 0) {
+        auto v = std::make_shared<std::vector<uint16_t>>((size_t)out_h * (size_t)out_w);
+        for (int y = 0; y < out_h; ++y)
+            std::memcpy(v->data() + (size_t)y * out_w, base + (size_t)(src_y0 + y) * (size_t)bytes_per_row + (size_t)src_x0 * 2u,
+                        (size_t)out_w * 2u);
+        keep_dn = v;
+    }
+    auto attach_gcam = [&](Image &im) {
+        if (!keep_dn || im.h != out_h || im.w != out_w) return;
+        im.dn = keep_dn;
+        im.shutter_s = frame_shutter_d > 0.0 ? frame_shutter_d : (double)frame_shutter;
+        im.iso = (double)std::lround((double)frame_iso);
+    };
     if (!metal_decode_raw16_to_float(base, (size_t)data.length, h, w, bytes_per_row,
                                      flat_black, flat_denom, flat_wb,
                                      src_y0, src_x0, out_h, out_w,
@@ -1313,6 +1359,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // plane, still needs these.
     if (img.h == out_h && img.w == out_w) {
         img.exposure = frame_exposure;
+        attach_gcam(img);
         return img;
     }
 
@@ -1345,6 +1392,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         img = std::move(c);
     }
     img.exposure = frame_exposure;
+    attach_gcam(img);
     return img;
 }
 
@@ -1857,7 +1905,7 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.stream_comp_raw_from_loader = true;
 
     ApplyTuningParams(tuning, cfg);
-    ApplySabreProfile(cfg);   // the c78f4f5 algorithm with the fixed settings (SabreProfile)
+    ApplySabreProfile(cfg);   // the 81860f1 algorithm with the fixed settings (SabreProfile)
 
     // HDR mode: stack the imported DNGs with the HDR+ pipeline instead of the
     // super-resolution path, matching what the shutter does in HDR mode. Native
@@ -1924,7 +1972,20 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.num_threads = 0;
     cfg.stream_comp_raw_from_loader = true;
     ApplyTuningParams(tuning, cfg);
-    ApplySabreProfile(cfg);   // the c78f4f5 algorithm with the fixed settings (SabreProfile)
+    ApplySabreProfile(cfg);   // the 81860f1 algorithm with the fixed settings (SabreProfile)
+    // GCam robustness (core/rob63s): GCam's exposure normalisation divides every frame's ISO by the burst's lowest
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled) {
+        double mn = 0.0;
+        for (NSDictionary *frame in frames) {
+            if (![frame isKindOfClass:NSDictionary.class]) { mn = 0.0; break; }
+            NSDictionary *fx = EXIFMetadata(DictValue(frame, @"metadata"));
+            const double iso = (double)std::lround((double)FirstNumber(FirstValueForKeys(fx, @[
+                (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f));
+            if (!(iso > 0.0)) { mn = 0.0; break; }
+            mn = mn > 0.0 ? std::min(mn, iso) : iso;
+        }
+        cfg.gcam_rob_min_iso = mn;
+    }
 
     ProgressFn cb = nullptr;
     if (progress) {
@@ -1987,6 +2048,8 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     // objects behind a std::once_flag. The first thing to call it was
     // processRawFrames:, i.e. after the shutter had already been pressed.
     (void)hhsr::metal_gpu_init();
+    // GCam robustness: the fast 6.3 kernels' run-time Metal compile (once per process), off the shutter path
+    rob63s::prewarm(true);
 }
 
 // Properties for CGImageDestinationAddImage: the compression quality, plus --

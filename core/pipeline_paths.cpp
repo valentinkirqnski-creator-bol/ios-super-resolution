@@ -16,12 +16,18 @@
 #include "isa_prealign.h"
 #include "structure_map.h"
 #include "frame_gate.h"
+#include "blur_gate.h"
 #include "ref_demosaic.h"
 #include "hfnn.h"
 #include "mann.h"
 #include "fb_confidence.h"
 #include "burst_consensus.h"
 #include "cref.h"
+#include "rob63s/rob63s.h"
+#if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
+#include "rawlens_pipeline.h"
+#endif
+#include <cstdlib>
 #include "grid_offset.h"
 #if defined(__APPLE__)
 #include "metal_gpu.h"
@@ -235,11 +241,31 @@ static inline int round_away_to_int(f32 x) {
     return (int)std::lround(x);
 }
 
+// The merge reads the robustness mask bilinearly (not nearest) -- the same condition as merge.cpp accumulate_comp
+// rob_nearest (merge-res Mask8 masks are always read 1:1 and are handled as rob_is_output).
+static bool robustness_fetch_bilinear(const Config& w) {
+    return w.merge_robustness_bilinear || w.robustness_guide_res_bilinear ||
+           (w.gcam_sabre_bilinear_upscale && !w.gcam_sabre_raw_res);
+}
+
 static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
                                            int y0, int bh, float scale,
-                                           bool bayer_mode, int raw_h) {
+                                           bool bayer_mode, int raw_h, bool center = false,
+                                           bool bilinear = false, bool rob63s_fetch = false) {
     if (rows.empty()) return true;
     const int rh = (int)rows.size();
+    // GCam 6.3 robustness (Config::rob63s_mask_uv): the merge reads guide rows i0 and i0 + 1 (clamped) of the output
+    // row's fixed-point coordinate (rob63s_fetch_shared.h); the band contributes if either is active
+    if (rob63s_fetch && bayer_mode && rh == raw_h / 2) {
+        const int out_h = round_away_to_int((f32)raw_h * scale);
+        for (int local_y = 0; local_y < bh; ++local_y) {
+            const int i0 = rob63s::fetch_row(y0 + local_y, out_h);
+            if (i0 == -1000) return true;   // no fetch table: never skip
+            const int r0 = std::min(std::max(i0, 0), rh - 1), r1 = std::min(std::max(i0 + 1, 0), rh - 1);
+            if (rows[(size_t)r0] || rows[(size_t)r1]) return true;
+        }
+        return false;
+    }
     // Map the output band row to the mask row the SAME way the merge fetch does
     // (merge.cpp accumulate_comp): decided by the mask's ACTUAL resolution, not a
     // flag. A raw-resolution mask (gcam_sabre_raw_res, or the standard raw-res path)
@@ -254,11 +280,20 @@ static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
     const bool rob_is_output = (rh == out_h);
     for (int local_y = 0; local_y < bh; ++local_y) {
         const int out_y = y0 + local_y;
-        const f32 lr_y = (f32)out_y / scale;
+        // the merge's sample row (Config::merge_center_sample: the output pixel's centre)
+        const f32 lr_y = center ? ((f32)out_y + 0.5f) / scale - 0.5f : (f32)out_y / scale;
         int ry;
         if (rob_is_output)
             ry = std::min(std::max(out_y, 0), rh - 1);
-        else if (bayer_mode && !rob_is_raw)
+        else if (bilinear) {
+            // bilinear mask fetch (merge.cpp sample_robustness_bilinear): rows floor(y) and floor(y) + 1 of the
+            // clamped mask coordinate both carry weight, so the band can contribute if either is active
+            f32 my = (bayer_mode && !rob_is_raw) ? (lr_y - 0.5f) / 2.f : lr_y;
+            my = std::min(std::max(my, 0.f), (f32)(rh - 1));
+            const int r0 = (int)std::floor(my), r1 = std::min(r0 + 1, rh - 1);
+            if (rows[(size_t)r0] || rows[(size_t)r1]) return true;
+            continue;
+        } else if (bayer_mode && !rob_is_raw)
             ry = std::min(std::max(round_away_to_int((lr_y - 0.5f) / 2.f), 0), rh - 1);
         else
             ry = std::min(std::max(round_away_to_int(lr_y), 0), rh - 1);
@@ -1280,6 +1315,12 @@ static Image compute_mask_nn_consensus(const RawFrameLoaderFn& loader,
 
 } // namespace
 
+// RawLens MFSR adapter (rawlens_pipeline.cpp): the same preview sample as every other path.
+void rawlens_preview_store_sample(Image& preview, int py, int px, f32 cn0, f32 cn1, f32 cn2,
+                                  const Config& work, int nch) {
+    preview_store_sample(preview, py, px, cn0, cn1, cn2, work, nch);
+}
+
 static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoaderFn& loader_in,
                                               const Config& cfg, const std::string& dng_path,
                                               const ProgressFn& progress, int maxPreviewDim,
@@ -1316,6 +1357,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                     sat[s] = ok ? c.white_balance[col] / c.white_balance[1] : exp_ref_max[s];
                 }
                 apply_raw_gain(im, g, sat);
+                im.raw_gain = g;   // GCam robustness recovers sensor values through it when it has no copy (Image::dn)
             }
         }
         return im;
@@ -1326,6 +1368,63 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const double t_burst = prof_now_ms();
 
     Config work = cfg;
+    // GCam robustness section options: only while GCam robustness is on
+    if (!(work.robustness_enabled && work.robustness_gcam_enabled)) {
+        work.ref_demosaic_hard = false;
+        work.blur_drop_enabled = false;
+    }
+    // GCam robustness toggle = GCam 6.3.017 SABRE's exact robustness (core/rob63s). Only the robustness changes: the
+    // older GCam operator's knobs that reach the merge or the flow are pinned off (the 6.3 weight is graded on the tile
+    // flow the merge reads, nearest per tile), and gcam_sabre_raw_res keeps the frames' host pixels / the non-resident
+    // merge, which uploads the 6.3 mask with its fetch table. If rob63s cannot run on this burst, the burst fails (below).
+    work.rob63s_mask_uv = false;
+    if (work.robustness_enabled && work.robustness_gcam_enabled) {
+        work.gcam_sabre_merge_res = false;
+        work.gcam_sabre_bilinear_upscale = false;
+        work.gcam_sabre_flow_bilinear = false;
+        work.gcam_unblocker_enabled = false;
+        work.gcam_structure_match = false;
+        work.gcam_sabre_raw_res = true;
+        work.merge_robustness_bilinear = false;
+        work.robustness_guide_res_bilinear = false;
+        work.rob63s_mask_uv = true;
+    }
+    // "GCam 6.3 Alignment (exact)" (Config::gcam63_align_enabled): only with the GCam robustness (rob63s). The comparison
+    // frames' flow is then GCam 6.3's own aligner's (rob63s::align_frame) and reaches the robustness and the merge as GCam
+    // 6.3's flow texture, so everything that reads THIS app's tile flow or seeds this app's aligner is pinned off: this
+    // app's own per-frame grid offset mechanism (the 6.3 path ALWAYS applies GCam 8.4's grid jitter itself, in the 6.3
+    // aligner and the frame's flow_scale_offset: rob63s::align_frame), the flow refinements, flow consensus / FB
+    // confidence, the NN mask refiners and the global pre-alignment warps.
+#if !defined(__APPLE__)
+    // PC verification (environment variable ROB63S_INJECT_DIR): the same path, the 6.3 engine's exported flow textures
+    // in place of the aligner's output (rob63s::inject_flow)
+    if (work.rob63s_mask_uv && std::getenv("ROB63S_INJECT_DIR")) work.gcam63_align_enabled = true;
+#endif
+    if (!work.rob63s_mask_uv || !work.bayer_mode) work.gcam63_align_enabled = false;
+    if (work.gcam63_align_enabled) {
+        work.align_grid_offset_enabled = false;
+        work.affine_flow_enabled = false;
+        work.dense_flow_enabled = false;
+        work.halftile_refine_enabled = false;
+        work.feat_metric_refine_enabled = false;
+        work.flow_consensus_enabled = false;
+        work.fb_conf_enabled = false;
+        work.fb_consensus_enabled = false;
+        work.rob_mask_nn_enabled = false;
+        work.cref_enabled = false;
+        work.hfnn_enabled = false;
+        work.mann_enabled = false;
+        work.global_homography_enabled = false;
+        work.isa_prealign_enabled = false;
+        work.gyro_prealign_enabled = false;
+    }
+    // Save Reference pass: with a "Demosaic + Bicubic Reference" toggle on (hard or soft rule), the reference alone,
+    // demosaiced everywhere -- the hard rule on, and (below) the identical copy contributes no merge weight, so no
+    // pixel has comparison weight and every pixel takes the demosaic. With both toggles off, the pass is the plain
+    // merge of the reference with its copy (each colour from its own Bayer samples), as before.
+    const bool ref_pass_demosaic = work.internal_reference_pass && work.bayer_mode &&
+                                   (work.ref_demosaic_hard || work.ref_demosaic_fallback);
+    if (ref_pass_demosaic) work.ref_demosaic_hard = true;
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
@@ -1526,7 +1625,12 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                               grid_offset_supported(work));
 #endif
     // 460-main block matching circular-pads the reference before pyramid construction.
-    Image ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
+    // GCam 6.3 Alignment (exact) aligns on its own grey (core/gcam63/align) and turns off everything else that reads
+    // this one (this app's aligner, flow refiners, consensus, NN masks, global pre-alignment), so it is built only for
+    // the coarse frame gate (the full-resolution FFT grey is the burst's biggest setup cost otherwise).
+    Image ref_grey;
+    if (!work.gcam63_align_enabled || work.frame_drop_enabled)
+        ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
     debug_dump_bin("cpp_ref_grey", ref_grey.data.data(), ref_grey.data.size());
 
     prof_add_cpu("ref:grey(gpu)", prof_now_ms() - t_ref_grey);
@@ -1675,6 +1779,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         }
     }
     const int merge_ts = std::max(1, cons_ts >> halftile_levels);
+    // the merge reads the mask bilinearly: the band skip must test both rows of the bilinear pair
+    const bool rob_fetch_bilinear = robustness_fetch_bilinear(work);
     // Output dimensions are known as soon as the reference is, and the online
     // merge needs its accumulator before the first frame is analyzed.
     const int out_h = (int)std::lround(work.scale * (f32)ref_h);
@@ -1687,9 +1793,15 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         if (i != ref_index) comp_indices.push_back(i);
     }
 
+    // GCam 6.3 Alignment (exact): this app's aligner does not run; the reference pyramid is built only for the coarse
+    // frame gate
+    const bool a63 = work.gcam63_align_enabled;
     const double t_pyr = prof_now_ms();
-    Image ref_grey_padded = pad_image_circular(ref_grey, work.grey_tile_size(tile_size));
-    Pyramid ref_pyr = build_pyramid(ref_grey_padded, work.bm_factors);
+    Pyramid ref_pyr;
+    if (!a63 || work.frame_drop_enabled) {
+        Image ref_grey_padded = pad_image_circular(ref_grey, work.grey_tile_size(tile_size));
+        ref_pyr = build_pyramid(ref_grey_padded, work.bm_factors);
+    }
     prof_add_cpu("ref:pad+pyramid", prof_now_ms() - t_pyr);
     if (debug && !ref_pyr.levels.empty()) {
         // Match Python py_pyramid_0: first after pyramid[::-1] = coarsest.
@@ -1728,7 +1840,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
 #if defined(__APPLE__)
     metal_clear_ref_demosaic();
 #endif
-    if (work.ref_demosaic_fallback && work.bayer_mode) {
+    if (work.ref_demosaic_active()) {
         const double t_dm = prof_now_ms();
         const Image* src = &ref;
         Image ref_host;
@@ -1755,6 +1867,13 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             std::async(std::launch::async, [&]() { worker_qos(); return estimate_kernels(ref, work); });
         ref_stats = init_robustness(ref, work);
         ref_covs = ref_cov_fut.get();
+    }
+    // GCam robustness is GCam 6.3's (user choice "replace"): if it cannot run, the burst fails with the reason -- no
+    // other operator stands in for it.
+    if (work.rob63s_mask_uv && !ref_stats.rob63s) {
+        const std::string why = rob63s::last_error();
+        report("Error: GCam SABRE Robustness (GCam 6.3) cannot run: " + (why.empty() ? std::string("unknown reason") : why), 1.f);
+        return Image();
     }
     prof_add_cpu("ref:robustness+kernels", prof_now_ms() - t_ref_analyze);
     prof_mark_memory("ref:analyzed");
@@ -1808,6 +1927,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // instead of pushing them through DRAM once per frame. Only an explicit
     // merge_arch == 2 still asks for online.
     if (frames_resident) use_online = false;   // never both (see metal_frames_begin)
+    // Save Reference pass: no comparison frame merges, and the online accumulator is only allocated by the first
+    // comparison flush -- the banded / fused merges handle zero comparison frames.
+    if (ref_pass_demosaic) use_online = false;
     // Burst consensus scales each frame's mask AFTER every frame is aligned; online would
     // already have merged them. An explicit merge_arch == 2 keeps online (check skipped).
     if (work.fb_consensus_enabled && work.merge_arch != 2) use_online = false;
@@ -1951,6 +2073,16 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const int gate_ts = gate_on ? std::max(1, work.grey_tile_size(work.bm_tile_sizes.empty()
                                      ? tile_size : work.bm_tile_sizes.back())) : 1;
     int gate_kept = 0, gate_dropped = 0;
+    // Blurry-frame drop (Config::blur_drop_enabled, core/blur_gate.h): the reference's sharpness, once.
+    const bool blur_on = work.blur_drop_enabled && work.bayer_mode;
+    FrameSharpness blur_ref;
+    int blur_dropped = 0;
+    if (blur_on) {
+        if (ref.data.size() >= (size_t)ref.h * (size_t)ref.w) blur_ref = measure_frame_sharpness(ref, work, 1.f);
+        if (!sharpness_judgeable(blur_ref))
+            report("Blurry-frame drop: the reference has too little detail against its noise to judge; no frame dropped",
+                   0.08f);
+    }
 #if defined(__APPLE__)
     // Opened here, not at merge time, so each comparison frame can be uploaded
     // as soon as it is analyzed. set_single_acc_slot must precede begin_burst,
@@ -2082,6 +2214,43 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             }
         }
 #endif
+        // Blurry-frame drop: this frame's fine-detail energy against the reference's (core/blur_gate.h). A frame
+        // clearly blurrier than the reference (camera shake, missed focus) is not aligned or merged.
+        if (blur_on && sharpness_judgeable(blur_ref)) {
+            const double t_bl = prof_now_ms();
+            const Image* bsrc = &comp;
+            Image bhost;
+            float bgain = 1.f;
+            if (comp.data.size() >= (size_t)comp.h * (size_t)comp.w) {
+                // the gain the loader's exposure match applied to this frame (same rule as the loader)
+                if (work.exposure_match_enabled && ref.exposure > 0.f && comp.exposure > 0.f) {
+                    const float g = std::min(1.5f, std::max(0.67f, ref.exposure / comp.exposure));
+                    if (std::fabs(g - 1.f) > 0.002f) bgain = g;
+                }
+            } else {
+                bsrc = nullptr;
+#if defined(__APPLE__)
+                if (metal_fetch_host_raw(bhost) && bhost.h == comp.h && bhost.w == comp.w) bsrc = &bhost;
+#endif
+            }
+            if (bsrc) {
+                const FrameSharpness bs = measure_frame_sharpness(*bsrc, work, bgain);
+                prof_add_cpu("blur:measure", prof_now_ms() - t_bl);
+                if (bs.ok && blur_ref.rel() > 0.0) {
+                    const double rel = bs.rel() / blur_ref.rel();
+                    prof_add_cpu("blur#relative-sharpness-pct", 100.0 * rel);
+                    if (rel < (double)work.blur_drop_ratio) {
+                        ++blur_dropped;
+                        prof_add_cpu("blur#dropped", 1.0);
+                        char why[160];
+                        std::snprintf(why, sizeof(why), "Frame %d dropped: blurry (%.0f%% of the reference's sharpness)",
+                                      k + 1, 100.0 * rel);
+                        report(why, 0.08f + 0.35f * (float)(pos + 1) / std::max(1, n - 1));
+                        continue;
+                    }
+                }
+            }
+        }
         // Structure map of this frame (after the active-frame switch, see the reference).
         if (work.structure_map_save) {
             const double t_sm = prof_now_ms();
@@ -2089,7 +2258,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             prof_add_cpu("debug:structure-map", prof_now_ms() - t_sm);
         }
         const double t_comp_grey = prof_now_ms();
-        Image comp_grey = compute_grey(comp, work.bayer_mode, work.grey_method);
+        // (GCam 6.3 Alignment: the 6.3 aligner builds its own grey from the sensor values; this one only for the gate)
+        Image comp_grey = (a63 && !gate_on) ? Image() : compute_grey(comp, work.bayer_mode, work.grey_method);
         prof_add_cpu("comp:grey", prof_now_ms() - t_comp_grey);
         debug_dump_bin("cpp_mov_grey_" + std::to_string(pos),
                        comp_grey.data.data(), comp_grey.data.size());
@@ -2127,7 +2297,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             ++gate_kept;
         }
         PrealignTransform init;
-        if (prealign_inline && prealign_ref_thumb.w > 0 && comp.h > 0 && comp.w > 0) {
+        if (!a63 && prealign_inline && prealign_ref_thumb.w > 0 && comp.h > 0 && comp.w > 0) {
             // comp is already decoded and still resident -- this is the whole
             // point. Thumbnail plus the NCC search, no decode.
             const double t_pa = prof_now_ms();
@@ -2182,16 +2352,64 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // starts from zero; otherwise seed from the thumbnail pre-align.
         const bool warped = gw.warped;
         // Config::align_grid_offset_enabled: GCam's per-frame flow-grid offset (core/grid_offset.h). The reference
-        // and comparison greys are shifted by the frame's offset (edge-clamped) so the 16 px tile grid starts at a
+        // and comparison greys are shifted by the frame's offset (edge-clamped) so the tile grid starts at a
         // different place in every frame; the vectors do not change with the shift. By the frame's position among
-        // the comparison frames.
+        // the comparison frames; the offset is the table's fraction of the alignment tile (any of 8 / 16 / 32 / 64,
+        // 16 = GCam's exact values). The flow consumers index the tiles through it at that same tile size (merge_ts
+        // == tile_size here: half-tile refinement switches the offset off).
         int ao_x = 0, ao_y = 0;
-        if (grid_offset_supported(work) && !warped && tile_size == 16 && ref_grey.w == comp.w &&
-            ref_grey.h == comp.h && align_comp->w == comp.w && align_comp->h == comp.h &&
+        if (grid_offset_supported(work) && !warped && tile_size >= 8 && merge_ts == tile_size &&
+            ref_grey.w == comp.w && ref_grey.h == comp.h && align_comp->w == comp.w && align_comp->h == comp.h &&
             !ref_grey.data.empty() && align_comp->data.size() >= (size_t)comp.w * (size_t)comp.h)
-            gcam_grid_offset_raw(pos + 1, ao_x, ao_y);
+            gcam_grid_offset_raw(pos + 1, ao_x, ao_y, tile_size);
         FlowField flow;
-        if (ao_x != 0 || ao_y != 0) {
+        if (a63) {
+            // GCam 6.3 Alignment (exact): GCam 6.3's own aligner on this frame's sensor values against the reference
+            // (rob63s::align_frame), its flow texture as the FlowField the robustness and the merge read. No fallback:
+            // a frame it cannot align fails the burst with the reason.
+            std::string awhy;
+            double a_ms = 0.0;
+            bool a_ok = false;
+#if !defined(__APPLE__)
+            // PC verification only (environment variable ROB63S_INJECT_DIR): the 6.3 engine's own exported flow texture
+            // for this frame in place of the aligner's output, through the same flow_from_texture
+            if (const char* idir = std::getenv("ROB63S_INJECT_DIR"))
+                a_ok = rob63s::inject_flow(idir, k, *ref_stats.rob63s, flow, &awhy);
+            else
+#endif
+            {
+                // the frame's pixels on the host (as the GCam robustness takes them, compute_robustness)
+                const Image* asrc = &comp;
+#if defined(__APPLE__)
+                Image ahost;
+                const bool have_dn = comp.dn && comp.dn->size() == (size_t)comp.h * (size_t)comp.w;
+                if (!have_dn && comp.data.size() < (size_t)comp.h * (size_t)comp.w && metal_fetch_host_raw(ahost)) {
+                    ahost.exposure = comp.exposure;
+                    ahost.shutter_s = comp.shutter_s;
+                    ahost.iso = comp.iso;
+                    ahost.raw_gain = comp.raw_gain;
+                    asrc = &ahost;
+                }
+#endif
+                // GCam 8.4's per-frame grid jitter, always, by the frame's position among the comparison frames (8.4:
+                // frame index, base 0). PC verification only: environment variable ROB63S_JITTER0 = no jitter
+                // (GCam 6.3's own alignment exactly).
+                int jitter_index = pos + 1;
+#if !defined(__APPLE__)
+                if (std::getenv("ROB63S_JITTER0")) jitter_index = 0;
+#endif
+                a_ok = rob63s::align_frame(*asrc, *ref_stats.rob63s, work, flow, &awhy, &a_ms, jitter_index);
+            }
+            if (!a_ok) {
+                report("Error: GCam 6.3 Alignment failed on frame " + std::to_string(k + 1) + ": " +
+                           (awhy.empty() ? std::string("unknown reason") : awhy), 1.f);
+                if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
+                return Image();
+            }
+            prof_add_cpu("comp:align63", a_ms);
+            std::fprintf(stderr, "[rob63s] frame %d: GCam 6.3 alignment %.1f ms (flow texture %dx%d, fso.zw %.9g %.9g)\n",
+                         k + 1, a_ms, flow.gcam_tw, flow.gcam_th, (double)flow.gcam_fso[2], (double)flow.gcam_fso[3]);
+        } else if (ao_x != 0 || ao_y != 0) {
             auto shifted = [&](const Image& in) {
                 Image o(in.h, in.w, 1);
                 for (int y = 0; y < in.h; ++y) {
@@ -2245,10 +2463,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // raw_coordinate / tile_size and add raw pixels. Convert here, before
         // anything downstream sees it. No-op when the grey is full resolution,
         // so the FFT path is unaffected.
-        flow = flow_to_raw_tile_grid(flow, comp.h, comp.w,
-                                     comp_grey.h, comp_grey.w, cons_ts,
-                                     work.r_Mt, work.num_threads,
-                                     work.grey_tile_size(cons_ts));
+        if (!a63)   // (GCam 6.3's flow texture is already in raw px per texel)
+            flow = flow_to_raw_tile_grid(flow, comp.h, comp.w,
+                                         comp_grey.h, comp_grey.w, cons_ts,
+                                         work.r_Mt, work.num_threads,
+                                         work.grey_tile_size(cons_ts));
         // Carry the global transform (lr/raw coords) so the merge and robustness
         // compose it back: comp_pos = H * (lr + flow).
         if (gw.warped) {
@@ -2375,7 +2594,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // toggle so every other path keeps its exact flow. Done before the GPU
         // upload below so the resident merge reads the same median field, and
         // before the aligned-grey capture so the refiners see the merged flow.
-        if (work.robustness_gcam_enabled && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
+        // (Not on GCam 6.3's flow texture: its ConvertAlignment medians are in it already, and the texture is what the
+        // robustness reads.)
+        if (work.robustness_gcam_enabled && !a63 && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
             median3x3_tile_flow(flow);
         Image mask_nn_aligned_grey;
         // (The HF-artifact NN needs only this frame's warped grey -- no consensus, no pre-pass.)
@@ -2474,6 +2695,15 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                                                   &rob_accept_frac, &rob8);
             covs = cov_fut.get();
         }
+        // GCam robustness (GCam 6.3, rob63s): a frame it could not grade fails the burst (no other operator stands
+        // in). A frame without alignment contributes nothing, as on every robustness path.
+        if (work.rob63s_mask_uv && (rob.h <= 0 || rob.w <= 0) && flow.ny > 0 && flow.nx > 0) {
+            const std::string why = rob63s::last_error();
+            report("Error: GCam SABRE Robustness (GCam 6.3) failed on frame " + std::to_string(k + 1) + ": " +
+                       (why.empty() ? std::string("unknown reason") : why), 1.f);
+            if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
+            return Image();
+        }
         // Consensus refiner (Config::cref_enabled): refine the finished host mask from
         // this frame's warped grey vs the reference and the leave-one-out consensus.
         // It can RAISE the mask, so the row activity is recomputed afterwards (the merge
@@ -2542,6 +2772,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             rob_has_nonzero = false;
             prof_add_cpu("frame#discarded-unalignable", 1.0);
         }
+        // Save Reference pass: the comparison frame is the reference's own copy; it merges nothing (see the
+        // ref_demosaic_hard setup), through the same no-contribution path as a discarded frame.
+        if (ref_pass_demosaic) rob_has_nonzero = false;
         // NN mask refiner: darken the mask per the net (Config::rob_mask_nn_
         // enabled). No-op unless the mask is host-resident AND the consensus +
         // this frame's aligned grey were built (CPU/harness path); on device the
@@ -2740,7 +2973,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     if (mps_warm.valid()) mps_warm.get();
     if (pref_fut.valid()) (void)pref_fut.get(); // drain unused prefetch
 
-    if (n_comp_ok < 1) {
+    // Save Reference pass: no comparison frame merges by design (the reference alone, demosaiced).
+    if (n_comp_ok < 1 && !ref_pass_demosaic) {
         if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
         char why[256];
         std::snprintf(why, sizeof(why),
@@ -3176,7 +3410,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             for (const CachedCompMeta& meta : cached_meta) {
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode, ref_h))
+                                                    work.scale, work.bayer_mode, ref_h,
+                                                    work.merge_center_sample, rob_fetch_bilinear,
+                                                    work.rob63s_mask_uv))
                     continue;
                 if (metal_merge_has_frame(meta.index)) {
                     Image empty;
@@ -3192,7 +3428,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             for (const CachedCompFrame& fc : cached) {
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode, ref_h))
+                                                    work.scale, work.bayer_mode, ref_h,
+                                                    work.merge_center_sample, rob_fetch_bilinear,
+                                                    work.rob63s_mask_uv))
                     continue;
                 if (metal_merge_has_frame(fc.index)) {
                     Image empty;
@@ -3285,7 +3523,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             for (const CachedCompMeta& meta : cached_meta) {
                 if (!meta.rob_has_nonzero ||
                     !robustness_band_can_contribute(meta.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode, ref_h))
+                                                    work.scale, work.bayer_mode, ref_h,
+                                                    work.merge_center_sample, rob_fetch_bilinear,
+                                                    work.rob63s_mask_uv))
                     continue;
                 if (!load_streamed_comp_raw(meta.index, comp_scratch)) continue;
                 merge_comp_band(comp_scratch, meta.flow, meta.covs, meta.rob, merge_ts,
@@ -3295,7 +3535,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             for (const CachedCompFrame& fc : cached) {
                 if (!fc.rob_has_nonzero ||
                     !robustness_band_can_contribute(fc.rob_rows_nonzero, y0, bh,
-                                                    work.scale, work.bayer_mode, ref_h))
+                                                    work.scale, work.bayer_mode, ref_h,
+                                                    work.merge_center_sample, rob_fetch_bilinear,
+                                                    work.rob63s_mask_uv))
                     continue;
                 merge_comp_band(fc.comp, fc.flow, fc.covs, fc.rob, merge_ts,
                                 num_band, den_band, y0, work, fc.index, &fc.rob8);
@@ -3411,7 +3653,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
 
 Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loader_in,
                                   const Config& cfg, const std::string& dng_path,
-                                  const ProgressFn& progress, int maxPreviewDim) {
+                                  const ProgressFn& progress, int maxPreviewDim,
+                                  int* ref_index_out) {
     // <stem>_reference.dng beside the output: removed first so a file from an earlier run (imports reuse
     // one output name) is never saved with this one.
     const fs::path ref_dng = fs::path(dng_path).parent_path() /
@@ -3422,8 +3665,22 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     Config main_cfg = cfg;
     main_cfg.internal_reference_pass = false;
     int ref_index = 0;
-    Image preview = process_burst_loader_to_dng_impl(frame_count, loader_in, main_cfg, dng_path, progress,
-                                                     maxPreviewDim, &ref_index);
+    Image preview;
+#if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
+    // Config::rawlens_mfsr_enabled: the whole burst through RawLens's MFSR (core/rawlens, Vulkan via MoltenVK),
+    // reference = frame 0. If it cannot run, the standard merge below produces the DNG and the status says why.
+    if (cfg.rawlens_mfsr_enabled) {
+        std::string why;
+        preview = process_burst_rawlens_mfsr_to_dng(frame_count, loader_in, main_cfg, dng_path, progress,
+                                                    maxPreviewDim, &why);
+        if (preview.h <= 0 && progress)
+            progress("RawLens MFSR unavailable (" + why + "), using the standard merge", 0.01f);
+    }
+#endif
+    if (preview.h <= 0)
+        preview = process_burst_loader_to_dng_impl(frame_count, loader_in, main_cfg, dng_path, progress,
+                                                   maxPreviewDim, &ref_index);
+    if (ref_index_out) *ref_index_out = ref_index;
     if (preview.h <= 0 || !cfg.robustness_gcam_enabled || !cfg.gcam_save_reference) return preview;
 
     // Save Reference Frame: the reference alone through the same merge. The merge needs a comparison frame,
@@ -3450,16 +3707,29 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     return preview;
 }
 
-Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg,
+Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg_in,
                                  const std::string& dng_path, const ProgressFn& progress,
-                                 int maxPreviewDim) {
+                                 int maxPreviewDim, int* ref_index_out) {
+    // GCam robustness (core/rob63s): GCam's exposure normalisation divides every frame's ISO by the burst's lowest
+    // (cpu/shot.cpp setup_shot); the frames are decoded one at a time, so it is read from the files' EXIF up front
+    Config cfg = cfg_in;
+    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled && cfg.gcam_rob_min_iso <= 0.0) {
+        int mn = 0;
+        for (const std::string& p : paths) {
+            double t = 0.0;
+            int iso = 0;
+            if (!read_exif_exposure_iso(p, &t, &iso) || iso <= 0) { mn = 0; break; }
+            mn = mn == 0 ? iso : std::min(mn, iso);
+        }
+        cfg.gcam_rob_min_iso = (double)mn;
+    }
     return process_burst_loader_to_dng(
         (int)paths.size(),
         [&](int index, Config& work, bool is_reference, int crop_h, int crop_w) {
             if (index < 0 || index >= (int)paths.size()) return Image();
             return load_raw_frame(paths[(size_t)index], work, is_reference, crop_h, crop_w);
         },
-        cfg, dng_path, progress, maxPreviewDim);
+        cfg, dng_path, progress, maxPreviewDim, ref_index_out);
 }
 
 } // namespace hhsr

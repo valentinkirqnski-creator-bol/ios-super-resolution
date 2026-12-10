@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <vector>
+#include <memory>
 #include <string>
 #include <cmath>
 #include <algorithm>
@@ -78,6 +79,14 @@ struct Image {
     // Raw frames only: exposure from the frame's own metadata, shutter seconds x ISO (0 = unknown). Used to
     // match brightness within a burst (Config::exposure_match_enabled).
     f32 exposure = 0.f;
+    // Raw frames while GCam robustness is on (Config::robustness_gcam_enabled): the frame's own sensor values (DN,
+    // h x w, before normalisation and before any exposure gain) and its exposure time (s, the DNG's EXIF rational) /
+    // ISO -- the inputs of GCam 6.3 SABRE's robustness passes (core/rob63s). raw_gain = the exposure-match gain the
+    // loader applied (1 = none).
+    std::shared_ptr<const std::vector<uint16_t>> dn;
+    double shutter_s = 0.0;
+    double iso = 0.0;
+    f32 raw_gain = 1.f;
 
     Image() = default;
     Image(int h_, int w_, int c_ = 1) : h(h_), w(w_), c(c_), data((size_t)h_ * w_ * c_, 0.f) {}
@@ -167,6 +176,14 @@ struct FlowField {
     // [tx * ts - tile_off_x, (tx + 1) * ts - tile_off_x), i.e. the tile of raw x is floor((x + tile_off_x) / ts).
     // 0 = the plain grid.
     int tile_off_x = 0, tile_off_y = 0;
+    // GCam 6.3's own flow texture for this frame (Config::gcam63_align_enabled: rob63s::align_frame; PC verification:
+    // rob63s::inject_flow, environment variable ROB63S_INJECT_DIR): gcam_tw x gcam_th RGBA16F bits (ConvertAlignment
+    // format) and its flow_scale_offset. The GCam robustness reads it as is, and the merge (CPU and Metal) picks each
+    // output pixel's texel with GCam 6.3's merge-shader rule; dx / dy above hold the texels' vectors in raw px. Empty
+    // with this app's own alignment.
+    std::shared_ptr<const std::vector<uint16_t>> gcam_tex;
+    int gcam_tw = 0, gcam_th = 0;
+    float gcam_fso[4] = {0.f, 0.f, 0.f, 0.f};
 
     FlowField() = default;
     FlowField(int ny_, int nx_) : ny(ny_), nx(nx_),
@@ -473,7 +490,7 @@ struct Config {
     float scale = 1.0f;
     // HDR mode: route the burst through the vendored HDR+ pipeline
     // (core/hdrplus) instead of the Wronski MFSR pipeline. A different
-    // algorithm entirely â€” align + temporal/spatial merge + exposure-fusion
+    // algorithm entirely — align + temporal/spatial merge + exposure-fusion
     // finish. Forces scale = 1 (native 12 MP). The DNG holds the merged linear
     // Bayer mosaic; the JPG holds the HDR+ tone-mapped render. Off = the normal
     // super-resolution path.
@@ -1039,11 +1056,13 @@ struct Config {
     }
     int  alignment_tile_size = 0; // 0 = SNR auto; otherwise force 8/16/32/64.
     // Per-frame flow-grid offset for this app's alignment, as Google Camera 8.4 does (core/grid_offset.h): every
-    // comparison frame's 16 px tile grid starts at a different place (GCam's offset tables, in raw px), so the steps a
+    // comparison frame's tile grid starts at a different place (GCam's offset tables as a fraction of the tile, so 16 px
+    // tiles get GCam's exact raw-px offsets and 8 / 32 / 64 the same fraction of their tile), so the steps a
     // tile's motion vector leaves at tile borders average out instead of stacking into a visible break. The reference
     // and comparison greys are shifted by the frame's offset before align(); the flow carries it (FlowField::tile_off)
-    // and the merge and the standard robustness read the flow through it. Needs the full-resolution FFT grey and 16 px
-    // tiles; switches itself off when another flow reader is on (see grid_offset_supported in pipeline_paths.cpp).
+    // and the merge and both robustness paths read the flow through it. Needs the full-resolution FFT grey (any
+    // alignment tile size); switches itself off when another flow reader is on (grid_offset_supported in
+    // pipeline_paths.cpp).
     bool align_grid_offset_enabled = true;
     // Off: alignment matches d5215ec, which had no thumbnail pre-alignment pass.
     // With this false the plan stays empty, so every frame enters align() with a
@@ -1884,11 +1903,69 @@ struct Config {
     // bilinear-upsampled by the merge). NOTE: forces the non-resident merge on device
     // (metal_frames_begin refuses residency for raw-res). Requires robustness_gcam_enabled.
     bool  gcam_sabre_raw_res         = true;
+    // Output -> input geometry of the merge (all modes; not a user setting). On (default): output pixel hr sits at its
+    // centre, (hr + 0.5) / scale - 0.5 in raw pixel-centre coordinates (raw pixel j at j), the standard resampling
+    // convention: the output covers exactly the input's field of view, both borders sample 0.25 raw px inside the
+    // frame (at 2x), and every output pixel is 0.25 raw px from one raw pixel and 0.75 from the other, so the nearest
+    // read of a raw-resolution mask (and the flow tile taken from that mask pixel) is never a tie. Off: the Python /
+    // IPOL reference's hr / scale (output pixel 0 on raw pixel 0's centre): the grid sits 0.25 raw px off, odd output
+    // rows / columns at 2x land exactly between two raw pixels (ties broken toward + always), and the last output row /
+    // column samples on the frame edge, where e.g. blue has no sample in the 3x3 window (missing blue, a yellow edge).
+    // Identical at scale 1. Kept as a flag only for A/B tests.
+    bool  merge_center_sample        = true;
     // GCam path: also write <stem>_reference.dng, the reference frame alone through the same merge (same
     // kernels, robustness settings, output size and DNG encoding). Done as a second pass after the output is
     // written, with the reference fed in as both frames: the copy aligns at zero motion and lands on exactly
     // the reference's own samples, so every output pixel is the reference's value. Requires robustness_gcam_enabled.
     bool  gcam_save_reference        = false;
+    // GCam SABRE Robustness = GCam 6.3.017 SABRE's exact robustness (core/rob63s; replaces the operator above when
+    // robustness_gcam_enabled). rob63s_mask_uv: set by the pipeline when it runs -- the per-frame mask is GCam 6.3's
+    // dilated weight at guide resolution (raw / 2) and the merge reads it as GCam 6.3's merge shader does
+    // (rob63s_fetch_shared.h). Not a user setting.
+    bool  rob63s_mask_uv             = false;
+    // GCam 6.3 robustness: the unblocker (GCam's variance-loss guard on irregular-motion tiles). On = GCam 6.3 exactly
+    // (it always runs it); off = an all-zero unblocker map, so the rejection weight is GCam's operator alone
+    // (weight = min(1 - unblocker, w) = w).
+    bool  gcam63_unblocker           = true;
+    // GCam robustness: run the 6.3 passes on the EXACT GPU model (every texture fetch, sqrt, divide and exp2 emulated
+    // with the measured tables of sabre63_alu.bin: Google's run bit for bit, slow) instead of the FAST kernels (the same
+    // passes in native GPU math with float filtering, no tables; last-bit differences). Off by default (fast).
+    bool  gcam63_rob_exact           = false;
+    // Debug (Settings "Debug: GCam Robustness"): run the 6.3 passes on the CPU instead of Metal (same code; for telling a
+    // GPU problem from an input problem on the phone), and write each burst's robustness data (shot parameters, every
+    // frame's flow texture, rejection and dilated masks, exposure gains) to this folder ("" = none).
+    bool  gcam63_rob_cpu             = false;
+    std::string rob63s_dump_dir;
+    // "GCam 6.3 Alignment (exact)" (tuning key "gcam63_align"; only with the GCam robustness, robustness_gcam_enabled):
+    // the comparison frames are aligned by GCam 6.3.017 SABRE's own aligner (core/gcam63/align, rob63s::align_frame) in
+    // place of this app's: half-resolution grey from a 3x3 tent over the Bayer quad sums, 16 / 32 / 64 gray-px tiles by
+    // GCam's SNR rule (the alignment tile picker does not apply), the shot's 6.3 tile layout, and ALWAYS GCam 8.4's
+    // per-frame grid jitter (its table + rule on the 6.3 flow stride; rob63s::grid_jitter; GCam 6.3 has none). The
+    // robustness and the merge then read 6.3's flow texture as GCam 6.3 does, through each frame's flow_scale_offset;
+    // with the jitter at 0 (PC: ROB63S_JITTER0) the masks are GCam 6.3's end to end. The pipeline turns it off without
+    // the GCam robustness, and turns off the options that read this app's tile flow (its own grid offset mechanism, flow
+    // refinements, flow consensus / FB confidence, NN mask refiners, global pre-alignment). If the 6.3
+    // aligner cannot run, the burst fails with the reason (no other aligner stands in). CPU, as GCam (Halide).
+    bool  gcam63_align_enabled       = false;
+    // Resources/gcam63/sabre63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
+    std::string gcam_rob63_alu_path;
+    // The burst's lowest ISO (GCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's
+    // lower ISO. Set by the burst entry points (DNG paths, captured frames).
+    double gcam_rob_min_iso          = 0.0;
+    // The reference DNG's AsShotNeutral as its exact rationals (GCam's AwbInfo gains are f32(1 / neutral)); set by the
+    // DNG loader for the reference frame. Without it rob63s uses 1 / white_balance.
+    bool   has_as_shot_neutral       = false;
+    double as_shot_neutral[3]        = {1.0, 1.0, 1.0};
+    // "RawLens MFSR merge" (tuning key "rawlens_mfsr"): the whole burst through RawLens's own MFSR (core/rawlens,
+    // core/rawlens_pipeline.h; Vulkan via MoltenVK) in place of this app's alignment, robustness and merge: continuous
+    // B-spline motion + soft rejection, minimum kernel width 0.64 px, colour-difference reconstruction (R/B kernels
+    // 1.5x wider at 2x), RawLens app tuning. Reference = frame 0; 1x and 2x (Config::scale). The other merge options
+    // do not apply to it. If it cannot run, the standard merge produces the DNG (the status says why).
+    bool  rawlens_mfsr_enabled       = false;
+    // MFSR alignment tile size: 0 = RawLens's SNR rule (64 / 32 / 16), else 16 / 32 / 64. Not in Settings.
+    int   rawlens_mfsr_tile_size     = 0;
+    // The bundled folder of the MFSR SPIR-V modules (app bundle "spv"; core/rawlens/srp/spv).
+    std::string rawlens_spv_dir;
     // Set only by the pipeline on that second pass (no profile report, no side files). Not a tuning knob.
     bool  internal_reference_pass    = false;
     // Like gcam_sabre_raw_res, but the guide statistics are Dodgson x2 upscaled +
@@ -2077,8 +2154,23 @@ struct Config {
     bool  fb_conf_along_edges = false;
     float fb_consensus_tau_px = 0.75f;
     bool  ref_demosaic_fallback = false;
+    // GCam robustness: the reference is fully demosaiced exactly where no comparison frame contributed any merge weight
+    // (a hard rule; every other pixel keeps the plain merge). Turns the fallback above on with that rule.
+    bool  ref_demosaic_hard = false;
+    // GCam robustness: drop comparison frames that are blurrier than the reference (core/blur_gate.h): a frame whose
+    // fine-detail energy is below blur_drop_ratio x the reference's is not aligned or merged.
+    bool  blur_drop_enabled = false;
+    float blur_drop_ratio = 0.8f;
     float ref_demosaic_share_lo = 0.5f;
     float ref_demosaic_share_hi = 0.9f;
+    // How the demosaiced reference is resampled onto the output grid where the fallback applies. On (default): a
+    // clamped Catmull-Rom (bicubic) interpolation of the full-resolution demosaic at the output pixel's sample point,
+    // each channel clamped to its 2x2 neighbours (sharp, no overshoot halos). Off: weighted by the merge's own 3x3
+    // kernels, which at 2x are so narrow that each output pixel is nearly a copy of the nearest raw pixel (blocky).
+    bool  ref_demosaic_bicubic = true;
+    // The demosaic is built and used when either rule is on: the soft share rule (ref_demosaic_fallback) or the hard
+    // no-comparison-weight rule (ref_demosaic_hard). A pixel's blend toward it is the larger of the two rules' weights.
+    bool ref_demosaic_active() const { return (ref_demosaic_fallback || ref_demosaic_hard) && bayer_mode; }
     // tools/robust_nn: learned refinement R = sigmoid(logit(R0) + delta) of the
     // finished analytic mask, ~2.3k params (core/robust_nn_shared.h + _weights.h).
     // Trained on synthetic RAW bursts with exact ground-truth correspondence,
