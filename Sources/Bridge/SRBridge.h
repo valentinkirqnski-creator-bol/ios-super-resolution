@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -28,6 +29,13 @@ NS_ASSUME_NONNULL_BEGIN
             tuningParams:(NSDictionary<NSString *, NSNumber *> *)tuning
                 progress:(nullable void (^)(NSString *stage, float fraction))progress
              previewImage:(UIImage * _Nullable * _Nullable)previewOut;
+
+// Calls -[AVCapturePhotoOutput capturePhotoWithSettings:delegate:] and catches an Objective-C exception (AVFoundation
+// raises one for a settings combination the camera refuses; Swift cannot catch it and the app would end).
+// Returns nil when the request was submitted, else the exception's reason.
++ (nullable NSString *)capturePhotoCatchingException:(AVCapturePhotoOutput *)output
+                                            settings:(AVCapturePhotoSettings *)settings
+                                            delegate:(id<AVCapturePhotoCaptureDelegate>)delegate;
 
 // Night mode: how many frames to take and at which exposure time / ISO (Google Camera's Night Sight planner,
 // core/night/night_plan.h). Input keys: exposure_s, iso, target_offset_ev (the camera's auto exposure),

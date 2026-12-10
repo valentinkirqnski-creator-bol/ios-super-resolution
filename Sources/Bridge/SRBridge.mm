@@ -2040,6 +2040,18 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     return YES;
 }
 
++ (NSString *)capturePhotoCatchingException:(AVCapturePhotoOutput *)output
+                                   settings:(AVCapturePhotoSettings *)settings
+                                   delegate:(id<AVCapturePhotoCaptureDelegate>)delegate {
+    @try {
+        [output capturePhotoWithSettings:settings delegate:delegate];
+        return nil;
+    } @catch (NSException *e) {
+        NSString *why = e.reason.length ? e.reason : e.name;
+        return why.length ? why : @"capture request refused";
+    }
+}
+
 + (NSDictionary<NSString *, id> *)planNightShot:(NSDictionary<NSString *, NSNumber *> *)input
                                             why:(NSString * _Nullable * _Nullable)why {
     auto num = [&](NSString* k, double d) -> double {

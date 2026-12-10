@@ -1272,6 +1272,12 @@ struct CameraView: View {
                         .disabled(!cam.astroEnabled)
                     Text("For a tripod or a steady surface. The shutter takes long exposures for the total time and merges them as they arrive; tap the shutter again (✕) to stop early and save what was captured. Always merged at 1x (native resolution), even with 48MP selected. Optical image stabilization is on by default (cameras that support it in bracketed RAW captures). Turning it on turns Night mode off.")
                         .font(.footnote).foregroundColor(.secondary)
+                    // Crash reports of Astrophotography / Night mode shots (AstroCrashLog): one file per crash.
+                    let crashReports = AstroCrashLog.reportPaths()
+                    Text(crashReports.isEmpty
+                         ? "Crash reports: none. If the app ever crashes during an astro or Night mode shot, a report (time, error, crash log) is saved in Files › On My iPhone › FuzeFrame › Astro Crash Logs."
+                         : "Crash reports: \(crashReports.count), latest \((crashReports[0] as NSString).lastPathComponent). In Files › On My iPhone › FuzeFrame › Astro Crash Logs.")
+                        .font(.footnote).foregroundColor(crashReports.isEmpty ? .secondary : .orange)
                 }
 
                 Section(header: Text("Timer length")) {

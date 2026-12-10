@@ -572,6 +572,18 @@ final class CameraModel: NSObject, ObservableObject {
     /// Frames in the request being exposed (a bracket can hold several) and frames the camera reported OIS active for.
     private var astroInFlight = 1
     private var astroOISActive = 0
+    /// True once the shot's exposure is set and the first frame has been requested (begin in streamCaptureBegin).
+    /// Nothing is requested before: frames at the preview exposure must not enter the shot.
+    private var astroStarted = false
+    /// Frames (or requests) the camera returned with an error / without usable RAW; the shot fails after 3.
+    private var astroBadFrames = 0
+    /// Why the capture failed (shown instead of a bare "stopped before 2 frames"); guarded by astroCond.
+    private var astroFailReason = ""
+    /// uniqueIDs of this shot's capture requests (guarded by astroIDLock). The photo callbacks route by request:
+    /// a zero-shutter-lag frame that was in flight when the shutter was pressed, or a frame of an earlier shot,
+    /// is not one of these and is ignored, so it can neither become a shot frame nor start a second request chain.
+    private let astroIDLock = NSLock()
+    private var astroRequestIDs = Set<Int64>()
     private var astroRequested = 0
     private var astroPlanned = 0
     private var astroCaptureFailed = false
@@ -962,6 +974,7 @@ final class CameraModel: NSObject, ObservableObject {
             self.isAppActive = active
             // Leaving the app during an astro / Night mode shot ends the capture; what was taken is merged and saved.
             if !active && self.astroRunning {
+                AstroCrashLog.note("app left the foreground: capture stopped")
                 self.astroStopRequested = true
                 self.sessionQueue.asyncAfter(deadline: .now() + self.astroStopWait) {
                     if self.astroRunning { self.astroEndCapture() }
@@ -2052,10 +2065,19 @@ final class CameraModel: NSObject, ObservableObject {
         let tuning = makeTuningDict()
         let saveMask = tuningParams.robustness_save_mask
         let ois = astroOIS
+        AstroCrashLog.beginSession("Astrophotography", details: [
+            "Total time: \(Int(total)) s",
+            "Shutter: " + (manualShutter.map { String(format: "manual %.4f s", $0) } ?? "auto"),
+            "ISO: " + (manualISO.map { String(format: "manual %.0f", $0) } ?? "auto"),
+            "OIS: " + (ois ? "on" : "off"),
+        ].joined(separator: "\n"))
 
         sessionQueue.async(qos: .userInteractive) {
             self.pipelineBusy = true
             self.pauseZSLForProcessing()
+            // From here on a photo that is not one of the shot's requests (the zero-shutter-lag frame still in
+            // flight) is ignored instead of entering the burst path (see didFinishProcessingPhoto).
+            self.captureKind = .astro
             if self.cachedRawPixelFormat == nil {
                 self.cachedRawPixelFormat = self.photoOutput.availableRawPhotoPixelFormatTypes.first
             }
@@ -2079,7 +2101,11 @@ final class CameraModel: NSObject, ObservableObject {
             let maxS = max(CMTimeGetSeconds(d.activeFormat.maxExposureDuration), minS)
             let minISO = Double(d.activeFormat.minISO)
             let maxISO = Double(d.activeFormat.maxISO)
-            let tet = max(CMTimeGetSeconds(d.exposureDuration), minS) * max(Double(d.iso), minISO)
+            // The current exposure; an invalid CMTime (NaN) would end in Int(NaN), a crash.
+            let expNow = CMTimeGetSeconds(d.exposureDuration)
+            let isoNow = Double(d.iso)
+            let tet = (expNow.isFinite && expNow > 0 ? max(expNow, minS) : 1.0 / 30.0)
+                * (isoNow.isFinite && isoNow > 0 ? max(isoNow, minISO) : minISO)
             var e = manualShutter ?? (tet / max(minISO, 1))
             e = min(maxS, max(minS, min(e, total)))
             let iso = Float(min(maxISO, max(minISO, manualISO.map { Double($0) } ?? (tet / e))))
@@ -2110,9 +2136,23 @@ final class CameraModel: NSObject, ObservableObject {
         astroExposure = e
         astroISO = iso
         astroOISOn = ois && photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+            && photoOutput.maxBracketedCapturePhotoCount >= 1
         astroInFlight = 1
         astroOISActive = 0
+        astroStarted = false
+        astroBadFrames = 0
+        astroDeadline = .distantFuture   // set for real in begin(); never a previous shot's deadline
+        astroCond.lock()
+        astroFailReason = ""
+        astroCond.unlock()
+        astroIDLock.lock()
+        astroRequestIDs.removeAll()
+        astroIDLock.unlock()
         if ois && !astroOISOn { NSLog("OIS: lens stabilization in bracketed captures not supported on this camera") }
+        AstroCrashLog.note(String(format: "shot planned: %d frames of %.4f s at ISO %.0f, time limit %@, OIS %@ (bracket max %d)",
+                                  planned, e, iso, timeLimit.map { String(format: "%.0f s", $0) } ?? "none",
+                                  astroOISOn ? "on" : (ois ? "requested, not supported" : "off"),
+                                  photoOutput.maxBracketedCapturePhotoCount))
         captureKind = .astro
         astroRunning = true
 
@@ -2127,6 +2167,8 @@ final class CameraModel: NSObject, ObservableObject {
             started = true
             let now = Date()
             self.astroDeadline = timeLimit.map { now.addingTimeInterval($0) } ?? .distantFuture
+            self.astroStarted = true
+            AstroCrashLog.note("exposure set, capture started")
             DispatchQueue.main.async { self.astroStartTicker(at: now) }
             self.processingQueue.async {
                 self.runAstroMerge(planned: planned, outURL: outURL, scale: scale, cropZoom: cropZoom,
@@ -2141,8 +2183,7 @@ final class CameraModel: NSObject, ObservableObject {
         if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
         if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
         if d.isExposureModeSupported(.custom) {
-            d.setExposureModeCustom(duration: CMTimeMakeWithSeconds(e, preferredTimescale: 1_000_000_000),
-                                    iso: iso) { [weak self] _ in
+            d.setExposureModeCustom(duration: clampedExposure(e, d), iso: clampedISO(iso, d)) { [weak self] _ in
                 self?.sessionQueue.async { begin() }
             }
             // Same reason as lockForBurst: never start in the middle of the exposure change.
@@ -2180,10 +2221,17 @@ final class CameraModel: NSObject, ObservableObject {
         let saveMask = tuningParams.robustness_save_mask
         let gyro = nightGyroSpeed()
         let ois = nightOIS
+        AstroCrashLog.beginSession("Night mode", details: [
+            "OIS: " + (ois ? "on" : "off"),
+            "Gyro (mean over 0.5 s): " + String(format: "%.4f", gyro) + " rad/s",
+        ].joined(separator: "\n"))
 
         sessionQueue.async(qos: .userInteractive) {
             self.pipelineBusy = true
             self.pauseZSLForProcessing()
+            // From here on a photo that is not one of the shot's requests (the zero-shutter-lag frame still in
+            // flight) is ignored instead of entering the burst path (see didFinishProcessingPhoto).
+            self.captureKind = .astro
             if self.cachedRawPixelFormat == nil {
                 self.cachedRawPixelFormat = self.photoOutput.availableRawPhotoPixelFormatTypes.first
             }
@@ -2213,7 +2261,10 @@ final class CameraModel: NSObject, ObservableObject {
                 self.astroAbortBeforeStart("Night mode: " + ((why as String?) ?? "no plan"))
                 return
             }
-            if let note = plan["note"] as? String { NSLog("%@", note) }
+            if let note = plan["note"] as? String {
+                NSLog("%@", note)
+                AstroCrashLog.note(note)
+            }
             self.ensureReadyBurstDir()
             guard let dir = self.readyBurstDir else {
                 self.astroAbortBeforeStart("Could not create capture folder")
@@ -2287,7 +2338,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     /// sessionQueue: request the next frame, or end the capture.
     private func astroScheduleNext() {
-        guard astroRunning else { return }
+        guard astroRunning, astroStarted else { return }
         // A frame started in the last half exposure would run past the chosen time.
         let timeUp = astroRequested >= 2 &&
             Date().addingTimeInterval(astroExposure * 0.5) >= astroDeadline
@@ -2317,10 +2368,12 @@ final class CameraModel: NSObject, ObservableObject {
             var n = max(1, min(photoOutput.maxBracketedCapturePhotoCount, astroPlanned - astroRequested))
             let left = astroDeadline.timeIntervalSinceNow
             if left < 1e6 { n = max(1, min(n, Int(((left + 0.5 * astroExposure) / max(astroExposure, 1e-3)).rounded(.down)))) }
+            let dur = device.map { clampedExposure(astroExposure, $0) }
+                ?? CMTimeMakeWithSeconds(astroExposure, preferredTimescale: 1_000_000_000)
+            let isoB = device.map { clampedISO(astroISO, $0) } ?? astroISO
             let items: [AVCaptureBracketedStillImageSettings] = (0..<n).map { _ in
                 AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
-                    exposureDuration: CMTimeMakeWithSeconds(astroExposure, preferredTimescale: 1_000_000_000),
-                    iso: astroISO)
+                    exposureDuration: dur, iso: isoB)
             }
             let bracket = AVCapturePhotoBracketSettings(rawPixelFormatType: rawFormat,
                                                         processedFormat: nil,
@@ -2331,20 +2384,93 @@ final class CameraModel: NSObject, ObservableObject {
             bracket.isAutoStillImageStabilizationEnabled = false
             applyRawCaptureLimits(to: bracket)
             applyShutterSoundSuppression(to: bracket)
-            astroRequested += n
-            astroInFlight = n
-            photoOutput.capturePhoto(with: bracket, delegate: self)
-            return
+            if let why = astroSubmit(bracket) {
+                // The camera refused the bracket (an exception, caught in the bridge): no OIS for the rest of the
+                // shot, single frames instead.
+                NSLog("OIS bracket refused (%@); single frames without OIS", why)
+                astroOISOn = false
+            } else {
+                astroRequested += n
+                astroInFlight = n
+                return
+            }
         }
-        astroRequested += 1
-        astroInFlight = 1
         let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
         settings.flashMode = .off
         settings.photoQualityPrioritization = .speed
         settings.isAutoStillImageStabilizationEnabled = false
         applyRawCaptureLimits(to: settings)
         applyShutterSoundSuppression(to: settings)
-        photoOutput.capturePhoto(with: settings, delegate: self)
+        if let why = astroSubmit(settings) {
+            astroFail("the camera refused the capture request (\(why))")
+            astroCaptureFailed = true
+            astroEndCapture()
+            return
+        }
+        astroRequested += 1
+        astroInFlight = 1
+    }
+
+    /// sessionQueue: submits one capture request of this shot; nil when accepted, else the reason. The request's
+    /// uniqueID is registered first, so its photos route to the shot (see astroRequestIDs).
+    private func astroSubmit(_ settings: AVCapturePhotoSettings) -> String? {
+        astroIDLock.lock()
+        astroRequestIDs.insert(settings.uniqueID)
+        astroIDLock.unlock()
+        let frames = (settings as? AVCapturePhotoBracketSettings)?.bracketedSettings.count ?? 1
+        let kind = frames > 1 ? " frames (OIS bracket)" : " frame"
+        AstroCrashLog.note("request \(settings.uniqueID): \(frames)" + kind)
+        if let why = SRBridge.capturePhotoCatchingException(photoOutput, settings: settings, delegate: self) {
+            astroIDLock.lock()
+            astroRequestIDs.remove(settings.uniqueID)
+            astroIDLock.unlock()
+            AstroCrashLog.note("request refused: \(why)")
+            return why
+        }
+        return nil
+    }
+
+    private func isAstroRequest(_ id: Int64) -> Bool {
+        astroIDLock.lock()
+        defer { astroIDLock.unlock() }
+        return astroRequestIDs.contains(id)
+    }
+
+    /// Removes a finished request (didFinishCaptureFor); true if it was one of this shot's.
+    private func takeAstroRequest(_ id: Int64) -> Bool {
+        astroIDLock.lock()
+        defer { astroIDLock.unlock() }
+        return astroRequestIDs.remove(id) != nil
+    }
+
+    /// Records the first failure reason of the shot (any thread).
+    private func astroFail(_ reason: String) {
+        astroCond.lock()
+        if astroFailReason.isEmpty { astroFailReason = reason }
+        astroCond.unlock()
+        NSLog("Astro/Night capture: %@", reason)
+        AstroCrashLog.note("problem: \(reason)")
+    }
+
+    /// sessionQueue: a frame came back unusable. One bad frame is skipped; the shot ends after 3.
+    private func astroBadFrame(_ reason: String) {
+        astroBadFrames += 1
+        astroFail(reason)
+        if astroBadFrames >= 3 { astroCaptureFailed = true }
+    }
+
+    /// The exposure time as a CMTime inside the active format's range (rounding must never step outside it:
+    /// AVFoundation raises an exception for an out-of-range exposure).
+    private func clampedExposure(_ seconds: Double, _ d: AVCaptureDevice) -> CMTime {
+        let lo = d.activeFormat.minExposureDuration, hi = d.activeFormat.maxExposureDuration
+        let s = seconds.isFinite && seconds > 0 ? seconds : CMTimeGetSeconds(lo)
+        let t = CMTimeMakeWithSeconds(s, preferredTimescale: 1_000_000_000)
+        return CMTimeMinimum(CMTimeMaximum(t, lo), hi)
+    }
+
+    private func clampedISO(_ iso: Float, _ d: AVCaptureDevice) -> Float {
+        let lo = d.activeFormat.minISO, hi = d.activeFormat.maxISO
+        return iso.isFinite ? min(hi, max(lo, iso)) : lo
     }
 
     /// How long a forced end waits for the request being exposed (all of its frames) before giving up on it.
@@ -2359,6 +2485,8 @@ final class CameraModel: NSObject, ObservableObject {
         let taken = astroDelivered
         astroCond.unlock()
         if astroOISOn { NSLog("OIS active on %d/%d frames", astroOISActive, taken) }
+        let endFlags = (astroStopRequested ? ", stopped" : "") + (astroCaptureFailed ? ", failed" : "")
+        AstroCrashLog.note("capture ended: \(taken) frames" + endFlags)
         // UI first, so anything the merge thread posts after seeing astroEnded comes later on the main queue.
         DispatchQueue.main.async {
             self.astroStopTicker()
@@ -2377,6 +2505,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func astroAbortBeforeStart(_ message: String) {
+        AstroCrashLog.endSession("not started: \(message)")
         resumeZSLAfterProcessing()
         DispatchQueue.main.async {
             self.astroStopTicker()
@@ -2392,8 +2521,13 @@ final class CameraModel: NSObject, ObservableObject {
 
     /// Photo callback for an astro frame: written to disk and handed to the merge.
     private func handleAstroPhoto(_ photo: AVCapturePhoto, error: Error?) {
-        guard error == nil, photo.isRawPhoto, let dir = burstDir else {
-            sessionQueue.async { self.astroCaptureFailed = true }
+        if let error {
+            let why = "camera error: \(error.localizedDescription)"
+            sessionQueue.async { self.astroBadFrame(why) }
+            return
+        }
+        guard photo.isRawPhoto, let dir = burstDir else {
+            sessionQueue.async { self.astroBadFrame("the camera delivered a frame without RAW data") }
             return
         }
         astroCond.lock()
@@ -2406,7 +2540,7 @@ final class CameraModel: NSObject, ObservableObject {
         let frame = autoreleasepool { rawFrameDictionary(from: photo, writingTo: url) }
         guard let frame else {
             try? FileManager.default.removeItem(at: url)
-            sessionQueue.async { self.astroCaptureFailed = true }
+            sessionQueue.async { self.astroBadFrame("a RAW frame could not be read or saved") }
             return
         }
         astroCond.lock()
@@ -2419,6 +2553,8 @@ final class CameraModel: NSObject, ObservableObject {
         astroDelivered = idx + 1
         astroCond.broadcast()
         astroCond.unlock()
+        let oisNote = photo.lensStabilizationStatus == .active ? " (OIS active)" : ""
+        AstroCrashLog.note("frame \(idx) captured" + oisNote)
         DispatchQueue.main.async {
             self.astroFramesTaken = idx + 1
             self.nightLastFrameDate = Date()
@@ -2446,13 +2582,21 @@ final class CameraModel: NSObject, ObservableObject {
                                tuning: [String: NSNumber], saveMask: Bool, burstDir: URL) {
         lastPipelineError = ""
         var preview: UIImage?
+        let stageLock = NSLock()
+        var lastStage = ""
         let progressBlock: (String, Float) -> Void = { [weak self] stage, frac in
+            stageLock.lock()
+            let changed = stage != lastStage
+            if changed { lastStage = stage }
+            stageLock.unlock()
+            if changed { AstroCrashLog.note("merge: \(stage)") }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.progress = 0.15 + frac * 0.85
                 if stage.hasPrefix("Error") { self.lastPipelineError = stage }
             }
         }
+        AstroCrashLog.note("merge started (\(planned) frames planned)")
         let ok = SRBridge.processRawFrameStream(
             planned,
             provider: { [weak self] idx in self?.astroWaitFrame(idx) },
@@ -2481,6 +2625,8 @@ final class CameraModel: NSObject, ObservableObject {
         }
         astroFrames.removeAll()
         astroCond.unlock()
+        let mergeResult = ok ? "ok" : "failure"
+        AstroCrashLog.note("merge returned \(mergeResult) with \(taken) frames captured; saving")
 
         if ok && taken >= 2 {
             let mask = URL(fileURLWithPath: outURL.deletingPathExtension().path + "_robustness.pgm")
@@ -2490,9 +2636,17 @@ final class CameraModel: NSObject, ObservableObject {
             removeBurstDir(burstDir)
             self.burstDir = nil
             let mode = streamIsNight ? "Night mode" : "Astrophotography"
-            finish(success: false,
-                   message: taken < 2 ? "\(mode): stopped before 2 frames were captured"
-                                      : (lastPipelineError.isEmpty ? "\(mode) merge failed" : lastPipelineError))
+            astroCond.lock()
+            let reason = astroFailReason
+            astroCond.unlock()
+            let message: String
+            if taken < 2 {
+                message = "\(mode): only \(taken) frame\(taken == 1 ? "" : "s") captured"
+                    + (reason.isEmpty ? (lastPipelineError.isEmpty ? "" : " (\(lastPipelineError))") : " (\(reason))")
+            } else {
+                message = lastPipelineError.isEmpty ? "\(mode) merge failed" : lastPipelineError
+            }
+            finish(success: false, message: message)
         }
     }
 
@@ -3203,6 +3357,8 @@ final class CameraModel: NSObject, ObservableObject {
     private var lastPipelineError = ""
 
     private func finish(success: Bool, message: String) {
+        // An astro / Night mode shot ends here (saved or failed): no crash, so its crash-log session is dropped.
+        AstroCrashLog.endSession(success ? "saved" : "failed: " + message)
         // The picker opened a security scope on each imported file; release it
         // now that the pipeline is done reading them.
         for url in importedDNGs { url.stopAccessingSecurityScopedResource() }
@@ -3246,14 +3402,18 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput,
                      didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
+        // Astro / Night mode frames are routed by request, not by captureKind (see astroRequestIDs).
+        if isAstroRequest(photo.resolvedSettings.uniqueID) {
+            handleAstroPhoto(photo, error: error)
+            return
+        }
         if captureKind == .zsl {
             handleZSLPhoto(photo, error: error)
             return
         }
-        if captureKind == .astro {
-            handleAstroPhoto(photo, error: error)
-            return
-        }
+        // Not this shot's request during an astro / Night mode shot (e.g. the zero-shutter-lag frame that was in
+        // flight when the shutter was pressed): ignored.
+        if captureKind == .astro { return }
 
         if let error = error {
             abortBurst("Capture error: \(error.localizedDescription)")
@@ -3361,11 +3521,12 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                      didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
         sessionQueue.async {
-            if self.captureKind == .astro {
-                if error != nil { self.astroCaptureFailed = true }
+            if self.takeAstroRequest(resolvedSettings.uniqueID) {
+                if let error { self.astroBadFrame("capture error: \(error.localizedDescription)") }
                 self.astroScheduleNext()
                 return
             }
+            if self.captureKind == .astro { return }   // a stray request (see didFinishProcessingPhoto)
             if self.captureKind == .burst {
                 if error == nil, self.capturesRequested < self.currentBurstTotal {
                     _ = self.captureNextRaw(isZSL: false)
