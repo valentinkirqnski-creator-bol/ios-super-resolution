@@ -1387,7 +1387,16 @@ struct CameraView: View {
                 }
                 Slider(value: $cam.lowLightNR, in: 0.0...1.0, step: 0.01)
             }
-            Text("How strongly the Night Sight (and astro) finishing denoises: GCam's luma and chroma denoisers are told the noise is this fraction of what it really is. 1 = Google's own Night Sight denoise (smooth, but fine texture and detail are smeared away on noisy shots); 0 = no denoising at all. Default 0.05: almost none, so texture and fine detail stay and the image keeps a fine grain. Everything else in the Night Sight chain is unchanged.")
+            Text("How strongly the Night Sight (and astro) finishing denoises: GCam's luma and chroma denoisers are told the noise is this fraction of what it really is. 1 = Google's own Night Sight denoise (smooth, but fine texture and detail are smeared away on noisy shots); 0 = no denoising at all. Default 0.05: almost none, so texture and fine detail stay and the image keeps a fine grain. Applies to both the GCam 8.4 and the GCam 7.1 finishing, including the astro sky denoise. Everything else in the Night Sight chain is unchanged.")
+                .font(.footnote).foregroundColor(.secondary)
+            Picker("Alignment Tile", selection: $cam.lowLightAlignTile) {
+                Text("GCam auto").tag(0)
+                Text("16").tag(16)
+                Text("32").tag(32)
+                Text("64").tag(64)
+            }
+            .pickerStyle(.menu)
+            Text("Tile size of the frame alignment in Night Sight and Astrophotography. Default 64: larger tiles align noisy night frames more robustly (less noise mistaken for motion). GCam auto: Google's own rule from the base frame's signal-to-noise ratio (16 above SNR 2.7, 64 between 0.5 and 2.7, 32 below), which picks 16 for most night shots.")
                 .font(.footnote).foregroundColor(.secondary)
             Toggle("Astrophotography", isOn: $cam.astroMode)
             Text("Forces Google Camera 8.4's astrophotography on (turns Night Sight on): while this is on, EVERY shot is an astro shot, handheld or on a tripod, dark or bright (the viewfinder shows \"Astro on\"). Google Camera itself only takes one after about 2 seconds steady on a tripod in a dark scene; that gate is skipped here, so use a tripod or a steady surface. Google's tripod plan, with one change: Google limits each frame to 1/3 s, here frames are as long as this camera allows (1 s on iPhone 15) and the total exposure Google's plan wants is taken as more frames, up to 4 minutes, merged one by one as they arrive. A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening, sky denoising). Needs the imported Google Camera 8.4 library.")
@@ -1401,15 +1410,19 @@ struct CameraView: View {
             .disabled(!cam.astroMode)
             Text("How long an astro shot captures. Auto: Google's tripod plan decides (up to 4 minutes). A fixed time keeps the exposure of each frame Google's plan chose and takes as many frames as fit in that time. Cancel still stops early and keeps what was merged.")
                 .font(.footnote).foregroundColor(.secondary)
-            Toggle("Astro: Shoot at Max ISO", isOn: $cam.astroMaxISO)
+            Toggle("Astro: Longest Shutter + Max ISO", isOn: $cam.astroMaxAll)
                 .disabled(!cam.astroMode)
+            Text("Astrophotography only: every astro frame uses this camera's longest shutter speed (1 s on iPhone 15) at its highest ISO, whatever the light. The number of frames keeps the total time Google's plan wanted, or Astro: Total time when you set one. For a dark sky on a tripod; anything brighter than starlight will clip. Overrides Shoot at Max ISO.")
+                .font(.footnote).foregroundColor(.secondary)
+            Toggle("Astro: Shoot at Max ISO", isOn: $cam.astroMaxISO)
+                .disabled(!cam.astroMode || cam.astroMaxAll)
             Text("Astrophotography only: every astro frame is captured at this camera's highest ISO instead of the ISO Google's plan chose. The exposure time of each frame and the number of frames stay as planned, so each frame is brighter and the sensor's read noise matters less (Google's plan keeps astro frames at a low ISO, which on an iPhone leaves a dark, noisy RAW); stars and bright lights clip sooner. Best under a dark sky.")
                 .font(.footnote).foregroundColor(.secondary)
             Picker("Night Sight Finishing", selection: $cam.lowLightFinishing) {
                 ForEach(LowLightFinishing.allCases) { f in Text(f.label).tag(f) }
             }
             .pickerStyle(.menu)
-            Text("Which Google Camera finishing turns the Night Sight and astro merge into the JPEG; the merge itself is GCam 8.4's either way. GCam 7.1 (default): Google Camera 7.1.015's own Night Sight finishing, byte for byte: its white balance, night auto-exposure, denoising, tone mapping, dehaze, sky segmentation and sky darkening (7.1 does its sky processing on every Night Sight shot, not only astro), JPEG quality 95. The Night Sight Noise Reduction slider does not apply to it: Google's own denoising is used. Needs the Google Camera 7.1 library below; without it GCam 8.4's finishing is used. GCam 8.4: Google Camera 8.4.167's Night Sight finishing, as before.")
+            Text("Which Google Camera finishing turns the Night Sight and astro merge into the JPEG; the merge itself is GCam 8.4's either way. GCam 7.1 (default): Google Camera 7.1.015's own Night Sight finishing, byte for byte: its white balance, night auto-exposure, denoising, tone mapping, dehaze, sky segmentation and sky darkening (7.1 does its sky processing on every Night Sight shot, not only astro), JPEG quality 95. The Night Sight Noise Reduction slider applies to it as well (at 1 it is Google's own denoising, byte for byte). Needs the Google Camera 7.1 library below; without it GCam 8.4's finishing is used. GCam 8.4: Google Camera 8.4.167's Night Sight finishing, as before.")
                 .font(.footnote).foregroundColor(.secondary)
             if cam.lowLightFinishing == .v71 && !rcam71LibraryOK {
                 Text("GCam 7.1 finishing needs the Google Camera 7.1 library: import it below. Until then Night Sight shots use GCam 8.4's finishing.")

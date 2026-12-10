@@ -296,9 +296,10 @@ void merge_log(LowLightResult& res, const mfm84::EngineResult& er, const char* k
     res.preview = er.preview;
     res.PW = er.PW;
     res.PH = er.PH;
-    logf(res, "[merge] GCam 8.4 SABRE (%s): %d frames %dx%d, SNR %.3f (force RGB reference colour: %s), align tile %d, "
-              "%.1f s; GPU self-check %lld/%lld differing",
-         kind, er.frames, er.OW, er.OH, er.snr, er.snr <= 10.0f ? "yes" : "no", er.align_tile, er.seconds, er.verify_mismatch,
+    logf(res, "[merge] GCam 8.4 SABRE (%s): %d frames %dx%d, SNR %.3f (force RGB reference colour: %s), align tile %d "
+              "(GCam's curve: %d), %.1f s; GPU self-check %lld/%lld differing",
+         kind, er.frames, er.OW, er.OH, er.snr, er.snr <= 10.0f ? "yes" : "no", er.align_tile, er.align_tile_rcam, er.seconds,
+         er.verify_mismatch,
          er.verify_checked);
 }
 
@@ -317,6 +318,7 @@ bool run_chain(std::vector<mfm84::RawFrame>& frames, const std::vector<std::stri
         eo.alu_path = opt.alu_path;
         eo.mode = mfm84::Mode::X1;
         eo.max_frames = (int)P.mf.size();
+        eo.align_tile = opt.align_tile;
         eo.frame_selection = false;      // done above (ux_mode 4); the frames are in merge order
         eo.keep_rgb = true;
         eo.dng_path = opt.dng_path;
@@ -452,6 +454,7 @@ bool LowLightStream::begin_frames(std::vector<mfm84::RawFrame>& frames, const st
     so.alu_path = opt.alu_path;
     // RCam's N-dependent values: the frames RCam's selection kept + every frame still to come
     so.planned_frames = (int)I.P.mf.size() + (planned_total - prefix_n);
+    so.align_tile = opt.align_tile;
     int min_iso = I.P.mf[0].iso;
     for (auto& f : I.P.mf) min_iso = std::min(min_iso, f.iso);
     so.min_iso = min_iso;

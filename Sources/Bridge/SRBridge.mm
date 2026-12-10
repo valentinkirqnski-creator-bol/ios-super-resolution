@@ -1457,6 +1457,14 @@ static float LowLightNR() {
     return std::isfinite(d) ? (float)std::min(1.0, std::max(0.0, d)) : 0.05f;
 }
 
+// Settings > Night Sight > Alignment Tile (CameraModel.lowLightAlignTile, UserDefaults "lowlight_align_tile"; NOT
+// RCam): the Night Sight / Astrophotography merge's alignment tile, 64 by default; 0 = RCam's SNR curve.
+static int LowLightAlignTile() {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"lowlight_align_tile"];
+    const int t = [v isKindOfClass:NSNumber.class] ? [(NSNumber *)v intValue] : 64;
+    return (t == 0 || t == 16 || t == 32 || t == 64) ? t : 64;
+}
+
 static void NightCaptureOptions(NSDictionary *frame0, const hhsr::LowLightFrame &nf0, hhsr::LowLightOptions &o) {
     // capture metadata: Exif of the JPEG, IFD0 tags of the DNG (no source DNG for captured frames)
     Config cfg;
@@ -1799,6 +1807,7 @@ static bool AstroStart() {
     o.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
     o.software = "FuzeFrame Night Sight (GCam 8.4.167 Night Sight replica: planner, frame selection, AWB, hot pixels, SABRE)";
     o.nr_luma = o.nr_chroma = LowLightNR();
+    o.align_tile = LowLightAlignTile();   // Settings > Night Sight > Alignment Tile (default 64)
     o.lib71_path = LowLightFinish71Lib();   // RCam 7.1 finishing (Settings > Low Light > Finishing)
     o.make_device = [](std::string *why) { return mfm84::make_metal_device(why); };
     if (progress) {
@@ -1866,6 +1875,7 @@ static bool AstroStart() {
     A.opt.alu_path = alu.UTF8String;
     A.opt.sky = true;   // RCam's sky processing (SegmentSky, DarkenSky, sky denoise) in the Low Light finishing
     A.opt.nr_luma = A.opt.nr_chroma = LowLightNR();
+    A.opt.align_tile = LowLightAlignTile();   // Settings > Night Sight > Alignment Tile (default 64)
     A.opt.lib71_path = LowLightFinish71Lib();   // RCam 7.1 finishing (Settings > Low Light > Finishing)
     A.opt.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
     A.opt.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();

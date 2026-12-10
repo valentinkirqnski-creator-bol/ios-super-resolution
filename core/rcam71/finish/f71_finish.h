@@ -44,6 +44,9 @@ struct NightShot71 {
     bool sky = true;                           // FinishShot: ux_mode 4 && optimize_sky && enable_sky_optimization
     int jpeg_quality = 95;
     std::string device = "blueline";
+    // FuzeFrame noise reduction (NOT GCam; Settings "Night Sight Noise Reduction"): LumaDenoise / ChromaDenoise (and
+    // the sky luma denoise) are told the noise is this fraction of GCam's model. 1 = GCam 7.1's own (byte-identical).
+    float nr_luma = 1.0f, nr_chroma = 1.0f;
 };
 
 struct NightInfo71 {

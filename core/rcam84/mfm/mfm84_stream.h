@@ -38,6 +38,7 @@ struct StreamOptions84 {
     bool keep_rgb = true;          // EngineResult::rgb (the finishing's input)
     int verify_stride = 4099;      // GPU self-check stride (0 = off), as EngineOptions::verify_stride
     int preview_max_side = 1024;
+    int align_tile = 0;            // alignment tile size: 0 = RCam's SNR curve (exact), else forced 16 / 32 / 64
     std::function<void(const std::string &, float)> progress;
 };
 

@@ -81,6 +81,7 @@ struct StreamMerge84::Impl {
     RawFrame base_meta;                 // the base frame's metadata (no pixels)
     int SW = 0, SH = 0, W = 0, H = 0, GW = 0, GH = 0, QW = 0, QH = 0, OW = 0, OH = 0, tw = 0, th = 0, bayer = 2;
     int min_iso = 0, NF = 0;            // frames merged so far
+    int align_tile_rcam = 0;            // RCam's own alignment tile for this shot (before StreamOptions84::align_tile)
     RobustnessValues84 RV;
     float inv_div = 0.5f;
     rcam84::ResolveTuning rtun;
@@ -323,6 +324,9 @@ bool StreamMerge84::begin(RawFrame &base, const StreamOptions84 &opt, std::strin
     }
     if (LIB.bad) return I.fail(why, "libgcastartup.so: " + LIB.bad_what);
     Shot84 &s = I.s;
+    // alignment tile size: RCam's SNR curve, or forced 16 / 32 / 64 (as EngineOptions::align_tile in the batch engine)
+    I.align_tile_rcam = s.align_tile;
+    if (opt.align_tile == 16 || opt.align_tile == 32 || opt.align_tile == 64) s.align_tile = opt.align_tile;
     // the base frame's exposure product with the stream's min ISO (setup_shot84 used the min over its N stand-ins)
     s.X[0] = shot84_exposure_product(base, I.min_iso);
     shot84_frame(s, base, base, 0);
@@ -677,7 +681,7 @@ bool StreamMerge84::finish(EngineResult &res, std::string *why) {
     res.sensor_w = I.SW; res.sensor_h = I.SH; res.bayer = I.bayer;
     res.msl = s.msl; res.snr = s.snr;
     for (int i = 0; i < 4; ++i) { res.wb[i] = s.wb[i]; res.rectA[i] = s.rectA[i]; res.rectB[i] = s.rectB[i]; }
-    res.align_tile = s.align_tile; res.align_tile_rcam = s.align_tile; res.merge_tile = s.merge_tile;
+    res.align_tile = s.align_tile; res.align_tile_rcam = I.align_tile_rcam; res.merge_tile = s.merge_tile;
     res.weight_scale = I.RV.weight_scale;
     res.rob = I.RV;
     res.base_index = 0;

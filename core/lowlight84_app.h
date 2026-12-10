@@ -69,9 +69,12 @@ struct LowLightOptions {
     // RCam 7.1.015's finishing instead of 8.4's (Settings > Low Light > Finishing "RCam 7.1", the default once the
     // 7.1 library is imported; core/rcam71_jpeg.h): the imported 7.1 libgcastartup.so, "" = the RCam 8.4 Low Light
     // finishing above. The merge and everything before it stay RCam 8.4's. 7.1 runs its sky stages in both modes
-    // (`sky` is the 8.4 switch) and its own denoise (nr_luma / nr_chroma unused). When 7.1 cannot run on a shot the
+    // (`sky` is the 8.4 switch); nr_luma / nr_chroma scale its denoisers the same way (1 = 7.1's own). When 7.1 cannot run on a shot the
     // 8.4 finishing runs instead and LowLightResult::finish71_fallback says why.
     std::string lib71_path;
+    // Alignment tile size of the merge (NOT RCam; Settings > Night Sight > Alignment Tile): 0 = RCam's SNR curve
+    // (16 above SNR 2.7, 64 from 0.5 to 2.7, 32 below), else forced 16 / 32 / 64 (batch and streaming merge).
+    int align_tile = 0;
     // TEST (lowlight84_run_dngs): the Astrophotography path (LowLightStream) on the DNGs: the first prefix_frames
     // start the stream, the others arrive one by one
     bool streaming = false;

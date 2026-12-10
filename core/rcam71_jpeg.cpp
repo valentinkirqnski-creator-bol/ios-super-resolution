@@ -58,6 +58,8 @@ bool rcam71_lowlight_jpeg(const std::string& lib71_path, const f84::ShotMeta& me
     s.sky = sky;
     s.jpeg_quality = 95;
     s.device = "blueline";
+    s.nr_luma = meta.nr_luma;       // Settings > Night Sight Noise Reduction (1 = GCam 7.1's own denoise)
+    s.nr_chroma = meta.nr_chroma;
 
     f71::NightInfo71 info;
     if (!f71::night71_to_jpeg(lib, s, &jpeg, &err, &info)) {

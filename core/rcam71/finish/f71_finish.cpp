@@ -318,6 +318,13 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     tab::StageArgs A;
     if (!tab::build_process_raw_args(lib, F, &A, &e)) return fail(err, "ProcessRaw params: " + e);
     if (A.resample) return fail(err, "BilinearDownsample path (output smaller than the merge) is not reproduced");
+    // FuzeFrame noise reduction strength (NightShot71::nr_luma / nr_chroma; 1 = GCam's own): the denoisers' noise
+    // variances scaled, as the 8.4 finishing does (f84_params_glue)
+    if (in.nr_luma != 1.0f) { A.luma_shot *= in.nr_luma; A.luma_read *= in.nr_luma; }
+    if (in.nr_chroma != 1.0f) {
+        for (float& v : A.chroma_shot) v *= in.nr_chroma;
+        for (float& v : A.chroma_read) v *= in.nr_chroma;
+    }
     inf.n_exp = A.n_exp;
     inf.ms_params = ms_since(t0);
     const auto t1 = Clock::now();

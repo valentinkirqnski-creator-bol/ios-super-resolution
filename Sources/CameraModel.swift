@@ -1109,6 +1109,21 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var astroMaxISO: Bool = UserDefaults.standard.bool(forKey: "astro_max_iso") {
         didSet { UserDefaults.standard.set(astroMaxISO, forKey: "astro_max_iso") }
     }
+    /// Alignment tile size of the Night Sight / Astrophotography merge (Settings > Night Sight > "Alignment Tile", key
+    /// "lowlight_align_tile", default 64; NOT RCam): 0 = GCam's SNR curve (16 above SNR 2.7, 64 from 0.5 to 2.7,
+    /// 32 below), else 16 / 32 / 64. Read by the bridge (SRBridge LowLightAlignTile).
+    @Published var lowLightAlignTile: Int = {
+        let v = UserDefaults.standard.object(forKey: "lowlight_align_tile") as? Int ?? 64
+        return [0, 16, 32, 64].contains(v) ? v : 64
+    }() {
+        didSet { UserDefaults.standard.set(lowLightAlignTile, forKey: "lowlight_align_tile") }
+    }
+    /// Astrophotography at the camera's limits (Settings > Night Sight > "Astro: Longest Shutter + Max ISO", key
+    /// "astro_max_all", default off; NOT RCam): every astro frame at activeFormat.maxExposureDuration and maxISO; the
+    /// frame count keeps the plan's total exposure time (or Astro: Total time when set).
+    @Published var astroMaxAll: Bool = UserDefaults.standard.bool(forKey: "astro_max_all") {
+        didSet { UserDefaults.standard.set(astroMaxAll, forKey: "astro_max_all") }
+    }
     /// Astrophotography total capture time (Settings > Night Sight > "Astro: Total time", key "astro_total_seconds";
     /// NOT RCam): 0 = Auto (Google's tripod plan decides, up to 4 min); else the frames keep the planned exposure and
     /// their number is this time / that exposure (at least 2).
@@ -3938,7 +3953,20 @@ extension CameraModel {
             return
         }
         nightPlanNote = (plan["note"] as? String) ?? ""
-        if nightAstro && UserDefaults.standard.bool(forKey: "astro_max_iso"), let d = device {
+        if nightAstro && UserDefaults.standard.bool(forKey: "astro_max_all"), let d = device {
+            // Settings > Astro: Longest Shutter + Max ISO: every frame at the camera's longest exposure and highest ISO,
+            // as many frames as the plan's total exposure time (Astro: Total time below overrides the count)
+            let maxE = CMTimeGetSeconds(d.activeFormat.maxExposureDuration)
+            let maxISO = d.activeFormat.maxISO
+            if maxE.isFinite, maxE > 0, maxISO > 0 {
+                let plannedSeconds = frames.reduce(0.0) { $0 + $1.exposure }
+                let count = max(2, Int((plannedSeconds / maxE).rounded(.up)))
+                let planned = frames.count
+                frames = Array(repeating: (exposure: maxE, iso: maxISO), count: count)
+                nightPlanNote += String(format: " \u{00B7} longest shutter + max ISO: %d x %.2f s at ISO %.0f (planned %d frames)",
+                                        count, maxE, maxISO, planned)
+            }
+        } else if nightAstro && UserDefaults.standard.bool(forKey: "astro_max_iso"), let d = device {
             // Settings > Astro: Shoot at Max ISO: the planned exposures and frame count, every frame at the highest ISO
             let maxISO = d.activeFormat.maxISO
             if maxISO > 0 {
