@@ -25,7 +25,7 @@ if __name__ == "__main__":
     R, hp, z = x[:, 0], x[:, 4], x[:, NF]
     det = np.abs(hp) > 0.1
     print("crops", len(a), "variant counts", np.bincount(var))
-    for v, name in ((0, "Alg.6/Wronski"), (1, "GCam")):
+    for v, name in ((0, "Alg.6/Wronski"), (1, "RCam")):
         m = var == v
         Rv, zv, dv = R[m], z[m], det[m]
         bad = zv > 4

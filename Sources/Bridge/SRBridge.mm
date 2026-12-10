@@ -20,10 +20,10 @@
 #include "core/finish_hdr.h"
 #include "core/dng_writer.h"
 #include "core/parallel.h"
-#include "core/gcam84_jpeg.h"
-#include "core/gcam84/sabre/sabre84_libimport.h"
-#include "core/gcam84/sabre/sabre84_metal.h"
-#include "core/nightsight84_app.h"
+#include "core/rcam84_jpeg.h"
+#include "core/rcam84/mfm/mfm84_libimport.h"
+#include "core/rcam84/mfm/mfm84_metal.h"
+#include "core/lowlight84_app.h"
 #include "core/rob63s/rob63s.h"
 
 using namespace hhsr;
@@ -666,54 +666,54 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"motion_geom_reject_enabled"])
         cfg.motion_geom_reject_enabled = tuning[@"motion_geom_reject_enabled"].boolValue;
     if (tuning[@"robustness_gcam_enabled"])
-        cfg.robustness_gcam_enabled = tuning[@"robustness_gcam_enabled"].boolValue;
-    if (tuning[@"gcam_mult"])       cfg.gcam_mult = tuning[@"gcam_mult"].floatValue;
-    if (tuning[@"gcam_thresh"])     cfg.gcam_thresh = tuning[@"gcam_thresh"].floatValue;
-    if (tuning[@"gcam_boost"])      cfg.gcam_boost = tuning[@"gcam_boost"].floatValue;
-    if (tuning[@"gcam_tex_gate"])   cfg.gcam_tex_gate = tuning[@"gcam_tex_gate"].floatValue;
-    if (tuning[@"gcam_irr_gate"])   cfg.gcam_irr_gate = tuning[@"gcam_irr_gate"].floatValue;
-    if (tuning[@"gcam_green_k"])    cfg.gcam_green_k = tuning[@"gcam_green_k"].floatValue;
-    if (tuning[@"gcam_dilate_soft"]) cfg.gcam_dilate_soft = tuning[@"gcam_dilate_soft"].floatValue;
-    if (tuning[@"gcam_filter_var_scale"]) cfg.gcam_filter_var_scale = tuning[@"gcam_filter_var_scale"].floatValue;
-    // GCam SABRE exact path (active whenever robustness_gcam_enabled).
-    if (tuning[@"gcam_sabre_green_factor"])   cfg.gcam_sabre_green_factor = tuning[@"gcam_sabre_green_factor"].floatValue;
-    if (tuning[@"gcam_sabre_clip_point"])     cfg.gcam_sabre_clip_point = tuning[@"gcam_sabre_clip_point"].floatValue;
-    if (tuning[@"gcam_sabre_k_rgb"])          cfg.gcam_sabre_k_rgb = tuning[@"gcam_sabre_k_rgb"].floatValue;
-    if (tuning[@"gcam_sabre_k_green"])        cfg.gcam_sabre_k_green = tuning[@"gcam_sabre_k_green"].floatValue;
-    if (tuning[@"gcam_sabre_rob_noise"])      cfg.gcam_sabre_rob_noise = tuning[@"gcam_sabre_rob_noise"].floatValue;
-    if (tuning[@"gcam_sabre_mult_rgb"])       cfg.gcam_sabre_mult_rgb = tuning[@"gcam_sabre_mult_rgb"].floatValue;
-    if (tuning[@"gcam_sabre_mult_green"])     cfg.gcam_sabre_mult_green = tuning[@"gcam_sabre_mult_green"].floatValue;
-    if (tuning[@"gcam_sabre_boost"])          cfg.gcam_sabre_boost = tuning[@"gcam_sabre_boost"].floatValue;
-    if (tuning[@"gcam_sabre_boost_var_mult"]) cfg.gcam_sabre_boost_var_mult = tuning[@"gcam_sabre_boost_var_mult"].floatValue;
-    if (tuning[@"gcam_sabre_motion_thresh"])  cfg.gcam_sabre_motion_thresh = tuning[@"gcam_sabre_motion_thresh"].floatValue;
-    if (tuning[@"gcam_sabre_dilate_deadzone"]) cfg.gcam_sabre_dilate_deadzone = tuning[@"gcam_sabre_dilate_deadzone"].floatValue;
-    if (tuning[@"gcam_sabre_dilate_div"])     cfg.gcam_sabre_dilate_div = tuning[@"gcam_sabre_dilate_div"].floatValue;
-    if (tuning[@"gcam_sabre_gpu"])            cfg.gcam_sabre_gpu = tuning[@"gcam_sabre_gpu"].boolValue;
-    if (tuning[@"gcam_sabre_gpu_guide"])      cfg.gcam_sabre_gpu_guide = tuning[@"gcam_sabre_gpu_guide"].boolValue;
-    if (tuning[@"gcam_sabre_raw_res"])        cfg.gcam_sabre_raw_res = tuning[@"gcam_sabre_raw_res"].boolValue;
-    if (tuning[@"gcam_save_reference"])       cfg.gcam_save_reference = tuning[@"gcam_save_reference"].boolValue;
-    if (tuning[@"gcam_sabre_bilinear_upscale"]) cfg.gcam_sabre_bilinear_upscale = tuning[@"gcam_sabre_bilinear_upscale"].boolValue;
-    if (tuning[@"gcam_sabre_min5x5"]) cfg.gcam_sabre_min5x5 = tuning[@"gcam_sabre_min5x5"].boolValue;
-    if (tuning[@"gcam_sabre_merge_res"]) cfg.gcam_sabre_merge_res = tuning[@"gcam_sabre_merge_res"].boolValue;
+        cfg.robustness_rcam_enabled = tuning[@"robustness_gcam_enabled"].boolValue;
+    if (tuning[@"gcam_mult"])       cfg.rcam_mult = tuning[@"gcam_mult"].floatValue;
+    if (tuning[@"gcam_thresh"])     cfg.rcam_thresh = tuning[@"gcam_thresh"].floatValue;
+    if (tuning[@"gcam_boost"])      cfg.rcam_boost = tuning[@"gcam_boost"].floatValue;
+    if (tuning[@"gcam_tex_gate"])   cfg.rcam_tex_gate = tuning[@"gcam_tex_gate"].floatValue;
+    if (tuning[@"gcam_irr_gate"])   cfg.rcam_irr_gate = tuning[@"gcam_irr_gate"].floatValue;
+    if (tuning[@"gcam_green_k"])    cfg.rcam_green_k = tuning[@"gcam_green_k"].floatValue;
+    if (tuning[@"gcam_dilate_soft"]) cfg.rcam_dilate_soft = tuning[@"gcam_dilate_soft"].floatValue;
+    if (tuning[@"gcam_filter_var_scale"]) cfg.rcam_filter_var_scale = tuning[@"gcam_filter_var_scale"].floatValue;
+    // RCam MFM exact path (active whenever robustness_rcam_enabled).
+    if (tuning[@"gcam_sabre_green_factor"])   cfg.rcam_mfm_green_factor = tuning[@"gcam_sabre_green_factor"].floatValue;
+    if (tuning[@"gcam_sabre_clip_point"])     cfg.rcam_mfm_clip_point = tuning[@"gcam_sabre_clip_point"].floatValue;
+    if (tuning[@"gcam_sabre_k_rgb"])          cfg.rcam_mfm_k_rgb = tuning[@"gcam_sabre_k_rgb"].floatValue;
+    if (tuning[@"gcam_sabre_k_green"])        cfg.rcam_mfm_k_green = tuning[@"gcam_sabre_k_green"].floatValue;
+    if (tuning[@"gcam_sabre_rob_noise"])      cfg.rcam_mfm_rob_noise = tuning[@"gcam_sabre_rob_noise"].floatValue;
+    if (tuning[@"gcam_sabre_mult_rgb"])       cfg.rcam_mfm_mult_rgb = tuning[@"gcam_sabre_mult_rgb"].floatValue;
+    if (tuning[@"gcam_sabre_mult_green"])     cfg.rcam_mfm_mult_green = tuning[@"gcam_sabre_mult_green"].floatValue;
+    if (tuning[@"gcam_sabre_boost"])          cfg.rcam_mfm_boost = tuning[@"gcam_sabre_boost"].floatValue;
+    if (tuning[@"gcam_sabre_boost_var_mult"]) cfg.rcam_mfm_boost_var_mult = tuning[@"gcam_sabre_boost_var_mult"].floatValue;
+    if (tuning[@"gcam_sabre_motion_thresh"])  cfg.rcam_mfm_motion_thresh = tuning[@"gcam_sabre_motion_thresh"].floatValue;
+    if (tuning[@"gcam_sabre_dilate_deadzone"]) cfg.rcam_mfm_dilate_deadzone = tuning[@"gcam_sabre_dilate_deadzone"].floatValue;
+    if (tuning[@"gcam_sabre_dilate_div"])     cfg.rcam_mfm_dilate_div = tuning[@"gcam_sabre_dilate_div"].floatValue;
+    if (tuning[@"gcam_sabre_gpu"])            cfg.rcam_mfm_gpu = tuning[@"gcam_sabre_gpu"].boolValue;
+    if (tuning[@"gcam_sabre_gpu_guide"])      cfg.rcam_mfm_gpu_guide = tuning[@"gcam_sabre_gpu_guide"].boolValue;
+    if (tuning[@"gcam_sabre_raw_res"])        cfg.rcam_mfm_raw_res = tuning[@"gcam_sabre_raw_res"].boolValue;
+    if (tuning[@"gcam_save_reference"])       cfg.rcam_save_reference = tuning[@"gcam_save_reference"].boolValue;
+    if (tuning[@"gcam_sabre_bilinear_upscale"]) cfg.rcam_mfm_bilinear_upscale = tuning[@"gcam_sabre_bilinear_upscale"].boolValue;
+    if (tuning[@"gcam_sabre_min5x5"]) cfg.rcam_mfm_min5x5 = tuning[@"gcam_sabre_min5x5"].boolValue;
+    if (tuning[@"gcam_sabre_merge_res"]) cfg.rcam_mfm_merge_res = tuning[@"gcam_sabre_merge_res"].boolValue;
     if (tuning[@"gcam_sabre_min_window"])
-        cfg.gcam_sabre_min_window = std::max(1, std::min(31, tuning[@"gcam_sabre_min_window"].intValue));
-    if (tuning[@"gcam_sabre_noise_model"])    cfg.gcam_sabre_noise_model = tuning[@"gcam_sabre_noise_model"].boolValue;
-    if (tuning[@"gcam_sabre_dilate_2x"])      cfg.gcam_sabre_dilate_2x = tuning[@"gcam_sabre_dilate_2x"].boolValue;
-    if (tuning[@"gcam_sabre_rejection_only"]) cfg.gcam_sabre_rejection_only = tuning[@"gcam_sabre_rejection_only"].boolValue;
-    if (tuning[@"gcam_sabre_flow_bilinear"]) cfg.gcam_sabre_flow_bilinear = tuning[@"gcam_sabre_flow_bilinear"].boolValue;
-    // GCam SABRE robustness (core/rob63s = GCam 6.3.017 SABRE's robustness passes): its GPU-model tables
+        cfg.rcam_mfm_min_window = std::max(1, std::min(31, tuning[@"gcam_sabre_min_window"].intValue));
+    if (tuning[@"gcam_sabre_noise_model"])    cfg.rcam_mfm_noise_model = tuning[@"gcam_sabre_noise_model"].boolValue;
+    if (tuning[@"gcam_sabre_dilate_2x"])      cfg.rcam_mfm_dilate_2x = tuning[@"gcam_sabre_dilate_2x"].boolValue;
+    if (tuning[@"gcam_sabre_rejection_only"]) cfg.rcam_mfm_rejection_only = tuning[@"gcam_sabre_rejection_only"].boolValue;
+    if (tuning[@"gcam_sabre_flow_bilinear"]) cfg.rcam_mfm_flow_bilinear = tuning[@"gcam_sabre_flow_bilinear"].boolValue;
+    // RCam MFM robustness (core/rob63s = RCam 6.3.017 MFM's robustness passes): its GPU-model tables
     {
-        NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre63_alu" ofType:@"bin"];
-        if (alu) cfg.gcam_rob63_alu_path = alu.UTF8String;
+        NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm63_alu" ofType:@"bin"];
+        if (alu) cfg.rcam_rob63_alu_path = alu.UTF8String;
     }
-    if (tuning[@"gcam_structure_match"]) cfg.gcam_structure_match = tuning[@"gcam_structure_match"].boolValue;
+    if (tuning[@"gcam_structure_match"]) cfg.rcam_structure_match = tuning[@"gcam_structure_match"].boolValue;
     if (tuning[@"ref_demosaic_hard"]) cfg.ref_demosaic_hard = tuning[@"ref_demosaic_hard"].boolValue;
     if (tuning[@"blur_drop_enabled"]) cfg.blur_drop_enabled = tuning[@"blur_drop_enabled"].boolValue;
-    if (tuning[@"gcam_unblocker_enabled"]) cfg.gcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
-    if (tuning[@"gcam63_unblocker"]) cfg.gcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
-    if (tuning[@"gcam63_rob_exact"]) cfg.gcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
-    // Debug: GCam Robustness -- the passes on the CPU, and per-burst debug data in Documents/GCamRobustnessDebug/<time>
-    if (tuning[@"gcam63_rob_cpu"]) cfg.gcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
+    if (tuning[@"gcam_unblocker_enabled"]) cfg.rcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
+    if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
+    if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
+    // Debug: RCam Robustness -- the passes on the CPU, and per-burst debug data in Documents/RCamRobustnessDebug/<time>
+    if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
     if (tuning[@"rob63s_debug_dump"].boolValue) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         if (docs) {
@@ -725,8 +725,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
                 cfg.rob63s_dump_dir = dir.UTF8String;
         }
     }
-    // GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner (core/gcam63/align) feeds the GCam robustness + merge
-    if (tuning[@"gcam63_align"]) cfg.gcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
+    // RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner (core/rcam63/align) feeds the RCam robustness + merge
+    if (tuning[@"gcam63_align"]) cfg.rcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
     // RawLens MFSR Merge (core/rawlens_pipeline.h): the whole burst through RawLens's MFSR; its SPIR-V modules ship
     // in the bundle as the folder "spv".
     if (tuning[@"rawlens_mfsr"]) cfg.rawlens_mfsr_enabled = tuning[@"rawlens_mfsr"].boolValue;
@@ -738,14 +738,14 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     // fit of every frame's raw samples; iterations 1..8.
     if (tuning[@"lsq_merge"]) cfg.lsq_merge_enabled = tuning[@"lsq_merge"].boolValue;
     if (tuning[@"lsq_merge_cycles"]) cfg.lsq_merge_cycles = std::max(1, std::min(8, tuning[@"lsq_merge_cycles"].intValue));
-    if (tuning[@"gcam_unblocker_scale"]) cfg.gcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
-    if (tuning[@"gcam_unblocker_offset"]) cfg.gcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
-    if (tuning[@"gcam_structure_tau_strength"]) cfg.gcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;
-    if (tuning[@"gcam_structure_tau_angle"]) cfg.gcam_structure_tau_angle = tuning[@"gcam_structure_tau_angle"].floatValue;
-    if (tuning[@"gcam_structure_noise_k"]) cfg.gcam_structure_noise_k = tuning[@"gcam_structure_noise_k"].floatValue;
-    if (tuning[@"gcam_structure_min_window"]) cfg.gcam_structure_min_window = std::max(1, tuning[@"gcam_structure_min_window"].intValue);
-    if (tuning[@"gcam_sabre_kernel"])        cfg.gcam_sabre_kernel = tuning[@"gcam_sabre_kernel"].boolValue;
-    if (tuning[@"gcam_cov_scale"])           cfg.gcam_cov_scale = tuning[@"gcam_cov_scale"].floatValue;
+    if (tuning[@"gcam_unblocker_scale"]) cfg.rcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
+    if (tuning[@"gcam_unblocker_offset"]) cfg.rcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
+    if (tuning[@"gcam_structure_tau_strength"]) cfg.rcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;
+    if (tuning[@"gcam_structure_tau_angle"]) cfg.rcam_structure_tau_angle = tuning[@"gcam_structure_tau_angle"].floatValue;
+    if (tuning[@"gcam_structure_noise_k"]) cfg.rcam_structure_noise_k = tuning[@"gcam_structure_noise_k"].floatValue;
+    if (tuning[@"gcam_structure_min_window"]) cfg.rcam_structure_min_window = std::max(1, tuning[@"gcam_structure_min_window"].intValue);
+    if (tuning[@"gcam_sabre_kernel"])        cfg.rcam_mfm_kernel = tuning[@"gcam_sabre_kernel"].boolValue;
+    if (tuning[@"gcam_cov_scale"])           cfg.rcam_cov_scale = tuning[@"gcam_cov_scale"].floatValue;
     if (tuning[@"robustness_guide_res_bilinear"])
         cfg.robustness_guide_res_bilinear = tuning[@"robustness_guide_res_bilinear"].boolValue;
     if (tuning[@"merge_robustness_bilinear"])
@@ -944,7 +944,7 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
         cfg.white_balance[0] = (float)(1.0 / neutral[0]);
         cfg.white_balance[1] = (float)(1.0 / neutral[1]);
         cfg.white_balance[2] = (float)(1.0 / neutral[2]);
-        // GCam robustness (core/rob63s): the neutral itself (GCam's white-balance gains are f32(1 / neutral))
+        // RCam robustness (core/rob63s): the neutral itself (RCam's white-balance gains are f32(1 / neutral))
         cfg.has_as_shot_neutral = true;
         for (int i = 0; i < 3; ++i) cfg.as_shot_neutral[i] = neutral[(size_t)i];
     } else {
@@ -1086,7 +1086,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     const float frame_iso = FirstNumber(FirstValueForKeys(frame_exif, @[
         (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f);
     const float frame_exposure = (frame_shutter > 0.f && frame_iso > 0.f) ? frame_shutter * frame_iso : 0.f;
-    // GCam robustness (core/rob63s): the exposure time in double and the ISO as GCam 6.3 takes them
+    // RCam robustness (core/rob63s): the exposure time in double and the ISO as RCam 6.3 takes them
     double frame_shutter_d = 0.0;
     {
         std::vector<double> v;
@@ -1156,17 +1156,17 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     const int decode_slot = frames_resident ? gpu_slot : -1;
 
     const uint8_t *base = (const uint8_t *)data.bytes;
-    // GCam robustness (core/rob63s = GCam 6.3 SABRE's robustness passes) reads the frame's own sensor values, shutter
+    // RCam robustness (core/rob63s = RCam 6.3 MFM's robustness passes) reads the frame's own sensor values, shutter
     // and ISO: kept beside the decoded plane (the final crop window), attached to the returned Image below
     std::shared_ptr<const std::vector<uint16_t>> keep_dn;
-    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled && out_h > 0 && out_w > 0) {
+    if (cfg.robustness_enabled && cfg.robustness_rcam_enabled && out_h > 0 && out_w > 0) {
         auto v = std::make_shared<std::vector<uint16_t>>((size_t)out_h * (size_t)out_w);
         for (int y = 0; y < out_h; ++y)
             std::memcpy(v->data() + (size_t)y * out_w, base + (size_t)(src_y0 + y) * (size_t)bytes_per_row + (size_t)src_x0 * 2u,
                         (size_t)out_w * 2u);
         keep_dn = v;
     }
-    auto attach_gcam = [&](Image &im) {
+    auto attach_rcam = [&](Image &im) {
         if (!keep_dn || im.h != out_h || im.w != out_w) return;
         im.dn = keep_dn;
         im.shutter_s = frame_shutter_d > 0.0 ? frame_shutter_d : (double)frame_shutter;
@@ -1199,7 +1199,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // plane, still needs these.
     if (img.h == out_h && img.w == out_w) {
         img.exposure = frame_exposure;
-        attach_gcam(img);
+        attach_rcam(img);
         return img;
     }
 
@@ -1232,19 +1232,19 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         img = std::move(c);
     }
     img.exposure = frame_exposure;
-    attach_gcam(img);
+    attach_rcam(img);
     return img;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// GCam 8.4 JPEG finishing (core/gcam84_jpeg.h): our clean-room reproduction of Google Camera 8.4.167's finishing
-// (core/gcam84/finish) applied to this app's merged DNG, with GCam's denoisers off. Google's libgcastartup.so is never
-// bundled: the user imports it once in Settings (the .so, the GCam 8.4.167 APK or the APKMirror .apkm bundle), it is
-// md5-checked and kept in Application Support/gcam84/ (excluded from backup). The base frame (the merge's reference
+// RCam 8.4 JPEG finishing (core/rcam84_jpeg.h): our clean-room reproduction of Google Camera 8.4.167's finishing
+// (core/rcam84/finish) applied to this app's merged DNG, with RCam's denoisers off. Google's libgcastartup.so is never
+// bundled: the user imports it once in Settings (the .so, the RCam 8.4.167 APK or the APKMirror .apkm bundle), it is
+// md5-checked and kept in Application Support/rcam84/ (excluded from backup). The base frame (the merge's reference
 // frame: its metadata + raw) is taken right after the merge returns -- while its DNG file / capture buffer still
-// exists -- and kept until the JPEG is written (+releaseGcam84BaseFrame).
+// exists -- and kept until the JPEG is written (+releaseRcam84BaseFrame).
 
-static NSString *Gcam84LibraryPath(BOOL create_dir) {
+static NSString *Rcam84LibraryPath(BOOL create_dir) {
     NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
                      .firstObject URLByAppendingPathComponent:@"gcam84" isDirectory:YES];
     if (!dir) return nil;
@@ -1252,15 +1252,15 @@ static NSString *Gcam84LibraryPath(BOOL create_dir) {
     return [dir URLByAppendingPathComponent:@"libgcastartup.so"].path;
 }
 
-static std::mutex g_gcam84_mu;
-static bool g_gcam84_jpeg_requested = false;   // +setGcam84JPEGRequested:, consumed by the next process call
-static hhsr::GcamBaseFrame g_gcam84_base;       // the last burst's base frame (empty unless requested and kept)
-static std::string g_gcam84_base_dng;           // the merged DNG that base frame belongs to
-static std::string g_gcam84_base_why;           // why there is no base frame for the last burst
-static std::string g_gcam84_note;               // +gcam84LastJPEGNote
+static std::mutex g_rcam84_mu;
+static bool g_rcam84_jpeg_requested = false;   // +setRcam84JPEGRequested:, consumed by the next process call
+static hhsr::RcamBaseFrame g_rcam84_base;       // the last burst's base frame (empty unless requested and kept)
+static std::string g_rcam84_base_dng;           // the merged DNG that base frame belongs to
+static std::string g_rcam84_base_why;           // why there is no base frame for the last burst
+static std::string g_rcam84_note;               // +rcam84LastJPEGNote
 static bool g_jpeg_builtin = true;              // +setJPEGFinishingBuiltin: (FuzeFrame finishing, no library)
-static bool g_jpeg_night = false;               // +setJPEGFinishingNightSight: (GCam 8.4 Night Sight finishing)
-static std::string g_gcam84_label;              // +gcam84LastJPEGLabel (short text for the save message)
+static bool g_jpeg_night = false;               // +setJPEGFinishingLowLight: (RCam 8.4 Low Light finishing)
+static std::string g_rcam84_label;              // +rcam84LastJPEGLabel (short text for the save message)
 
 static double FirstDouble(id obj, double fallback) {
     std::vector<double> vals;
@@ -1270,34 +1270,34 @@ static double FirstDouble(id obj, double fallback) {
 }
 
 // Frees the kept base frame (before a new merge, and once the JPEGs are written).
-static void Gcam84ResetBase() {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
-    g_gcam84_base.clear();
-    g_gcam84_base_dng.clear();
-    g_gcam84_base_why.clear();
+static void Rcam84ResetBase() {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_base.clear();
+    g_rcam84_base_dng.clear();
+    g_rcam84_base_why.clear();
 }
 
-// Start of a process call: frees the previous burst's base frame and consumes +setGcam84JPEGRequested:.
-static bool Gcam84TakeRequest() {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
-    g_gcam84_base.clear();
-    g_gcam84_base_dng.clear();
-    g_gcam84_base_why.clear();
-    const bool r = g_gcam84_jpeg_requested;
-    g_gcam84_jpeg_requested = false;
+// Start of a process call: frees the previous burst's base frame and consumes +setRcam84JPEGRequested:.
+static bool Rcam84TakeRequest() {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_base.clear();
+    g_rcam84_base_dng.clear();
+    g_rcam84_base_why.clear();
+    const bool r = g_rcam84_jpeg_requested;
+    g_rcam84_jpeg_requested = false;
     return r;
 }
 
-static void Gcam84StoreBase(hhsr::GcamBaseFrame &base, bool ok, const std::string &why, const std::string &out_dng) {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
-    g_gcam84_base.clear();
-    if (ok) std::swap(g_gcam84_base, base);
-    g_gcam84_base_dng = out_dng;
-    g_gcam84_base_why = ok ? std::string() : (why.empty() ? std::string("no base frame") : why);
+static void Rcam84StoreBase(hhsr::RcamBaseFrame &base, bool ok, const std::string &why, const std::string &out_dng) {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_base.clear();
+    if (ok) std::swap(g_rcam84_base, base);
+    g_rcam84_base_dng = out_dng;
+    g_rcam84_base_why = ok ? std::string() : (why.empty() ? std::string("no base frame") : why);
 }
 
 // The DNG fields f84's DNG reader takes, from a captured frame's metadata (the in-memory base frame).
-static bool Gcam84RawMetaFromFrame(NSDictionary *frame, hhsr::GcamRawMeta &md, std::string &why) {
+static bool Rcam84RawMetaFromFrame(NSDictionary *frame, hhsr::RcamRawMeta &md, std::string &why) {
     NSDictionary *metadata = DictValue(frame, @"metadata");
     NSDictionary *dng = DNGMetadata(metadata);
     NSDictionary *exif = EXIFMetadata(metadata);
@@ -1336,8 +1336,8 @@ static bool Gcam84RawMetaFromFrame(NSDictionary *frame, hhsr::GcamRawMeta &md, s
 }
 
 // Base frame of a captured burst: frame `index` (the merge's reference) from its pixel buffer copy + metadata.
-static void Gcam84KeepBaseFromFrame(NSDictionary *frame, int index, float scale, float zoom, const std::string &out_dng) {
-    hhsr::GcamBaseFrame base;
+static void Rcam84KeepBaseFromFrame(NSDictionary *frame, int index, float scale, float zoom, const std::string &out_dng) {
+    hhsr::RcamBaseFrame base;
     std::string why;
     bool ok = false;
     @autoreleasepool {
@@ -1348,11 +1348,11 @@ static void Gcam84KeepBaseFromFrame(NSDictionary *frame, int index, float scale,
                 data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
         }
         NSNumber *wn = frame[@"width"], *hn = frame[@"height"], *bn = frame[@"bytesPerRow"];
-        hhsr::GcamRawMeta md;
+        hhsr::RcamRawMeta md;
         if (![data isKindOfClass:NSData.class] || ![wn isKindOfClass:NSNumber.class] ||
             ![hn isKindOfClass:NSNumber.class] || ![bn isKindOfClass:NSNumber.class]) {
             why = "the reference frame's pixels are gone";
-        } else if (Gcam84RawMetaFromFrame(frame, md, why)) {
+        } else if (Rcam84RawMetaFromFrame(frame, md, why)) {
             const int w = wn.intValue, h = hn.intValue, bpr = bn.intValue;
             if (w <= 0 || h <= 0 || bpr < w * 2 || (bpr & 1) ||
                 data.length < (NSUInteger)((size_t)bpr * (size_t)h)) {
@@ -1360,28 +1360,28 @@ static void Gcam84KeepBaseFromFrame(NSDictionary *frame, int index, float scale,
             } else {
                 char src[48];
                 std::snprintf(src, sizeof src, "captured frame %d", index);
-                ok = hhsr::gcam_base_from_raw((const uint16_t *)data.bytes, w, h, (size_t)bpr / 2, md, scale, zoom,
+                ok = hhsr::rcam_base_from_raw((const uint16_t *)data.bytes, w, h, (size_t)bpr / 2, md, scale, zoom,
                                               src, base, &why);
             }
         }
     }
-    Gcam84StoreBase(base, ok, why, out_dng);
+    Rcam84StoreBase(base, ok, why, out_dng);
 }
 
 // "<stem>_reference.dng" beside the output (Save Reference Frame): the same merge geometry and reference frame.
-static std::string Gcam84ReferenceSibling(const std::string &dng) {
+static std::string Rcam84ReferenceSibling(const std::string &dng) {
     if (dng.size() < 4) return std::string();
     return dng.substr(0, dng.size() - 4) + "_reference.dng";
 }
 
 
 // ---------------------------------------------------------------------------------------------------------------
-// Night Sight mode (core/nightsight84_app.h): GCam 8.4.167's whole Night Sight shot -- planner on a metering RAW frame,
-// frame selection (ux_mode 4), GCam AWB, hot pixels, the GCam 8.4 SABRE merge (Metal), the Night Sight finishing.
-// Needs the user-imported library (the same file as the GCam 8.4 JPEG) and Resources/gcam84/sabre84_alu.bin.
+// Low Light mode (core/lowlight84_app.h): RCam 8.4.167's whole Low Light shot -- planner on a metering RAW frame,
+// frame selection (ux_mode 4), RCam AWB, hot pixels, the RCam 8.4 MFM merge (Metal), the Low Light finishing.
+// Needs the user-imported library (the same file as the RCam 8.4 JPEG) and Resources/rcam84/mfm84_alu.bin.
 
-// GCam 8.4.167's Java side of the tripod flag (core/nightsight84_app.h AstroJava): fed per viewfinder frame from the
-// camera queue; its own lock (the Night Sight processing holds g_ns_mu for seconds).
+// RCam 8.4.167's Java side of the tripod flag (core/lowlight84_app.h AstroJava): fed per viewfinder frame from the
+// camera queue; its own lock (the Low Light processing holds g_ns_mu for seconds).
 static std::mutex g_aj_mu;
 static hhsr::AstroJava g_aj;
 static double g_aj_last_try = -1e9;
@@ -1389,19 +1389,19 @@ static bool AstroJavaReady(double now_s) {
     if (g_aj.ready()) return true;
     if (now_s - g_aj_last_try < 10.0) return false;   // the library read (99 MB) at most every 10 s while it fails
     g_aj_last_try = now_s;
-    NSString *lib = Gcam84LibraryPath(NO);
+    NSString *lib = Rcam84LibraryPath(NO);
     if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) return false;
     std::string why;
     return g_aj.init(lib.UTF8String, &why);
 }
 
 static std::mutex g_ns_mu;
-static std::string g_ns_note;   // +nightSightLastNote: summary or the reason it failed
-static std::string g_ns_log;    // +nightSightLastLog: the stage log
+static std::string g_ns_note;   // +lowLightLastNote: summary or the reason it failed
+static std::string g_ns_log;    // +lowLightLastLog: the stage log
 
 // A captured frame dictionary (CameraModel.rawFrameDictionary: "data" or a "path" to its .raw16, + metadata / cfa) as
-// a NightSightFrame. `keep` holds the NSData (memory-mapped for a path) while the C++ side reads the pointer.
-static bool NightFrameFromDictionary(NSDictionary *frame, NSMutableArray *keep, hhsr::NightSightFrame &out,
+// a LowLightFrame. `keep` holds the NSData (memory-mapped for a path) while the C++ side reads the pointer.
+static bool NightFrameFromDictionary(NSDictionary *frame, NSMutableArray *keep, hhsr::LowLightFrame &out,
                                      std::string &why) {
     if (![frame isKindOfClass:NSDictionary.class]) { why = "bad frame"; return false; }
     NSData *data = frame[@"data"];
@@ -1418,7 +1418,7 @@ static bool NightFrameFromDictionary(NSDictionary *frame, NSMutableArray *keep, 
         why = "unexpected raw buffer layout";
         return false;
     }
-    if (!Gcam84RawMetaFromFrame(frame, out.md, why)) return false;
+    if (!Rcam84RawMetaFromFrame(frame, out.md, why)) return false;
     [keep addObject:data];
     out.raw = (const uint16_t *)data.bytes;
     out.w = w;
@@ -1428,15 +1428,15 @@ static bool NightFrameFromDictionary(NSDictionary *frame, NSMutableArray *keep, 
 }
 
 // Exif of the JPEG and IFD0 tags of the DNG from a captured frame (no source DNG for captured frames).
-// Settings > Night Sight > Noise Reduction (CameraModel.nightSightNR, UserDefaults "nightsight_nr"; NOT GCam): the
-// finishing's luma / chroma denoise strength, 1 = GCam's own, 0 = off. Default 0.05 (almost none).
-static float NightSightNR() {
+// Settings > Low Light > Noise Reduction (CameraModel.lowLightNR, UserDefaults "lowlight_nr"; NOT RCam): the
+// finishing's luma / chroma denoise strength, 1 = RCam's own, 0 = off. Default 0.05 (almost none).
+static float LowLightNR() {
     id v = [NSUserDefaults.standardUserDefaults objectForKey:@"nightsight_nr"];
     const double d = [v isKindOfClass:NSNumber.class] ? [(NSNumber *)v doubleValue] : 0.05;
     return std::isfinite(d) ? (float)std::min(1.0, std::max(0.0, d)) : 0.05f;
 }
 
-static void NightCaptureOptions(NSDictionary *frame0, const hhsr::NightSightFrame &nf0, hhsr::NightSightOptions &o) {
+static void NightCaptureOptions(NSDictionary *frame0, const hhsr::LowLightFrame &nf0, hhsr::LowLightOptions &o) {
     // capture metadata: Exif of the JPEG, IFD0 tags of the DNG (no source DNG for captured frames)
     Config cfg;
     FillReferenceMetadataFromRawFrame(frame0, cfg);
@@ -1449,21 +1449,21 @@ static void NightCaptureOptions(NSDictionary *frame0, const hhsr::NightSightFram
     o.exif_fields.iso = (float)nf0.md.iso;
     o.exif_fields.exposure_s = (float)nf0.md.exposure_time_s;
     o.exif_fields.orientation = (cfg.orientation >= 1 && cfg.orientation <= 8) ? cfg.orientation : 0;
-    if (!cfg.camera_make.empty()) o.capture_tags.push_back(sabre84::dng_tag_ascii(271, cfg.camera_make));
+    if (!cfg.camera_make.empty()) o.capture_tags.push_back(mfm84::dng_tag_ascii(271, cfg.camera_make));
     if (!cfg.camera_model.empty()) {
-        o.capture_tags.push_back(sabre84::dng_tag_ascii(272, cfg.camera_model));
-        o.capture_tags.push_back(sabre84::dng_tag_ascii(
+        o.capture_tags.push_back(mfm84::dng_tag_ascii(272, cfg.camera_model));
+        o.capture_tags.push_back(mfm84::dng_tag_ascii(
             50708, (cfg.camera_make.empty() ? std::string() : cfg.camera_make + " ") + cfg.camera_model));
     }
-    o.capture_tags.push_back(sabre84::dng_tag_short(274, {(uint16_t)std::max(1, std::min(8, cfg.orientation))}));
+    o.capture_tags.push_back(mfm84::dng_tag_short(274, {(uint16_t)std::max(1, std::min(8, cfg.orientation))}));
     {
         std::vector<int32_t> m;
         for (int i = 0; i < 9; ++i) {
             m.push_back((int32_t)std::lround(nf0.md.color_matrix[i] * 10000.0));
             m.push_back(10000);
         }
-        o.capture_tags.push_back(sabre84::dng_tag_srational(50721, m));
-        o.capture_tags.push_back(sabre84::dng_tag_short(50778, {21}));   // D65 (ColorMatrix2 of the capture)
+        o.capture_tags.push_back(mfm84::dng_tag_srational(50721, m));
+        o.capture_tags.push_back(mfm84::dng_tag_short(50778, {21}));   // D65 (ColorMatrix2 of the capture)
     }
     {
         std::vector<uint32_t> nn;
@@ -1471,9 +1471,9 @@ static void NightCaptureOptions(NSDictionary *frame0, const hhsr::NightSightFram
             nn.push_back((uint32_t)std::llround(nf0.md.as_shot_neutral[i] * 1000000000.0));
             nn.push_back(1000000000u);
         }
-        o.capture_tags.push_back(sabre84::dng_tag_rational(50728, nn));
+        o.capture_tags.push_back(mfm84::dng_tag_rational(50728, nn));
     }
-    o.capture_tags.push_back(sabre84::dng_tag_short(50831, {1}));
+    o.capture_tags.push_back(mfm84::dng_tag_short(50831, {1}));
 }
 
 static UIImage *UIImageFromRGB8(const std::vector<uint8_t> &rgb, int w, int h) {
@@ -1485,16 +1485,16 @@ static UIImage *UIImageFromRGB8(const std::vector<uint8_t> &rgb, int w, int h) {
 
 
 // ---------------------------------------------------------------------------------------------------------------
-// Astrophotography (core/nightsight84_app.h NightSightStream): the frames are merged as they arrive. The first
-// prefix frames are kept (their .raw16 files) until there are enough to start GCam's stage 1; every later frame is
+// Astrophotography (core/lowlight84_app.h LowLightStream): the frames are merged as they arrive. The first
+// prefix frames are kept (their .raw16 files) until there are enough to start RCam's stage 1; every later frame is
 // merged and its file deleted at once. All calls on one serial queue (CameraModel's processing queue).
 struct AstroSession {
     bool active = false, started = false, failed = false;
     int planned = 0, prefix_n = 8, received = 0;
     std::string why;
-    hhsr::NightSightOptions opt;
-    std::unique_ptr<hhsr::NightSightStream> stream;
-    hhsr::NightSightResult res;
+    hhsr::LowLightOptions opt;
+    std::unique_ptr<hhsr::LowLightStream> stream;
+    hhsr::LowLightResult res;
     NSMutableArray *prefix = nil;   // frame dictionaries waiting for the stream to start
 };
 static AstroSession g_astro;
@@ -1509,7 +1509,7 @@ static bool AstroStart() {
     AstroSession &A = g_astro;
     if (A.started) return true;
     NSMutableArray *keep = [NSMutableArray array];
-    std::vector<hhsr::NightSightFrame> nf(A.prefix.count);
+    std::vector<hhsr::LowLightFrame> nf(A.prefix.count);
     std::string why;
     bool ok = A.prefix.count >= 2;
     if (!ok) why = "fewer than 2 frames captured";
@@ -1517,7 +1517,7 @@ static bool AstroStart() {
         if (!NightFrameFromDictionary(A.prefix[k], keep, nf[k], why)) { why = "frame " + std::to_string(k) + ": " + why; ok = false; }
     if (ok) {
         NightCaptureOptions(A.prefix[0], nf[0], A.opt);
-        A.stream.reset(new hhsr::NightSightStream());
+        A.stream.reset(new hhsr::LowLightStream());
         try {
             ok = A.stream->begin(nf, std::max(A.planned, (int)nf.size()), A.opt, A.res);
         } catch (const std::exception &e) {
@@ -1536,91 +1536,91 @@ static bool AstroStart() {
 
 @implementation SRBridge
 
-+ (NSString *)importGcam84LibraryFromPath:(NSString *)path {
-    NSString *dst = Gcam84LibraryPath(YES);
++ (NSString *)importRcam84LibraryFromPath:(NSString *)path {
+    NSString *dst = Rcam84LibraryPath(YES);
     if (!dst || path.length == 0) return @"Library: not installed";
     std::string status;
-    const auto r = sabre84::import_gcam84_library(path.UTF8String, dst.UTF8String, &status);
-    if (r == sabre84::LibImportResult::Installed) {
+    const auto r = mfm84::import_rcam84_library(path.UTF8String, dst.UTF8String, &status);
+    if (r == mfm84::LibImportResult::Installed) {
         NSURL *u = [NSURL fileURLWithPath:dst];
         [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     }
     return [NSString stringWithFormat:@"Library: %s", status.c_str()];
 }
 
-+ (NSString *)gcam84LibraryStatus {
-    NSString *p = Gcam84LibraryPath(NO);
++ (NSString *)rcam84LibraryStatus {
+    NSString *p = Rcam84LibraryPath(NO);
     if (!p) return @"Library: not installed";
-    return [NSString stringWithFormat:@"Library: %s", sabre84::gcam84_library_status(p.UTF8String).c_str()];
+    return [NSString stringWithFormat:@"Library: %s", mfm84::rcam84_library_status(p.UTF8String).c_str()];
 }
 
-+ (BOOL)gcam84LibraryInstalled {
-    NSString *p = Gcam84LibraryPath(NO);
++ (BOOL)rcam84LibraryInstalled {
+    NSString *p = Rcam84LibraryPath(NO);
     return p && [NSFileManager.defaultManager fileExistsAtPath:p];
 }
 
-+ (void)setGcam84JPEGRequested:(BOOL)requested {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
-    g_gcam84_jpeg_requested = requested;
++ (void)setRcam84JPEGRequested:(BOOL)requested {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_jpeg_requested = requested;
 }
 
 + (void)setJPEGFinishingBuiltin:(BOOL)builtin {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
     g_jpeg_builtin = builtin;
 }
 
-+ (void)setJPEGFinishingNightSight:(BOOL)night {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
++ (void)setJPEGFinishingLowLight:(BOOL)night {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
     g_jpeg_night = night;
 }
 
-+ (NSString *)gcam84LastJPEGLabel {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
-    return [NSString stringWithUTF8String:g_gcam84_label.c_str()] ?: @"";
++ (NSString *)rcam84LastJPEGLabel {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    return [NSString stringWithUTF8String:g_rcam84_label.c_str()] ?: @"";
 }
 
-+ (void)releaseGcam84BaseFrame {
-    Gcam84ResetBase();
++ (void)releaseRcam84BaseFrame {
+    Rcam84ResetBase();
 }
 
-+ (NSString *)gcam84LastJPEGNote {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
-    return [NSString stringWithUTF8String:g_gcam84_note.c_str()] ?: @"";
++ (NSString *)rcam84LastJPEGNote {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    return [NSString stringWithUTF8String:g_rcam84_note.c_str()] ?: @"";
 }
 
-+ (BOOL)exportGcam84JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
-    std::lock_guard<std::mutex> lk(g_gcam84_mu);
-    g_gcam84_note.clear();
-    g_gcam84_label.clear();
-    NSString *lib = Gcam84LibraryPath(NO);
++ (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_note.clear();
+    g_rcam84_label.clear();
+    NSString *lib = Rcam84LibraryPath(NO);
     const bool have_lib = lib && [NSFileManager.defaultManager fileExistsAtPath:lib];
-    // "GCam 8.4 Night Sight" needs the library like "GCam 8.4"; without it the FuzeFrame finishing runs and the save
+    // "RCam 8.4 Low Light" needs the library like "RCam 8.4"; without it the FuzeFrame finishing runs and the save
     // message says why (never silently)
     const bool night_no_lib = g_jpeg_night && !have_lib;
     const bool builtin = (g_jpeg_builtin && !g_jpeg_night) || !have_lib;
     const bool night = g_jpeg_night && !builtin;
-    if (dngPath.length == 0 || jpgPath.length == 0) { g_gcam84_note = "no file"; return NO; }
+    if (dngPath.length == 0 || jpgPath.length == 0) { g_rcam84_note = "no file"; return NO; }
     const std::string dng = dngPath.UTF8String;
-    if (!g_gcam84_base.valid() || (dng != g_gcam84_base_dng && dng != Gcam84ReferenceSibling(g_gcam84_base_dng))) {
-        g_gcam84_note = (g_gcam84_base_dng == dng && !g_gcam84_base_why.empty()) ? g_gcam84_base_why
+    if (!g_rcam84_base.valid() || (dng != g_rcam84_base_dng && dng != Rcam84ReferenceSibling(g_rcam84_base_dng))) {
+        g_rcam84_note = (g_rcam84_base_dng == dng && !g_rcam84_base_why.empty()) ? g_rcam84_base_why
                                                                                  : std::string("no base frame for this shot");
         return NO;
     }
-    hhsr::GcamJpegOptions opt;          // GCam's LumaDenoise / ChromaDenoise off (nr 0), quality 95, no RAISR
+    hhsr::RcamJpegOptions opt;          // RCam's LumaDenoise / ChromaDenoise off (nr 0), quality 95, no RAISR
     if (night) {
-        // GCam 8.4 Night Sight finishing: GCam's own denoisers ON (nr 1), as commit 868d09e's Night Sight JPEG (Google's
-        // byte-identical result). Night scenes are where GCam's LumaDenoise / ChromaDenoise do most of the work.
-        opt.night_sight = true;
+        // RCam 8.4 Low Light finishing: RCam's own denoisers ON (nr 1), as commit 868d09e's Low Light JPEG (Google's
+        // byte-identical result). Night scenes are where RCam's LumaDenoise / ChromaDenoise do most of the work.
+        opt.lowlight = true;
         opt.nr_luma = 1.f;
         opt.nr_chroma = 1.f;
     }
     // EXIF: ISO / shutter of the base frame itself; for a captured burst also the capture's camera, lens and date
     // (g_capture_meta is filled only from captured frames, so it is not used for DNG input).
-    opt.exif_fields.iso = (float)g_gcam84_base.meta.iso;
-    opt.exif_fields.exposure_s = (float)g_gcam84_base.meta.exposure_time_s;
-    const bool captured = g_gcam84_base.source.rfind("DNG ", 0) != 0;
+    opt.exif_fields.iso = (float)g_rcam84_base.meta.iso;
+    opt.exif_fields.exposure_s = (float)g_rcam84_base.meta.exposure_time_s;
+    const bool captured = g_rcam84_base.source.rfind("DNG ", 0) != 0;
     if (captured && !g_capture_meta_path.empty() &&
-        (g_capture_meta_path == dng || Gcam84ReferenceSibling(g_capture_meta_path) == dng)) {
+        (g_capture_meta_path == dng || Rcam84ReferenceSibling(g_capture_meta_path) == dng)) {
         const CaptureMetaCache &m = g_capture_meta;
         opt.exif_fields.make = m.make;
         opt.exif_fields.model = m.model;
@@ -1631,54 +1631,54 @@ static bool AstroStart() {
     }
     std::vector<uint8_t> jpeg;
     f84::FinishStats st;
-    hhsr::GcamFinishInfo finfo;
+    hhsr::RcamFinishInfo finfo;
     std::string why;
     bool ok = false;
     try {
         if (builtin) {
             double ms = 0;
-            ok = hhsr::ff_finish_linear_dng(g_gcam84_base, dng, opt, jpeg, &st.note, &ms, &st.out_w, &st.out_h, &why);
+            ok = hhsr::ff_finish_linear_dng(g_rcam84_base, dng, opt, jpeg, &st.note, &ms, &st.out_w, &st.out_h, &why);
             st.ms_total = ms;
         } else {
-            ok = hhsr::gcam_finish_linear_dng(lib.UTF8String, g_gcam84_base, dng, opt, jpeg, &st, &why, &finfo);
+            ok = hhsr::rcam_finish_linear_dng(lib.UTF8String, g_rcam84_base, dng, opt, jpeg, &st, &why, &finfo);
         }
     } catch (const std::exception &e) {
         ok = false;
         why = std::string(builtin ? "FuzeFrame finishing: " : "GCam finishing: ") + e.what();
     }
     if (!ok || jpeg.empty()) {
-        g_gcam84_note = why.empty() ? std::string(builtin ? "FuzeFrame finishing failed" : "GCam finishing failed") : why;
+        g_rcam84_note = why.empty() ? std::string(builtin ? "FuzeFrame finishing failed" : "GCam finishing failed") : why;
         return NO;
     }
     NSData *d = [NSData dataWithBytes:jpeg.data() length:jpeg.size()];
     std::vector<uint8_t>().swap(jpeg);
     if (![d writeToFile:jpgPath atomically:YES]) {
-        g_gcam84_note = "cannot write the JPEG";
+        g_rcam84_note = "cannot write the JPEG";
         return NO;
     }
     char b[400];
     if (builtin) {
         std::snprintf(b, sizeof b, "FuzeFrame finishing (%dx%d, %.1f s)%s", st.out_w, st.out_h, st.ms_total / 1000.0,
                       night_no_lib ? "; GCam 8.4 Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing)" : "");
-        g_gcam84_label = night_no_lib ? "FuzeFrame finishing (GCam Night Sight needs the GCam 8.4 library)" : "FuzeFrame finishing";
-    } else if (finfo.night_sight) {
+        g_rcam84_label = night_no_lib ? "FuzeFrame finishing (GCam Night Sight needs the GCam 8.4 library)" : "FuzeFrame finishing";
+    } else if (finfo.lowlight) {
         std::snprintf(b, sizeof b, "GCam 8.4 Night Sight finishing (%dx%d, %.1f s; GCam AWB R %.3f B %.3f)", st.out_w, st.out_h,
                       st.ms_total / 1000.0, (double)finfo.awb_gains[0], (double)finfo.awb_gains[3]);
-        g_gcam84_label = "GCam 8.4 Night Sight finishing";
+        g_rcam84_label = "GCam 8.4 Night Sight finishing";
     } else if (night) {
         std::snprintf(b, sizeof b, "GCam 8.4 finishing (Night Sight's white balance could not run: %s) (%dx%d, %.1f s)",
                       finfo.night_fallback.c_str(), st.out_w, st.out_h, st.ms_total / 1000.0);
-        g_gcam84_label = "GCam 8.4 finishing (Night Sight AWB unavailable: " + finfo.night_fallback + ")";
+        g_rcam84_label = "GCam 8.4 finishing (Night Sight AWB unavailable: " + finfo.night_fallback + ")";
     } else {
         std::snprintf(b, sizeof b, "GCam 8.4 finishing, denoise off (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
-        g_gcam84_label = "GCam 8.4 finishing";
+        g_rcam84_label = "GCam 8.4 finishing";
     }
-    g_gcam84_note = b;
+    g_rcam84_note = b;
     return YES;
 }
 
 
-+ (NSDictionary<NSString *, id> *)planNightSightWithMeteringFrame:(NSDictionary<NSString *, id> *)frame
++ (NSDictionary<NSString *, id> *)planLowLightWithMeteringFrame:(NSDictionary<NSString *, id> *)frame
                                     gyroRadPerSec:(double)gyro
                                       minExposure:(double)minExposure
                                       maxExposure:(double)maxExposure
@@ -1687,33 +1687,33 @@ static bool AstroStart() {
                                           focalPx:(double)focalPx
                                             astro:(BOOL)astro {
     std::lock_guard<std::mutex> lk(g_ns_mu);
-    NSString *lib = Gcam84LibraryPath(NO);
+    NSString *lib = Rcam84LibraryPath(NO);
     if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib])
         return @{@"ok": @NO, @"why": @"Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)"};
     NSMutableArray *keep = [NSMutableArray array];
-    hhsr::NightSightFrame nf;
+    hhsr::LowLightFrame nf;
     std::string why;
-    hhsr::GcamBaseFrame base;
+    hhsr::RcamBaseFrame base;
     if (!NightFrameFromDictionary(frame, keep, nf, why) ||
-        !hhsr::gcam_base_from_raw(nf.raw, nf.w, nf.h, nf.stride, nf.md, 1.f, 1.f, "metering frame", base, &why))
+        !hhsr::rcam_base_from_raw(nf.raw, nf.w, nf.h, nf.stride, nf.md, 1.f, 1.f, "metering frame", base, &why))
         return @{@"ok": @NO, @"why": [NSString stringWithFormat:@"metering frame: %s", why.c_str()]};
-    hhsr::NightSightPlanRequest req;
+    hhsr::LowLightPlanRequest req;
     req.gyro_rad_s = (float)gyro;
     req.astro = astro;
     {
         std::lock_guard<std::mutex> lk2(g_aj_mu);
         if (g_aj.ready()) req.astro_max_handheld_ms = g_aj.max_handheld_ms();
     }
-    hhsr::NightSightDevice dev;
+    hhsr::LowLightDevice dev;
     dev.min_exposure_s = minExposure;
     dev.max_exposure_s = maxExposure;
     dev.min_iso = minISO;
     dev.max_iso = maxISO;
     dev.focal_px = (float)focalPx;
-    hhsr::NightSightPlan plan;
+    hhsr::LowLightPlan plan;
     bool ok = false;
     try {
-        ok = hhsr::nightsight84_plan_shot(lib.UTF8String, base, req, dev, plan);
+        ok = hhsr::lowlight84_plan_shot(lib.UTF8String, base, req, dev, plan);
     } catch (const std::exception &e) {
         ok = false;
         plan.why = std::string("planner: ") + e.what();
@@ -1721,7 +1721,7 @@ static bool AstroStart() {
     if (!ok)
         return @{@"ok": @NO, @"why": [NSString stringWithUTF8String:(plan.why.empty() ? "the planner failed" : plan.why.c_str())] ?: @""};
     NSMutableArray *frames = [NSMutableArray array];
-    for (const hhsr::NightSightPlannedFrame &f : plan.frames)
+    for (const hhsr::LowLightPlannedFrame &f : plan.frames)
         [frames addObject:@{@"exposure": @(f.exposure_s), @"iso": @(f.iso), @"clamped": @(f.clamped)}];
     return @{@"ok": @YES,
              @"note": [NSString stringWithUTF8String:plan.note.c_str()] ?: @"",
@@ -1729,7 +1729,7 @@ static bool AstroStart() {
              @"frames": frames};
 }
 
-+ (BOOL)processNightSightRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
++ (BOOL)processLowLightRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
                           dngPaths:(NSArray<NSString *> *)dngPaths
                             toPath:(NSString *)outPath
                           jpegPath:(NSString *)jpegPath
@@ -1739,24 +1739,24 @@ static bool AstroStart() {
     g_ns_note.clear();
     g_ns_log.clear();
     if (previewOut) *previewOut = nil;
-    NSString *lib = Gcam84LibraryPath(NO);
+    NSString *lib = Rcam84LibraryPath(NO);
     if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
         g_ns_note = "Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)";
         return NO;
     }
-    NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre84_alu" ofType:@"bin"];
+    NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm84_alu" ofType:@"bin"];
     if (alu.length == 0) {
         g_ns_note = "sabre84_alu.bin is missing from the app bundle";
         return NO;
     }
-    hhsr::NightSightOptions o;
+    hhsr::LowLightOptions o;
     o.lib_path = lib.UTF8String;
     o.alu_path = alu.UTF8String;
     o.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
     o.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
     o.software = "FuzeFrame Night Sight (GCam 8.4.167 Night Sight replica: planner, frame selection, AWB, hot pixels, SABRE)";
-    o.nr_luma = o.nr_chroma = NightSightNR();
-    o.make_device = [](std::string *why) { return sabre84::make_metal_device(why); };
+    o.nr_luma = o.nr_chroma = LowLightNR();
+    o.make_device = [](std::string *why) { return mfm84::make_metal_device(why); };
     if (progress) {
         o.progress = [progress](const std::string &stage, float f) {
             @autoreleasepool {
@@ -1764,12 +1764,12 @@ static bool AstroStart() {
             }
         };
     }
-    hhsr::NightSightResult r;
+    hhsr::LowLightResult r;
     bool ok = false;
     try {
         if (frames.count >= 2) {
             NSMutableArray *keep = [NSMutableArray array];
-            std::vector<hhsr::NightSightFrame> nf(frames.count);
+            std::vector<hhsr::LowLightFrame> nf(frames.count);
             std::string why;
             for (NSUInteger k = 0; k < frames.count; ++k)
                 if (!NightFrameFromDictionary(frames[k], keep, nf[k], why)) {
@@ -1777,11 +1777,11 @@ static bool AstroStart() {
                     return NO;
                 }
             NightCaptureOptions(frames[0], nf[0], o);
-            ok = hhsr::nightsight84_run_frames(nf, o, r);
+            ok = hhsr::lowlight84_run_frames(nf, o, r);
         } else if (dngPaths.count >= 2) {
             std::vector<std::string> paths;
             for (NSString *p in dngPaths) paths.emplace_back(p.UTF8String);
-            ok = hhsr::nightsight84_run_dngs(paths, o, r);
+            ok = hhsr::lowlight84_run_dngs(paths, o, r);
         } else {
             g_ns_note = "Night Sight needs at least 2 frames";
             return NO;
@@ -1809,10 +1809,10 @@ static bool AstroStart() {
     for (NSDictionary *f in A.prefix) AstroDeleteFile(f);
     A.stream.reset();
     A = AstroSession();
-    NSString *lib = Gcam84LibraryPath(NO);
+    NSString *lib = Rcam84LibraryPath(NO);
     if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib])
         return @"Astrophotography needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)";
-    NSString *alu = [[NSBundle mainBundle] pathForResource:@"sabre84_alu" ofType:@"bin"];
+    NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm84_alu" ofType:@"bin"];
     if (alu.length == 0) return @"sabre84_alu.bin is missing from the app bundle";
     A.active = true;
     A.planned = (int)std::max<NSInteger>(2, planned);
@@ -1820,12 +1820,12 @@ static bool AstroStart() {
     A.prefix = [NSMutableArray array];
     A.opt.lib_path = lib.UTF8String;
     A.opt.alu_path = alu.UTF8String;
-    A.opt.sky = true;   // GCam's sky processing (SegmentSky, DarkenSky, sky denoise) in the Night Sight finishing
-    A.opt.nr_luma = A.opt.nr_chroma = NightSightNR();
+    A.opt.sky = true;   // RCam's sky processing (SegmentSky, DarkenSky, sky denoise) in the Low Light finishing
+    A.opt.nr_luma = A.opt.nr_chroma = LowLightNR();
     A.opt.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
     A.opt.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
     A.opt.software = "FuzeFrame Astrophotography (GCam 8.4.167 Night Sight replica, tripod plan, streaming SABRE merge, sky)";
-    A.opt.make_device = [](std::string *why) { return sabre84::make_metal_device(why); };
+    A.opt.make_device = [](std::string *why) { return mfm84::make_metal_device(why); };
     return @"";
 }
 
@@ -1843,7 +1843,7 @@ static bool AstroStart() {
     std::string why;
     @autoreleasepool {
         NSMutableArray *keep = [NSMutableArray array];
-        hhsr::NightSightFrame nf;
+        hhsr::LowLightFrame nf;
         ok = NightFrameFromDictionary(frame, keep, nf, why);
         if (ok) {
             try {
@@ -1911,7 +1911,7 @@ static bool AstroStart() {
                                                           iso:(float)iso
                                                         front:(BOOL)front
                                                          zoom:(float)zoom
-                                                   nightSight:(BOOL)nightSight
+                                                   lowLight:(BOOL)lowLight
                                                  astroAllowed:(BOOL)astroAllowed {
     std::lock_guard<std::mutex> lk(g_aj_mu);
     if (!AstroJavaReady(seconds)) return @{@"ready": @NO};
@@ -1923,7 +1923,7 @@ static bool AstroStart() {
     f.boost = 100;   // iOS applies no post-RAW sensitivity boost
     f.front = front;
     f.zoom = zoom;
-    f.night_sight = nightSight;
+    f.lowlight = lowLight;
     f.astro_allowed = astroAllowed;
     const hhsr::AstroJava::State st = g_aj.frame(f);
     return @{@"ready": @YES, @"tripod": @(st.tripod), @"dark": @(st.dark), @"braced": @(st.braced),
@@ -1945,12 +1945,12 @@ static bool AstroStart() {
     return g_aj.tripod() ? YES : NO;
 }
 
-+ (NSString *)nightSightLastNote {
++ (NSString *)lowLightLastNote {
     std::lock_guard<std::mutex> lk(g_ns_mu);
     return [NSString stringWithUTF8String:g_ns_note.c_str()] ?: @"";
 }
 
-+ (NSString *)nightSightLastLog {
++ (NSString *)lowLightLastLog {
     std::lock_guard<std::mutex> lk(g_ns_mu);
     return [NSString stringWithUTF8String:g_ns_log.c_str()] ?: @"";
 }
@@ -1969,7 +1969,7 @@ static bool AstroStart() {
        tuningParams:(NSDictionary<NSString *, NSNumber *> *)tuning
            progress:(void (^)(NSString *, float))progress
         previewImage:(UIImage * _Nullable * _Nullable)previewOut {
-    const bool want_gcam84_base = Gcam84TakeRequest();   // also frees the previous burst's base frame
+    const bool want_rcam84_base = Rcam84TakeRequest();   // also frees the previous burst's base frame
     if (paths.count < 2) return NO;
     if (previewOut) *previewOut = nil;
 
@@ -2017,12 +2017,12 @@ static bool AstroStart() {
 
     if (preview.w <= 0) return NO;
 
-    // GCam 8.4 JPEG: the merge's reference frame, read now (captured DNGs are deleted right after this call).
-    if (want_gcam84_base && ref_index >= 0 && ref_index < (int)vpaths.size()) {
-        hhsr::GcamBaseFrame base;
+    // RCam 8.4 JPEG: the merge's reference frame, read now (captured DNGs are deleted right after this call).
+    if (want_rcam84_base && ref_index >= 0 && ref_index < (int)vpaths.size()) {
+        hhsr::RcamBaseFrame base;
         std::string why;
-        const bool ok = hhsr::gcam_base_from_dng(vpaths[(size_t)ref_index], cfg.scale, cfg.input_crop_zoom, base, &why);
-        Gcam84StoreBase(base, ok, why, std::string(outPath.UTF8String));
+        const bool ok = hhsr::rcam_base_from_dng(vpaths[(size_t)ref_index], cfg.scale, cfg.input_crop_zoom, base, &why);
+        Rcam84StoreBase(base, ok, why, std::string(outPath.UTF8String));
     }
 
     // The capture succeeded and wrote `outPath`; let the JPEG exporter attach
@@ -2039,7 +2039,7 @@ static bool AstroStart() {
             tuningParams:(NSDictionary<NSString *, NSNumber *> *)tuning
                 progress:(void (^)(NSString *, float))progress
              previewImage:(UIImage * _Nullable * _Nullable)previewOut {
-    const bool want_gcam84_base = Gcam84TakeRequest();   // also frees the previous burst's base frame
+    const bool want_rcam84_base = Rcam84TakeRequest();   // also frees the previous burst's base frame
     if (frames.count < 2) return NO;
     if (previewOut) *previewOut = nil;
 
@@ -2054,8 +2054,8 @@ static bool AstroStart() {
     cfg.num_threads = 0;
     cfg.stream_comp_raw_from_loader = true;
     ApplyTuningParams(tuning, cfg);
-    // GCam robustness (core/rob63s): GCam's exposure normalisation divides every frame's ISO by the burst's lowest
-    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled) {
+    // RCam robustness (core/rob63s): RCam's exposure normalisation divides every frame's ISO by the burst's lowest
+    if (cfg.robustness_enabled && cfg.robustness_rcam_enabled) {
         double mn = 0.0;
         for (NSDictionary *frame in frames) {
             if (![frame isKindOfClass:NSDictionary.class]) { mn = 0.0; break; }
@@ -2065,7 +2065,7 @@ static bool AstroStart() {
             if (!(iso > 0.0)) { mn = 0.0; break; }
             mn = mn > 0.0 ? std::min(mn, iso) : iso;
         }
-        cfg.gcam_rob_min_iso = mn;
+        cfg.rcam_rob_min_iso = mn;
     }
 
     ProgressFn cb = nullptr;
@@ -2096,15 +2096,15 @@ static bool AstroStart() {
 
     if (preview.w <= 0) return NO;
 
-    // GCam 8.4 JPEG: the merge's reference frame from its pixel buffer + capture metadata, copied now (the
+    // RCam 8.4 JPEG: the merge's reference frame from its pixel buffer + capture metadata, copied now (the
     // .raw16 files are deleted right after this call).
-    if (want_gcam84_base) {
+    if (want_rcam84_base) {
         NSDictionary *refFrame = (ref_index >= 0 && ref_index < (int)frames.count) ? frames[(NSUInteger)ref_index] : nil;
         if ([refFrame isKindOfClass:NSDictionary.class]) {
-            Gcam84KeepBaseFromFrame(refFrame, ref_index, cfg.scale, cfg.input_crop_zoom, std::string(outPath.UTF8String));
+            Rcam84KeepBaseFromFrame(refFrame, ref_index, cfg.scale, cfg.input_crop_zoom, std::string(outPath.UTF8String));
         } else {
-            hhsr::GcamBaseFrame none;
-            Gcam84StoreBase(none, false, "the reference frame is missing", std::string(outPath.UTF8String));
+            hhsr::RcamBaseFrame none;
+            Rcam84StoreBase(none, false, "the reference frame is missing", std::string(outPath.UTF8String));
         }
     }
 
@@ -2124,7 +2124,7 @@ static bool AstroStart() {
     // objects behind a std::once_flag. The first thing to call it was
     // processRawFrames:, i.e. after the shutter had already been pressed.
     (void)hhsr::metal_gpu_init();
-    // GCam robustness: the fast 6.3 kernels' run-time Metal compile (once per process), off the shutter path
+    // RCam robustness: the fast 6.3 kernels' run-time Metal compile (once per process), off the shutter path
     rob63s::prewarm(true);
 }
 

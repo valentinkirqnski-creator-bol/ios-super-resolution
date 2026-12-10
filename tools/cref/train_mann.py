@@ -5,8 +5,8 @@ usage: python train_mann.py --train data/mtrain --val data/mval --out runs/mann1
 
 Inputs: the 11 mann features (mcrops.NAMES). Target T = exp(-0.5 (z / tau)^2), weighted BCE (harmful z > 4
 x w_bad), ONLY where the app applies the network: per-pixel weight = the app's gate g (exported per pixel by
-mann_dataset.exe: smoothstep of the tile-flow irregularity M around the GCam motion threshold), on the crop interior
-(8 px halo). Validation on gated pixels (g > 0.5), per mask variant (0 Wronski, 1 GCam), for the BLENDED output
+mann_dataset.exe: smoothstep of the tile-flow irregularity M around the RCam motion threshold), on the crop interior
+(8 px halo). Validation on gated pixels (g > 0.5), per mask variant (0 Wronski, 1 RCam), for the BLENDED output
 R' = R + g (R_nn - R): catch = harmful (z > 4) with R' < 0.5, false = harmless (z < 1) detailed (|hp ref| > 0.1)
 with R' < 0.5, on all gated px and on edge px (|hp ref| > 0.25); score = mean over variants of (catch - false) on
 edge px + 0.5 x on all detail."""
@@ -85,7 +85,7 @@ def evaluate(model, val, strict=0.0):
 
 def fmt(res):
     out = []
-    for v, n in ((0, "wronski"), (1, "gcam")):
+    for v, n in ((0, "wronski"), (1, "rcam")):
         for r in ("edge", "detail"):
             q = res[(v, r)]
             out.append(f"{n}/{r} {100*q['catch']:.0f}/{100*q['false']:.0f} (was {100*q['catch0']:.0f}/{100*q['false0']:.0f})")

@@ -23,13 +23,13 @@ enum ExportFormat: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-/// Which finishing makes the JPG: FuzeFrame's own (built in, GCam-like look, no library), GCam 8.4's or GCam 8.4's
-/// Night Sight finishing (both need the imported library; FuzeFrame's runs without it and the save message says why),
+/// Which finishing makes the JPG: FuzeFrame's own (built in, RCam-like look, no library), RCam 8.4's or RCam 8.4's
+/// Low Light finishing (both need the imported library; FuzeFrame's runs without it and the save message says why),
 /// or the standard renderer. Raw values are stored in UserDefaults "JPEGFinishing": never rename them.
 enum JPEGFinishing: String, CaseIterable, Identifiable, Codable {
     case fuzeframe
-    case gcam84
-    case gcam84night
+    case rcam84 = "gcam84"
+    case rcam84night = "gcam84night"
     case standard
 
     var id: String { rawValue }
@@ -37,14 +37,14 @@ enum JPEGFinishing: String, CaseIterable, Identifiable, Codable {
     var label: String {
         switch self {
         case .fuzeframe: return "FuzeFrame"
-        case .gcam84: return "GCam 8.4"
-        case .gcam84night: return "GCam 8.4 Night Sight"
+        case .rcam84: return "GCam 8.4"
+        case .rcam84night: return "GCam 8.4 Night Sight"
         case .standard: return "Standard"
         }
     }
 
     /// Needs the user-imported Google Camera 8.4 library.
-    var needsGcam84Library: Bool { self == .gcam84 || self == .gcam84night }
+    var needsRcam84Library: Bool { self == .rcam84 || self == .rcam84night }
 }
 
 /// Back wide (1×), ultra-wide (0.5×), or front selfie camera.
@@ -115,7 +115,7 @@ struct TuningParams: Equatable, Codable {
     var r_Mt: Float = 0.8
     // true = full-res FFT low-pass, false = 2x2 Bayer quad average at half res
     var alignment_grey_fft: Bool = true
-    /// Per-frame tile-grid offset for the FFT alignment, as GCam 8.4 (core/grid_offset.h). Sent as
+    /// Per-frame tile-grid offset for the FFT alignment, as RCam 8.4 (core/grid_offset.h). Sent as
     /// "align_grid_offset_enabled". On by default.
     var align_grid_offset_enabled: Bool = true
     var hf_min_texture_snr: Float = 4.0
@@ -125,7 +125,7 @@ struct TuningParams: Equatable, Codable {
     var k_denoise: Float = 1.0
     var k_stretch: Float = 3.0
     var k_shrink: Float = 1.0
-    /// Merge-kernel structure tensor from 16 Bayer-green gradients (GCam's tensor) instead of 4.
+    /// Merge-kernel structure tensor from 16 Bayer-green gradients (RCam's tensor) instead of 4.
     var kernel_tensor16: Bool = true
     /// Coarse gradient-overlay frame gate (drop rotated / parallax frames).
     var frame_drop_enabled: Bool = false
@@ -152,7 +152,7 @@ struct TuningParams: Equatable, Codable {
     var robustness_save_mask: Bool = false
     /// Per-frame structure-tensor map (reference included), saved to Photos.
     var structure_map_save: Bool = false
-    /// Consensus refiner NN (core/cref.h): refines the Wronski / GCam mask using the other frames.
+    /// Consensus refiner NN (core/cref.h): refines the Wronski / RCam mask using the other frames.
     var cref_enabled: Bool = false
     /// Demosaiced-reference fallback (core/ref_demosaic.h): where every comparison frame
     /// is rejected, blend the reference toward its own edge-directed demosaic.
@@ -161,7 +161,7 @@ struct TuningParams: Equatable, Codable {
     var hfnn_gate: Float = 0.35
     var hfnn_strictness: Float = 0
     /// Misalignment-artifact NN (core/mann.h): irregular-flow tiles only; replaces HF rejection,
-    /// the HF NN and the SABRE Unblocker (exclusive); no second alignment.
+    /// the HF NN and the MFM Unblocker (exclusive); no second alignment.
     var mann_enabled: Bool = false
     var mann_gate: Float = 1.0
     var mann_strictness: Float = 0
@@ -319,13 +319,13 @@ struct TuningParams: Equatable, Codable {
     /// mask summed across channels. Only has effect with the Bayer (3-channel) guide;
     /// a no-op on the grey guide. Default false = 460-main's single cross-channel mask.
     var robustness_per_channel: Bool = false
-    /// GCam-form robustness (reverse-engineered behaviour, original math): contrast-
+    /// RCam-form robustness (reverse-engineered behaviour, original math): contrast-
     /// normalized + aliasing-tolerant + Wiener weight with a flow-irregularity
     /// strictness boost. Measured to catch ~58% of visible ghosts at ~0% aliasing
     /// over-rejection (vs ~1% baseline); ceiling 58% (subtle sub-pixel band needs
     /// flow/consensus). Runs on the CPU raw-res path; UNVERIFIED on device. Off by default.
-    var robustness_gcam_enabled: Bool = false
-    /// GCam-form robustness constants (all A/B-tunable on device; Pixel's own
+    var robustness_rcam_enabled: Bool = false
+    /// RCam-form robustness constants (all A/B-tunable on device; Pixel's own
     /// values are sensor-calibrated and don't transfer, so these are starting
     /// points). mult = overall strictness; thresh = dead-zone width (distance <
     /// thresh -> R=1); boost = extra strictness in irregular+textured tiles;
@@ -333,51 +333,51 @@ struct TuningParams: Equatable, Codable {
     /// boost only where per-tile flow irregularity exceeds this (raw px);
     /// green_k = green-difference aliasing tolerance (0 = off); dilate_soft =
     /// soft 5x5 dilation (1 = hard Eq.9 min, <1 softens the rejection spread).
-    var gcam_mult: Float = 1.0
-    var gcam_thresh: Float = 0.5
-    var gcam_boost: Float = 8.0
-    var gcam_tex_gate: Float = 1.5
-    var gcam_irr_gate: Float = 0.5
-    var gcam_green_k: Float = 0.0
-    var gcam_dilate_soft: Float = 1.0
-    // GCam SABRE exact path (SABRE_robustness_exact_instructions.md). Active
-    // whenever robustness_gcam_enabled is on: it replaces the older gcam knobs
-    // above (which go inert). Defaults are GCam's measured constants.
-    var gcam_sabre_green_factor: Float = 3.0
-    var gcam_sabre_clip_point: Float = 1.0
-    var gcam_sabre_k_rgb: Float = 0.0898866
-    var gcam_sabre_k_green: Float = 0.211665
+    var rcam_mult: Float = 1.0
+    var rcam_thresh: Float = 0.5
+    var rcam_boost: Float = 8.0
+    var rcam_tex_gate: Float = 1.5
+    var rcam_irr_gate: Float = 0.5
+    var rcam_green_k: Float = 0.0
+    var rcam_dilate_soft: Float = 1.0
+    // RCam MFM exact path (MFM_robustness_exact_instructions.md). Active
+    // whenever robustness_rcam_enabled is on: it replaces the older rcam knobs
+    // above (which go inert). Defaults are RCam's measured constants.
+    var rcam_mfm_green_factor: Float = 3.0
+    var rcam_mfm_clip_point: Float = 1.0
+    var rcam_mfm_k_rgb: Float = 0.0898866
+    var rcam_mfm_k_green: Float = 0.211665
     /// Robustness-operator noise scale (§3.6). 0 = match the measured device
     /// (noise-blind, most aggressive); 1 = the paper's full noise subtraction.
-    var gcam_sabre_rob_noise: Float = 0.0
-    var gcam_sabre_mult_rgb: Float = 0.07
-    var gcam_sabre_mult_green: Float = 0.35
-    var gcam_sabre_boost: Float = 6.0
-    var gcam_sabre_boost_var_mult: Float = 25.0
-    var gcam_sabre_motion_thresh: Float = 1.9236641e-4
-    var gcam_sabre_dilate_deadzone: Float = 0.2
-    var gcam_sabre_dilate_div: Float = 2.0
-    /// Run the §5 operator on the Metal GPU kernel (rob_gcam_sabre) instead of the
+    var rcam_mfm_rob_noise: Float = 0.0
+    var rcam_mfm_mult_rgb: Float = 0.07
+    var rcam_mfm_mult_green: Float = 0.35
+    var rcam_mfm_boost: Float = 6.0
+    var rcam_mfm_boost_var_mult: Float = 25.0
+    var rcam_mfm_motion_thresh: Float = 1.9236641e-4
+    var rcam_mfm_dilate_deadzone: Float = 0.2
+    var rcam_mfm_dilate_div: Float = 2.0
+    /// Run the §5 operator on the Metal GPU kernel (rob_rcam_mfm) instead of the
     /// CPU reference. Guides are still built on the host and §7 dilation runs on the
     /// CPU; only the per-pixel loop moves to the GPU. Falls back to CPU if the kernel
     /// is unavailable. Off by default — the kernel is unverified until a device build.
-    var gcam_sabre_gpu: Bool = true
-    var gcam_sabre_gpu_guide: Bool = true
-    // DEFAULT ON: gcam stats are upsampled+warped to input-frame res; R + §7 run there.
-    var gcam_sabre_raw_res: Bool = true
-    var gcam_save_reference: Bool = false
-    /// GCam 6.3 robustness: GCam's unblocker (on = GCam 6.3 exactly). A new key, so no value saved by an older build applies.
-    var gcam63_unblocker: Bool = true
-    /// GCam robustness on the exact GPU model (Google's run bit for bit, slow) instead of the fast native kernels (core key
-    /// "gcam63_rob_exact" -> Config::gcam63_rob_exact). Off by default.
-    var gcam63_rob_exact: Bool = false
-    /// Debug: GCam robustness passes on the CPU instead of Metal (key "gcam63_rob_cpu"), and per-burst debug data written to
-    /// Documents/GCamRobustnessDebug (key "rob63s_debug_dump"). Both off by default.
-    var gcam63_rob_cpu: Bool = false
+    var rcam_mfm_gpu: Bool = true
+    var rcam_mfm_gpu_guide: Bool = true
+    // DEFAULT ON: rcam stats are upsampled+warped to input-frame res; R + §7 run there.
+    var rcam_mfm_raw_res: Bool = true
+    var rcam_save_reference: Bool = false
+    /// RCam 6.3 robustness: RCam's unblocker (on = RCam 6.3 exactly). A new key, so no value saved by an older build applies.
+    var rcam63_unblocker: Bool = true
+    /// RCam robustness on the exact GPU model (Google's run bit for bit, slow) instead of the fast native kernels (core key
+    /// "rcam63_rob_exact" -> Config::rcam63_rob_exact). Off by default.
+    var rcam63_rob_exact: Bool = false
+    /// Debug: RCam robustness passes on the CPU instead of Metal (key "rcam63_rob_cpu"), and per-burst debug data written to
+    /// Documents/RCamRobustnessDebug (key "rob63s_debug_dump"). Both off by default.
+    var rcam63_rob_cpu: Bool = false
     var rob63s_debug_dump: Bool = false
-    /// GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner feeds the GCam robustness and the merge (core key
-    /// "gcam63_align"; only with GCam SABRE Robustness). A new key, so no value saved by an older build applies.
-    var gcam63_align: Bool = false
+    /// RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner feeds the RCam robustness and the merge (core key
+    /// "rcam63_align"; only with RCam MFM Robustness). A new key, so no value saved by an older build applies.
+    var rcam63_align: Bool = false
     /// RawLens MFSR Merge (core key "rawlens_mfsr" -> Config::rawlens_mfsr_enabled): the whole burst through RawLens's own
     /// MFSR (core/rawlens_pipeline.h) instead of this app's merge. A new key, so no value saved by an older build applies.
     var rawlens_mfsr: Bool = false
@@ -386,57 +386,57 @@ struct TuningParams: Equatable, Codable {
     /// lsq_refine). New keys, so no value saved by an older build applies.
     var lsq_merge: Bool = false
     var lsq_merge_iterations: Int = 2
-    /// GCam mode: request optical image stabilization (OIS) for every burst frame.
-    var gcam_burst_ois: Bool = false
-    var gcam_sabre_bilinear_upscale: Bool = false
-    var gcam_sabre_min5x5: Bool = false
-    /// Size n of the gcam hard ComputeLocalMin window (n x n). 5 = paper's 5x5.
-    var gcam_sabre_min_window: Int = 5
+    /// RCam mode: request optical image stabilization (OIS) for every burst frame.
+    var rcam_burst_ois: Bool = false
+    var rcam_mfm_bilinear_upscale: Bool = false
+    var rcam_mfm_min5x5: Bool = false
+    /// Size n of the rcam hard ComputeLocalMin window (n x n). 5 = paper's 5x5.
+    var rcam_mfm_min_window: Int = 5
     /// Compute R + the 5x5 at the merge-output (48MP) grid. Mutually exclusive with raw-res.
-    var gcam_sabre_merge_res: Bool = false
+    var rcam_mfm_merge_res: Bool = false
     /// Build the Monte-Carlo noise model from the DNG NoiseProfile and apply it
     /// (guide green-only gate + operator noise subtraction, §3-§6). Off = device
-    /// noise-blind (the reconstructed affine stand-in). Requires the GCam toggle.
-    var gcam_sabre_noise_model: Bool = false
-    /// §7: dilate AND 2× downsample the mask like GCam (coarser/blockier), then
-    /// upsample back for our merge. true = byte-for-byte GCam. false = keep the mask
+    /// noise-blind (the reconstructed affine stand-in). Requires the RCam toggle.
+    var rcam_mfm_noise_model: Bool = false
+    /// §7: dilate AND 2× downsample the mask like RCam (coarser/blockier), then
+    /// upsample back for our merge. true = byte-for-byte RCam. false = keep the mask
     /// at full guide resolution (finer, sharper boundaries).
     // DEFAULT OFF: the real DilateMask shader is a same-res 5x5 dilate (no 2x downsample).
-    var gcam_sabre_dilate_2x: Bool = false
-    /// GCam REJECTION_ONLY: on EVERY path, sample ref+comp with the sharper biquadratic
+    var rcam_mfm_dilate_2x: Bool = false
+    /// RCam REJECTION_ONLY: on EVERY path, sample ref+comp with the sharper biquadratic
     /// (SampleBiquadraticAbsolute) + the biquadratic kFilterVarianceScale pair instead of
     /// the cubic B-spline (SampleBicubicAbsolute) + bicubic pair. Off = the exact
     /// non-REJECTION_ONLY (#else) match.
-    var gcam_sabre_rejection_only: Bool = false
+    var rcam_mfm_rejection_only: Bool = false
     /// Bilinear motion field: per-tile flow interpolated between tile centres, fetched
-    /// by both the merge and the gcam robustness mask. Off by default (both nearest).
-    var gcam_sabre_flow_bilinear: Bool = false
-    /// GCam add-on: multiply the mask by a reference-vs-comparison structure-tensor match.
-    var gcam_structure_match: Bool = false
-    /// GCam robustness: demosaic the reference exactly where no other frame merged (hard rule). "ref_demosaic_hard".
+    /// by both the merge and the rcam robustness mask. Off by default (both nearest).
+    var rcam_mfm_flow_bilinear: Bool = false
+    /// RCam add-on: multiply the mask by a reference-vs-comparison structure-tensor match.
+    var rcam_structure_match: Bool = false
+    /// RCam robustness: demosaic the reference exactly where no other frame merged (hard rule). "ref_demosaic_hard".
     var ref_demosaic_hard: Bool = false
-    /// GCam robustness: drop comparison frames blurrier than the reference. "blur_drop_enabled".
+    /// RCam robustness: drop comparison frames blurrier than the reference. "blur_drop_enabled".
     var blur_drop_enabled: Bool = false
-    /// SABRE Unblocker (GCam path; exclusive with HF artifact rejection). Defaults 8.0 / 0.15 make it act
-    /// (GCam's build constants 0.2 / 0.45 are inert: m never exceeds 0.265).
-    var gcam_unblocker_enabled: Bool = false
-    var gcam_unblocker_scale: Float = 8.0
-    var gcam_unblocker_offset: Float = 0.15
-    var gcam_structure_tau_strength: Float = 0.7
-    var gcam_structure_tau_angle: Float = 0.35
-    var gcam_structure_noise_k: Float = 1.0
-    var gcam_structure_min_window: Int = 3
-    /// GCam ComputeGuideImage o_gauss_cov: build the MERGE kernel from the GCam structure
+    /// MFM Unblocker (RCam path; exclusive with HF artifact rejection). Defaults 8.0 / 0.15 make it act
+    /// (RCam's build constants 0.2 / 0.45 are inert: m never exceeds 0.265).
+    var rcam_unblocker_enabled: Bool = false
+    var rcam_unblocker_scale: Float = 8.0
+    var rcam_unblocker_offset: Float = 0.15
+    var rcam_structure_tau_strength: Float = 0.7
+    var rcam_structure_tau_angle: Float = 0.35
+    var rcam_structure_noise_k: Float = 1.0
+    var rcam_structure_min_window: Int = 3
+    /// RCam ComputeGuideImage o_gauss_cov: build the MERGE kernel from the RCam structure
     /// tensor (ConstructGaussianCovariance) instead of estimate_kernels. Opt-in, merge-
     /// critical; the six covariance constants default to the realshot2 2x-SRZ capture
-    /// (per-shot in GCam, so re-tune for a different zoom/ISO).
-    var gcam_sabre_kernel: Bool = false
-    /// Offset-unit / size calibration for the GCam kernel (P = ln2 * scale * rr).
-    var gcam_cov_scale: Float = 1.0
-    /// kFilterVarianceScale (Config::gcam_filter_var_scale). 1.0 = off; GCam's
+    /// (per-shot in RCam, so re-tune for a different zoom/ISO).
+    var rcam_mfm_kernel: Bool = false
+    /// Offset-unit / size calibration for the RCam kernel (P = ln2 * scale * rr).
+    var rcam_cov_scale: Float = 1.0
+    /// kFilterVarianceScale (Config::rcam_filter_var_scale). 1.0 = off; RCam's
     /// literal RGB value is 0.090. Defaulted off because our variances are already
     /// measured on the filtered guide (see the Config comment).
-    var gcam_filter_var_scale: Float = 1.0
+    var rcam_filter_var_scale: Float = 1.0
     /// Paper-exact robustness upsampling (SIGGRAPH 2019 step 3): compute R at the
     /// half-res guide resolution and bilinearly upsample it to the merge grid,
     /// instead of our default full-resolution R with a nearest upsample. Off by
@@ -449,10 +449,10 @@ struct TuningParams: Equatable, Codable {
     /// full-res mask this was measured to re-admit faint ghosts at rejection
     /// edges, so it is off by default. For A/B.
     var merge_robustness_bilinear: Bool = false
-    /// Sample the half-res guide stats with a cubic B-spline (SABRE SampleBicubic)
+    /// Sample the half-res guide stats with a cubic B-spline (MFM SampleBicubic)
     /// instead of our Dodgson quadratic when warping them for the robustness
     /// comparison. Smoother/blurrier sub-pixel sampling; applied to ref and comp
-    /// alike. The paper uses Dodgson, so this is a SABRE divergence; off by
+    /// alike. The paper uses Dodgson, so this is a MFM divergence; off by
     /// default. A sampling-smoothness choice — does not reject sub-pixel ghosts.
     var robustness_bicubic_guide: Bool = false
     /// Perceptual-space robustness: compute the mask's local std and colour distance
@@ -656,7 +656,7 @@ struct TuningParams: Equatable, Codable {
     static let ghostReductionPreset = TuningParams.appDefaults
 
     /// Options that are no longer in Settings: pinned to their defaults whenever the saved preset is loaded, so a
-    /// value an older build saved cannot stay active with no way to see or change it. The GCam operator and its
+    /// value an older build saved cannot stay active with no way to see or change it. The RCam operator and its
     /// guide always run on the GPU.
     mutating func pinRemovedSettings() {
         let d = TuningParams.appDefaults
@@ -677,12 +677,12 @@ struct TuningParams: Equatable, Codable {
         feat_metric_refine_enabled = d.feat_metric_refine_enabled
         decimate_dense_align_enabled = d.decimate_dense_align_enabled
         affine_flow_enabled = d.affine_flow_enabled
-        gcam_structure_match = d.gcam_structure_match
-        gcam_sabre_flow_bilinear = d.gcam_sabre_flow_bilinear
-        gcam_sabre_bilinear_upscale = d.gcam_sabre_bilinear_upscale
-        gcam_sabre_merge_res = d.gcam_sabre_merge_res
-        gcam_sabre_kernel = d.gcam_sabre_kernel
-        gcam_cov_scale = d.gcam_cov_scale
+        rcam_structure_match = d.rcam_structure_match
+        rcam_mfm_flow_bilinear = d.rcam_mfm_flow_bilinear
+        rcam_mfm_bilinear_upscale = d.rcam_mfm_bilinear_upscale
+        rcam_mfm_merge_res = d.rcam_mfm_merge_res
+        rcam_mfm_kernel = d.rcam_mfm_kernel
+        rcam_cov_scale = d.rcam_cov_scale
         robustness_guide_res_bilinear = d.robustness_guide_res_bilinear
         merge_robustness_bilinear = d.merge_robustness_bilinear
         robustness_bicubic_guide = d.robustness_bicubic_guide
@@ -703,29 +703,29 @@ struct TuningParams: Equatable, Codable {
         mann_enabled = d.mann_enabled
         motion_geom_reject_enabled = d.motion_geom_reject_enabled
         edge_misalign_enabled = d.edge_misalign_enabled
-        // The older GCam operator's knobs: "GCam SABRE Robustness" is now GCam 6.3.017 SABRE's exact robustness
+        // The older RCam operator's knobs: "RCam MFM Robustness" is now RCam 6.3.017 MFM's exact robustness
         // (core/rob63s), which none of them tune.
-        gcam_unblocker_enabled = d.gcam_unblocker_enabled
-        gcam_unblocker_scale = d.gcam_unblocker_scale
-        gcam_unblocker_offset = d.gcam_unblocker_offset
-        gcam_sabre_noise_model = d.gcam_sabre_noise_model
-        gcam_sabre_rob_noise = d.gcam_sabre_rob_noise
-        gcam_sabre_boost = d.gcam_sabre_boost
-        gcam_sabre_motion_thresh = d.gcam_sabre_motion_thresh
-        gcam_sabre_boost_var_mult = d.gcam_sabre_boost_var_mult
-        gcam_sabre_green_factor = d.gcam_sabre_green_factor
-        gcam_sabre_mult_rgb = d.gcam_sabre_mult_rgb
-        gcam_sabre_mult_green = d.gcam_sabre_mult_green
-        gcam_sabre_k_rgb = d.gcam_sabre_k_rgb
-        gcam_sabre_k_green = d.gcam_sabre_k_green
-        gcam_sabre_rejection_only = d.gcam_sabre_rejection_only
-        gcam_sabre_dilate_deadzone = d.gcam_sabre_dilate_deadzone
-        gcam_sabre_dilate_2x = d.gcam_sabre_dilate_2x
-        gcam_sabre_min5x5 = d.gcam_sabre_min5x5
-        gcam_sabre_min_window = d.gcam_sabre_min_window
-        gcam_sabre_raw_res = d.gcam_sabre_raw_res
-        gcam_sabre_gpu = true
-        gcam_sabre_gpu_guide = true
+        rcam_unblocker_enabled = d.rcam_unblocker_enabled
+        rcam_unblocker_scale = d.rcam_unblocker_scale
+        rcam_unblocker_offset = d.rcam_unblocker_offset
+        rcam_mfm_noise_model = d.rcam_mfm_noise_model
+        rcam_mfm_rob_noise = d.rcam_mfm_rob_noise
+        rcam_mfm_boost = d.rcam_mfm_boost
+        rcam_mfm_motion_thresh = d.rcam_mfm_motion_thresh
+        rcam_mfm_boost_var_mult = d.rcam_mfm_boost_var_mult
+        rcam_mfm_green_factor = d.rcam_mfm_green_factor
+        rcam_mfm_mult_rgb = d.rcam_mfm_mult_rgb
+        rcam_mfm_mult_green = d.rcam_mfm_mult_green
+        rcam_mfm_k_rgb = d.rcam_mfm_k_rgb
+        rcam_mfm_k_green = d.rcam_mfm_k_green
+        rcam_mfm_rejection_only = d.rcam_mfm_rejection_only
+        rcam_mfm_dilate_deadzone = d.rcam_mfm_dilate_deadzone
+        rcam_mfm_dilate_2x = d.rcam_mfm_dilate_2x
+        rcam_mfm_min5x5 = d.rcam_mfm_min5x5
+        rcam_mfm_min_window = d.rcam_mfm_min_window
+        rcam_mfm_raw_res = d.rcam_mfm_raw_res
+        rcam_mfm_gpu = true
+        rcam_mfm_gpu_guide = true
     }
 
     enum CodingKeys: String, CodingKey {
@@ -758,14 +758,14 @@ struct TuningParams: Equatable, Codable {
         case dense_flow_enabled
         case feat_metric_refine_enabled
         case decimate_dense_align_enabled
-        case robustness_per_channel, robustness_gcam_enabled
-        case gcam_mult, gcam_thresh, gcam_boost, gcam_tex_gate, gcam_irr_gate, gcam_green_k, gcam_dilate_soft, gcam_filter_var_scale
-        case gcam_sabre_green_factor, gcam_sabre_clip_point, gcam_sabre_k_rgb, gcam_sabre_k_green, gcam_sabre_rob_noise
-        case gcam_sabre_mult_rgb, gcam_sabre_mult_green, gcam_sabre_boost, gcam_sabre_boost_var_mult, gcam_sabre_motion_thresh
-        case gcam_sabre_gpu_guide = "gcam_sabre_gpu_guide_v2"
-        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam63_unblocker, gcam63_rob_exact, gcam63_rob_cpu, rob63s_debug_dump, gcam63_align, rawlens_mfsr, lsq_merge, lsq_merge_iterations, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
-             gcam_unblocker_enabled, gcam_unblocker_scale, gcam_unblocker_offset,
-             gcam_structure_match, gcam_structure_tau_strength, gcam_structure_tau_angle, gcam_structure_noise_k, gcam_structure_min_window
+        case robustness_per_channel, robustness_rcam_enabled = "robustness_gcam_enabled"
+        case rcam_mult = "gcam_mult", rcam_thresh = "gcam_thresh", rcam_boost = "gcam_boost", rcam_tex_gate = "gcam_tex_gate", rcam_irr_gate = "gcam_irr_gate", rcam_green_k = "gcam_green_k", rcam_dilate_soft = "gcam_dilate_soft", rcam_filter_var_scale = "gcam_filter_var_scale"
+        case rcam_mfm_green_factor = "gcam_sabre_green_factor", rcam_mfm_clip_point = "gcam_sabre_clip_point", rcam_mfm_k_rgb = "gcam_sabre_k_rgb", rcam_mfm_k_green = "gcam_sabre_k_green", rcam_mfm_rob_noise = "gcam_sabre_rob_noise"
+        case rcam_mfm_mult_rgb = "gcam_sabre_mult_rgb", rcam_mfm_mult_green = "gcam_sabre_mult_green", rcam_mfm_boost = "gcam_sabre_boost", rcam_mfm_boost_var_mult = "gcam_sabre_boost_var_mult", rcam_mfm_motion_thresh = "gcam_sabre_motion_thresh"
+        case rcam_mfm_gpu_guide = "gcam_sabre_gpu_guide_v2"
+        case rcam_mfm_dilate_deadzone = "gcam_sabre_dilate_deadzone", rcam_mfm_dilate_div = "gcam_sabre_dilate_div", rcam_mfm_gpu = "gcam_sabre_gpu_v2", rcam_mfm_noise_model = "gcam_sabre_noise_model", rcam_mfm_dilate_2x = "gcam_sabre_dilate_2x", rcam_mfm_raw_res = "gcam_sabre_raw_res", rcam_save_reference = "gcam_save_reference", rcam63_unblocker = "gcam63_unblocker", rcam63_rob_exact = "gcam63_rob_exact", rcam63_rob_cpu = "gcam63_rob_cpu", rob63s_debug_dump, rcam63_align = "gcam63_align", rawlens_mfsr, lsq_merge, lsq_merge_iterations, rcam_burst_ois = "gcam_burst_ois", rcam_mfm_bilinear_upscale = "gcam_sabre_bilinear_upscale", rcam_mfm_min5x5 = "gcam_sabre_min5x5", rcam_mfm_merge_res = "gcam_sabre_merge_res", rcam_mfm_min_window = "gcam_sabre_min_window", rcam_mfm_rejection_only = "gcam_sabre_rejection_only", rcam_mfm_flow_bilinear = "gcam_sabre_flow_bilinear", rcam_mfm_kernel = "gcam_sabre_kernel", rcam_cov_scale = "gcam_cov_scale",
+             rcam_unblocker_enabled = "gcam_unblocker_enabled", rcam_unblocker_scale = "gcam_unblocker_scale", rcam_unblocker_offset = "gcam_unblocker_offset",
+             rcam_structure_match = "gcam_structure_match", rcam_structure_tau_strength = "gcam_structure_tau_strength", rcam_structure_tau_angle = "gcam_structure_tau_angle", rcam_structure_noise_k = "gcam_structure_noise_k", rcam_structure_min_window = "gcam_structure_min_window"
         case ref_demosaic_hard, blur_drop_enabled
         case robustness_guide_res_bilinear, merge_robustness_bilinear, robustness_bicubic_guide
         case robustness_perceptual_sqrt
@@ -913,60 +913,60 @@ struct TuningParams: Equatable, Codable {
         guide_color_matrix = try c.decodeIfPresent(Bool.self, forKey: .guide_color_matrix) ?? guide_color_matrix
         guide_curve = try c.decodeIfPresent(Int.self, forKey: .guide_curve) ?? guide_curve
         robustness_per_channel = try c.decodeIfPresent(Bool.self, forKey: .robustness_per_channel) ?? robustness_per_channel
-        robustness_gcam_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_gcam_enabled) ?? robustness_gcam_enabled
-        gcam_mult = try c.decodeIfPresent(Float.self, forKey: .gcam_mult) ?? gcam_mult
-        gcam_thresh = try c.decodeIfPresent(Float.self, forKey: .gcam_thresh) ?? gcam_thresh
-        gcam_boost = try c.decodeIfPresent(Float.self, forKey: .gcam_boost) ?? gcam_boost
-        gcam_tex_gate = try c.decodeIfPresent(Float.self, forKey: .gcam_tex_gate) ?? gcam_tex_gate
-        gcam_irr_gate = try c.decodeIfPresent(Float.self, forKey: .gcam_irr_gate) ?? gcam_irr_gate
-        gcam_green_k = try c.decodeIfPresent(Float.self, forKey: .gcam_green_k) ?? gcam_green_k
-        gcam_dilate_soft = try c.decodeIfPresent(Float.self, forKey: .gcam_dilate_soft) ?? gcam_dilate_soft
-        gcam_filter_var_scale = try c.decodeIfPresent(Float.self, forKey: .gcam_filter_var_scale) ?? gcam_filter_var_scale
-        gcam_sabre_green_factor = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_green_factor) ?? gcam_sabre_green_factor
-        gcam_sabre_clip_point = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_clip_point) ?? gcam_sabre_clip_point
-        gcam_sabre_k_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_k_rgb) ?? gcam_sabre_k_rgb
-        gcam_sabre_k_green = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_k_green) ?? gcam_sabre_k_green
-        gcam_sabre_rob_noise = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_rob_noise) ?? gcam_sabre_rob_noise
-        gcam_sabre_mult_rgb = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_mult_rgb) ?? gcam_sabre_mult_rgb
-        gcam_sabre_mult_green = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_mult_green) ?? gcam_sabre_mult_green
-        gcam_sabre_boost = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_boost) ?? gcam_sabre_boost
-        gcam_sabre_boost_var_mult = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_boost_var_mult) ?? gcam_sabre_boost_var_mult
-        gcam_sabre_motion_thresh = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_motion_thresh) ?? gcam_sabre_motion_thresh
-        gcam_sabre_dilate_deadzone = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_dilate_deadzone) ?? gcam_sabre_dilate_deadzone
-        gcam_sabre_dilate_div = try c.decodeIfPresent(Float.self, forKey: .gcam_sabre_dilate_div) ?? gcam_sabre_dilate_div
-        gcam_sabre_gpu = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_gpu) ?? gcam_sabre_gpu
-        gcam_sabre_gpu_guide = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_gpu_guide) ?? gcam_sabre_gpu_guide
-        gcam_sabre_raw_res = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_raw_res) ?? gcam_sabre_raw_res
-        gcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .gcam_save_reference) ?? gcam_save_reference
-        gcam63_unblocker = try c.decodeIfPresent(Bool.self, forKey: .gcam63_unblocker) ?? gcam63_unblocker
-        gcam63_rob_exact = try c.decodeIfPresent(Bool.self, forKey: .gcam63_rob_exact) ?? gcam63_rob_exact
-        gcam63_rob_cpu = try c.decodeIfPresent(Bool.self, forKey: .gcam63_rob_cpu) ?? gcam63_rob_cpu
+        robustness_rcam_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_rcam_enabled) ?? robustness_rcam_enabled
+        rcam_mult = try c.decodeIfPresent(Float.self, forKey: .rcam_mult) ?? rcam_mult
+        rcam_thresh = try c.decodeIfPresent(Float.self, forKey: .rcam_thresh) ?? rcam_thresh
+        rcam_boost = try c.decodeIfPresent(Float.self, forKey: .rcam_boost) ?? rcam_boost
+        rcam_tex_gate = try c.decodeIfPresent(Float.self, forKey: .rcam_tex_gate) ?? rcam_tex_gate
+        rcam_irr_gate = try c.decodeIfPresent(Float.self, forKey: .rcam_irr_gate) ?? rcam_irr_gate
+        rcam_green_k = try c.decodeIfPresent(Float.self, forKey: .rcam_green_k) ?? rcam_green_k
+        rcam_dilate_soft = try c.decodeIfPresent(Float.self, forKey: .rcam_dilate_soft) ?? rcam_dilate_soft
+        rcam_filter_var_scale = try c.decodeIfPresent(Float.self, forKey: .rcam_filter_var_scale) ?? rcam_filter_var_scale
+        rcam_mfm_green_factor = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_green_factor) ?? rcam_mfm_green_factor
+        rcam_mfm_clip_point = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_clip_point) ?? rcam_mfm_clip_point
+        rcam_mfm_k_rgb = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_k_rgb) ?? rcam_mfm_k_rgb
+        rcam_mfm_k_green = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_k_green) ?? rcam_mfm_k_green
+        rcam_mfm_rob_noise = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_rob_noise) ?? rcam_mfm_rob_noise
+        rcam_mfm_mult_rgb = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_mult_rgb) ?? rcam_mfm_mult_rgb
+        rcam_mfm_mult_green = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_mult_green) ?? rcam_mfm_mult_green
+        rcam_mfm_boost = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_boost) ?? rcam_mfm_boost
+        rcam_mfm_boost_var_mult = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_boost_var_mult) ?? rcam_mfm_boost_var_mult
+        rcam_mfm_motion_thresh = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_motion_thresh) ?? rcam_mfm_motion_thresh
+        rcam_mfm_dilate_deadzone = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_dilate_deadzone) ?? rcam_mfm_dilate_deadzone
+        rcam_mfm_dilate_div = try c.decodeIfPresent(Float.self, forKey: .rcam_mfm_dilate_div) ?? rcam_mfm_dilate_div
+        rcam_mfm_gpu = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_gpu) ?? rcam_mfm_gpu
+        rcam_mfm_gpu_guide = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_gpu_guide) ?? rcam_mfm_gpu_guide
+        rcam_mfm_raw_res = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_raw_res) ?? rcam_mfm_raw_res
+        rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
+        rcam63_unblocker = try c.decodeIfPresent(Bool.self, forKey: .rcam63_unblocker) ?? rcam63_unblocker
+        rcam63_rob_exact = try c.decodeIfPresent(Bool.self, forKey: .rcam63_rob_exact) ?? rcam63_rob_exact
+        rcam63_rob_cpu = try c.decodeIfPresent(Bool.self, forKey: .rcam63_rob_cpu) ?? rcam63_rob_cpu
         rob63s_debug_dump = try c.decodeIfPresent(Bool.self, forKey: .rob63s_debug_dump) ?? rob63s_debug_dump
-        gcam63_align = try c.decodeIfPresent(Bool.self, forKey: .gcam63_align) ?? gcam63_align
+        rcam63_align = try c.decodeIfPresent(Bool.self, forKey: .rcam63_align) ?? rcam63_align
         rawlens_mfsr = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr) ?? rawlens_mfsr
         lsq_merge = try c.decodeIfPresent(Bool.self, forKey: .lsq_merge) ?? lsq_merge
         lsq_merge_iterations = try c.decodeIfPresent(Int.self, forKey: .lsq_merge_iterations) ?? lsq_merge_iterations
-        gcam_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .gcam_burst_ois) ?? gcam_burst_ois
-        gcam_sabre_bilinear_upscale = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_bilinear_upscale) ?? gcam_sabre_bilinear_upscale
-        gcam_sabre_min5x5 = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_min5x5) ?? gcam_sabre_min5x5
-        gcam_sabre_merge_res = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_merge_res) ?? gcam_sabre_merge_res
-        gcam_sabre_min_window = try c.decodeIfPresent(Int.self, forKey: .gcam_sabre_min_window) ?? gcam_sabre_min_window
-        gcam_sabre_noise_model = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_noise_model) ?? gcam_sabre_noise_model
-        gcam_sabre_dilate_2x = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_dilate_2x) ?? gcam_sabre_dilate_2x
-        gcam_sabre_rejection_only = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_rejection_only) ?? gcam_sabre_rejection_only
-        gcam_sabre_flow_bilinear = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_flow_bilinear) ?? gcam_sabre_flow_bilinear
-        gcam_structure_match = try c.decodeIfPresent(Bool.self, forKey: .gcam_structure_match) ?? gcam_structure_match
+        rcam_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .rcam_burst_ois) ?? rcam_burst_ois
+        rcam_mfm_bilinear_upscale = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_bilinear_upscale) ?? rcam_mfm_bilinear_upscale
+        rcam_mfm_min5x5 = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_min5x5) ?? rcam_mfm_min5x5
+        rcam_mfm_merge_res = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_merge_res) ?? rcam_mfm_merge_res
+        rcam_mfm_min_window = try c.decodeIfPresent(Int.self, forKey: .rcam_mfm_min_window) ?? rcam_mfm_min_window
+        rcam_mfm_noise_model = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_noise_model) ?? rcam_mfm_noise_model
+        rcam_mfm_dilate_2x = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_dilate_2x) ?? rcam_mfm_dilate_2x
+        rcam_mfm_rejection_only = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_rejection_only) ?? rcam_mfm_rejection_only
+        rcam_mfm_flow_bilinear = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_flow_bilinear) ?? rcam_mfm_flow_bilinear
+        rcam_structure_match = try c.decodeIfPresent(Bool.self, forKey: .rcam_structure_match) ?? rcam_structure_match
         ref_demosaic_hard = try c.decodeIfPresent(Bool.self, forKey: .ref_demosaic_hard) ?? ref_demosaic_hard
         blur_drop_enabled = try c.decodeIfPresent(Bool.self, forKey: .blur_drop_enabled) ?? blur_drop_enabled
-        gcam_unblocker_enabled = try c.decodeIfPresent(Bool.self, forKey: .gcam_unblocker_enabled) ?? gcam_unblocker_enabled
-        gcam_unblocker_scale = try c.decodeIfPresent(Float.self, forKey: .gcam_unblocker_scale) ?? gcam_unblocker_scale
-        gcam_unblocker_offset = try c.decodeIfPresent(Float.self, forKey: .gcam_unblocker_offset) ?? gcam_unblocker_offset
-        gcam_structure_tau_strength = try c.decodeIfPresent(Float.self, forKey: .gcam_structure_tau_strength) ?? gcam_structure_tau_strength
-        gcam_structure_tau_angle = try c.decodeIfPresent(Float.self, forKey: .gcam_structure_tau_angle) ?? gcam_structure_tau_angle
-        gcam_structure_noise_k = try c.decodeIfPresent(Float.self, forKey: .gcam_structure_noise_k) ?? gcam_structure_noise_k
-        gcam_structure_min_window = try c.decodeIfPresent(Int.self, forKey: .gcam_structure_min_window) ?? gcam_structure_min_window
-        gcam_sabre_kernel = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_kernel) ?? gcam_sabre_kernel
-        gcam_cov_scale = try c.decodeIfPresent(Float.self, forKey: .gcam_cov_scale) ?? gcam_cov_scale
+        rcam_unblocker_enabled = try c.decodeIfPresent(Bool.self, forKey: .rcam_unblocker_enabled) ?? rcam_unblocker_enabled
+        rcam_unblocker_scale = try c.decodeIfPresent(Float.self, forKey: .rcam_unblocker_scale) ?? rcam_unblocker_scale
+        rcam_unblocker_offset = try c.decodeIfPresent(Float.self, forKey: .rcam_unblocker_offset) ?? rcam_unblocker_offset
+        rcam_structure_tau_strength = try c.decodeIfPresent(Float.self, forKey: .rcam_structure_tau_strength) ?? rcam_structure_tau_strength
+        rcam_structure_tau_angle = try c.decodeIfPresent(Float.self, forKey: .rcam_structure_tau_angle) ?? rcam_structure_tau_angle
+        rcam_structure_noise_k = try c.decodeIfPresent(Float.self, forKey: .rcam_structure_noise_k) ?? rcam_structure_noise_k
+        rcam_structure_min_window = try c.decodeIfPresent(Int.self, forKey: .rcam_structure_min_window) ?? rcam_structure_min_window
+        rcam_mfm_kernel = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_kernel) ?? rcam_mfm_kernel
+        rcam_cov_scale = try c.decodeIfPresent(Float.self, forKey: .rcam_cov_scale) ?? rcam_cov_scale
         robustness_guide_res_bilinear = try c.decodeIfPresent(Bool.self, forKey: .robustness_guide_res_bilinear) ?? robustness_guide_res_bilinear
         merge_robustness_bilinear = try c.decodeIfPresent(Bool.self, forKey: .merge_robustness_bilinear) ?? merge_robustness_bilinear
         robustness_bicubic_guide = try c.decodeIfPresent(Bool.self, forKey: .robustness_bicubic_guide) ?? robustness_bicubic_guide
@@ -1064,33 +1064,33 @@ final class CameraModel: NSObject, ObservableObject {
     }() {
         didSet { UserDefaults.standard.set(jpegFinishing.rawValue, forKey: "JPEGFinishing") }
     }
-    /// Night Sight mode (Settings > Night Sight, key "nightsight_mode", default off): the shutter runs Google Camera
-    /// 8.4.167's whole Night Sight shot (core/nightsight84_app.h): GCam's planner on a metering RAW frame, a bracketed
-    /// RAW capture with lens stabilisation at the planned exposures, GCam's frame selection / AWB / hot pixels / SABRE
-    /// merge and the Night Sight finishing. Needs the imported GCam 8.4 library.
-    @Published var nightSightMode: Bool = UserDefaults.standard.bool(forKey: "nightsight_mode") {
+    /// Low Light mode (Settings > Low Light, key "lowlight_mode", default off): the shutter runs Google Camera
+    /// 8.4.167's whole Low Light shot (core/lowlight84_app.h): RCam's planner on a metering RAW frame, a bracketed
+    /// RAW capture with lens stabilisation at the planned exposures, RCam's frame selection / AWB / hot pixels / MFM
+    /// merge and the Low Light finishing. Needs the imported RCam 8.4 library.
+    @Published var lowLightMode: Bool = UserDefaults.standard.bool(forKey: "nightsight_mode") {
         didSet {
-            UserDefaults.standard.set(nightSightMode, forKey: "nightsight_mode")
-            if !nightSightMode && astroMode { astroMode = false }   // Astrophotography is a Night Sight sub-mode
+            UserDefaults.standard.set(lowLightMode, forKey: "nightsight_mode")
+            if !lowLightMode && astroMode { astroMode = false }   // Astrophotography is a Low Light sub-mode
             sessionQueue.async { self.updateAstroTicker() }
         }
     }
-    /// Astrophotography ALLOWED (Settings > Night Sight > Astrophotography, key "astro_mode", default off; GCam's
-    /// pref_camera_astro). A Night Sight sub-mode (turning it on turns Night Sight on). As in GCam 8.4.167 a shot is an
-    /// astro shot only when GCam's Java side has set its tripod flag (steady for >= 2 s and dark: AstroJava, fed per
-    /// viewfinder frame); otherwise the shutter takes a handheld Night Sight shot.
+    /// Astrophotography ALLOWED (Settings > Low Light > Astrophotography, key "astro_mode", default off; RCam's
+    /// pref_camera_astro). A Low Light sub-mode (turning it on turns Low Light on). As in RCam 8.4.167 a shot is an
+    /// astro shot only when RCam's Java side has set its tripod flag (steady for >= 2 s and dark: AstroJava, fed per
+    /// viewfinder frame); otherwise the shutter takes a handheld Low Light shot.
     @Published var astroMode: Bool = UserDefaults.standard.bool(forKey: "astro_mode") {
         didSet {
             UserDefaults.standard.set(astroMode, forKey: "astro_mode")
-            if astroMode && !nightSightMode { nightSightMode = true }
+            if astroMode && !lowLightMode { lowLightMode = true }
             sessionQueue.async { self.updateAstroTicker() }
         }
     }
-    /// Night Sight noise reduction (Settings > Night Sight, key "nightsight_nr", default 0.05; NOT GCam): GCam's luma and
-    /// chroma denoisers in the Night Sight / astro finishing see the noise x this (1 = Google's own denoise, 0 = off).
-    /// Read by the bridge when a Night Sight shot is finished (SRBridge NightSightNR).
-    @Published var nightSightNR: Double = (UserDefaults.standard.object(forKey: "nightsight_nr") as? NSNumber)?.doubleValue ?? 0.05 {
-        didSet { UserDefaults.standard.set(nightSightNR, forKey: "nightsight_nr") }
+    /// Low Light noise reduction (Settings > Low Light, key "lowlight_nr", default 0.05; NOT RCam): RCam's luma and
+    /// chroma denoisers in the Low Light / astro finishing see the noise x this (1 = Google's own denoise, 0 = off).
+    /// Read by the bridge when a Low Light shot is finished (SRBridge LowLightNR).
+    @Published var lowLightNR: Double = (UserDefaults.standard.object(forKey: "nightsight_nr") as? NSNumber)?.doubleValue ?? 0.05 {
+        didSet { UserDefaults.standard.set(lowLightNR, forKey: "nightsight_nr") }
     }
     /// Viewfinder state of the astro decision: "Astro ready" / "Keep steady" / "Too bright for astro" ("" = off).
     @Published var astroStatus = ""
@@ -1424,7 +1424,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var exposureSyncTimer: Timer?
 
     private enum CaptureKind { case none, burst, zsl, nightMeter }
-    /// Night Sight shot in progress (session queue): the planned frames (exposure s, ISO) the brackets take, and
+    /// Low Light shot in progress (session queue): the planned frames (exposure s, ISO) the brackets take, and
     /// the planner's summary for the save message. nightBurstPending hands the burst to processBurst.
     private var nightActive = false
     private var nightPlan: [(exposure: Double, iso: Float)] = []
@@ -1441,7 +1441,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var astroExposure = 1.0
     private var astroOutURL: URL?
     private var astroJPEGURL: URL?
-    /// The per-viewfinder-frame feed of GCam's Java side (camera queue timer while Night Sight + Astrophotography).
+    /// The per-viewfinder-frame feed of RCam's Java side (camera queue timer while Low Light + Astrophotography).
     private var astroTicker: DispatchSourceTimer?
     private var astroLastFrame: Double = 0
     private var lastAstroStatus = ""
@@ -2387,8 +2387,8 @@ final class CameraModel: NSObject, ObservableObject {
 
     func captureBurst() {
         guard !isBusy, !probeRunning else { return }
-        if nightSightMode {
-            captureNightSight(astro: astroMode)
+        if lowLightMode {
+            captureLowLight(astro: astroMode)
             return
         }
         flushPendingLensSwitch()
@@ -2668,7 +2668,7 @@ final class CameraModel: NSObject, ObservableObject {
             return false
         }
         cachedRawPixelFormat = rawFormat
-        // Night Sight: brackets of the planned frames (each entry its own exposure / ISO, GCam's BurstSpec clamped to
+        // Low Light: brackets of the planned frames (each entry its own exposure / ISO, RCam's BurstSpec clamped to
         // this device), lens stabilisation on where bracketed capture supports it, up to
         // maxBracketedCapturePhotoCount per bracket; the next bracket starts from didFinishCaptureFor.
         if nightActive && !isZSL {
@@ -2697,13 +2697,13 @@ final class CameraModel: NSObject, ObservableObject {
             photoOutput.capturePhoto(with: bracket, delegate: self)
             return true
         }
-        // OIS During Burst (GCam mode). iOS only lets an app turn lens stabilization
+        // OIS During Burst (RCam mode). iOS only lets an app turn lens stabilization
         // on explicitly for a BRACKETED capture, so the frames are taken as RAW brackets
         // of up to maxBracketedCapturePhotoCount, each element at exactly the current
         // exposure and ISO (the burst's locked values), with isLensStabilizationEnabled.
         // Every photo still arrives through didFinishProcessingPhoto and the next
         // bracket starts from didFinishCaptureFor, as for single frames.
-        if tuningParams.gcam_burst_ois && tuningParams.robustness_gcam_enabled &&
+        if tuningParams.rcam_burst_ois && tuningParams.robustness_rcam_enabled &&
             photoOutput.isLensStabilizationDuringBracketedCaptureSupported {
             let maxN = max(1, photoOutput.maxBracketedCapturePhotoCount)
             let n = isZSL ? 1 : max(1, min(maxN, currentBurstTotal - capturesRequested))
@@ -2862,10 +2862,10 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func processBurst() {
-        // Night Sight: a Night Sight capture, or imported DNGs while the mode is on
-        if nightBurstPending || (nightSightMode && importedDNGs.count >= 2) {
+        // Low Light: a Low Light capture, or imported DNGs while the mode is on
+        if nightBurstPending || (lowLightMode && importedDNGs.count >= 2) {
             nightBurstPending = false
-            processNightSight()
+            processLowLight()
             return
         }
         let rawFrames = capturedRawFrames
@@ -2904,9 +2904,9 @@ final class CameraModel: NSObject, ObservableObject {
         var crumb = "processBurst: " + (usingDocDNGs ? "import" : "capture")
         crumb += ", frames \(crumbFrames), scale \(algorithmScale), zoom \(cropZoomForCapture)"
         crumb += ", format \(exportFormat), tile \(tuningParams.alignment_tile_size)"
-        crumb += ", gcamRobustness \(tuningParams.robustness_gcam_enabled)"
-        crumb += ", noiseModel \(tuningParams.gcam_sabre_noise_model)"
-        crumb += ", saveReference \(tuningParams.gcam_save_reference)"
+        crumb += ", gcamRobustness \(tuningParams.robustness_rcam_enabled)"
+        crumb += ", noiseModel \(tuningParams.rcam_mfm_noise_model)"
+        crumb += ", saveReference \(tuningParams.rcam_save_reference)"
         crumb += ", demosaic hard \(tuningParams.ref_demosaic_hard) soft \(tuningParams.ref_demosaic_fallback)"
         crumb += ", gridOffset \(tuningParams.align_grid_offset_enabled)"
         CrashLog.breadcrumb(crumb)
@@ -3010,59 +3010,59 @@ final class CameraModel: NSObject, ObservableObject {
             "guide_color_matrix": NSNumber(value: tuningParams.guide_color_matrix),
             "guide_curve": NSNumber(value: tuningParams.guide_curve),
             "robustness_per_channel": NSNumber(value: tuningParams.robustness_per_channel),
-            "robustness_gcam_enabled": NSNumber(value: tuningParams.robustness_gcam_enabled),
-            "gcam_mult": NSNumber(value: tuningParams.gcam_mult),
-            "gcam_thresh": NSNumber(value: tuningParams.gcam_thresh),
-            "gcam_boost": NSNumber(value: tuningParams.gcam_boost),
-            "gcam_tex_gate": NSNumber(value: tuningParams.gcam_tex_gate),
-            "gcam_irr_gate": NSNumber(value: tuningParams.gcam_irr_gate),
-            "gcam_green_k": NSNumber(value: tuningParams.gcam_green_k),
-            "gcam_dilate_soft": NSNumber(value: tuningParams.gcam_dilate_soft),
-            "gcam_filter_var_scale": NSNumber(value: tuningParams.gcam_filter_var_scale),
-            "gcam_sabre_green_factor": NSNumber(value: tuningParams.gcam_sabre_green_factor),
-            "gcam_sabre_clip_point": NSNumber(value: tuningParams.gcam_sabre_clip_point),
-            "gcam_sabre_k_rgb": NSNumber(value: tuningParams.gcam_sabre_k_rgb),
-            "gcam_sabre_k_green": NSNumber(value: tuningParams.gcam_sabre_k_green),
-            "gcam_sabre_rob_noise": NSNumber(value: tuningParams.gcam_sabre_rob_noise),
-            "gcam_sabre_mult_rgb": NSNumber(value: tuningParams.gcam_sabre_mult_rgb),
-            "gcam_sabre_mult_green": NSNumber(value: tuningParams.gcam_sabre_mult_green),
-            "gcam_sabre_boost": NSNumber(value: tuningParams.gcam_sabre_boost),
-            "gcam_sabre_boost_var_mult": NSNumber(value: tuningParams.gcam_sabre_boost_var_mult),
-            "gcam_sabre_motion_thresh": NSNumber(value: tuningParams.gcam_sabre_motion_thresh),
-            "gcam_sabre_dilate_deadzone": NSNumber(value: tuningParams.gcam_sabre_dilate_deadzone),
-            "gcam_sabre_dilate_div": NSNumber(value: tuningParams.gcam_sabre_dilate_div),
-            "gcam_sabre_gpu": NSNumber(value: tuningParams.gcam_sabre_gpu),
-            "gcam_sabre_gpu_guide": NSNumber(value: tuningParams.gcam_sabre_gpu_guide),
-            "gcam_sabre_raw_res": NSNumber(value: tuningParams.gcam_sabre_raw_res),
-            "gcam_save_reference": NSNumber(value: tuningParams.gcam_save_reference),
-            "gcam63_unblocker": NSNumber(value: tuningParams.gcam63_unblocker),
-            "gcam63_rob_exact": NSNumber(value: tuningParams.gcam63_rob_exact),
-            "gcam63_rob_cpu": NSNumber(value: tuningParams.gcam63_rob_cpu),
+            "robustness_gcam_enabled": NSNumber(value: tuningParams.robustness_rcam_enabled),
+            "gcam_mult": NSNumber(value: tuningParams.rcam_mult),
+            "gcam_thresh": NSNumber(value: tuningParams.rcam_thresh),
+            "gcam_boost": NSNumber(value: tuningParams.rcam_boost),
+            "gcam_tex_gate": NSNumber(value: tuningParams.rcam_tex_gate),
+            "gcam_irr_gate": NSNumber(value: tuningParams.rcam_irr_gate),
+            "gcam_green_k": NSNumber(value: tuningParams.rcam_green_k),
+            "gcam_dilate_soft": NSNumber(value: tuningParams.rcam_dilate_soft),
+            "gcam_filter_var_scale": NSNumber(value: tuningParams.rcam_filter_var_scale),
+            "gcam_sabre_green_factor": NSNumber(value: tuningParams.rcam_mfm_green_factor),
+            "gcam_sabre_clip_point": NSNumber(value: tuningParams.rcam_mfm_clip_point),
+            "gcam_sabre_k_rgb": NSNumber(value: tuningParams.rcam_mfm_k_rgb),
+            "gcam_sabre_k_green": NSNumber(value: tuningParams.rcam_mfm_k_green),
+            "gcam_sabre_rob_noise": NSNumber(value: tuningParams.rcam_mfm_rob_noise),
+            "gcam_sabre_mult_rgb": NSNumber(value: tuningParams.rcam_mfm_mult_rgb),
+            "gcam_sabre_mult_green": NSNumber(value: tuningParams.rcam_mfm_mult_green),
+            "gcam_sabre_boost": NSNumber(value: tuningParams.rcam_mfm_boost),
+            "gcam_sabre_boost_var_mult": NSNumber(value: tuningParams.rcam_mfm_boost_var_mult),
+            "gcam_sabre_motion_thresh": NSNumber(value: tuningParams.rcam_mfm_motion_thresh),
+            "gcam_sabre_dilate_deadzone": NSNumber(value: tuningParams.rcam_mfm_dilate_deadzone),
+            "gcam_sabre_dilate_div": NSNumber(value: tuningParams.rcam_mfm_dilate_div),
+            "gcam_sabre_gpu": NSNumber(value: tuningParams.rcam_mfm_gpu),
+            "gcam_sabre_gpu_guide": NSNumber(value: tuningParams.rcam_mfm_gpu_guide),
+            "gcam_sabre_raw_res": NSNumber(value: tuningParams.rcam_mfm_raw_res),
+            "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
+            "gcam63_unblocker": NSNumber(value: tuningParams.rcam63_unblocker),
+            "gcam63_rob_exact": NSNumber(value: tuningParams.rcam63_rob_exact),
+            "gcam63_rob_cpu": NSNumber(value: tuningParams.rcam63_rob_cpu),
             "rob63s_debug_dump": NSNumber(value: tuningParams.rob63s_debug_dump),
-            "gcam63_align": NSNumber(value: tuningParams.gcam63_align),
+            "gcam63_align": NSNumber(value: tuningParams.rcam63_align),
             "rawlens_mfsr": NSNumber(value: tuningParams.rawlens_mfsr),
             "lsq_merge": NSNumber(value: tuningParams.lsq_merge),
             "lsq_merge_cycles": NSNumber(value: tuningParams.lsq_merge_iterations),
-            "gcam_sabre_bilinear_upscale": NSNumber(value: tuningParams.gcam_sabre_bilinear_upscale),
-            "gcam_sabre_min5x5": NSNumber(value: tuningParams.gcam_sabre_min5x5),
-            "gcam_sabre_merge_res": NSNumber(value: tuningParams.gcam_sabre_merge_res),
-            "gcam_sabre_min_window": NSNumber(value: tuningParams.gcam_sabre_min_window),
-            "gcam_sabre_noise_model": NSNumber(value: tuningParams.gcam_sabre_noise_model),
-            "gcam_sabre_dilate_2x": NSNumber(value: tuningParams.gcam_sabre_dilate_2x),
-            "gcam_sabre_rejection_only": NSNumber(value: tuningParams.gcam_sabre_rejection_only),
-            "gcam_sabre_flow_bilinear": NSNumber(value: tuningParams.gcam_sabre_flow_bilinear),
-            "gcam_structure_match": NSNumber(value: tuningParams.gcam_structure_match),
+            "gcam_sabre_bilinear_upscale": NSNumber(value: tuningParams.rcam_mfm_bilinear_upscale),
+            "gcam_sabre_min5x5": NSNumber(value: tuningParams.rcam_mfm_min5x5),
+            "gcam_sabre_merge_res": NSNumber(value: tuningParams.rcam_mfm_merge_res),
+            "gcam_sabre_min_window": NSNumber(value: tuningParams.rcam_mfm_min_window),
+            "gcam_sabre_noise_model": NSNumber(value: tuningParams.rcam_mfm_noise_model),
+            "gcam_sabre_dilate_2x": NSNumber(value: tuningParams.rcam_mfm_dilate_2x),
+            "gcam_sabre_rejection_only": NSNumber(value: tuningParams.rcam_mfm_rejection_only),
+            "gcam_sabre_flow_bilinear": NSNumber(value: tuningParams.rcam_mfm_flow_bilinear),
+            "gcam_structure_match": NSNumber(value: tuningParams.rcam_structure_match),
             "ref_demosaic_hard": NSNumber(value: tuningParams.ref_demosaic_hard),
             "blur_drop_enabled": NSNumber(value: tuningParams.blur_drop_enabled),
-            "gcam_unblocker_enabled": NSNumber(value: tuningParams.gcam_unblocker_enabled),
-            "gcam_unblocker_scale": NSNumber(value: tuningParams.gcam_unblocker_scale),
-            "gcam_unblocker_offset": NSNumber(value: tuningParams.gcam_unblocker_offset),
-            "gcam_structure_tau_strength": NSNumber(value: tuningParams.gcam_structure_tau_strength),
-            "gcam_structure_tau_angle": NSNumber(value: tuningParams.gcam_structure_tau_angle),
-            "gcam_structure_noise_k": NSNumber(value: tuningParams.gcam_structure_noise_k),
-            "gcam_structure_min_window": NSNumber(value: tuningParams.gcam_structure_min_window),
-            "gcam_sabre_kernel": NSNumber(value: tuningParams.gcam_sabre_kernel),
-            "gcam_cov_scale": NSNumber(value: tuningParams.gcam_cov_scale),
+            "gcam_unblocker_enabled": NSNumber(value: tuningParams.rcam_unblocker_enabled),
+            "gcam_unblocker_scale": NSNumber(value: tuningParams.rcam_unblocker_scale),
+            "gcam_unblocker_offset": NSNumber(value: tuningParams.rcam_unblocker_offset),
+            "gcam_structure_tau_strength": NSNumber(value: tuningParams.rcam_structure_tau_strength),
+            "gcam_structure_tau_angle": NSNumber(value: tuningParams.rcam_structure_tau_angle),
+            "gcam_structure_noise_k": NSNumber(value: tuningParams.rcam_structure_noise_k),
+            "gcam_structure_min_window": NSNumber(value: tuningParams.rcam_structure_min_window),
+            "gcam_sabre_kernel": NSNumber(value: tuningParams.rcam_mfm_kernel),
+            "gcam_cov_scale": NSNumber(value: tuningParams.rcam_cov_scale),
             "robustness_guide_res_bilinear": NSNumber(value: tuningParams.robustness_guide_res_bilinear),
             "merge_robustness_bilinear": NSNumber(value: tuningParams.merge_robustness_bilinear),
             "robustness_bicubic_guide": NSNumber(value: tuningParams.robustness_bicubic_guide),
@@ -3143,13 +3143,13 @@ final class CameraModel: NSObject, ObservableObject {
             SRBridge.setGyroSeed([])   // clear any stale seed from a prior burst
         }
 
-        // JPG through a finishing (Settings > JPEG Finishing): FuzeFrame's own (built in) or our reproduction of GCam
+        // JPG through a finishing (Settings > JPEG Finishing): FuzeFrame's own (built in) or our reproduction of RCam
         // 8.4's (imported library; FuzeFrame's without it). Both need the merge's reference frame (metadata + raw),
         // which the bridge keeps for this burst. "Standard": the standard renderer (renderExportJPEG).
-        let gcamJPEG = exportFormat == .jpg && jpegFinishing != .standard
-        SRBridge.setJPEGFinishingBuiltin(!jpegFinishing.needsGcam84Library || !SRBridge.gcam84LibraryInstalled())
-        SRBridge.setJPEGFinishingNightSight(jpegFinishing == .gcam84night)
-        SRBridge.setGcam84JPEGRequested(gcamJPEG)
+        let rcamJPEG = exportFormat == .jpg && jpegFinishing != .standard
+        SRBridge.setJPEGFinishingBuiltin(!jpegFinishing.needsRcam84Library || !SRBridge.rcam84LibraryInstalled())
+        SRBridge.setJPEGFinishingLowLight(jpegFinishing == .rcam84night)
+        SRBridge.setRcam84JPEGRequested(rcamJPEG)
 
         let ok: Bool
         if !usingDocDNGs && rawFrames.count >= 2 {
@@ -3206,16 +3206,16 @@ final class CameraModel: NSObject, ObservableObject {
                     .sorted()
                     .map { dir.appendingPathComponent($0) }
             }
-            // GCam: the reference frame alone through the same merge (<stem>_reference.dng), its own Photos asset.
+            // RCam: the reference frame alone through the same merge (<stem>_reference.dng), its own Photos asset.
             var extraDNGs: [URL] = []
-            if tuningParams.gcam_save_reference && tuningParams.robustness_gcam_enabled {
+            if tuningParams.rcam_save_reference && tuningParams.robustness_rcam_enabled {
                 let refURL = URL(fileURLWithPath: base + "_reference.dng")
                 if FileManager.default.fileExists(atPath: refURL.path) { extraDNGs.append(refURL) }
             }
             saveToPhotos(url: outURL, robustnessMasks: robURLs, extraDNGs: extraDNGs, preview: preview,
-                         burstDir: burstDir, gcamJPEG: gcamJPEG)
+                         burstDir: burstDir, rcamJPEG: rcamJPEG)
         } else {
-            SRBridge.releaseGcam84BaseFrame()
+            SRBridge.releaseRcam84BaseFrame()
             removeBurstDir(burstDir)
             self.burstDir = nil
             finish(success: false,
@@ -3295,24 +3295,24 @@ final class CameraModel: NSObject, ObservableObject {
         return nil
     }
 
-    /// JPG export of a merged DNG. gcam: through a finishing from the kept reference frame (FuzeFrame's built-in
-    /// one or GCam 8.4's, as set by +setJPEGFinishingBuiltin:); when it cannot run for this shot, the standard
+    /// JPG export of a merged DNG. rcam: through a finishing from the kept reference frame (FuzeFrame's built-in
+    /// one or RCam 8.4's, as set by +setJPEGFinishingBuiltin:); when it cannot run for this shot, the standard
     /// renderer above.
     /// `note` is a short status line for the save message ("" = nothing to say).
-    private static func renderJPEG(fromDNG dngURL: URL, gcam: Bool) -> (url: URL?, note: String) {
-        guard gcam else {
+    private static func renderJPEG(fromDNG dngURL: URL, rcam: Bool) -> (url: URL?, note: String) {
+        guard rcam else {
             return (renderExportJPEG(fromDNG: dngURL), "standard JPEG")
         }
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_finish_\(UUID().uuidString).jpg")
-        if SRBridge.exportGcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path) {
-            let label = SRBridge.gcam84LastJPEGLabel()
+        if SRBridge.exportRcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path) {
+            let label = SRBridge.rcam84LastJPEGLabel()
             if !label.isEmpty { return (outURL, label) }
-            let note = SRBridge.gcam84LastJPEGNote()
+            let note = SRBridge.rcam84LastJPEGNote()
             return (outURL, note.hasPrefix("FuzeFrame") ? "FuzeFrame finishing" : "GCam 8.4 finishing")
         }
         try? FileManager.default.removeItem(at: outURL)
-        let why = SRBridge.gcam84LastJPEGNote()
+        let why = SRBridge.rcam84LastJPEGNote()
         return (renderExportJPEG(fromDNG: dngURL), why.isEmpty ? "standard JPEG" : "standard JPEG (finishing: \(why))")
     }
 
@@ -3330,11 +3330,11 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func saveToPhotos(url: URL, robustnessMasks: [URL], extraDNGs: [URL] = [], preview: UIImage?,
-                              burstDir: URL?, gcamJPEG: Bool = false, nightJPEG: URL? = nil, nightNote: String = "") {
+                              burstDir: URL?, rcamJPEG: Bool = false, nightJPEG: URL? = nil, nightNote: String = "") {
         let format = exportFormat
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
-                SRBridge.releaseGcam84BaseFrame()
+                SRBridge.releaseRcam84BaseFrame()
                 DispatchQueue.main.async {
                     self.lastThumbnail = preview
                     self.finish(success: false,
@@ -3357,8 +3357,8 @@ final class CameraModel: NSObject, ObservableObject {
             // Short note on how the JPG was made, appended to the save message.
             var jpegNote = ""
             if let nj = nightJPEG, FileManager.default.fileExists(atPath: nj.path) {
-                // Night Sight: the shot's own JPEG (GCam's Night Sight finishing on the merge). JPG export saves it;
-                // DNG export saves the merge (its IFD0 preview was rendered by the SABRE engine) and the JPEG only
+                // Low Light: the shot's own JPEG (RCam's Low Light finishing on the merge). JPG export saves it;
+                // DNG export saves the merge (its IFD0 preview was rendered by the MFM engine) and the JPEG only
                 // gives the in-app thumbnail.
                 jpegNote = nightNote
                 if format == .jpg {
@@ -3372,10 +3372,10 @@ final class CameraModel: NSObject, ObservableObject {
                 // reuse that exact render as the in-app thumbnail.
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
-                if gcamJPEG {
+                if rcamJPEG {
                     DispatchQueue.main.async { self.statusText = "Finishing JPEG\u{2026}" }
                 }
-                let rendered = Self.renderJPEG(fromDNG: url, gcam: gcamJPEG)
+                let rendered = Self.renderJPEG(fromDNG: url, rcam: rcamJPEG)
                 jpegNote = rendered.note
                 if let jpg = rendered.url {
                     saveURL = jpg
@@ -3384,7 +3384,7 @@ final class CameraModel: NSObject, ObservableObject {
                     // the thumbnail cannot drift from the saved file.
                     ispThumb = Self.thumbnailImage(fromFile: jpg, maxSide: 1600) ?? preview
                 } else {
-                    SRBridge.releaseGcam84BaseFrame()
+                    SRBridge.releaseRcam84BaseFrame()
                     DispatchQueue.main.async {
                         self.lastThumbnail = preview
                         self.finish(success: false, message: "JPG export failed")
@@ -3416,12 +3416,12 @@ final class CameraModel: NSObject, ObservableObject {
                 if format == .dng {
                     _ = SRBridge.embedJPEGPreview(inDNG: dng.path, maxSide: 4096)
                     extraFiles.append((dng, true))
-                } else if let jpg = Self.renderJPEG(fromDNG: dng, gcam: gcamJPEG).url {
+                } else if let jpg = Self.renderJPEG(fromDNG: dng, rcam: rcamJPEG).url {
                     extraFiles.append((jpg, false))
                 }
             }
             // Every JPEG of this shot is written: free the kept reference frame.
-            SRBridge.releaseGcam84BaseFrame()
+            SRBridge.releaseRcam84BaseFrame()
             let label = format == .jpg ? "JPG" : "DNG"
             let noteSuffix = jpegNote.isEmpty ? "" : " \u{00B7} " + jpegNote
             PHPhotoLibrary.shared().performChanges({
@@ -3479,19 +3479,19 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-    /// The GCam shutter sound (Resources/gcam_shutter.wav, 0.14 s), registered once as
+    /// The RCam shutter sound (Resources/rcam_shutter.wav, 0.14 s), registered once as
     /// a system sound so it starts with no player latency. Like every system sound it
     /// follows the ringer volume and the silent switch. Falls back to the system
     /// shutter (1108) if the file is missing.
-    private static let gcamShutterSoundID: SystemSoundID? = {
-        guard let url = Bundle.main.url(forResource: "gcam_shutter", withExtension: "wav") else { return nil }
+    private static let rcamShutterSoundID: SystemSoundID? = {
+        guard let url = Bundle.main.url(forResource: "rcam_shutter", withExtension: "wav") else { return nil }
         var sid: SystemSoundID = 0
         return AudioServicesCreateSystemSoundID(url as CFURL, &sid) == kAudioServicesNoError ? sid : nil
     }()
 
     private func playShutterSound() {
         guard shutterSoundEnabled else { return }
-        AudioServicesPlaySystemSound(Self.gcamShutterSoundID ?? 1108)
+        AudioServicesPlaySystemSound(Self.rcamShutterSoundID ?? 1108)
     }
 
     /// Last "Error…" line the C++ pipeline reported, kept because finish()
@@ -3632,7 +3632,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             return
         }
         if capturesProcessed == currentBurstTotal {
-            if tuningParams.gcam_burst_ois && tuningParams.robustness_gcam_enabled {
+            if tuningParams.rcam_burst_ois && tuningParams.robustness_rcam_enabled {
                 let summary = photoOutput.isLensStabilizationDuringBracketedCaptureSupported
                     ? "OIS active on \(oisActiveFrames)/\(currentBurstTotal) frames"
                     : "OIS during burst not supported on this camera"
@@ -3702,7 +3702,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                      didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
         sessionQueue.async {
-            if resolvedSettings.uniqueID == self.nightMeterID { return }   // Night Sight's metering frame
+            if resolvedSettings.uniqueID == self.nightMeterID { return }   // Low Light's metering frame
             if self.astroCapturing {
                 if error != nil { self.astroCancelRequested = true }   // keep what was merged so far
                 if self.astroCancelRequested {
@@ -3730,24 +3730,24 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
     }
 }
 
-// MARK: - Night Sight mode (Settings > Night Sight)
+// MARK: - Low Light mode (Settings > Low Light)
 //
-// Shutter -> one metering RAW frame at the current exposure -> GCam 8.4.167's Night Sight planner on it (our exact
-// Night Sight AE gives the scene's TETs, as nightsight84 --plan-from-dng; gyro speed = motion / tripod input) ->
+// Shutter -> one metering RAW frame at the current exposure -> RCam 8.4.167's Low Light planner on it (our exact
+// Low Light AE gives the scene's TETs, as lowlight84 --plan-from-dng; gyro speed = motion / tripod input) ->
 // bracketed RAW capture of the planned frames (each entry its own exposure / ISO, lens stabilisation on, as many
-// brackets as needed) -> SRBridge.processNightSightRawFrames (frame selection, GCam AWB, hot pixels, GCam 8.4 SABRE,
-// Night Sight finishing) -> Photos. Everything Google's is read from the imported library; without it the shot is
+// brackets as needed) -> SRBridge.processLowLightRawFrames (frame selection, RCam AWB, hot pixels, RCam 8.4 MFM,
+// Low Light finishing) -> Photos. Everything Google's is read from the imported library; without it the shot is
 // refused with the reason.
 
 extension CameraModel {
-    func captureNightSight(astro: Bool = false) {
-        guard SRBridge.gcam84LibraryInstalled() else {
+    func captureLowLight(astro: Bool = false) {
+        guard SRBridge.rcam84LibraryInstalled() else {
             statusText = (astro ? "Astrophotography" : "Night Sight")
                 + " needs the Google Camera 8.4 library: Settings > JPEG Finishing > Import"
             return
         }
         // FORCED (user decision 2026-12-09): with Astrophotography on, EVERY shot is an astro shot (tripod plan, streaming
-        // merge, sky processing). GCam itself only takes one with its tripod flag (eam.m(): steady >= 2 s and dark).
+        // merge, sky processing). RCam itself only takes one with its tripod flag (eam.m(): steady >= 2 s and dark).
         SRBridge.astroFreeze(true)   // eam.k: the flag is frozen during the capture
         flushPendingLensSwitch()
         playShutterSound()
@@ -3850,18 +3850,18 @@ extension CameraModel {
             let astro = self.nightAstro
             DispatchQueue.main.async { self.statusText = "Night Sight: planning\u{2026}" }
             self.processingQueue.async {
-                let plan = SRBridge.planNightSight(withMeteringFrame: frame, gyroRadPerSec: gyro,
+                let plan = SRBridge.planLowLight(withMeteringFrame: frame, gyroRadPerSec: gyro,
                                                    minExposure: minE, maxExposure: maxE,
                                                    minISO: minISO, maxISO: maxISO, focalPx: focalPx,
                                                    astro: astro)
                 try? FileManager.default.removeItem(at: url)
-                self.sessionQueue.async { self.startNightSightBursts(plan) }
+                self.sessionQueue.async { self.startLowLightBursts(plan) }
             }
         }
     }
 
-    /// Session queue: the planner's frames -> bracketed RAW captures (captureNextRaw's Night Sight branch).
-    private func startNightSightBursts(_ plan: [String: Any]) {
+    /// Session queue: the planner's frames -> bracketed RAW captures (captureNextRaw's Low Light branch).
+    private func startLowLightBursts(_ plan: [String: Any]) {
         guard nightActive else { return }   // aborted meanwhile
         let ok = (plan["ok"] as? NSNumber)?.boolValue ?? false
         let entries = (plan["frames"] as? [Any]) ?? []
@@ -3929,8 +3929,8 @@ extension CameraModel {
         ensureReadyBurstDir()
     }
 
-    /// Processing queue: the Night Sight chain on the captured frames (or on imported DNGs while the mode is on).
-    func processNightSight() {
+    /// Processing queue: the Low Light chain on the captured frames (or on imported DNGs while the mode is on).
+    func processLowLight() {
         let rawFrames = capturedRawFrames
         let usingImports = rawFrames.count < 2 && importedDNGs.count >= 2
         let dngPaths: [String] = usingImports ? importedDNGs.map { $0.path }.sorted() : capturedDNGs.map { $0.path }
@@ -3953,11 +3953,11 @@ extension CameraModel {
             DispatchQueue.main.async { self?.progress = 0.15 + frac * 0.85 }
         }
         var preview: UIImage?
-        let ok = SRBridge.processNightSightRawFrames(rawFrames, dngPaths: dngPaths, toPath: outURL.path,
+        let ok = SRBridge.processLowLightRawFrames(rawFrames, dngPaths: dngPaths, toPath: outURL.path,
                                                      jpegPath: jpgURL.path, progress: progressBlock,
                                                      previewImage: &preview)
-        let note = SRBridge.nightSightLastNote()
-        CrashLog.breadcrumb("Night Sight: " + note + "\n" + SRBridge.nightSightLastLog())
+        let note = SRBridge.lowLightLastNote()
+        CrashLog.breadcrumb("Night Sight: " + note + "\n" + SRBridge.lowLightLastLog())
         capturedRawFrames.removeAll()
         capturedDNGs.removeAll()
         for u in capturedFiles { try? FileManager.default.removeItem(at: u) }
@@ -3967,7 +3967,7 @@ extension CameraModel {
                 ? "GCam 8.4 Night Sight (< 6 frames: SABRE, GCam would use its HDR+ merge)"
                 : "GCam 8.4 Night Sight"
             saveToPhotos(url: outURL, robustnessMasks: [], preview: preview, burstDir: burstDir,
-                         gcamJPEG: false, nightJPEG: jpgURL, nightNote: label)
+                         rcamJPEG: false, nightJPEG: jpgURL, nightNote: label)
         } else {
             removeBurstDir(burstDir)
             self.burstDir = nil
@@ -3977,9 +3977,9 @@ extension CameraModel {
 
     // MARK: - Astrophotography
 
-    /// Camera queue: runs the viewfinder feed of GCam's Java side while Night Sight + Astrophotography are on.
+    /// Camera queue: runs the viewfinder feed of RCam's Java side while Low Light + Astrophotography are on.
     func updateAstroTicker() {
-        let want = nightSightMode && astroMode && isAppActive
+        let want = lowLightMode && astroMode && isAppActive
         if want, astroTicker == nil {
             let t = DispatchSource.makeTimerSource(queue: sessionQueue)
             t.schedule(deadline: .now(), repeating: .milliseconds(33))
@@ -3994,9 +3994,9 @@ extension CameraModel {
         }
     }
 
-    /// One "viewfinder frame" (GCam evaluates every preview frame; the app has no frame callback, so a frame is taken
+    /// One "viewfinder frame" (RCam evaluates every preview frame; the app has no frame callback, so a frame is taken
     /// every max(exposure, 33 ms), the preview's own cadence): the frame's gyro speed (CoreMotion, bias-corrected rate
-    /// averaged over the frame; GCam computes it natively), the device's current exposure / ISO, the camera, the zoom.
+    /// averaged over the frame; RCam computes it natively), the device's current exposure / ISO, the camera, the zoom.
     private func astroViewfinderTick() {
         guard let d = device, !pipelineBusy else { return }
         let now = CACurrentMediaTime()
@@ -4009,10 +4009,10 @@ extension CameraModel {
         let front = activeCameraSelection == .front
         let zoom: Float = activeCameraSelection == .ultraWide ? 0.5 : Float(max(1, activeCropZoom))
         let r = SRBridge.astroViewfinderFrame(atTime: now, gyroRadPerSec: Float(gyro), exposureSeconds: exposure,
-                                              iso: d.iso, front: front, zoom: zoom, nightSight: nightSightMode,
+                                              iso: d.iso, front: front, zoom: zoom, lowLight: lowLightMode,
                                               astroAllowed: astroMode)
         let ready = (r["ready"] as? NSNumber)?.boolValue ?? false
-        // Astrophotography is forced on (captureNightSight): no tripod / darkness gate, so no "keep steady" hint
+        // Astrophotography is forced on (captureLowLight): no tripod / darkness gate, so no "keep steady" hint
         let text = !ready ? "Astro: import the GCam 8.4 library" : "Astro on"
         if text != lastAstroStatus {
             lastAstroStatus = text
@@ -4087,7 +4087,7 @@ extension CameraModel {
         processingQueue.async { self.processAstroFinish(captured: n, planned: total) }
     }
 
-    /// Processing queue: normalise / resolve / Night Sight finishing with sky processing -> Photos.
+    /// Processing queue: normalise / resolve / Low Light finishing with sky processing -> Photos.
     private func processAstroFinish(captured: Int, planned: Int) {
         let burstDir = self.burstDir
         DispatchQueue.main.async {
@@ -4103,13 +4103,13 @@ extension CameraModel {
         let merged = SRBridge.astroFramesMerged()
         var preview: UIImage?
         let ok = SRBridge.finishAstro(progress: progressBlock, previewImage: &preview)
-        let note = SRBridge.nightSightLastNote()
-        CrashLog.breadcrumb("Astrophotography: " + note + "\n" + SRBridge.nightSightLastLog())
+        let note = SRBridge.lowLightLastNote()
+        CrashLog.breadcrumb("Astrophotography: " + note + "\n" + SRBridge.lowLightLastLog())
         DispatchQueue.main.async { self.astroActive = false; self.astroCountdown = "" }
         if ok, let out = astroOutURL {
             let label = "GCam 8.4 Astrophotography (\(merged) of \(planned) frames" + (captured < planned ? ", cancelled)" : ")")
             saveToPhotos(url: out, robustnessMasks: [], preview: preview, burstDir: burstDir,
-                         gcamJPEG: false, nightJPEG: astroJPEGURL, nightNote: label)
+                         rcamJPEG: false, nightJPEG: astroJPEGURL, nightNote: label)
         } else {
             removeBurstDir(burstDir)
             self.burstDir = nil
@@ -4222,8 +4222,8 @@ final class GyroTracker {
 
     /// Mean angular speed (rad/s) over the last `window` seconds from CMDeviceMotion.rotationRate (bias-corrected
     /// gyro). The rate vectors are first averaged in bins of `bin` samples (~50 ms at 200 Hz) so the gyro's white noise
-    /// does not read as motion; the mean of the bins' magnitudes is returned. nil without samples (Night Sight's tripod /
-    /// motion input; GCam compares its gyro speed with 0.0025 rad/s).
+    /// does not read as motion; the mean of the bins' magnitudes is returned. nil without samples (Low Light's tripod /
+    /// motion input; RCam compares its gyro speed with 0.0025 rad/s).
     func meanAngularSpeed(window: Double = 0.5, bin: Int = 10) -> Double? {
         lock.lock(); defer { lock.unlock() }
         guard let last = samples.last else { return nil }

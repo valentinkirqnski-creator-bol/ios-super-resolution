@@ -7,7 +7,7 @@ Target per pixel: T = exp(-0.5 (z / tau)^2), z = the ghost a sample would paint 
 clean_k(p + true)|) in one-frame noise std; z = 50 where the pixel is not visible in frame k. Weighted BCE
 on the crop interior (8 px halo = receptive-field radius, so training sees exactly what banded inference
 sees), harmful pixels (z > 4) weighted --w_bad. The network starts as the identity refine (zero head).
-Selection metric on validation, per mask variant (0 = Alg.6/Wronski, 1 = GCam): catch = share of harmful
+Selection metric on validation, per mask variant (0 = Alg.6/Wronski, 1 = RCam): catch = share of harmful
 detailed pixels (z > 4) with R' < 0.5, false = share of harmless detailed pixels (z < 1) with R' < 0.5;
 score = mean over variants of (catch - false)."""
 import argparse
@@ -64,7 +64,7 @@ def to_tensors(b, tau, augment, rng):
 
 
 def evaluate(model, val, tau):
-    """Per mask variant v (0 Alg.6, 1 GCam) and region (all detailed px / HF-pattern px, feature 7 > 0.5):
+    """Per mask variant v (0 Alg.6, 1 RCam) and region (all detailed px / HF-pattern px, feature 7 > 0.5):
     catch / false of the refined mask and of the input mask. res[v] = all, res[v + 2] = HF region.
     score = mean over variants of 0.5 (catch - false)_all + 0.5 (catch - false)_hf."""
     model.eval()
@@ -148,10 +148,10 @@ def main():
                     tag = " *"
                 print(f"step {step} {time.time() - t0:.0f}s loss {loss.item():.4f} score {score:.4f}{tag} "
                       f"alg6 catch {res[0]['catch']:.3f} (was {res[0]['catch0']:.3f}) false {res[0]['false']:.3f} "
-                      f"(was {res[0]['false0']:.3f}) | gcam catch {res[1]['catch']:.3f} (was {res[1]['catch0']:.3f}) "
+                      f"(was {res[0]['false0']:.3f}) | rcam catch {res[1]['catch']:.3f} (was {res[1]['catch0']:.3f}) "
                       f"false {res[1]['false']:.3f} (was {res[1]['false0']:.3f}) || HF: "
                       f"alg6 catch {res[2]['catch']:.3f} (was {res[2]['catch0']:.3f}) false {res[2]['false']:.3f} "
-                      f"(was {res[2]['false0']:.3f}) | gcam catch {res[3]['catch']:.3f} (was {res[3]['catch0']:.3f}) "
+                      f"(was {res[2]['false0']:.3f}) | rcam catch {res[3]['catch']:.3f} (was {res[3]['catch0']:.3f}) "
                       f"false {res[3]['false']:.3f} (was {res[3]['false0']:.3f})", flush=True)
     torch.save(model.state_dict(), os.path.join(a.out, "last.pt"))
     print("done", step, "steps, best score", best, flush=True)

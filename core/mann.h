@@ -1,7 +1,7 @@
 #pragma once
 // Misalignment-artifact NN (Config::mann_enabled): a very small CNN that runs ONLY on
 // tiles whose flow is irregular (the 3x3 tile-flow spread M of compute_flow_irregularity
-// above the GCam motion threshold, the same flow.z test the SABRE boost uses) and decides
+// above the RCam motion threshold, the same flow.z test the MFM boost uses) and decides
 // there whether this comparison frame would leave a visible artifact: an edge shifted
 // across itself, a doubled / ghosted edge, or a stair of slightly different tile
 // offsets along a long edge (the aperture problem). Variance loss under low-pass
@@ -11,7 +11,7 @@
 // main loop.
 //
 // Inputs (grey grid = raw resolution), per pixel:
-//   0  R                      the existing mask (Wronski / GCam), on the grey grid
+//   0  R                      the existing mask (Wronski / RCam), on the grey grid
 //   1  c((comp - ref) / sd)   flow-warped comparison vs reference
 //   2  c(hp(ref)  / s1)       reference fine structure (3x3 high-pass)
 //   3  c(hp(comp) / s1)       comparison fine structure
@@ -44,7 +44,7 @@ extern const int kMannDil[kMannLayers];
 
 bool mann_available();
 
-// The GCam flow.z threshold in raw px for this grid (gcam_sabre_motion_thresh x tile x 4128/16).
+// The RCam flow.z threshold in raw px for this grid (rcam_mfm_motion_thresh x tile x 4128/16).
 float mann_motion_thresh(int tile_size, const Config& cfg);
 
 // Per-tile helpers shared by the app and the dataset tool.

@@ -206,7 +206,7 @@ double fb_apply_confidence_raw(float* data, int h, int w, int c, uint8_t* data8,
         C[i] = std::exp(-(e * e) / (2.f * tau * tau));
         csum += C[i];
     }
-    const bool bil = cfg.gcam_flow_bilinear_active();
+    const bool bil = cfg.rcam_flow_bilinear_active();
     // Confidence at raw coordinate (ry, rx): the merge's nearest int(lr / tile) tile,
     // or bilinear between tile centres when the merge fetches a bilinear flow.
     auto conf_at = [&](float ry, float rx) {

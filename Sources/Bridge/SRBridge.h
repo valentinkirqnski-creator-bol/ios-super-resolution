@@ -43,42 +43,42 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
                             toPath:(NSString *)jpgPath;
 
-/// GCam 8.4 JPEG (core/gcam84_jpeg.h): our clean-room reproduction of Google Camera 8.4.167's finishing applied to
-/// the merged DNG, GCam's luma / chroma denoisers off, finished at the merge size (12 MP at 1x, 48 MP at 2x).
-/// Google's libgcastartup.so is never bundled: the user imports it once (the .so, the GCam 8.4.167 APK or the
+/// RCam 8.4 JPEG (core/rcam84_jpeg.h): our clean-room reproduction of Google Camera 8.4.167's finishing applied to
+/// the merged DNG, RCam's luma / chroma denoisers off, finished at the merge size (12 MP at 1x, 48 MP at 2x).
+/// Google's libgcastartup.so is never bundled: the user imports it once (the .so, the RCam 8.4.167 APK or the
 /// APKMirror .apkm bundle). Checked by md5 (f5e5c600084a1f5cbd2214ad9884e179) and installed to
-/// Application Support/gcam84/ (excluded from backup). Returns the status line ("Library: installed (md5 OK)", ...).
-+ (NSString *)importGcam84LibraryFromPath:(NSString *)path;
+/// Application Support/rcam84/ (excluded from backup). Returns the status line ("Library: installed (md5 OK)", ...).
++ (NSString *)importRcam84LibraryFromPath:(NSString *)path;
 /// "Library: installed (md5 OK)" / "Library: not installed" / "Library: wrong file (md5 ...)" (reads the file).
-+ (NSString *)gcam84LibraryStatus;
++ (NSString *)rcam84LibraryStatus;
 /// Cheap check: an imported library file exists (the finishing md5-checks it when it loads it).
-+ (BOOL)gcam84LibraryInstalled;
-/// Before processDNGs / processRawFrames: keep the merge's reference frame (its metadata + raw) for the GCam JPEG.
-/// Consumed by the next process call; the base frame is freed by +releaseGcam84BaseFrame or the next process call.
-+ (void)setGcam84JPEGRequested:(BOOL)requested;
-/// Which finishing +exportGcam84JPEGFromLinearDNG: runs: YES = the FuzeFrame finishing (built in, no library; also
-/// used whenever the library is not imported), NO = the GCam 8.4 finishing from the imported library.
++ (BOOL)rcam84LibraryInstalled;
+/// Before processDNGs / processRawFrames: keep the merge's reference frame (its metadata + raw) for the RCam JPEG.
+/// Consumed by the next process call; the base frame is freed by +releaseRcam84BaseFrame or the next process call.
++ (void)setRcam84JPEGRequested:(BOOL)requested;
+/// Which finishing +exportRcam84JPEGFromLinearDNG: runs: YES = the FuzeFrame finishing (built in, no library; also
+/// used whenever the library is not imported), NO = the RCam 8.4 finishing from the imported library.
 + (void)setJPEGFinishingBuiltin:(BOOL)builtin;
-/// YES = "GCam 8.4 Night Sight" JPEG finishing (GCam's FFCC AWB + Night Sight AE + its colour look, GCam's own
-/// denoisers on); needs the library like "GCam 8.4": without it the FuzeFrame finishing runs and
-/// +gcam84LastJPEGLabel says why. Falls back to the normal GCam 8.4 finishing (and says so) when GCam's AWB cannot
+/// YES = "RCam 8.4 Low Light" JPEG finishing (RCam's FFCC AWB + Low Light AE + its colour look, RCam's own
+/// denoisers on); needs the library like "RCam 8.4": without it the FuzeFrame finishing runs and
+/// +rcam84LastJPEGLabel says why. Falls back to the normal RCam 8.4 finishing (and says so) when RCam's AWB cannot
 /// run on the shot's base frame.
-+ (void)setJPEGFinishingNightSight:(BOOL)night;
-/// The GCam 8.4 JPEG of the merged DNG `dngPath` (the last processed output, or its <stem>_reference.dng) to
-/// `jpgPath`. NO when it cannot run (no library, no base frame, unsupported zoom, ...); +gcam84LastJPEGNote says why.
++ (void)setJPEGFinishingLowLight:(BOOL)night;
+/// The RCam 8.4 JPEG of the merged DNG `dngPath` (the last processed output, or its <stem>_reference.dng) to
+/// `jpgPath`. NO when it cannot run (no library, no base frame, unsupported zoom, ...); +rcam84LastJPEGNote says why.
 /// Peak memory at 48 MP ~1.8 GB (PC): call it after the merge has returned.
-+ (BOOL)exportGcam84JPEGFromLinearDNG:(NSString *)dngPath
++ (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath
                                toPath:(NSString *)jpgPath;
-/// Result of the last +exportGcam84JPEGFromLinearDNG: call (success summary or the reason it did not run).
-+ (NSString *)gcam84LastJPEGNote;
-/// Short label of what made the last JPEG ("FuzeFrame finishing", "GCam 8.4 Night Sight finishing", ... with the
+/// Result of the last +exportRcam84JPEGFromLinearDNG: call (success summary or the reason it did not run).
++ (NSString *)rcam84LastJPEGNote;
+/// Short label of what made the last JPEG ("FuzeFrame finishing", "RCam 8.4 Low Light finishing", ... with the
 /// reason when a requested finishing could not run), for the save message.
-+ (NSString *)gcam84LastJPEGLabel;
++ (NSString *)rcam84LastJPEGLabel;
 
-/// Night Sight mode (core/nightsight84_app.h): GCam 8.4.167's shot planner on a metering RAW frame (a
+/// Low Light mode (core/lowlight84_app.h): RCam 8.4.167's shot planner on a metering RAW frame (a
 /// rawFrameDictionary from CameraModel), with the device's exposure limits and the gyro's mean angular speed (rad/s,
 /// < 0 = unknown). Returns @{ok, why | note, tripod, frames: [@{exposure (s), iso, clamped}]}. Needs the library.
-+ (NSDictionary<NSString *, id> *)planNightSightWithMeteringFrame:(NSDictionary<NSString *, id> *)frame
++ (NSDictionary<NSString *, id> *)planLowLightWithMeteringFrame:(NSDictionary<NSString *, id> *)frame
                                     gyroRadPerSec:(double)gyro
                                       minExposure:(double)minExposure
                                       maxExposure:(double)maxExposure
@@ -86,55 +86,55 @@ NS_ASSUME_NONNULL_BEGIN
                                            maxISO:(float)maxISO
                                           focalPx:(double)focalPx
                                             astro:(BOOL)astro;
-/// The Night Sight shot: frame selection (ux_mode 4), GCam AWB, hot pixels, GCam 8.4 SABRE merge (Metal), Night
+/// The Low Light shot: frame selection (ux_mode 4), RCam AWB, hot pixels, RCam 8.4 MFM merge (Metal), Night
 /// Sight finishing. Captured frames (rawFrameDictionary) or, when fewer than 2 are given, DNG paths. Writes the merge
-/// to `outPath` (linear DNG) and the Night Sight JPEG to `jpegPath`. NO on failure; +nightSightLastNote says why.
-+ (BOOL)processNightSightRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
+/// to `outPath` (linear DNG) and the Low Light JPEG to `jpegPath`. NO on failure; +lowLightLastNote says why.
++ (BOOL)processLowLightRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
                           dngPaths:(NSArray<NSString *> *)dngPaths
                             toPath:(NSString *)outPath
                           jpegPath:(NSString *)jpegPath
                           progress:(nullable void (^)(NSString *stage, float fraction))progress
                       previewImage:(UIImage * _Nullable * _Nullable)previewOut;
-/// Astrophotography (core/nightsight84_app.h NightSightStream): the frames are merged as they arrive. Begin with the
+/// Astrophotography (core/lowlight84_app.h LowLightStream): the frames are merged as they arrive. Begin with the
 /// number of frames the capture will deliver and the output paths; returns "" or the reason it cannot run (library /
 /// resources). Then +astroAddFrame: for every captured frame (rawFrameDictionary with a "path"; the bridge deletes the
 /// file when it is done with it; the first prefixFrames are kept until the merge starts), on ONE serial queue; then
-/// +finishAstroWithProgress: (Cancel = finish early: the frames merged so far). GCam's sky processing is on.
+/// +finishAstroWithProgress: (Cancel = finish early: the frames merged so far). RCam's sky processing is on.
 + (NSString *)beginAstroWithPlannedFrames:(NSInteger)planned
                              prefixFrames:(NSInteger)prefix
                                    toPath:(NSString *)outPath
                                  jpegPath:(NSString *)jpegPath;
 + (BOOL)astroAddFrame:(NSDictionary<NSString *, id> *)frame;
 + (NSInteger)astroFramesMerged;
-/// The merge so far -> DNG (outPath) + the Night Sight JPEG with sky processing (jpegPath). +nightSightLastNote says why
+/// The merge so far -> DNG (outPath) + the Low Light JPEG with sky processing (jpegPath). +lowLightLastNote says why
 /// when NO.
 + (BOOL)finishAstroWithProgress:(nullable void (^)(NSString *stage, float fraction))progress
                    previewImage:(UIImage * _Nullable * _Nullable)previewOut;
 /// Drops an Astrophotography capture (its pending files are deleted).
 + (void)abortAstro;
-/// GCam 8.4.167's Java side of the astro decision (core/nightsight84_app.h AstroJava, exact): call once per viewfinder
+/// RCam 8.4.167's Java side of the astro decision (core/lowlight84_app.h AstroJava, exact): call once per viewfinder
 /// frame (monotonic time in seconds, the frame's gyro speed, the viewfinder exposure / ISO, front camera, zoom ratio,
-/// Night Sight mode, Astrophotography allowed). Returns @{ready (library read), tripod (GCam's flag), dark (eam.g), braced}.
+/// Low Light mode, Astrophotography allowed). Returns @{ready (library read), tripod (RCam's flag), dark (eam.g), braced}.
 + (NSDictionary<NSString *, id> *)astroViewfinderFrameAtTime:(double)seconds
                                                 gyroRadPerSec:(float)gyro
                                               exposureSeconds:(double)exposure
                                                           iso:(float)iso
                                                         front:(BOOL)front
                                                          zoom:(float)zoom
-                                                   nightSight:(BOOL)nightSight
+                                                   lowLight:(BOOL)lowLight
                                                  astroAllowed:(BOOL)astroAllowed;
 /// eam.k: no viewfinder updates during a capture.
 + (void)astroFreeze:(BOOL)frozen;
 /// gzy.d: the stability detectors restart (camera / mode change).
 + (void)astroResetDetectors;
-/// eam.m(): GCam's tripod flag now (an Astrophotography shot when YES).
+/// eam.m(): RCam's tripod flag now (an Astrophotography shot when YES).
 + (BOOL)astroTripodFlag;
-/// Summary of the last Night Sight shot, or the reason it failed.
-+ (NSString *)nightSightLastNote;
+/// Summary of the last Low Light shot, or the reason it failed.
++ (NSString *)lowLightLastNote;
 /// Its stage log (selection, AWB, hot pixels, merge, timings).
-+ (NSString *)nightSightLastLog;
++ (NSString *)lowLightLastLog;
 /// Frees the kept base frame (~25 MB at 12 MP sensors).
-+ (void)releaseGcam84BaseFrame;
++ (void)releaseRcam84BaseFrame;
 
 /// Render the LinearRaw DNG (same look as export JPEG), encode a JPEG preview
 /// (longest side ≤ maxSide), and embed it as a DNG SubIFD so Photos can thumbnail

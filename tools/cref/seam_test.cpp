@@ -1,6 +1,6 @@
 // Tile-seam leak test on the CPU merge: comp = exact copy of the ref crop, flow 0 everywhere
 // except one tile T with a WRONG vector (+3, +2 px). The mask rejects T exactly (each mask
-// pixel graded with its own tile, as Wronski / GCam / FB confidence do). Any output pixel
+// pixel graded with its own tile, as Wronski / RCam / FB confidence do). Any output pixel
 // whose value differs from the merge with T's vector corrected is a leak of the wrong vector.
 // Raw-res mask and guide-res mask; scale 2.
 #include "stages.h"

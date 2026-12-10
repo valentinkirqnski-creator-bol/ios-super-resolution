@@ -1,4 +1,4 @@
-"""Extract rob_gcam_guide / rob_gcam_prefilter / gcam_lut_sample from HHSRKernels.metal and translate them
+"""Extract rob_rcam_guide / rob_rcam_prefilter / rcam_lut_sample from HHSRKernels.metal and translate them
 mechanically to C++ (gguide_emu.inc), so the CPU emulation runs the SAME source text as the device."""
 import re
 import sys
@@ -20,15 +20,15 @@ def grab(start_pat):
         k += 1
 
 
-parts = [grab("inline float gcam_lut_sample("),
-         src[src.index("struct GcamGuideParams {"):src.index("};", src.index("struct GcamGuideParams {")) + 2],
-         grab("kernel void rob_gcam_guide("),
-         grab("kernel void rob_gcam_prefilter(")]
+parts = [grab("inline float rcam_lut_sample("),
+         src[src.index("struct RcamGuideParams {"):src.index("};", src.index("struct RcamGuideParams {")) + 2],
+         grab("kernel void rob_rcam_guide("),
+         grab("kernel void rob_rcam_prefilter(")]
 code = "\n\n".join(parts)
 code = re.sub(r"\s*\[\[[^\]]*\]\]", "", code)              # attributes
 code = code.replace("kernel void", "static void")
 code = code.replace("device const ", "const ").replace("device ", "")
-code = code.replace("constant GcamGuideParams&", "const GcamGuideParams&").replace("constant uint2&", "const U2&")
+code = code.replace("constant RcamGuideParams&", "const RcamGuideParams&").replace("constant uint2&", "const U2&")
 code = code.replace("uint2 gid", "U2 gid")
 code = code.replace("precise::sqrt", "std::sqrt").replace("fabs(", "std::fabs(")
 code = re.sub(r"\buint\b", "uint32_t", code)

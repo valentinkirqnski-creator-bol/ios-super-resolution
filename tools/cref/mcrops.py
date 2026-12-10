@@ -29,7 +29,7 @@ if __name__ == "__main__":
     det = np.abs(x[:, 2]) > 0.1
     gated = g > 0.5
     print("crops", len(a), "variant counts", np.bincount(var), f"gated px {gated.mean():.3f}")
-    for v, name in ((0, "Wronski"), (1, "GCam")):
+    for v, name in ((0, "Wronski"), (1, "RCam")):
         m = (var == v)[:, None, None] & gated
         bad, ok = m & (z > 4), m & (z < 1) & det
         print(f"{name:8s} gated: harmful {bad.sum() / max(1, m.sum()):.3f} of px, R<0.5 on them {(R[bad] < 0.5).mean():.3f}"

@@ -2,7 +2,7 @@
 # Consensus-refiner data (~25-30 min on 6 cores): camera-scale 1024x1024 8-frame bursts rendered from
 # real DNG scenes (rnn/burst.py via real_protocol.py gen, RNN_LEAN=1), small content slips (RNN_ROT_SMALL /
 # RNN_SMALL_DISP), half with burst9's measured hand motion. Then the app's aligner + injected tile slips +
-# Alg.6 and GCam masks + consensus features + ghost-size labels (cref_dataset.exe), as 80 px crops.
+# Alg.6 and RCam masks + consensus features + ghost-size labels (cref_dataset.exe), as 80 px crops.
 # Training scenes exclude APC_1211 (validation) and APC_1294 (burst12, kept as a real test).
 set -e
 SP=/c/Users/valen/AppData/Local/Temp/claude/b742f57fdf29e2e2/75d997e5-7f0e-41b3-bcd6-cbef711f0996/scratchpad

@@ -1,5 +1,5 @@
 // FB confidence on a REAL burst (no injected slips): per comparison frame, the app's flow
-// (+ GCam median), the GCam / Wronski masks, the local and full round-trip errors, and how
+// (+ RCam median), the RCam / Wronski masks, the local and full round-trip errors, and how
 // much the confidence actually darkens the mask (where it flags vs where the mask already is).
 // usage: fb_diag <burst_dir> [n_frames=3] [tau=0.2]
 #include "fb_confidence.h"
@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
     Pyramid pyr = build_pyramid(pad_image_circular(rg, cfg.grey_tile_size(ts)), cfg.bm_factors);
     for (int gc = 0; gc < 2; ++gc) {
         Config cv = cfg;
-        cv.robustness_gcam_enabled = gc == 1;
+        cv.robustness_rcam_enabled = gc == 1;
         RefStats rs = init_robustness(ref, cv);
         for (int k = 1; k <= nf && k < (int)paths.size(); ++k) {
             Config c2 = cv;

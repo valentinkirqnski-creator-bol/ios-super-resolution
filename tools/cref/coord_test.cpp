@@ -2,7 +2,7 @@
 // Frames are exact crops of ONE real raw frame: frame k = crop at (y0 + dy_k, x0 + dx_k), even shifts (CFA phase
 // kept), identical noise. So perfect alignment is the integer shift, robustness must keep everything, and the
 // merge must equal the reference-only result up to kernel weighting -- no sub-pixel offset, no doubling.
-// usage: coord_test <dng> <out.dng> <mode: A identical | B shifted | C refonly> [gcam] [scale]
+// usage: coord_test <dng> <out.dng> <mode: A identical | B shifted | C refonly> [rcam] [scale]
 #include "pipeline.h"
 #include "raw_io.h"
 #include "types.h"
@@ -16,7 +16,7 @@ int main(int argc, char** argv) {
     if (argc < 4) return 1;
     const std::string path = argv[1], out = argv[2];
     const char mode = argv[3][0];
-    const bool gcam = argc > 4 && std::strcmp(argv[4], "gcam") == 0;
+    const bool rcam = argc > 4 && std::strcmp(argv[4], "gcam") == 0;
     const float scale = argc > 5 ? (float)std::atof(argv[5]) : 2.f;
     Config meta;
     Image full = load_raw_frame(path, meta, true);
@@ -46,9 +46,9 @@ int main(int argc, char** argv) {
     cfg.scale = scale;
     cfg.dng_codec = Config::DNG_CODEC_NONE;
     cfg.dng_store_unwhitened = false;
-    cfg.robustness_gcam_enabled = gcam;
+    cfg.robustness_rcam_enabled = rcam;
     if (std::getenv("CT_DEBUG")) cfg.robustness_save_mask = true;
-    std::printf("mode %c gcam %d scale %.1f frame %dx%d crop at %d,%d\n", mode, (int)gcam, scale, full.w, full.h, x0, y0);
+    std::printf("mode %c gcam %d scale %.1f frame %dx%d crop at %d,%d\n", mode, (int)rcam, scale, full.w, full.h, x0, y0);
     Image prev = process_burst_loader_to_dng(N, loader, cfg, out, nullptr, 256);
     std::printf("done %dx%d\n", prev.w, prev.h);
     return prev.h > 0 ? 0 : 3;

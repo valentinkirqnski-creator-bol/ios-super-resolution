@@ -8,8 +8,8 @@
 #include <cstring>
 #include <sstream>
 
-#include "../gcam84/finish/f84_jpeg.h"
-#include "../gcam84/finish/f84_par.h"
+#include "../rcam84/finish/f84_jpeg.h"
+#include "../rcam84/finish/f84_par.h"
 
 namespace ff {
 

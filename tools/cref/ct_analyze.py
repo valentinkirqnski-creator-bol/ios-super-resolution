@@ -47,9 +47,9 @@ def gradE(a, margin=256):
     return float(np.mean(gx * gx + gy * gy))
 
 
-for g in ("w", "gcam"):
+for g in ("w", "rcam"):
     A, B, C = (load(f"ct/{m}_{g}.dng") for m in "ABC")
-    print(f"=== {'GCam' if g == 'gcam' else 'Wronski'} (output px = 0.5 raw px)")
+    print(f"=== {'RCam' if g == 'rcam' else 'Wronski'} (output px = 0.5 raw px)")
     for n1, a, n2, b in (("C(ref only)", C, "A(identical)", A), ("C(ref only)", C, "B(shifted)", B), ("A", A, "B", B)):
         d = tiles(a, b)
         print(f"  {n2} vs {n1}: tiles {len(d)}  median offset dx {np.median(d[:, 0]):+.4f} dy {np.median(d[:, 1]):+.4f}"

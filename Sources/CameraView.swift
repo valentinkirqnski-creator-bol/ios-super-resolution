@@ -20,14 +20,14 @@ struct CameraView: View {
     /// Shown once at launch when the previous session crashed or was closed by iOS (CrashLog).
     @State private var showCrashAlert = false
     @State private var crashAlertText = ""
-    /// Settings > JPEG: the user-imported Google Camera 8.4 library (never bundled) for the GCam 8.4 JPEG finishing.
-    @State private var showGcam84LibImporter = false
-    @State private var gcam84LibStatus = SRBridge.gcam84LibraryStatus()
-    /// GCam-style chrome: the chevron in the top pill opens the quick panel (frames,
+    /// Settings > JPEG: the user-imported Google Camera 8.4 library (never bundled) for the RCam 8.4 JPEG finishing.
+    @State private var showRcam84LibImporter = false
+    @State private var rcam84LibStatus = SRBridge.rcam84LibraryStatus()
+    /// RCam-style chrome: the chevron in the top pill opens the quick panel (frames,
     /// import, format); PRO shows the ISO / shutter bar over the viewfinder.
     @State private var showQuickPanel = false
     @State private var showPro = false
-    /// Shutter press flash (inner disc lavender for ~100 ms, as in GCam).
+    /// Shutter press flash (inner disc lavender for ~100 ms, as in RCam).
     @State private var shutterFlash = false
     /// New-thumbnail animation: pop from half size, plus a fading ripple ring.
     @State private var thumbPop = true
@@ -45,7 +45,7 @@ struct CameraView: View {
 
     var body: some View {
         GeometryReader { geo in
-            // GCam layout: a slim black top bar, the 4:3 viewfinder, and a black
+            // RCam layout: a slim black top bar, the 4:3 viewfinder, and a black
             // bottom bar holding flip / shutter / thumbnail.
             let topBarH: CGFloat = 60
             let bottomH: CGFloat = 112
@@ -218,7 +218,7 @@ struct CameraView: View {
                 .frame(width: width, height: height)
                 .allowsHitTesting(false)
 
-            // GCam capture progress: the viewfinder dims to ~38% and a 79 pt ring at its
+            // RCam capture progress: the viewfinder dims to ~38% and a 79 pt ring at its
             // centre fills clockwise from 12 o'clock as the frames arrive (faint track
             // underneath), then the ring and the dimming fade out together.
             ZStack {
@@ -264,8 +264,8 @@ struct CameraView: View {
                         .padding(.horizontal, 16)
                         .allowsHitTesting(false)
                 }
-                if cam.nightSightMode && cam.astroMode && !cam.isBusy && !cam.astroStatus.isEmpty {
-                    // GCam's astro decision (tripod flag + darkness) on the viewfinder
+                if cam.lowLightMode && cam.astroMode && !cam.isBusy && !cam.astroStatus.isEmpty {
+                    // RCam's astro decision (tripod flag + darkness) on the viewfinder
                     Text(cam.astroStatus)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(cam.astroStatus == "Astro on" ? .yellow : .white.opacity(0.8))
@@ -472,7 +472,7 @@ struct CameraView: View {
 
     // MARK: - Top strip
 
-    /// GCam top bar: a big grey number (here the burst frame count; tap for the quick
+    /// RCam top bar: a big grey number (here the burst frame count; tap for the quick
     /// panel), the dark pill with settings + chevron, the thermometer (device thermal
     /// state), the format badge (D = DNG, J = JPG; tap to switch) and PRO (ISO / shutter).
     private var topStrip: some View {
@@ -790,7 +790,7 @@ struct CameraView: View {
 
     // MARK: - Lens picker (over viewfinder)
 
-    /// GCam's vertical lens column on the right edge: longest lens on top. Only the
+    /// RCam's vertical lens column on the right edge: longest lens on top. Only the
     /// physical lenses this device has (the 2x sensor crop stays on the zoom ruler).
     private var backLensPicker: some View {
         HStack(spacing: 14) {
@@ -829,7 +829,7 @@ struct CameraView: View {
 
     // MARK: - Bottom panel (Apple-style)
 
-    /// GCam bottom bar: flip (left), shutter (centre), last-capture thumbnail (right).
+    /// RCam bottom bar: flip (left), shutter (centre), last-capture thumbnail (right).
     private var bottomPanel: some View {
         VStack(spacing: 0) {
             freeTierBanner
@@ -867,7 +867,7 @@ struct CameraView: View {
         !store.isUnlocked && store.photosRemaining == 0
     }
 
-    /// GCam shutter: thin white outer ring, black gap, light-grey disc. Pressing turns
+    /// RCam shutter: thin white outer ring, black gap, light-grey disc. Pressing turns
     /// the disc lavender instantly (no scale change) for as long as the finger is down,
     /// and at least ~100 ms for a quick tap, matching the reference recording.
     private var shutterButton: some View {
@@ -882,7 +882,7 @@ struct CameraView: View {
         }) {
             EmptyView()
         }
-        .buttonStyle(GCamShutterStyle(flash: shutterFlash, locked: outOfFreeCaptures,
+        .buttonStyle(RCamShutterStyle(flash: shutterFlash, locked: outOfFreeCaptures,
                                       capturing: cam.isCapturing))
         // Kept tappable when out of free captures so the tap can open the paywall;
         // it will not start a capture in that state (handled in the action).
@@ -931,7 +931,7 @@ struct CameraView: View {
         .disabled(cam.isBusy)
     }
 
-    /// GCam library button. Thumbnail Ø63 with a 2 pt white ring. While the burst
+    /// RCam library button. Thumbnail Ø63 with a 2 pt white ring. While the burst
     /// merges, a steel-blue arc (outer Ø 1.19x, stroke 0.094x the thumbnail) sweeps
     /// clockwise from 12 o'clock with the merge progress, and a grey capsule slides up
     /// from behind the thumbnail carrying a chevron and a pink-violet disc. A new shot
@@ -1323,12 +1323,12 @@ struct CameraView: View {
                 }
     }
 
-    private var gcam84LibraryOK: Bool {
-        gcam84LibStatus.contains("md5 OK")
+    private var rcam84LibraryOK: Bool {
+        rcam84LibStatus.contains("md5 OK")
     }
 
-    /// JPG output through GCam 8.4's finishing: the user-imported Google Camera 8.4 library (never bundled).
-    private var gcam84JPEGSection: some View {
+    /// JPG output through RCam 8.4's finishing: the user-imported Google Camera 8.4 library (never bundled).
+    private var rcam84JPEGSection: some View {
         Section(header: Text("JPEG Finishing")) {
             Picker("Finishing", selection: $cam.jpegFinishing) {
                 ForEach(JPEGFinishing.allCases) { f in Text(f.label).tag(f) }
@@ -1336,39 +1336,39 @@ struct CameraView: View {
             .pickerStyle(.menu)
             Text("FuzeFrame (default): our own finishing, built in, no library: our auto-exposure, HDR tone mapping by exposure fusion, colour and sharpening, tuned to look like Google Camera 8.4's JPEG (not bit-exact). GCam 8.4: our reproduction of Google Camera 8.4.167's finishing, byte for byte, with its denoising off. GCam 8.4 Night Sight: Google Camera 8.4.167's Night Sight finishing on this app's merge, byte for byte: Google's learned white balance (FFCC) on the shot's base frame, the night auto-exposure (night exposure boost, HDR ratio up to 17.94), the night colour look, GCam's own denoising, tone mapping and sharpening. Both GCam options need the library below; without it FuzeFrame's finishing is used and the save message says why. Standard: the app's previous renderer. 12 MP at 12MP, 48 MP at 48MP; DNG output is not affected. (Night Sight mode above always makes its own Night Sight JPEG.)")
                 .font(.footnote).foregroundColor(.secondary)
-            if cam.jpegFinishing.needsGcam84Library && !gcam84LibraryOK {
+            if cam.jpegFinishing.needsRcam84Library && !rcam84LibraryOK {
                 Text("\(cam.jpegFinishing.label) needs the Google Camera 8.4 library: import it below. Until then JPGs use the FuzeFrame finishing.")
                     .font(.footnote).foregroundColor(.orange)
             }
-            Button("Import Google Camera 8.4 library\u{2026}") { showGcam84LibImporter = true }
-                .fileImporter(isPresented: $showGcam84LibImporter,
+            Button("Import Google Camera 8.4 library\u{2026}") { showRcam84LibImporter = true }
+                .fileImporter(isPresented: $showRcam84LibImporter,
                               allowedContentTypes: [.data, .item],
                               allowsMultipleSelection: false) { result in
                     guard case .success(let urls) = result, let url = urls.first else { return }
                     // An .apkm is ~370 MB (base.apk is inflated in memory): import off the main thread.
                     let scoped = url.startAccessingSecurityScopedResource()
-                    gcam84LibStatus = "Library: importing\u{2026}"
+                    rcam84LibStatus = "Library: importing\u{2026}"
                     DispatchQueue.global(qos: .userInitiated).async {
-                        let status = SRBridge.importGcam84Library(fromPath: url.path)
+                        let status = SRBridge.importRcam84Library(fromPath: url.path)
                         if scoped { url.stopAccessingSecurityScopedResource() }
-                        DispatchQueue.main.async { gcam84LibStatus = status }
+                        DispatchQueue.main.async { rcam84LibStatus = status }
                     }
                 }
-            Text(gcam84LibStatus)
+            Text(rcam84LibStatus)
                 .font(.footnote)
-                .foregroundColor(gcam84LibraryOK ? .secondary : .orange)
+                .foregroundColor(rcam84LibraryOK ? .secondary : .orange)
             Text("Only for GCam 8.4. The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 8.4.167 APK, or the APKMirror .apkm bundle once (the library is taken from base.apk inside it); it is checked (md5 f5e5c600\u{2026}) and kept on this device only.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
 
-    /// Night Sight mode: GCam 8.4.167's whole Night Sight shot (CameraModel.captureNightSight).
-    private var nightSightSection: some View {
+    /// Low Light mode: RCam 8.4.167's whole Low Light shot (CameraModel.captureLowLight).
+    private var lowLightSection: some View {
         Section(header: Text("Night Sight")) {
-            Toggle("Night Sight", isOn: $cam.nightSightMode)
+            Toggle("Night Sight", isOn: $cam.lowLightMode)
             Text("The shutter takes a Google Camera 8.4 Night Sight photo: one RAW frame is metered with GCam's Night Sight auto-exposure, Google's shot planner chooses how many frames and their exposure and gain (from the scene brightness, the hand shake the gyro measures, and a tripod schedule when the phone is still), the frames are captured as RAW brackets with optical stabilisation on, then GCam's frame selection, white balance (FFCC), hot-pixel removal, SABRE merge and Night Sight finishing make the photo. Each frame is limited to this camera's longest exposure (1 s on iPhone 15) and highest ISO. Needs the imported Google Camera 8.4 library (JPEG Finishing below). JPG saves the Night Sight JPEG, DNG saves the merge. Zoom crops and the 12MP/48MP choice do not apply: Night Sight is the full 12 MP frame of the current lens.")
                 .font(.footnote).foregroundColor(.secondary)
-            if cam.nightSightMode && !gcam84LibraryOK {
+            if cam.lowLightMode && !rcam84LibraryOK {
                 Text("Night Sight needs the Google Camera 8.4 library: import it in JPEG Finishing below. Until then the shutter refuses Night Sight shots.")
                     .font(.footnote).foregroundColor(.orange)
             }
@@ -1376,9 +1376,9 @@ struct CameraView: View {
                 HStack {
                     Text("Night Sight Noise Reduction")
                     Spacer()
-                    Text(String(format: "%.2f", cam.nightSightNR)).foregroundColor(.secondary).monospacedDigit()
+                    Text(String(format: "%.2f", cam.lowLightNR)).foregroundColor(.secondary).monospacedDigit()
                 }
-                Slider(value: $cam.nightSightNR, in: 0.0...1.0, step: 0.01)
+                Slider(value: $cam.lowLightNR, in: 0.0...1.0, step: 0.01)
             }
             Text("How strongly the Night Sight (and astro) finishing denoises: GCam's luma and chroma denoisers are told the noise is this fraction of what it really is. 1 = Google's own Night Sight denoise (smooth, but fine texture and detail are smeared away on noisy shots); 0 = no denoising at all. Default 0.05: almost none, so texture and fine detail stay and the image keeps a fine grain. Everything else in the Night Sight chain is unchanged.")
                 .font(.footnote).foregroundColor(.secondary)
@@ -1388,10 +1388,10 @@ struct CameraView: View {
         }
     }
 
-    /// Debug: GCam robustness on the CPU / debug data (rob63s), for comparing the phone's masks with Google's.
+    /// Debug: RCam robustness on the CPU / debug data (rob63s), for comparing the phone's masks with Google's.
     private var robustnessDebugSection: some View {
         Section(header: Text("Debug: GCam Robustness")) {
-            Toggle("Run GCam Robustness on CPU", isOn: $cam.tuningParams.gcam63_rob_cpu)
+            Toggle("Run GCam Robustness on CPU", isOn: $cam.tuningParams.rcam63_rob_cpu)
             Text("Runs the GCam SABRE robustness passes on the CPU instead of the GPU (Metal): the same code, slower. Take the same burst once with this on and once off: if only the GPU run's mask looks wrong, the GPU path is at fault. Off by default.")
                 .font(.footnote).foregroundColor(.secondary)
             Toggle("Save GCam Robustness Debug Data", isOn: $cam.tuningParams.rob63s_debug_dump)
@@ -1432,8 +1432,8 @@ struct CameraView: View {
                     Section(header: Text("Camera")) {
                         Toggle("Shutter Sound", isOn: $cam.shutterSoundEnabled)
                     }
-                    nightSightSection
-                    gcam84JPEGSection
+                    lowLightSection
+                    rcam84JPEGSection
                     crashLogSection
                     robustnessDebugSection
                     cameraProbeSection
@@ -1536,12 +1536,12 @@ struct CameraView: View {
                     Toggle("Per-frame Grid Offset", isOn: $cam.tuningParams.align_grid_offset_enabled)
                     Text("On by default. As Google Camera: every frame's alignment tile grid is shifted by a different few pixels (GCam 8.4's offset tables, as a fraction of the tile: GCam's exact offsets at 16 px, the same fraction of a 32 or 64 px tile), so the small steps a tile's motion vector leaves at tile borders average out instead of stacking into a visible break (e.g. across a number plate). For the full-resolution FFT alignment (the default). Works with the standard robustness and with GCam SABRE Robustness; switches itself off when the GCam unblocker / structure match / merge-res / bilinear options, HF rejection, NN masks, global pre-alignment or bilinear / affine / dense flow are on. While GCam 6.3 Alignment (exact) is on, this setting does not apply: that path always shifts each frame's grid by GCam 8.4's offsets itself.")
                         .font(.footnote).foregroundColor(.secondary)
-                    Toggle("GCam SABRE Robustness (exact)", isOn: $cam.tuningParams.robustness_gcam_enabled)
+                    Toggle("GCam SABRE Robustness (exact)", isOn: $cam.tuningParams.robustness_rcam_enabled)
                     Text("""
                          Replaces the robustness mask with Google Camera 6.3.017 SABRE's own, exactly: the same code as our GCam 6.3 reproduction, which matched Google's run bit for bit, run on this app's frames and alignment. Per comparison frame: GCam's guide from the frame's own sensor values (exposure-normalised against the reference), the noise model from the DNG noise profile, the unblocker, the rejection (sqrt colour space, green-only test, ×6 motion boost where the local flow varies) and the 5×5 dilate, all at half the raw resolution with Google's constants. The merge reads each frame's weight the way GCam's merge shader does. Given the same frames and the same flow, every weight is GCam's to the last bit. GCam 6.3's shaders are for BGGR sensors (iPhone main cameras): on another sensor, or if it cannot run, the burst stops with the reason instead of using another mask. Off by default.
                          """)
                         .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.robustness_gcam_enabled {
+                    if cam.tuningParams.robustness_rcam_enabled {
                         Toggle("Demosaic + Bicubic Reference Where Only It Merged", isOn: $cam.tuningParams.ref_demosaic_hard)
                         Text("A hard rule: wherever no other frame contributed to a pixel, the output there is the reference frame fully demosaiced (edge-directed, colour-difference) and resampled to the output grid with a clamped bicubic, instead of the merge rebuilding each colour from that colour's own sparse Bayer samples, which leaves doubled, colour-fringed edges, zipper and blotchy flat areas. Every pixel that any other frame contributed to keeps the merge unchanged.")
                             .font(.footnote).foregroundColor(.secondary)
@@ -1555,19 +1555,19 @@ struct CameraView: View {
                         Toggle("Drop Blurry Frames", isOn: $cam.tuningParams.blur_drop_enabled)
                         Text("Like GCam's frame selection, measures each frame's finest detail (green pixel-to-pixel differences in the middle of the frame, minus what noise alone would give, independent of brightness) and drops frames clearly blurrier than the reference: below 80% of its detail. Such frames, from camera shake or a missed focus, would only soften the merge. A frame with 2 px of motion blur measures about 55-65%; sharp frames 95-105%. Dropped frames are not aligned or merged.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Unblocker", isOn: $cam.tuningParams.gcam63_unblocker)
+                        Toggle("Unblocker", isOn: $cam.tuningParams.rcam63_unblocker)
                         Text("GCam 6.3's variance-loss guard: on tiles whose motion is irregular, where most of the reference's detail is fine, repeated texture (which block matching can lock onto at the wrong period), it lowers the comparison frame's weight. On = exactly GCam 6.3 (which always runs it). Off = the rejection mask without it, so fine repeated texture under irregular motion is rejected less.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Exact GPU Rounding (slow)", isOn: $cam.tuningParams.gcam63_rob_exact)
+                        Toggle("Exact GPU Rounding (slow)", isOn: $cam.tuningParams.rcam63_rob_exact)
                         Text("Off (default): the GCam robustness passes run as native GPU kernels -- the same algorithm and operation order as GCam 6.3's shaders, in the iPhone GPU's own math and texture filtering. Fast and power-efficient; the masks differ from Google's run only by rounding (about 1.4% of mask pixels by one step out of 255; about 1 pixel in 17,000 by more). On: every texture fetch, square root, division and exp2 emulates the GPU Google ran on, from measured tables, so the masks equal Google's run bit for bit -- several times slower. For checking against Google only.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("GCam 6.3 Alignment (exact)", isOn: $cam.tuningParams.gcam63_align)
+                        Toggle("GCam 6.3 Alignment (exact)", isOn: $cam.tuningParams.rcam63_align)
                         Text("Aligns the frames with GCam 6.3's own aligner instead of this app's: a half-resolution grey from a 3×3 tent over the Bayer quad sums, a pyramid of block matching and Lucas-Kanade steps on 16, 32 or 64 grey-pixel tiles chosen by GCam's SNR rule (the Alignment Tile Size setting does not apply while this is on), on GCam's tile grid. Each comparison frame's tile grid is always shifted by a few grey pixels with GCam 8.4's per-frame offsets (8.4's table and rule; GCam 6.3 itself has none), so the small steps a tile's single motion vector leaves at tile borders land in a different place in every frame and average out instead of lining up as stripes or breaks. The robustness and the merge then use 6.3's flow exactly as GCam 6.3 does, through each frame's own offset, so with the offsets at zero the masks equal GCam 6.3's end to end (alignment, rejection, dilate, the merge's weight and motion reads). Runs on the CPU, as in GCam. Options that need this app's own alignment (its grid offset setting, flow refinements, NN masks, global pre-alignment) do not apply while it is on. If GCam's aligner cannot run on a burst, the burst stops with the reason. Off by default.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("OIS During Burst", isOn: $cam.tuningParams.gcam_burst_ois)
+                        Toggle("OIS During Burst", isOn: $cam.tuningParams.rcam_burst_ois)
                         Text("Keeps optical image stabilization working while the burst is taken. iOS only lets an app turn OIS on explicitly for bracketed captures, so the burst is taken as RAW brackets (as many frames per bracket as the camera allows) at exactly the locked exposure and ISO. After the burst the status line shows how many frames the camera reported OIS active for. Cameras without OIS bracket support capture as before. Off by default.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Save Reference Frame", isOn: $cam.tuningParams.gcam_save_reference)
+                        Toggle("Save Reference Frame", isOn: $cam.tuningParams.rcam_save_reference)
                         Text("Saves a second image to Photos with the output: the reference frame on its own, run through the same merge at the same output size (48 MP at 2x) and saved the same way (DNG or JPG). Comparing it with the output shows exactly what the other frames added. With a \"Demosaic + Bicubic Reference\" toggle on it is the reference demosaiced and bicubic-resampled; with both off, the reference rebuilt by the merge from its own Bayer samples. Runs as a second pass after the output is written, so the burst takes longer (roughly one extra frame plus a second merge). Off by default.")
                             .font(.footnote).foregroundColor(.secondary)
                     }
@@ -1584,7 +1584,7 @@ struct CameraView: View {
                         set: { v in
                             cam.tuningParams.hf_artifact_removal_enabled = v
                             if v {
-                                cam.tuningParams.gcam_unblocker_enabled = false   // exclusive with the SABRE Unblocker
+                                cam.tuningParams.rcam_unblocker_enabled = false   // exclusive with the MFM Unblocker
                                 cam.tuningParams.hfnn_enabled = false             // and with the HF-artifact NN
                                 cam.tuningParams.mann_enabled = false             // and the misalignment NN
                             }
@@ -1621,7 +1621,7 @@ struct CameraView: View {
 
 // MARK: - Focus reticle
 
-/// Colours sampled from the reference GCam screen recording.
+/// Colours sampled from the reference RCam screen recording.
 fileprivate enum GC {
     static let shutterDisc = Color(red: 233 / 255, green: 233 / 255, blue: 233 / 255)
     static let shutterPressed = Color(red: 231 / 255, green: 190 / 255, blue: 226 / 255)
@@ -1649,9 +1649,9 @@ fileprivate enum GC {
         startPoint: .topTrailing, endPoint: .bottomLeading)
 }
 
-/// The GCam shutter: 76 pt outer ring (2.8 pt), black gap, 56 pt disc. The disc
+/// The RCam shutter: 76 pt outer ring (2.8 pt), black gap, 56 pt disc. The disc
 /// switches colour with no transition while pressed (or during the post-tap flash).
-fileprivate struct GCamShutterStyle: ButtonStyle {
+fileprivate struct RCamShutterStyle: ButtonStyle {
     var flash: Bool
     var locked: Bool
     /// While frames are being captured the ring and disc go grey (#8E8E8E), fading in

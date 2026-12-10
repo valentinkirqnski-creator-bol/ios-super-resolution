@@ -1,6 +1,6 @@
 # Consensus refiner (cref) — data + training
 
-Small CNN (~2.2k weights, core/cref.h) that refines the finished Wronski/Alg.6 or GCam
+Small CNN (~2.2k weights, core/cref.h) that refines the finished Wronski/Alg.6 or RCam
 robustness mask from each frame's noise-normalised fine structure compared with the
 reference and with the leave-one-out consensus of the other aligned frames.
 Output: R' = sigmoid(logit(R) + delta).
@@ -10,7 +10,7 @@ Output: R' = sigmoid(logit(R) + delta).
   with the scene directory taken from env RNN_REAL. The scripts then convert the bursts
   (`npz2bin.py`) and crop them with `cref_dataset.cpp`.
   - `cref_dataset.cpp` runs the app aligner, injects tile slips, and builds the Alg.6 and
-    GCam masks and the 6 features.
+    RCam masks and the 6 features.
   - Its label is z = ghost size / one-frame noise.
   - Val scene: APC_1211. APC_1294 (burst12) is held out.
 - `train_cref.py` + `train_cref.sh`: train within a time budget (default 60 min, CPU),

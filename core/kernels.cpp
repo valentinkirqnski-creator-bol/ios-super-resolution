@@ -9,11 +9,11 @@
 namespace hhsr {
 
 CovField estimate_kernels(const Image& raw, const Config& cfg) {
-    // GCam ComputeGuideImage o_gauss_cov: build the merge kernel from the GCam structure
+    // RCam ComputeGuideImage o_gauss_cov: build the merge kernel from the RCam structure
     // tensor instead of Alg.5. Runs on the host (CPU) on both platforms for now; a Metal
     // twin is TODO. Falls through to the standard estimator if it returns empty.
-    if (cfg.robustness_gcam_enabled && cfg.gcam_sabre_kernel) {
-        CovField k = compute_gcam_kernel_cov(raw, cfg);
+    if (cfg.robustness_rcam_enabled && cfg.rcam_mfm_kernel) {
+        CovField k = compute_rcam_kernel_cov(raw, cfg);
         if (k.h > 0 && k.w > 0) return k;
     }
 #ifdef __APPLE__

@@ -8,7 +8,7 @@ The crops hold the 8 cref inputs; the HF NN uses 6 of them (no multi-frame conse
 Target as cref: T = exp(-0.5 (z / tau)^2), weighted BCE (harmful z > 4 x w_bad), but ONLY
 where the app applies the network: per-pixel weight t = smoothstep(gate - 0.1, gate + 0.1,
 HF loss) (the inference blend), on the crop interior (7 px halo). Validation reports, on
-HF-pattern pixels (HF loss > 0.5) with detail, per mask variant (0 Alg.6, 1 GCam): catch
+HF-pattern pixels (HF loss > 0.5) with detail, per mask variant (0 Alg.6, 1 RCam): catch
 (harmful with R' < 0.5) and false (harmless z < 1 with R' < 0.5) of the BLENDED output vs
 the input mask; score = mean over variants of (catch - false)."""
 import argparse
@@ -114,7 +114,7 @@ def main():
     budget = a.minutes * 60.0
     score, res = evaluate(model, va, a.gate)
     print(f"step 0 (identity) score {score:.4f} alg6 catch {res[0]['catch']:.3f} false {res[0]['false']:.3f} | "
-          f"gcam catch {res[1]['catch']:.3f} false {res[1]['false']:.3f}", flush=True)
+          f"rcam catch {res[1]['catch']:.3f} false {res[1]['false']:.3f}", flush=True)
     while time.time() - t0 < budget:
         idx = rng.permutation(len(tr))
         for i in range(0, len(idx) - a.bs + 1, a.bs):
@@ -143,7 +143,7 @@ def main():
                     tag = " *"
                 print(f"step {step} {time.time() - t0:.0f}s loss {loss.item():.4f} score {score:.4f}{tag} HF-pattern px: "
                       f"alg6 catch {res[0]['catch']:.3f} (was {res[0]['catch0']:.3f}) false {res[0]['false']:.3f} "
-                      f"(was {res[0]['false0']:.3f}) | gcam catch {res[1]['catch']:.3f} (was {res[1]['catch0']:.3f}) "
+                      f"(was {res[0]['false0']:.3f}) | rcam catch {res[1]['catch']:.3f} (was {res[1]['catch0']:.3f}) "
                       f"false {res[1]['false']:.3f} (was {res[1]['false0']:.3f})", flush=True)
     torch.save(model.state_dict(), os.path.join(a.out, "last.pt"))
     print("done", step, "steps, best score", best, flush=True)

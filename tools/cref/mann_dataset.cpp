@@ -2,7 +2,7 @@
 // Adds EDGE slips (aperture problem): along-edge slides, across-edge shifts (doubled edges) and
 // ramped offsets along runs of edge tiles (tile stairs). Crop planes: [kMannIn] features, z, gate.
 // For one rendered burst: the app's own alignment, injected tile slips (known), both
-// masks (Wronski / Alg.6 default and GCam), the warped greys + consensus, the cref
+// masks (Wronski / Alg.6 default and RCam), the warped greys + consensus, the cref
 // features, and per raw pixel the ghost size z = |clean_k(p+used) - clean_k(p+gt)| /
 // sigma_q (sigma_q = one-frame quad noise; z = 50 where the pixel is not visible in
 // frame k). Writes crops: per crop int32 {variant, frame, y, x} then f16 planes
@@ -377,15 +377,15 @@ int main(int argc, char** argv) {
     size_t ncrops = 0;
     for (int variant = 0; variant < 2; ++variant) {
         Config cv = cfg;
-        cv.robustness_gcam_enabled = (variant == 1);
+        cv.robustness_rcam_enabled = (variant == 1);
         // CREF_HF=1: the masks with HF artifact rejection ON (paper S.3 rule) -- same seeds,
         // flows, slips, labels and crop positions; only feature 0 (R) differs.
         if (std::getenv("CREF_HF")) cv.hf_artifact_removal_enabled = true;
         if (const char* t = std::getenv("CREF_HF_T")) cv.hf_variance_loss_threshold = (float)std::atof(t);
-        // The flows this variant MERGES with (GCam: the pipeline's 3x3 median), and everything derived
+        // The flows this variant MERGES with (RCam: the pipeline's 3x3 median), and everything derived
         // from them: the warped greys, the consensus, the ghost labels, the flow-disagreement feature.
         std::vector<FlowField> fv = flows;
-        if (cv.robustness_gcam_enabled)
+        if (cv.robustness_rcam_enabled)
             for (int k = 1; k < N; ++k) median3x3_tile_flow(fv[k]);
         std::vector<Image> aligned(N);
         for (int k = 1; k < N; ++k) aligned[k] = warp_grey(greys[k], fv[k], ts);

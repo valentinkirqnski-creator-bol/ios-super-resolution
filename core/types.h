@@ -79,9 +79,9 @@ struct Image {
     // Raw frames only: exposure from the frame's own metadata, shutter seconds x ISO (0 = unknown). Used to
     // match brightness within a burst (Config::exposure_match_enabled).
     f32 exposure = 0.f;
-    // Raw frames while GCam robustness is on (Config::robustness_gcam_enabled): the frame's own sensor values (DN,
+    // Raw frames while RCam robustness is on (Config::robustness_rcam_enabled): the frame's own sensor values (DN,
     // h x w, before normalisation and before any exposure gain) and its exposure time (s, the DNG's EXIF rational) /
-    // ISO -- the inputs of GCam 6.3 SABRE's robustness passes (core/rob63s). raw_gain = the exposure-match gain the
+    // ISO -- the inputs of RCam 6.3 MFM's robustness passes (core/rob63s). raw_gain = the exposure-match gain the
     // loader applied (1 = none).
     std::shared_ptr<const std::vector<uint16_t>> dn;
     double shutter_s = 0.0;
@@ -176,14 +176,14 @@ struct FlowField {
     // [tx * ts - tile_off_x, (tx + 1) * ts - tile_off_x), i.e. the tile of raw x is floor((x + tile_off_x) / ts).
     // 0 = the plain grid.
     int tile_off_x = 0, tile_off_y = 0;
-    // GCam 6.3's own flow texture for this frame (Config::gcam63_align_enabled: rob63s::align_frame; PC verification:
-    // rob63s::inject_flow, environment variable ROB63S_INJECT_DIR): gcam_tw x gcam_th RGBA16F bits (ConvertAlignment
-    // format) and its flow_scale_offset. The GCam robustness reads it as is, and the merge (CPU and Metal) picks each
-    // output pixel's texel with GCam 6.3's merge-shader rule; dx / dy above hold the texels' vectors in raw px. Empty
+    // RCam 6.3's own flow texture for this frame (Config::rcam63_align_enabled: rob63s::align_frame; PC verification:
+    // rob63s::inject_flow, environment variable ROB63S_INJECT_DIR): rcam_tw x rcam_th RGBA16F bits (ConvertAlignment
+    // format) and its flow_scale_offset. The RCam robustness reads it as is, and the merge (CPU and Metal) picks each
+    // output pixel's texel with RCam 6.3's merge-shader rule; dx / dy above hold the texels' vectors in raw px. Empty
     // with this app's own alignment.
-    std::shared_ptr<const std::vector<uint16_t>> gcam_tex;
-    int gcam_tw = 0, gcam_th = 0;
-    float gcam_fso[4] = {0.f, 0.f, 0.f, 0.f};
+    std::shared_ptr<const std::vector<uint16_t>> rcam_tex;
+    int rcam_tw = 0, rcam_th = 0;
+    float rcam_fso[4] = {0.f, 0.f, 0.f, 0.f};
 
     FlowField() = default;
     FlowField(int ny_, int nx_) : ny(ny_), nx(nx_),
@@ -364,7 +364,7 @@ struct CovField {
 };
 
 // Compact 8-bit single-channel mask (keep weight in [0,1] quantised to 0..255).
-// Used by the gcam merge-output-res path so a 48MP robustness mask costs 1 byte/
+// Used by the rcam merge-output-res path so a 48MP robustness mask costs 1 byte/
 // pixel (~48MB/frame, the same budget as a 12MP fp32 raw-res mask) instead of 4
 // bytes (~195MB/frame, which OOM'd). The merge reads it 1:1 at the output pixel
 // and dequantises (v/255). 8 bits is visually lossless for a merge weight, and
@@ -1049,8 +1049,8 @@ struct Config {
     }
     int  alignment_tile_size = 0; // 0 = SNR auto; otherwise force 8/16/32/64.
     // Per-frame flow-grid offset for this app's alignment, as Google Camera 8.4 does (core/grid_offset.h): every
-    // comparison frame's tile grid starts at a different place (GCam's offset tables as a fraction of the tile, so 16 px
-    // tiles get GCam's exact raw-px offsets and 8 / 32 / 64 the same fraction of their tile), so the steps a
+    // comparison frame's tile grid starts at a different place (RCam's offset tables as a fraction of the tile, so 16 px
+    // tiles get RCam's exact raw-px offsets and 8 / 32 / 64 the same fraction of their tile), so the steps a
     // tile's motion vector leaves at tile borders average out instead of stacking into a visible break. The reference
     // and comparison greys are shifted by the frame's offset before align(); the flow carries it (FlowField::tile_off)
     // and the merge and both robustness paths read the flow through it. Needs the full-resolution FFT grey (any
@@ -1330,7 +1330,7 @@ struct Config {
     // misalignment when turned on. Build 75 flipped it true by mistake; reverted.
     bool merge_robustness_bilinear = false;
 
-    // SABRE step 3, literal: compute R at the GUIDE (half) resolution and
+    // MFM step 3, literal: compute R at the GUIDE (half) resolution and
     // BILINEARLY upsample it to the merge grid. Routes robustness to the guide-res
     // mask (robustness_raw_resolution_active() -> false, so R is computed per
     // guide pixel on the guide stats, not the raw-res Dodgson stats) and sets the
@@ -1343,13 +1343,13 @@ struct Config {
     // reproduced in the harness. Off by default; for A/B.
     bool robustness_guide_res_bilinear = false;
 
-    // Sample the half-res guide statistics with a CUBIC B-SPLINE (SABRE's
+    // Sample the half-res guide statistics with a CUBIC B-SPLINE (MFM's
     // SampleBicubic) when Dodgson-upscaling+warping them for the robustness
     // comparison, instead of our default Dodgson approximate-quadratic. Same
     // smooth-sub-pixel class (both avoid blocky nearest fetches); cubic B-spline
     // is a slightly higher-order, blurrier smoothing spline. Applied to BOTH the
     // reference and comparison stats so they stay sampled the same way. The paper
-    // (Algorithm 6) specifies Dodgson, so this is a SABRE divergence, off by
+    // (Algorithm 6) specifies Dodgson, so this is a MFM divergence, off by
     // default. Does not reject sub-pixel ghosts (it's a sampling-smoothness
     // choice, not a rejection one); for A/B.
     bool robustness_bicubic_guide = false;
@@ -1442,7 +1442,7 @@ struct Config {
         // (Algorithm 6). This is now the single robustness path, no longer tied to
         // robustness_raw_resolution_enabled. Grey (non-Bayer) input needs no upscale
         // -- its guide is already full-resolution -- so it stays false there.
-        // robustness_guide_res_bilinear (SABRE's step 3) instead computes R at the
+        // robustness_guide_res_bilinear (MFM's step 3) instead computes R at the
         // GUIDE resolution and bilinearly upsamples it to the merge grid (the merge
         // fetches it bilinearly), so it opts out of the raw-res path.
         return bayer_mode && !robustness_guide_res_bilinear;
@@ -1710,34 +1710,34 @@ struct Config {
     float motion_geom_noise_floor_mult = 1.5f;
     float motion_geom_reject_threshold_relative = 0.04f;
 
-    // GCam-form robustness (robustness.cpp raw-res path + Metal twins). The EXACT
-    // SABRE ComputeFrameWeight, reverse-engineered from the real Super Res Zoom
+    // RCam-form robustness (robustness.cpp raw-res path + Metal twins). The EXACT
+    // MFM ComputeFrameWeight, reverse-engineered from the real Super Res Zoom
     // shader source, in LINEAR guide space. Per channel, then averaged:
     //   d2_c   = (comp_c - ref_c)^2                           (filtered guide samples)
     //   noise  = ref_noise_c + cur_noise_c ~ 2*noise_var[ch]  (Var(X-Y)=Var X+Var Y)
     //   num_c  = max(0, d2_c - noise)                         (HARD noise subtraction)
-    //   pv     = 2 * min(var_ref, var_comp)                   (GCam's single .w, doubled)
+    //   pv     = 2 * min(var_ref, var_comp)                   (RCam's single .w, doubled)
     //   den_c  = max(pv, noise)
-    //   distance = gcam_mult * mean_c( num_c / den_c ) * boost
-    //   boost    = gcam_boost where (std_ref > gcam_tex_gate*min_std AND flow irregular) else 1
-    //   w        = clamp( exp2( min(gcam_thresh - distance, 0) ), 0, 1 )
-    // GCam constants: mult=1, thresh=0 (additive inside exp2), boost=6, tex_gate=5.
-    // Every variance/noise term is first multiplied by gcam_filter_var_scale (the
+    //   distance = rcam_mult * mean_c( num_c / den_c ) * boost
+    //   boost    = rcam_boost where (std_ref > rcam_tex_gate*min_std AND flow irregular) else 1
+    //   w        = clamp( exp2( min(rcam_thresh - distance, 0) ), 0, 1 )
+    // RCam constants: mult=1, thresh=0 (additive inside exp2), boost=6, tex_gate=5.
+    // Every variance/noise term is first multiplied by rcam_filter_var_scale (the
     // guide's filter variance reduction); the squared difference is NOT. This is the
     // PRODUCTION operator, not the published HHSR paper form: there is NO Wiener
     // shrink -- the noise is subtracted hard and clamped at 0, and each channel's
     // distance is normalised by max(2*measured_var, noise) then averaged. std_comp
-    // needs the comparison frame's local variance, so GCam warps comp_vars too (one
-    // extra hires buffer -- opt-in RAM). APPROXIMATIONS vs the APK: GCam stores one
+    // needs the comparison frame's local variance, so RCam warps comp_vars too (one
+    // extra hires buffer -- opt-in RAM). APPROXIMATIONS vs the APK: RCam stores one
     // guide variance per pixel (.w) and broadcasts it over channels; we use the
     // per-channel mean of our 3-channel stats as that one scalar. The UNBLOCKER
     // (compiled variance-loss stage), the green-only sign-bit mode, and the border
     // MirrorUVs are omitted. The exact soft 5x5 dilation (sum/3) is approximated by
-    // gcam_dilate_soft. The comparison stats are sampled with GCam's SampleBicubic
+    // rcam_dilate_soft. The comparison stats are sampled with RCam's SampleBicubic
     // (cubic B-spline). Off by default. MEASURED (earlier sqrt-space form): the
     // single-frame mask catches ~58% of visible ghosts but not the sub-pixel band
     // (needs flow / consensus). Two further readable pieces exist below:
-    //   * gcam_green_k -- the green-difference aliasing tolerance. GCam raises the
+    //   * rcam_green_k -- the green-difference aliasing tolerance. RCam raises the
     //     allowed deviation (std_dev) using |Gr - Gb| between the two Bayer
     //     greens, so aliased detail is not rejected. Our guide has already merged
     //     the two greens into one channel before robustness runs, so the exact
@@ -1747,95 +1747,95 @@ struct Config {
     //     indicator. It can only RAISE std_dev (never darken an aligned pixel).
     //     Default 0 = off (no change), so it is an opt-in adaptation, not a
     //     bit-faithful port.
-    //   * gcam_dilate_soft -- the soft mask spread. Wronski's Eq.9 hard 5x5 min
-    //     over-erodes clean detail (measured ~2 dB on the shipping guide); GCam
+    //   * rcam_dilate_soft -- the soft mask spread. Wronski's Eq.9 hard 5x5 min
+    //     over-erodes clean detail (measured ~2 dB on the shipping guide); RCam
     //     spreads the mask more gently. This blends the hard min with the
     //     pre-dilation value: 1.0 = the hard min (today's behaviour), <1 softens
     //     the spread. The exact compiled form is not recovered; this is the
-    //     tunable soft analogue. Applies to the GCam path only.
+    //     tunable soft analogue. Applies to the RCam path only.
     // All constants are Pixel-sensor-calibrated in the APK; these defaults are
     // starting values and need on-device A/B. Off by default.
-    bool  robustness_gcam_enabled = false;
-    float gcam_mult = 1.0f;        // kDistanceMultiplier (GCam = 1)
-    float gcam_thresh = 0.0f;      // kRejectionThreshold, additive inside exp2 (GCam = 0)
-    float gcam_boost = 6.0f;       // extra_motion_robustness_boost in irregular+high-detail tiles (GCam = 6)
-    float gcam_tex_gate = 5.0f;    // boost only where ref std > this * noise std (GCam = 5)
-    float gcam_irr_gate = 0.5f;    // boost only where per-tile flow irregularity > this (raw px); A/B on device
-    float gcam_green_k = 0.0f;     // green-diff aliasing tolerance (RGB-guide adaptation); 0 = off
-    float gcam_dilate_soft = 1.0f; // soft 5x5 dilation: 1 = hard min (Eq.9), <1 softens the spread
+    bool  robustness_rcam_enabled = false;
+    float rcam_mult = 1.0f;        // kDistanceMultiplier (RCam = 1)
+    float rcam_thresh = 0.0f;      // kRejectionThreshold, additive inside exp2 (RCam = 0)
+    float rcam_boost = 6.0f;       // extra_motion_robustness_boost in irregular+high-detail tiles (RCam = 6)
+    float rcam_tex_gate = 5.0f;    // boost only where ref std > this * noise std (RCam = 5)
+    float rcam_irr_gate = 0.5f;    // boost only where per-tile flow irregularity > this (raw px); A/B on device
+    float rcam_green_k = 0.0f;     // green-diff aliasing tolerance (RGB-guide adaptation); 0 = off
+    float rcam_dilate_soft = 1.0f; // soft 5x5 dilation: 1 = hard min (Eq.9), <1 softens the spread
     // kFilterVarianceScale: scales the noise model AND the measured variances (NOT
-    // d^2) to the guide's post-filter domain. GCam's literal value for the RGB
+    // d^2) to the guide's post-filter domain. RCam's literal value for the RGB
     // bicubic path is 0.0898866 (green-only 0.211665). Defaulted to 1.0 (off)
     // because our ref/comp variances are already measured on the filtered guide, so
-    // GCam's 0.0898866 would double-count and over-reject; set it to GCam's value
+    // RCam's 0.0898866 would double-count and over-reject; set it to RCam's value
     // only if you confirm our variances are raw-domain. It is in the formula at
-    // GCam's exact positions, so the operator SHAPE matches regardless of the value.
-    float gcam_filter_var_scale = 1.0f;
-    float gcam_alias_k = 4.0f;     // (unused; kept for config compatibility)
+    // RCam's exact positions, so the operator SHAPE matches regardless of the value.
+    float rcam_filter_var_scale = 1.0f;
+    float rcam_alias_k = 4.0f;     // (unused; kept for config compatibility)
 
     // ====================================================================
-    // GCam SABRE EXACT robustness (SABRE_robustness_exact_instructions.md).
-    // When robustness_gcam_enabled is true this path REPLACES everything else
+    // RCam MFM EXACT robustness (MFM_robustness_exact_instructions.md).
+    // When robustness_rcam_enabled is true this path REPLACES everything else
     // (the standard s*exp(-d^2/sigma^2) Eq.5-9 mask, the learned mask, AND the
-    // earlier gcam approximation above). It is a self-contained reimplementation
-    // of GCam's ComputeFrameWeight, verbatim from the recovered shader, built on
+    // earlier rcam approximation above). It is a self-contained reimplementation
+    // of RCam's ComputeFrameWeight, verbatim from the recovered shader, built on
     // its own dedicated 4-channel guide (rgb + signed variance) in SQUARE-ROOT
     // color space. Pipeline map, section by section, in robustness.cpp:
-    //   §2  compute_gcam_guide       -- sqrt guide, 1-2-1 mean, green-only sign
+    //   §2  compute_rcam_guide       -- sqrt guide, 1-2-1 mean, green-only sign
     //                                   flag, clip guard; ref guide pre-filtered.
-    //   §3  gcam_noise_lut           -- reconstructed noise model; the robustness
+    //   §3  rcam_noise_lut           -- reconstructed noise model; the robustness
     //                                   operator runs noise-blind (rob_noise=0,
     //                                   the measured device) while the guide's
     //                                   green-only decision uses the real value.
     //   §4  median3x3_tile_flow (pipeline_paths) + compute_flow_irregularity
     //                                   -- 3x3 flow median (shared with merge) and
     //                                   the local-motion-extent boost gate.
-    //   §5  compute_robustness_gcam_sabre -- the ComputeFrameWeight operator.
-    //   §7  robustness_gcam_dilate   -- the (sum25 - deadzone)/div dilation.
-    // Defaults are GCam's measured constants; it is bit-faithful to the spec
+    //   §5  compute_robustness_rcam_mfm -- the ComputeFrameWeight operator.
+    //   §7  robustness_rcam_dilate   -- the (sum25 - deadzone)/div dilation.
+    // Defaults are RCam's measured constants; it is bit-faithful to the spec
     // where our pipeline allows (the structural non-matches -- the single packed
     // guide variance, the unblocker (zero on-device), per-frame flowScaleOffset,
     // the 2x dilation downsample -- are noted at each site). Off by default.
-    float gcam_sabre_green_factor    = 3.0f;        // §2.7 green-only trigger: green_var > factor*green_noise
-    float gcam_sabre_clip_point      = 1.0f;        // §2.8 sqrt-space green clip; center_green>=this -> poison ref
-    float gcam_sabre_k_rgb           = 0.0898866f;  // §3.5 kFilterVarianceScale, RGB bicubic path
-    float gcam_sabre_k_green         = 0.211665f;   // §3.5 kFilterVarianceScale, green-only path
-    float gcam_sabre_k_rgb_biquad    = 0.0976597f;  // §3.5 kFilterVarianceScale, RGB biquadratic (REJECTION_ONLY)
-    float gcam_sabre_k_green_biquad  = 0.25f;       // §3.5 kFilterVarianceScale, green-only biquadratic (REJECTION_ONLY)
-    // ---- GCam ComputeGuideImage o_gauss_cov: the MERGE KERNEL covariance (structure-
+    float rcam_mfm_green_factor    = 3.0f;        // §2.7 green-only trigger: green_var > factor*green_noise
+    float rcam_mfm_clip_point      = 1.0f;        // §2.8 sqrt-space green clip; center_green>=this -> poison ref
+    float rcam_mfm_k_rgb           = 0.0898866f;  // §3.5 kFilterVarianceScale, RGB bicubic path
+    float rcam_mfm_k_green         = 0.211665f;   // §3.5 kFilterVarianceScale, green-only path
+    float rcam_mfm_k_rgb_biquad    = 0.0976597f;  // §3.5 kFilterVarianceScale, RGB biquadratic (REJECTION_ONLY)
+    float rcam_mfm_k_green_biquad  = 0.25f;       // §3.5 kFilterVarianceScale, green-only biquadratic (REJECTION_ONLY)
+    // ---- RCam ComputeGuideImage o_gauss_cov: the MERGE KERNEL covariance (structure-
     // tensor -> ConstructGaussianCovariance), NOT the robustness mask. When on (and
-    // robustness_gcam_enabled) the merge kernel is built from the GCam structure tensor
-    // instead of estimate_kernels. The six covariance_parameters are PER-SHOT in GCam
+    // robustness_rcam_enabled) the merge kernel is built from the RCam structure tensor
+    // instead of estimate_kernels. The six covariance_parameters are PER-SHOT in RCam
     // (derived at runtime from zoom x ISO/gain); these defaults are the realshot2 clean
     // 2x-SRZ green-path capture -- re-tune for a different zoom/ISO. Opt-in: this is a
     // merge-critical change and the constants are shot-specific.
-    bool  gcam_sabre_kernel          = false;
-    float gcam_cov_shrinked_sigma    = 6.0f;        // cov_parameters1.x (precision eigenvalue, sharpen along gradient)
-    float gcam_cov_stretched_sigma   = 1.33333f;    // cov_parameters1.y (widen along the edge)
-    float gcam_cov_gradient_clip     = 0.001f;      // cov_parameters1.z (denoise gradient threshold)
-    float gcam_cov_base_sigma        = 4.0f;        // cov_parameters1.w (isotropic default)
-    float gcam_cov_blurred_sigma     = 1.1630679f;  // cov_parameters2.x (widest, flat/undercovered)
-    float gcam_cov_gradient_transition = 86.18796f; // cov_parameters2.y
-    // Offset-unit calibration: GCam's merge consumes rr as exp2(-0.5 o^T rr o); our merge
-    // is exp(-0.5 o^T P o). We set P = ln2 * gcam_cov_scale * rr so the exp2 kernel is
-    // reproduced (scale=1) and the absolute kernel SIZE can be tuned if GCam's merge
+    bool  rcam_mfm_kernel          = false;
+    float rcam_cov_shrinked_sigma    = 6.0f;        // cov_parameters1.x (precision eigenvalue, sharpen along gradient)
+    float rcam_cov_stretched_sigma   = 1.33333f;    // cov_parameters1.y (widen along the edge)
+    float rcam_cov_gradient_clip     = 0.001f;      // cov_parameters1.z (denoise gradient threshold)
+    float rcam_cov_base_sigma        = 4.0f;        // cov_parameters1.w (isotropic default)
+    float rcam_cov_blurred_sigma     = 1.1630679f;  // cov_parameters2.x (widest, flat/undercovered)
+    float rcam_cov_gradient_transition = 86.18796f; // cov_parameters2.y
+    // Offset-unit calibration: RCam's merge consumes rr as exp2(-0.5 o^T rr o); our merge
+    // is exp(-0.5 o^T P o). We set P = ln2 * rcam_cov_scale * rr so the exp2 kernel is
+    // reproduced (scale=1) and the absolute kernel SIZE can be tuned if RCam's merge
     // offset units differ from ours.
-    float gcam_cov_scale             = 1.0f;
-    float gcam_sabre_rob_noise       = 0.0f;        // §3.6 robustness-operator noise scale (0=device, 1=paper LUT)
-    float gcam_sabre_mult_rgb        = 0.07f;       // §5.9 color_difference_multiplier, RGB
-    float gcam_sabre_mult_green      = 0.35f;       // §5.9 color_difference_multiplier, green-only
-    float gcam_sabre_boost           = 6.0f;        // §5.8 extra_motion_robustness_boost
-    float gcam_sabre_boost_var_mult  = 25.0f;       // §5.8 motion_robustness_boost_variance_threshold
-    // SABRE Unblocker (UnblockerRaw16Halide port; gcam_unblocker_map in robustness.cpp).
+    float rcam_cov_scale             = 1.0f;
+    float rcam_mfm_rob_noise       = 0.0f;        // §3.6 robustness-operator noise scale (0=device, 1=paper LUT)
+    float rcam_mfm_mult_rgb        = 0.07f;       // §5.9 color_difference_multiplier, RGB
+    float rcam_mfm_mult_green      = 0.35f;       // §5.9 color_difference_multiplier, green-only
+    float rcam_mfm_boost           = 6.0f;        // §5.8 extra_motion_robustness_boost
+    float rcam_mfm_boost_var_mult  = 25.0f;       // §5.8 motion_robustness_boost_variance_threshold
+    // MFM Unblocker (UnblockerRaw16Halide port; rcam_unblocker_map in robustness.cpp).
     // Per alignment tile of the COMPARISON frame (8x8-green window at the tile's
     // flow-displaced centre): V_inner = population variance of the raw green plane,
     // V_outer = that of its 3x3 box-averaged copy, noise_var = beta + alpha*mean;
     //   m = sqrt(max(V_outer - 4 noise_var, 0) / (V_inner * 128/9))
     //   unblocker = clamp(scale * (m - offset), 0, 1)
     // gated by the same flow.z test as the motion boost (0 where the local flow
-    // spread is below gcam_sabre_motion_thresh), and fused per pixel BEFORE the §7
+    // spread is below rcam_mfm_motion_thresh), and fused per pixel BEFORE the §7
     // dilate as keep = min(1 - unblocker, frame_weight). Replaces HF artifact
-    // rejection on the GCam path (the two are exclusive). GCam's build constants
+    // rejection on the RCam path (the two are exclusive). RCam's build constants
     // (scale 0.2, offset 0.45) are INERT by construction: m <= sqrt(9/128) = 0.265 <
     // 0.45, and even at offset 0 the cap would be 0.2 * 0.265 = 0.053. Our defaults make
     // it act: m^2 * 128/9 = V_blur / V_raw (noise aside), so offset 0.15 starts where the
@@ -1843,46 +1843,46 @@ struct Config {
     // scale 8 reaches full rejection at the structural maximum m = 0.265 (all of it kept:
     // purely low-frequency content -- under irregular flow, where per-tile flow on such
     // weakly textured tiles is unreliable).
-    bool  gcam_unblocker_enabled     = false;
-    float gcam_unblocker_scale       = 8.0f;
-    float gcam_unblocker_offset      = 0.15f;
-    float gcam_sabre_motion_thresh   = 1.9236641e-4f; // §5.2/5.8 motion threshold (UV); converted to raw px as x tile_size x (4128/16) so the boost arms at GCam's flow GRADIENT independent of grid density/sensor res
-    float gcam_sabre_dilate_deadzone = 0.2f;        // §7 dead-zone subtracted from the 25-neighbour rejection sum
-    float gcam_sabre_dilate_div      = 2.0f;        // §7 divisor after the dead-zone
+    bool  rcam_unblocker_enabled     = false;
+    float rcam_unblocker_scale       = 8.0f;
+    float rcam_unblocker_offset      = 0.15f;
+    float rcam_mfm_motion_thresh   = 1.9236641e-4f; // §5.2/5.8 motion threshold (UV); converted to raw px as x tile_size x (4128/16) so the boost arms at RCam's flow GRADIENT independent of grid density/sensor res
+    float rcam_mfm_dilate_deadzone = 0.2f;        // §7 dead-zone subtracted from the 25-neighbour rejection sum
+    float rcam_mfm_dilate_div      = 2.0f;        // §7 divisor after the dead-zone
     // §7 2x downsample: dilate AND halve the mask (guide-res -> quarter-Bayer), then
     // nearest-upsample back. DEFAULT OFF: the recovered DilateMask shader does a plain
     // same-resolution 5x5 dilate (gather at tex_coord +-{0.5,1.5} texels, no 2x on the
     // coordinate), so dilate_2x=false is the byte-for-byte match. true = the coarser
     // per-2x2-block variant (an earlier RE assumption; keep for A/B). The raw-res path
     // forces this off regardless.
-    bool  gcam_sabre_dilate_2x       = false;
+    bool  rcam_mfm_dilate_2x       = false;
     // Monte-Carlo noise model (the paste's §3-§6). OFF (default): the guide's
     // green-only gate uses the reconstructed affine stand-in and the operator runs
-    // noise-blind (gcam_sabre_rob_noise, default 0 = the measured device). ON:
+    // noise-blind (rcam_mfm_rob_noise, default 0 = the measured device). ON:
     // build the real noise LUT from the DNG NoiseProfile (S=noise_alpha, O=noise_beta
     // per channel) propagated through WB gain + clip + sqrt + the two-green average
-    // by Monte Carlo (build_gcam_noise_lut, fixed seed so host==device), then (a)
+    // by Monte Carlo (build_rcam_noise_lut, fixed seed so host==device), then (a)
     // the guide green-only gate reads 2*LUT(luma,row1).g and (b) the operator
     // subtracts (LUT.row0 + LUT.row1)*kFilterVarianceScale at full strength -- the
     // paper's noise-corrected rejection, which lets the ×6 boost's variance test
     // actually gate (min_variance > 0) and protects calm textured regions. In this
-    // mode gcam_sabre_rob_noise is ignored (the LUT is applied fully). Requires
-    // robustness_gcam_enabled.
-    bool  gcam_sabre_noise_model     = false;
-    // Run the §5 operator on the Metal GPU twin (rob_gcam_sabre) instead of the
-    // CPU reference. The guides are still built on the host (compute_gcam_guide)
-    // and the §7 dilation still runs on the CPU (robustness_gcam_dilate) -- only
+    // mode rcam_mfm_rob_noise is ignored (the LUT is applied fully). Requires
+    // robustness_rcam_enabled.
+    bool  rcam_mfm_noise_model     = false;
+    // Run the §5 operator on the Metal GPU twin (rob_rcam_mfm) instead of the
+    // CPU reference. The guides are still built on the host (compute_rcam_guide)
+    // and the §7 dilation still runs on the CPU (robustness_rcam_dilate) -- only
     // the per-pixel ComputeFrameWeight loop moves to the GPU. The kernel is looked
     // up lazily, so if it is unavailable the path falls back to the CPU operator.
     // Off by default: the CPU operator is the verified reference and runs on device
     // as-is. The Metal kernel is unverified until a device/CI build compiles it.
-    bool  gcam_sabre_gpu             = true;
-    // With gcam_sabre_gpu: also build each COMPARISON guide on the GPU (rob_gcam_guide +
-    // rob_gcam_prefilter, twins of compute_gcam_guide) instead of on the host -- removes
+    bool  rcam_mfm_gpu             = true;
+    // With rcam_mfm_gpu: also build each COMPARISON guide on the GPU (rob_rcam_guide +
+    // rob_rcam_prefilter, twins of compute_rcam_guide) instead of on the host -- removes
     // ~100+ ms of CPU work and the guide upload per frame. Same math in the same order;
     // Metal fast-math may differ from the CPU in the last bit. Off = the host guide.
-    bool  gcam_sabre_gpu_guide       = true;
-    // Compute the gcam robustness mask at the INPUT-FRAME (raw) resolution instead of
+    bool  rcam_mfm_gpu_guide       = true;
+    // Compute the rcam robustness mask at the INPUT-FRAME (raw) resolution instead of
     // the ~3MP guide -- the paper's Algorithm 6 literally: the 3x3 statistics are
     // computed on the guide, then Dodgson x2 upscaled + flow-warped to raw res, where R
     // and the 5x5 local-min are computed (one robustness weight per raw pixel = 4x the
@@ -1890,12 +1890,12 @@ struct Config {
     // is prefiltered to match the reference guide (paper uses the same ComputeGuideImage
     // for G1/Gn) so the sharp Dodgson sampling + 5x5 keep aligned content at R=1. ~49MB
     // mask/frame (12MP), fits the normal merge -- no band-streaming. DEFAULT ON: when
-    // gcam robustness is enabled the statistics are upsampled+warped to the input-frame
+    // rcam robustness is enabled the statistics are upsampled+warped to the input-frame
     // resolution and R + §7 run there (better-localized rejection at 4x the guide grid).
     // Turn OFF to revert to the pure guide-res operator (R + dilate on the ~3MP guide,
     // bilinear-upsampled by the merge). NOTE: forces the non-resident merge on device
-    // (metal_frames_begin refuses residency for raw-res). Requires robustness_gcam_enabled.
-    bool  gcam_sabre_raw_res         = true;
+    // (metal_frames_begin refuses residency for raw-res). Requires robustness_rcam_enabled.
+    bool  rcam_mfm_raw_res         = true;
     // Output -> input geometry of the merge (all modes; not a user setting). On (default): output pixel hr sits at its
     // centre, (hr + 0.5) / scale - 0.5 in raw pixel-centre coordinates (raw pixel j at j), the standard resampling
     // convention: the output covers exactly the input's field of view, both borders sample 0.25 raw px inside the
@@ -1906,46 +1906,46 @@ struct Config {
     // column samples on the frame edge, where e.g. blue has no sample in the 3x3 window (missing blue, a yellow edge).
     // Identical at scale 1. Kept as a flag only for A/B tests.
     bool  merge_center_sample        = true;
-    // GCam path: also write <stem>_reference.dng, the reference frame alone through the same merge (same
+    // RCam path: also write <stem>_reference.dng, the reference frame alone through the same merge (same
     // kernels, robustness settings, output size and DNG encoding). Done as a second pass after the output is
     // written, with the reference fed in as both frames: the copy aligns at zero motion and lands on exactly
-    // the reference's own samples, so every output pixel is the reference's value. Requires robustness_gcam_enabled.
-    bool  gcam_save_reference        = false;
-    // GCam SABRE Robustness = GCam 6.3.017 SABRE's exact robustness (core/rob63s; replaces the operator above when
-    // robustness_gcam_enabled). rob63s_mask_uv: set by the pipeline when it runs -- the per-frame mask is GCam 6.3's
-    // dilated weight at guide resolution (raw / 2) and the merge reads it as GCam 6.3's merge shader does
+    // the reference's own samples, so every output pixel is the reference's value. Requires robustness_rcam_enabled.
+    bool  rcam_save_reference        = false;
+    // RCam MFM Robustness = RCam 6.3.017 MFM's exact robustness (core/rob63s; replaces the operator above when
+    // robustness_rcam_enabled). rob63s_mask_uv: set by the pipeline when it runs -- the per-frame mask is RCam 6.3's
+    // dilated weight at guide resolution (raw / 2) and the merge reads it as RCam 6.3's merge shader does
     // (rob63s_fetch_shared.h). Not a user setting.
     bool  rob63s_mask_uv             = false;
-    // GCam 6.3 robustness: the unblocker (GCam's variance-loss guard on irregular-motion tiles). On = GCam 6.3 exactly
-    // (it always runs it); off = an all-zero unblocker map, so the rejection weight is GCam's operator alone
+    // RCam 6.3 robustness: the unblocker (RCam's variance-loss guard on irregular-motion tiles). On = RCam 6.3 exactly
+    // (it always runs it); off = an all-zero unblocker map, so the rejection weight is RCam's operator alone
     // (weight = min(1 - unblocker, w) = w).
-    bool  gcam63_unblocker           = true;
-    // GCam robustness: run the 6.3 passes on the EXACT GPU model (every texture fetch, sqrt, divide and exp2 emulated
-    // with the measured tables of sabre63_alu.bin: Google's run bit for bit, slow) instead of the FAST kernels (the same
+    bool  rcam63_unblocker           = true;
+    // RCam robustness: run the 6.3 passes on the EXACT GPU model (every texture fetch, sqrt, divide and exp2 emulated
+    // with the measured tables of mfm63_alu.bin: Google's run bit for bit, slow) instead of the FAST kernels (the same
     // passes in native GPU math with float filtering, no tables; last-bit differences). Off by default (fast).
-    bool  gcam63_rob_exact           = false;
-    // Debug (Settings "Debug: GCam Robustness"): run the 6.3 passes on the CPU instead of Metal (same code; for telling a
+    bool  rcam63_rob_exact           = false;
+    // Debug (Settings "Debug: RCam Robustness"): run the 6.3 passes on the CPU instead of Metal (same code; for telling a
     // GPU problem from an input problem on the phone), and write each burst's robustness data (shot parameters, every
     // frame's flow texture, rejection and dilated masks, exposure gains) to this folder ("" = none).
-    bool  gcam63_rob_cpu             = false;
+    bool  rcam63_rob_cpu             = false;
     std::string rob63s_dump_dir;
-    // "GCam 6.3 Alignment (exact)" (tuning key "gcam63_align"; only with the GCam robustness, robustness_gcam_enabled):
-    // the comparison frames are aligned by GCam 6.3.017 SABRE's own aligner (core/gcam63/align, rob63s::align_frame) in
+    // "RCam 6.3 Alignment (exact)" (tuning key "rcam63_align"; only with the RCam robustness, robustness_rcam_enabled):
+    // the comparison frames are aligned by RCam 6.3.017 MFM's own aligner (core/rcam63/align, rob63s::align_frame) in
     // place of this app's: half-resolution grey from a 3x3 tent over the Bayer quad sums, 16 / 32 / 64 gray-px tiles by
-    // GCam's SNR rule (the alignment tile picker does not apply), the shot's 6.3 tile layout, and ALWAYS GCam 8.4's
-    // per-frame grid jitter (its table + rule on the 6.3 flow stride; rob63s::grid_jitter; GCam 6.3 has none). The
-    // robustness and the merge then read 6.3's flow texture as GCam 6.3 does, through each frame's flow_scale_offset;
-    // with the jitter at 0 (PC: ROB63S_JITTER0) the masks are GCam 6.3's end to end. The pipeline turns it off without
-    // the GCam robustness, and turns off the options that read this app's tile flow (its own grid offset mechanism, flow
+    // RCam's SNR rule (the alignment tile picker does not apply), the shot's 6.3 tile layout, and ALWAYS RCam 8.4's
+    // per-frame grid jitter (its table + rule on the 6.3 flow stride; rob63s::grid_jitter; RCam 6.3 has none). The
+    // robustness and the merge then read 6.3's flow texture as RCam 6.3 does, through each frame's flow_scale_offset;
+    // with the jitter at 0 (PC: ROB63S_JITTER0) the masks are RCam 6.3's end to end. The pipeline turns it off without
+    // the RCam robustness, and turns off the options that read this app's tile flow (its own grid offset mechanism, flow
     // refinements, flow consensus / FB confidence, NN mask refiners, global pre-alignment). If the 6.3
-    // aligner cannot run, the burst fails with the reason (no other aligner stands in). CPU, as GCam (Halide).
-    bool  gcam63_align_enabled       = false;
-    // Resources/gcam63/sabre63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
-    std::string gcam_rob63_alu_path;
-    // The burst's lowest ISO (GCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's
+    // aligner cannot run, the burst fails with the reason (no other aligner stands in). CPU, as RCam (Halide).
+    bool  rcam63_align_enabled       = false;
+    // Resources/rcam63/mfm63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
+    std::string rcam_rob63_alu_path;
+    // The burst's lowest ISO (RCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's
     // lower ISO. Set by the burst entry points (DNG paths, captured frames).
-    double gcam_rob_min_iso          = 0.0;
-    // The reference DNG's AsShotNeutral as its exact rationals (GCam's AwbInfo gains are f32(1 / neutral)); set by the
+    double rcam_rob_min_iso          = 0.0;
+    // The reference DNG's AsShotNeutral as its exact rationals (RCam's AwbInfo gains are f32(1 / neutral)); set by the
     // DNG loader for the reference frame. Without it rob63s uses 1 / white_balance.
     bool   has_as_shot_neutral       = false;
     double as_shot_neutral[3]        = {1.0, 1.0, 1.0};
@@ -1966,84 +1966,84 @@ struct Config {
     std::string rawlens_spv_dir;
     // Set only by the pipeline on that second pass (no profile report, no side files). Not a tuning knob.
     bool  internal_reference_pass    = false;
-    // Like gcam_sabre_raw_res, but the guide statistics are Dodgson x2 upscaled +
+    // Like rcam_mfm_raw_res, but the guide statistics are Dodgson x2 upscaled +
     // flow-warped all the way to the MERGE-OUTPUT grid (scale x the input frame, e.g.
     // ~48MP at scale 2) and R + the 5x5 ComputeLocalMin are computed per OUTPUT pixel
     // -- one robustness weight for every merged pixel, which the merge then reads 1:1
     // (nearest). Same operator as the raw-res path, only the target grid is finer
-    // (8x the guide detail vs 4x for raw-res). Mutually exclusive with gcam_sabre_raw_res:
+    // (8x the guide detail vs 4x for raw-res). Mutually exclusive with rcam_mfm_raw_res:
     // when BOTH are set this one wins (raw-res is ignored) -- they target different grids
     // and cannot both drive the mask at once. Heavier: ~195MB mask/frame at 48MP, built
     // transiently per comparison frame (forces the non-resident merge path, like raw-res).
-    // Off by default. Requires robustness_gcam_enabled.
-    bool  gcam_sabre_merge_res       = false;
-    // Bilinearly upsample the GUIDE-res gcam mask to the merge-output grid: R and the
+    // Off by default. Requires robustness_rcam_enabled.
+    bool  rcam_mfm_merge_res       = false;
+    // Bilinearly upsample the GUIDE-res rcam mask to the merge-output grid: R and the
     // 5x5 are still computed on the ~3MP guide (unchanged), but the merge samples that
     // guide-res mask BILINEARLY per output pixel instead of nearest -- so every one of
     // the ~48MP output pixels gets a distinct (interpolated) rejection weight rather
     // than one weight per ~4x4 block. Zero extra memory (interpolated at fetch time).
     // This is the merge's existing bilinear fetch (= merge_robustness_bilinear) exposed
-    // as a gcam toggle. Only applies to the guide-res mask (ignored when
-    // gcam_sabre_raw_res is on, which already has a per-raw-pixel mask). Off by default
-    // (nearest). Requires robustness_gcam_enabled.
-    bool  gcam_sabre_bilinear_upscale = false;
+    // as a rcam toggle. Only applies to the guide-res mask (ignored when
+    // rcam_mfm_raw_res is on, which already has a per-raw-pixel mask). Off by default
+    // (nearest). Requires robustness_rcam_enabled.
+    bool  rcam_mfm_bilinear_upscale = false;
     // Extra darkening pass: apply one additional HARD 5x5 ComputeLocalMin
     // (R_hat(p) = min over the 5x5 window around p) ON TOP of the §7 result, on either
-    // gcam branch (guide-res or raw-res). Because min(window) <= center, turning this on
+    // rcam branch (guide-res or raw-res). Because min(window) <= center, turning this on
     // can only lower weights -- it grows every rejection into its 5x5 neighbourhood, so
     // the mask always gets DARKER (never brighter). Off by default. Requires
-    // robustness_gcam_enabled.
-    bool  gcam_sabre_min5x5         = false;
-    // Size n of the hard ComputeLocalMin window used by the gcam resample-path §7
-    // min AND the gcam_sabre_min5x5 extra-darkening pass: R_hat(p) = min over the
+    // robustness_rcam_enabled.
+    bool  rcam_mfm_min5x5         = false;
+    // Size n of the hard ComputeLocalMin window used by the rcam resample-path §7
+    // min AND the rcam_mfm_min5x5 extra-darkening pass: R_hat(p) = min over the
     // n x n neighbourhood. 5 = the paper's literal 5x5; larger (6,10,20,...) grows
     // each rejection into a wider neighbourhood (darker, more conservative). Spans
     // exactly n samples/axis, centred. Clamped to >= 1. Implemented separably so
-    // large n stays cheap. Only affects the gcam path.
-    int   gcam_sabre_min_window     = 5;
-    // GCam's #ifdef REJECTION_ONLY variant of BaseFrameRefColor + Rejection: sample
+    // large n stays cheap. Only affects the rcam path.
+    int   rcam_mfm_min_window     = 5;
+    // RCam's #ifdef REJECTION_ONLY variant of BaseFrameRefColor + Rejection: sample
     // the guide-res reference AND the warped comparison with SampleBiquadraticAbsolute
-    // (Dodgson biquadratic -- GCam's shader calls it "a slightly sharper alternative to
+    // (Dodgson biquadratic -- RCam's shader calls it "a slightly sharper alternative to
     // bicubic") instead of the smoothing cubic B-spline, and use the biquadratic
-    // kFilterVarianceScale pair (gcam_sabre_k_rgb_biquad/k_green_biquad = 0.0976597/0.25)
+    // kFilterVarianceScale pair (rcam_mfm_k_rgb_biquad/k_green_biquad = 0.0976597/0.25)
     // in place of the bicubic pair. Sharper sampling = larger d at a given sub-pixel flow
     // error, so slight misalignments are more likely to be rejected. Only affects the
     // GUIDE-RES path (both upsample toggles off); the raw/merge-res paths already Dodgson-
     // sample. Off by default (bicubic B-spline = the exact non-REJECTION_ONLY match).
-    // Requires robustness_gcam_enabled.
-    bool  gcam_sabre_rejection_only = false;
-    // Motion-field bilinear interpolation for the GCam path. Block matching gives one
+    // Requires robustness_rcam_enabled.
+    bool  rcam_mfm_rejection_only = false;
+    // Motion-field bilinear interpolation for the RCam path. Block matching gives one
     // vector per tile; read nearest, the warp is piecewise constant and rotation /
     // sub-pixel motion leave a staircase at every tile boundary. ON: the per-tile
     // vectors are bilinearly interpolated between tile centres (tile t's centre at raw
-    // (t+0.5)*tile_size, edge-clamped; FlowField::sample_bilinear / gcam_tile_bilinear /
+    // (t+0.5)*tile_size, edge-clamped; FlowField::sample_bilinear / rcam_tile_bilinear /
     // flow_sample_bilinear) into one smooth per-pixel field, and BOTH consumers fetch
-    // it: the merge's sample placement (kernel regression) AND every gcam mask warp
-    // (the SABRE operator on CPU + Metal incl. its motion extent, the guide-res
+    // it: the merge's sample placement (kernel regression) AND every rcam mask warp
+    // (the MFM operator on CPU + Metal incl. its motion extent, the guide-res
     // fallback, the raw-res stats warp, rob_make_mask), so the mask grades exactly the
     // fetch the merge performs. OFF (default): both take the containing tile's vector
-    // (GCam's alt_flow_texture is NEAREST). Dense / affine flow still take precedence.
-    // Requires robustness_gcam_enabled -- see gcam_flow_bilinear_active().
-    bool  gcam_sabre_flow_bilinear = false;
-    // Structure match (GCam robustness add-on, off by default): compare the reference's
+    // (RCam's alt_flow_texture is NEAREST). Dense / affine flow still take precedence.
+    // Requires robustness_rcam_enabled -- see rcam_flow_bilinear_active().
+    bool  rcam_mfm_flow_bilinear = false;
+    // Structure match (RCam robustness add-on, off by default): compare the reference's
     // structure tensor (core/structure_map.h) with the comparison frame's tensor at the
     // flow-warped location -- edge-direction mismatch weighted by how edge-like both are
     // (sqrt(coh_r coh_c) |sin dtheta|), plus |log| of the signal-strength ratio, both on
     // the noise-subtracted tensors and only where either side has structure clearly
     // above noise (trace > noise_k x the noise trace). The factor
     //   S = exp(-0.5 ((D_strength / tau_strength)^2 + (D_angle / tau_angle)^2))
-    // is local-min spread over gcam_structure_min_window half-res px and MULTIPLIES the
-    // finished GCam mask (guide-, raw- or merge-res). Catches moved / appeared /
+    // is local-min spread over rcam_structure_min_window half-res px and MULTIPLIES the
+    // finished RCam mask (guide-, raw- or merge-res). Catches moved / appeared /
     // re-textured content and multi-pixel misalignment; a sub-pixel slip of an edge
     // leaves the tensor unchanged by construction.
-    bool  gcam_structure_match = false;
-    float gcam_structure_sigma = 1.5f;         // tensor integration scale, half-res px
-    float gcam_structure_tau_strength = 0.7f;  // |log strength ratio| at 1 std (0.7 ~ 2x)
-    float gcam_structure_tau_angle = 0.35f;    // coherence-weighted |sin dtheta| at 1 std (~20 deg)
-    float gcam_structure_noise_k = 1.f;        // structure must exceed k x noise trace to count
-    int   gcam_structure_min_window = 3;       // local-min spread of S (half-res px; 1 = off)
-    bool gcam_flow_bilinear_active() const {
-        return robustness_enabled && robustness_gcam_enabled && gcam_sabre_flow_bilinear;
+    bool  rcam_structure_match = false;
+    float rcam_structure_sigma = 1.5f;         // tensor integration scale, half-res px
+    float rcam_structure_tau_strength = 0.7f;  // |log strength ratio| at 1 std (0.7 ~ 2x)
+    float rcam_structure_tau_angle = 0.35f;    // coherence-weighted |sin dtheta| at 1 std (~20 deg)
+    float rcam_structure_noise_k = 1.f;        // structure must exceed k x noise trace to count
+    int   rcam_structure_min_window = 3;       // local-min spread of S (half-res px; 1 = off)
+    bool rcam_flow_bilinear_active() const {
+        return robustness_enabled && robustness_rcam_enabled && rcam_mfm_flow_bilinear;
     }
 
     // Edge-misalignment rejection. Attenuates the robustness weight ONLY where
@@ -2085,7 +2085,7 @@ struct Config {
     // distinct from robustness_refine_nn_enabled (the older 47-feature net).
     bool  rob_mask_nn_enabled = false;
     // Consensus refiner (core/cref.h): a ~2.2k-weight CNN that refines the finished
-    // robustness mask (Wronski / Alg. 6 or GCam) from each frame's fine structure vs the
+    // robustness mask (Wronski / Alg. 6 or RCam) from each frame's fine structure vs the
     // reference AND vs the leave-one-out consensus of the other aligned frames (which
     // separates sub-pixel slips from aliasing), able to lower or raise the mask. Needs
     // the consensus pre-pass (decodes + aligns every frame twice) and host-side masks.
@@ -2098,7 +2098,7 @@ struct Config {
     // blended toward the kernel-weighted demosaiced RGB by t = smoothstep(lo, hi,
     // share), share = the reference's fraction of the pixel's total merge weight
     // (1 = everything rejected; ~1/N = every frame merged). Below lo the merge is
-    // bit-identical. Works with the Wronski and GCam masks. OFF by default.
+    // bit-identical. Works with the Wronski and RCam masks. OFF by default.
     // HF-artifact NN (core/hfnn.h): a ~1.4k-weight CNN that replaces the HF artifact
     // rejection rule -- only where the reference is HF / repeated-pattern texture
     // (variance loss > hfnn_gate, soft over +-0.1) it decides from this frame's warped
@@ -2110,15 +2110,15 @@ struct Config {
     float hfnn_gate = 0.35f;
     // Logit offset subtracted from the network output: + = stricter (rejects more),
     // - = more lenient. 0 = the validated operating point baked into the weights
-    // (pattern px: GCam catch 82% / false 20%, Wronski 79% / 21%).
+    // (pattern px: RCam catch 82% / false 20%, Wronski 79% / 21%).
     float hfnn_strictness = 0.f;
     // Misalignment-artifact NN (core/mann.h): a ~2.6k-weight CNN that runs ONLY on tiles
-    // whose flow is irregular (3x3 tile-flow spread M above the GCam motion threshold x
+    // whose flow is irregular (3x3 tile-flow spread M above the RCam motion threshold x
     // mann_gate, soft over 0.75-1.25x) and decides there from low-pass variance loss
     // (reference, comparison, difference, pair) and local structure whether the frame
     // leaves a shifted / doubled edge or a tile stair (aperture problem). No consensus,
     // no second alignment. Forces hf_artifact_removal_enabled, hfnn_enabled and the
-    // SABRE Unblocker off for the burst. OFF by default. Trained weights in
+    // MFM Unblocker off for the burst. OFF by default. Trained weights in
     // core/mann_weights.h (runs/mann1 best, 60-min budget on 148 bursts incl. edge scenes).
     bool  mann_enabled = false;
     float mann_gate = 1.0f;          // x the motion threshold (lower = more tiles checked)
@@ -2127,7 +2127,7 @@ struct Config {
     // displacement comparison -> reference is measured at the forward destination and
     // the round-trip error e (raw px; across-edge part only, noise-corrected) becomes
     // C = exp(-e^2 / (2 tau^2)), which MULTIPLIES the robustness mask after every other
-    // mask stage (Wronski, GCam, NN refiners). tau 0.75: e 0.3 -> 0.92, 1.5 -> 0.14,
+    // mask stage (Wronski, RCam, NN refiners). tau 0.75: e 0.3 -> 0.92, 1.5 -> 0.14,
     // 4 -> 0. Local mode (default): a few LK steps per tile from the comparison side,
     // no pyramid, one float per tile. fb_conf_full: an independent backward align()
     // (~2x alignment time, one transient pyramid). OFF by default.
@@ -2152,10 +2152,10 @@ struct Config {
     bool  fb_conf_along_edges = false;
     float fb_consensus_tau_px = 0.75f;
     bool  ref_demosaic_fallback = false;
-    // GCam robustness: the reference is fully demosaiced exactly where no comparison frame contributed any merge weight
+    // RCam robustness: the reference is fully demosaiced exactly where no comparison frame contributed any merge weight
     // (a hard rule; every other pixel keeps the plain merge). Turns the fallback above on with that rule.
     bool  ref_demosaic_hard = false;
-    // GCam robustness: drop comparison frames that are blurrier than the reference (core/blur_gate.h): a frame whose
+    // RCam robustness: drop comparison frames that are blurrier than the reference (core/blur_gate.h): a frame whose
     // fine-detail energy is below blur_drop_ratio x the reference's is not aligned or merged.
     bool  blur_drop_enabled = false;
     float blur_drop_ratio = 0.8f;
@@ -2282,10 +2282,10 @@ struct Config {
     // coincide at A==1 and A==2 and differ only for moderately anisotropic tiles.
     SelectionLaw selection = SelectionLaw::Linear;
     // Merge-kernel structure tensor from 16 gradients instead of 4 (core/tensor16_shared.h):
-    // GCam's ComputeStructureTensorFromGreen -- per Bayer quad, four green-derived gradients
+    // RCam's ComputeStructureTensorFromGreen -- per Bayer quad, four green-derived gradients
     // (blue site, red site, two green diagonals) at each of 2x2 positions, averaged and
     // rotated 45 degrees -- on GAT-domain greens, in the standard estimator's units, then the
-    // usual compute_k / covariance. Not GCam's covariance or merge kernel (gcam_sabre_kernel).
+    // usual compute_k / covariance. Not RCam's covariance or merge kernel (rcam_mfm_kernel).
     // Bayer only; off = the 2x2-cell gradients of the quad-averaged grey (4 gradients).
     bool  kernel_tensor16 = true;
     // Coarse gradient-overlay frame gate (core/frame_gate.h). At the coarsest pyramid level

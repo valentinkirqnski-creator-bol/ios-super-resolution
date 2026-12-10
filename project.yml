@@ -76,7 +76,7 @@ targets:
           - "preset_lut.cpp"
           - "render_isp.cpp"
           - "finish_hdr.cpp"
-          - "gcam84_jpeg.cpp"
+          - "rcam84_jpeg.cpp"
           - "metal_gpu.mm"
           - "mps_fft.mm"
           - "debug_utils.mm"
@@ -86,68 +86,68 @@ targets:
           - "HHSRKernels.metal"
           # RawLens MFSR Merge (Config::rawlens_mfsr_enabled), app side.
           - "rawlens_pipeline.cpp"
-      # GCam 8.4.167 finishing for the JPG output (core/gcam84_jpeg.h; core/gcam84/finish/README.md): our clean-room
+      # RCam 8.4.167 finishing for the JPG output (core/rcam84_jpeg.h; core/rcam84/finish/README.md): our clean-room
       # reproduction, C++ on the CPU, strict FP (no contraction) so it rounds like the PC reference. Google's data is
-      # read at run time from the user-imported libgcastartup.so, never bundled. sabre/sabre84_libimport.cpp: the
-      # library import (the .so, the GCam 8.4.167 APK or the APKMirror .apkm; md5-checked).
-      - path: core/gcam84
+      # read at run time from the user-imported libgcastartup.so, never bundled. mfm/mfm84_libimport.cpp: the
+      # library import (the .so, the RCam 8.4.167 APK or the APKMirror .apkm; md5-checked).
+      - path: core/rcam84
         includes:
           - "finish/*.cpp"
-          - "sabre/sabre84_libimport.cpp"
-          # Night Sight mode ONLY (Settings > Night Sight, core/nightsight84_app.h; the normal pipeline never calls it):
-          # GCam 8.4.167 SABRE, exact (core/gcam84/sabre/README.md, the engine of git b64aada + the 2026-12-09
+          - "mfm/mfm84_libimport.cpp"
+          # Low Light mode ONLY (Settings > Low Light, core/lowlight84_app.h; the normal pipeline never calls it):
+          # RCam 8.4.167 MFM, exact (core/rcam84/mfm/README.md, the engine of git b64aada + the 2026-12-09
           # force_reference_color_rgb fix in cpu/shot84.cpp): frame selection, MergeOptions, alignment, noise LUTs,
           # unblocker, guide / rejection / dilate / merge (Metal), resolve. The Metal kernels are NOT a target source:
-          # sabre84_metal.mm compiles sabre84_metal_src.h (generated from sabre/gpu/) at run time with fast math off;
-          # the GPU-model tables are Resources/gcam84/sabre84_alu.bin (our data). wronski/wr84_merge.cpp: only because
-          # the engine links its CPU device (the Wronski merge option is never enabled here). night/: GCam's Night
-          # Sight planner and hot-pixel detection / suppression (C:/Users/valen/gcam84_repro/night/ns/src).
-          - "sabre/sabre84_engine.cpp"
-          - "sabre/sabre84_stream.cpp"   # Astrophotography: the same merge, frame by frame
-          - "sabre/sabre84_io.cpp"
-          - "sabre/sabre84_metal.mm"
-          - "sabre/cpu/rawio.cpp"
-          - "sabre/cpu/shot84.cpp"
-          - "sabre/cpu/mopt84.cpp"
-          - "sabre/cpu/select84.cpp"
-          - "sabre/cpu/gcam84_align.cpp"
-          - "sabre/cpu/unblocker84.cpp"
-          - "sabre/cpu/resolve84.cpp"
-          - "sabre/cpu/png84.cpp"
-          - "sabre/cpu/stress84.cpp"
+          # mfm84_metal.mm compiles mfm84_metal_src.h (generated from mfm/gpu/) at run time with fast math off;
+          # the GPU-model tables are Resources/rcam84/mfm84_alu.bin (our data). wronski/wr84_merge.cpp: only because
+          # the engine links its CPU device (the Wronski merge option is never enabled here). night/: RCam's Night
+          # Sight planner and hot-pixel detection / suppression (C:/Users/valen/rcam84_repro/night/ns/src).
+          - "mfm/mfm84_engine.cpp"
+          - "mfm/mfm84_stream.cpp"   # Astrophotography: the same merge, frame by frame
+          - "mfm/mfm84_io.cpp"
+          - "mfm/mfm84_metal.mm"
+          - "mfm/cpu/rawio.cpp"
+          - "mfm/cpu/shot84.cpp"
+          - "mfm/cpu/mopt84.cpp"
+          - "mfm/cpu/select84.cpp"
+          - "mfm/cpu/rcam84_align.cpp"
+          - "mfm/cpu/unblocker84.cpp"
+          - "mfm/cpu/resolve84.cpp"
+          - "mfm/cpu/png84.cpp"
+          - "mfm/cpu/stress84.cpp"
           - "wronski/wr84_merge.cpp"
           - "night/*.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # Night Sight mode glue (core/nightsight84_app.h): the chain of nightsight84.exe on the app's frames.
-      - path: core/nightsight84_app.cpp
+      # Low Light mode glue (core/lowlight84_app.h): the chain of lowlight84.exe on the app's frames.
+      - path: core/lowlight84_app.cpp
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # GCam SABRE Robustness (core/rob63s): GCam 6.3.017 SABRE's exact robustness passes on this app's frames and flow.
-      # core/gcam63/sabre = the GCam 6.3 SABRE engine's own files (git f2b29a7): gpu/sb_passes.h over the GPU model
-      # gpu/sb_gpu_model.h + Resources/gcam63/sabre63_alu.bin (deflate-compressed, inflated once per burst),
-      # cpu/unblocker, cpu/noise_unb, cpu/preproc; GCam's scalars compiled in (sabre63_consts.h, no library at run
+      # RCam MFM Robustness (core/rob63s): RCam 6.3.017 MFM's exact robustness passes on this app's frames and flow.
+      # core/rcam63/mfm = the RCam 6.3 MFM engine's own files (git f2b29a7): gpu/sb_passes.h over the GPU model
+      # gpu/sb_gpu_model.h + Resources/rcam63/mfm63_alu.bin (deflate-compressed, inflated once per burst),
+      # cpu/unblocker, cpu/noise_unb, cpu/preproc; RCam's scalars compiled in (mfm63_consts.h, no library at run
       # time). Strict FP (no contraction) so the CPU twin rounds like the GPU model. The Metal kernels
-      # (gpu/Sabre63Kernels.metal) are NOT a target source: sabre63_metal.mm compiles sabre63_metal_src.h at run time with
+      # (gpu/Mfm63Kernels.metal) are NOT a target source: mfm63_metal.mm compiles mfm63_metal_src.h at run time with
       # fast math off.
       - path: core/rob63s
         includes:
           - "rob63s.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      - path: core/gcam63/sabre
+      - path: core/rcam63/mfm
         includes:
           - "cpu/unblocker.cpp"
           - "cpu/noise_unb.cpp"
           - "cpu/preproc.cpp"
-          - "sabre63_metal.mm"
+          - "mfm63_metal.mm"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # GCam 6.3 Alignment (exact) (Config::gcam63_align_enabled): GCam 6.3.017 SABRE's own aligner, vendored from the 6.3
-      # engine (git f2b29a7 core/gcam63_align.cpp; bit-exact vs GCam under emulation). Bit-exactness needs IEEE float, no
+      # RCam 6.3 Alignment (exact) (Config::rcam63_align_enabled): RCam 6.3.017 MFM's own aligner, vendored from the 6.3
+      # engine (git f2b29a7 core/rcam63_align.cpp; bit-exact vs RCam under emulation). Bit-exactness needs IEEE float, no
       # contraction of a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).
-      - path: core/gcam63/align
+      - path: core/rcam63/align
         includes:
-          - "gcam63_align.cpp"
+          - "rcam63_align.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # FuzeFrame finishing for the JPG output (core/ffinish/ff_finish.h): our own exposure, exposure-fusion tone
-      # mapping, colour and sharpening tuned to look like GCam's, no Google data and no library needed.
+      # mapping, colour and sharpening tuned to look like RCam's, no Google data and no library needed.
       - path: core/ffinish
         includes:
           - "ff_finish.cpp"

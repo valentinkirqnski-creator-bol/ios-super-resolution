@@ -13,7 +13,7 @@ for p in glob.glob("fbe2run/*.txt"):
             acc[key][i] += float(v)
 order = ["FB4x4", "FB4x4+along", "CONS", "CONS+along", "FB+CONS"]
 print("rejected = confidence < 0.5. caught = misaligned px (ghost > 4 sigma); wrong = good detail px (ghost < 1 sigma)")
-for v, vn in ((0, "Wronski"), (1, "GCam")):
+for v, vn in ((0, "Wronski"), (1, "RCam")):
     print(f"\n{vn}  (all px | only where the mask KEPT the px)")
     for tau in ("0.75", "0.20"):
         for name in order:

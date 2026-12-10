@@ -1,6 +1,6 @@
 // Consensus-refiner dataset harness (built against the app core, core/cref.h features).
 // For one rendered burst: the app's own alignment, injected tile slips (known), both
-// masks (Wronski / Alg.6 default and GCam), the warped greys + consensus, the cref
+// masks (Wronski / Alg.6 default and RCam), the warped greys + consensus, the cref
 // features, and per raw pixel the ghost size z = |clean_k(p+used) - clean_k(p+gt)| /
 // sigma_q (sigma_q = one-frame quad noise; z = 50 where the pixel is not visible in
 // frame k). Writes crops: per crop int32 {variant, frame, y, x} then f16 planes
@@ -299,11 +299,11 @@ int main(int argc, char** argv) {
     size_t ncrops = 0;
     for (int variant = 0; variant < 2; ++variant) {
         Config cv = cfg;
-        cv.robustness_gcam_enabled = (variant == 1);
-        // The flows this variant MERGES with (GCam: the pipeline's 3x3 median), and everything derived
+        cv.robustness_rcam_enabled = (variant == 1);
+        // The flows this variant MERGES with (RCam: the pipeline's 3x3 median), and everything derived
         // from them: the warped greys, the consensus, the ghost labels, the flow-disagreement feature.
         std::vector<FlowField> fv = flows;
-        if (cv.robustness_gcam_enabled)
+        if (cv.robustness_rcam_enabled)
             for (int k = 1; k < N; ++k) median3x3_tile_flow(fv[k]);
         std::vector<Image> aligned(N);
         Image cons(H, W, 1);

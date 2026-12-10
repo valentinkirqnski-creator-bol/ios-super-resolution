@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#include "../gcam84/finish/f84_types.h"
+#include "../rcam84/finish/f84_types.h"
 
 namespace ff {
 

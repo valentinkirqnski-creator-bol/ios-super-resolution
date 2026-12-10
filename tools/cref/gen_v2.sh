@@ -1,6 +1,6 @@
 #!/bin/sh
 # cref v2 data (~30-35 min): repeated-pattern bursts (RNN_PATTERN=1, rnn/pattern_scene.py) + re-crop of the v1
-# renders with the v2 tool (8 inputs, period slips, GCam labels from the median flow). Does NOT train.
+# renders with the v2 tool (8 inputs, period slips, RCam labels from the median flow). Does NOT train.
 SP=/c/Users/valen/AppData/Local/Temp/claude/b742f57fdf29e2e2/75d997e5-7f0e-41b3-bcd6-cbef711f0996/scratchpad
 G=$SP/cref/gen; D=$SP/cref/data
 export PYTHONDONTWRITEBYTECODE=1

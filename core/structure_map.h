@@ -1,7 +1,7 @@
 #pragma once
 // Structure tensors of burst frames:
 //  - structure_tensor_half: the tensor itself (shared by the Structure Map export and
-//    the GCam structure-match robustness term, Config::gcam_structure_match).
+//    the RCam structure-match robustness term, Config::rcam_structure_match).
 //  - write_structure_map: per-frame colour visualisation (Config::structure_map_save),
 //    written beside the DNG as <dng stem>_structure_fNN[_ref].ppm; the app saves them to
 //    Photos.

@@ -1,6 +1,6 @@
-// rob63s_fastcpu.cpp - the SB_FAST variant of the GCam 6.3 robustness passes (sb_gpu_model.h SB_FAST: native math,
+// rob63s_fastcpu.cpp - the SB_FAST variant of the RCam 6.3 robustness passes (sb_gpu_model.h SB_FAST: native math,
 // float filtering, no ALU tables) on the CPU, row-parallel. It is the CPU twin of the fast Metal kernels
-// (sabre63::make_metal_device(why, true)), used on the PC to check the fast path against the exact one; the app
+// (mfm63::make_metal_device(why, true)), used on the PC to check the fast path against the exact one; the app
 // runs the Metal kernels. The pass code is sb_passes.h itself, compiled here in its own namespace with SB_FAST, so
 // the exact (rob63s.cpp) and fast versions of the inline functions never meet in one translation unit.
 #include "rob63s_fastcpu.h"
@@ -15,7 +15,7 @@
 
 namespace rob63s_fast {
 #define SB_FAST 1
-#include "../gcam63/sabre/gpu/sb_passes.h"
+#include "../rcam63/mfm/gpu/sb_passes.h"
 #undef SB_FAST
 
 void guide(const void *P_, const uint8_t *alu, const uint16_t *raw, const float *lut, const float *tx, const float *ty,

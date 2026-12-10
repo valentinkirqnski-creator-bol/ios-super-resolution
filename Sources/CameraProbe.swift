@@ -333,7 +333,7 @@ final class CameraProbe: NSObject, AVCapturePhotoCaptureDelegate {
             AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
                 exposureDuration: CMTime(seconds: exposure, preferredTimescale: 1_000_000_000), iso: iso)
         }
-        // CameraModel.captureNextRaw's bracket (OIS During Burst / Night Sight): the same settings
+        // CameraModel.captureNextRaw's bracket (OIS During Burst / Low Light): the same settings
         let bracket = AVCapturePhotoBracketSettings(rawPixelFormatType: raw, processedFormat: nil, bracketedSettings: items)
         bracket.isLensStabilizationEnabled = ois
         bracket.flashMode = .off

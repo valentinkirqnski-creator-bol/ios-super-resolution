@@ -176,19 +176,19 @@ struct RefStats {
     // change. Empty unless that toggle is on.
     Image means_hires;
     Image stds_hires;
-    // GCam SABRE path only (Config::robustness_gcam_enabled): the reference's
+    // RCam MFM path only (Config::robustness_rcam_enabled): the reference's
     // dedicated 4-channel sqrt guide (rgb + signed variance), already sign-
     // preservingly pre-filtered per §2.10 so the operator reads it with a plain
     // lookup. Built once per burst in init_robustness (host, both platforms).
     // Empty on every other path.
-    Image gcam_guide;
-    // Config::gcam_structure_match: the reference's half-res structure tensor
+    Image rcam_guide;
+    // Config::rcam_structure_match: the reference's half-res structure tensor
     // (structure_tensor_half: Jxx, Jxy, Jyy, noise), built once per burst on the host.
-    Image gcam_struct;
+    Image rcam_struct;
     // Non-zero when the reference tensor lives on the GPU instead (structure_ref_tensor_metal;
-    // gcam_struct then carries only h/w/c): the generation the match kernel checks.
-    uint64_t gcam_struct_gpu_gen = 0;
-    // GCam robustness toggle (Config::robustness_gcam_enabled): GCam 6.3.017 SABRE's exact robustness (core/rob63s):
+    // rcam_struct then carries only h/w/c): the generation the match kernel checks.
+    uint64_t rcam_struct_gpu_gen = 0;
+    // RCam robustness toggle (Config::robustness_rcam_enabled): RCam 6.3.017 MFM's exact robustness (core/rob63s):
     // the base frame's noise LUT, unblocker, guide + base reference filter. Set only on that path; compute_robustness
     // then returns its per-frame weight.
     std::shared_ptr<rob63s::Shot> rob63s;
@@ -206,56 +206,56 @@ Image robustness_local_min_on_guide(const Image& R);
 // can build the exact same guide image the classical path scores against.
 Image compute_guide(const Image& raw, const Config& cfg);
 
-// GCam SABRE (§3): Monte-Carlo noise LUT, 2 rows (ref/comp) x 10 luma columns x 4
+// RCam MFM (§3): Monte-Carlo noise LUT, 2 rows (ref/comp) x 10 luma columns x 4
 // channels (R,G,B,unused), flat row-major v[(row*10+col)*4+ch]. The green column
 // stores the averaged-two-green variance (half the individual); read it x2 for the
 // guide gate (§6). Built on the host with a fixed seed so the CPU operator and the
-// uploaded GPU copy are identical. Config::gcam_sabre_noise_model gates its use.
-struct GcamNoiseLut { float v[80]; };
-GcamNoiseLut build_gcam_noise_lut(const Config& cfg);
+// uploaded GPU copy are identical. Config::rcam_mfm_noise_model gates its use.
+struct RcamNoiseLut { float v[80]; };
+RcamNoiseLut build_rcam_noise_lut(const Config& cfg);
 
-// GCam SABRE (§2): the dedicated 4-channel sqrt guide (rgb + signed variance,
+// RCam MFM (§2): the dedicated 4-channel sqrt guide (rgb + signed variance,
 // the sign carrying the green-only flag). half-res, built from the raw CFA. When
 // prefilter_ref is true the §2.10 sign-preserving B-spline pre-filter is applied
 // (reference frame); comparison guides pass false. Exposed for the Metal host.
-Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref);
-// GCam ComputeGuideImage's o_gauss_cov: merge KERNEL covariance from the structure
+Image compute_rcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref);
+// RCam ComputeGuideImage's o_gauss_cov: merge KERNEL covariance from the structure
 // tensor (guide res), stored as the merge COVARIANCE our exp(-0.5) merge consumes.
-// Used in place of estimate_kernels when robustness_gcam_enabled && gcam_sabre_kernel.
-CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg);
-// GCam SABRE (§7): dilate a guide-resolution KEEP mask (R in [0,1]) by the
+// Used in place of estimate_kernels when robustness_rcam_enabled && rcam_mfm_kernel.
+CovField compute_rcam_kernel_cov(const Image& raw, const Config& cfg);
+// RCam MFM (§7): dilate a guide-resolution KEEP mask (R in [0,1]) by the
 // (sum25 - deadzone)/div rejection-contrast rule. Returns a guide-resolution keep
 // mask (the 2x downsample of the shader is dropped -- strictly finer, same math).
-Image robustness_gcam_dilate(const Image& R, const Config& cfg);
+Image robustness_rcam_dilate(const Image& R, const Config& cfg);
 // Paper Alg. 6 ComputeLocalMin: hard 5x5 minimum keep weight (R_hat = min over N5),
-// edge-clamped. The §7 refinement for the raw-res gcam path (gcam_sabre_raw_res).
-Image robustness_gcam_min_5x5(const Image& R);
-// Generalised n x n hard local-minimum (separable; n=5 == robustness_gcam_min_5x5).
-Image robustness_gcam_min_window(const Image& R, int n);
-// Quantise a keep mask (R in [0,1]) to a compact 8-bit Mask8 (gcam merge-res cache).
+// edge-clamped. The §7 refinement for the raw-res rcam path (rcam_mfm_raw_res).
+Image robustness_rcam_min_5x5(const Image& R);
+// Generalised n x n hard local-minimum (separable; n=5 == robustness_rcam_min_5x5).
+Image robustness_rcam_min_window(const Image& R, int n);
+// Quantise a keep mask (R in [0,1]) to a compact 8-bit Mask8 (rcam merge-res cache).
 Mask8 quantize_mask_u8(const Image& R);
 // n x n hard local-minimum directly on an 8-bit Mask8 (== fp32 min then quantise).
-Mask8 robustness_gcam_min_window_u8(const Mask8& in, int n);
-// GCam SABRE (§4.1): per-component 3x3 median of the per-tile flow vectors, in
+Mask8 robustness_rcam_min_window_u8(const Mask8& in, int n);
+// RCam MFM (§4.1): per-component 3x3 median of the per-tile flow vectors, in
 // place, edge-clamped. Both robustness and merge read the result. No-op on an
 // empty / dense-only field.
 void median3x3_tile_flow(FlowField& flow);
-// GCam SABRE (§4.2): per-tile local motion extent = length of the min-max spread
+// RCam MFM (§4.2): per-tile local motion extent = length of the min-max spread
 // of the flow vectors over the 3x3 tile neighbourhood (raw px). Drives the motion
 // boost. Exposed so the Metal host can build the same buffer the CPU operator uses.
 std::vector<f32> compute_flow_irregularity(const FlowField& flow);
-// SABRE Unblocker (Config::gcam_unblocker_enabled): per flow tile of the comparison
+// MFM Unblocker (Config::rcam_unblocker_enabled): per flow tile of the comparison
 // frame, in [0,1] (ny x nx). Not yet gated by the flow spread -- the operator applies
 // that gate (same flow.z threshold as the motion boost) per pixel.
-std::vector<f32> gcam_unblocker_map(const Image& comp_raw, const FlowField& flow, int tile_size,
+std::vector<f32> rcam_unblocker_map(const Image& comp_raw, const FlowField& flow, int tile_size,
                                     const Config& cfg);
-// GCam SABRE (§5+§7): the full CPU ComputeFrameWeight operator -> guide-resolution
+// RCam MFM (§5+§7): the full CPU ComputeFrameWeight operator -> guide-resolution
 // keep mask (dilated). The verified reference and the device default; also the
 // fallback when the GPU twin is unavailable. Empty if the reference guide
-// (ref_stats.gcam_guide) was not built.
-// out8 (gcam_sabre_merge_res only): when non-null, the 48MP keep mask is written
+// (ref_stats.rcam_guide) was not built.
+// out8 (rcam_mfm_merge_res only): when non-null, the 48MP keep mask is written
 // straight to this 8-bit Mask8 (no 48MP fp32 buffer) and an empty Image is returned.
-Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_stats,
+Image compute_robustness_rcam_mfm(const Image& comp_raw, const RefStats& ref_stats,
                                     const FlowField& flow, int tile_size,
                                     const Config& cfg, Image* s_select_out = nullptr,
                                     Mask8* out8 = nullptr);

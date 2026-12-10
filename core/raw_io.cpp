@@ -20,17 +20,17 @@
 
 namespace hhsr {
 
-// GCam robustness (core/rob63s): the DNG tags GCam 6.3 SABRE takes from a frame, as the 6.3 engine's reader
-// (core/gcam63/sabre/cpu/rawio.cpp) reads them: EXIF ExposureTime (0x829A, RATIONAL) as num / den in double, EXIF
+// RCam robustness (core/rob63s): the DNG tags RCam 6.3 MFM takes from a frame, as the 6.3 engine's reader
+// (core/rcam63/mfm/cpu/rawio.cpp) reads them: EXIF ExposureTime (0x829A, RATIONAL) as num / den in double, EXIF
 // ISOSpeedRatings (0x8827, SHORT) and AsShotNeutral (0xC628, 3 RATIONALs) as num / den. LibRaw keeps only floats.
 // Walks IFD0, its SubIFDs (330), the EXIF IFD (34665) and the IFD chain, IFD0 first; II and MM.
-struct DngGcamTags {
+struct DngRcamTags {
     double exp_s = 0.0;
     int iso = 0;
     double neutral[3] = {0.0, 0.0, 0.0};
     bool has_exp = false, has_iso = false, has_neutral = false;
 };
-static bool read_dng_gcam_tags(const std::string& path, DngGcamTags& t) {
+static bool read_dng_rcam_tags(const std::string& path, DngRcamTags& t) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     uint8_t hdr[8];
@@ -100,8 +100,8 @@ static bool read_dng_gcam_tags(const std::string& path, DngGcamTags& t) {
 }
 
 bool read_exif_exposure_iso(const std::string& path, double* exp_s, int* iso) {
-    DngGcamTags t;
-    if (!read_dng_gcam_tags(path, t)) return false;
+    DngRcamTags t;
+    if (!read_dng_rcam_tags(path, t)) return false;
     if (exp_s) *exp_s = t.has_exp ? t.exp_s : 0.0;
     if (iso) *iso = t.has_iso ? t.iso : 0;
     return t.has_exp && t.has_iso;
@@ -478,11 +478,11 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
             const int fj = x & 1;
             float bl = site_black[fi][fj];
             float denom = site_denom[fi][fj];
-            // GCam parity: ExtractBayer adds +1e-4 to the extracted SENSOR value before
+            // RCam parity: ExtractBayer adds +1e-4 to the extracted SENSOR value before
             // the (v-black)/(white-black) normalization and WB gain, so it is a ~1e-7
             // floor in the normalized [0,1] domain -- "nothing is exactly zero" before
             // the guide's sqrt / variance / division. Applied here so it propagates to
-            // everything the extracted Bayer feeds (guide, grey/align, merge), as GCam.
+            // everything the extracted Bayer feeds (guide, grey/align, merge), as RCam.
             float sensor = (float)raw_image[(top + y) * stride + (left + x)] + 1e-4f;
             float v = (sensor - bl) / denom;
             v *= site_wb[fi][fj];
@@ -504,10 +504,10 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
     });
     cfg.raw_prewhitened = true;
 
-    // GCam robustness (core/rob63s = GCam 6.3 SABRE's robustness passes) reads the frame's own sensor values: kept
+    // RCam robustness (core/rob63s = RCam 6.3 MFM's robustness passes) reads the frame's own sensor values: kept
     // beside the normalised plane (same geometry, cropped with it below)
     std::vector<uint16_t> dn;
-    const bool keep_dn = cfg.robustness_enabled && cfg.robustness_gcam_enabled;
+    const bool keep_dn = cfg.robustness_enabled && cfg.robustness_rcam_enabled;
     int dn_w = img.w;
     if (keep_dn) {
         dn.resize((size_t)img.h * img.w);
@@ -574,11 +574,11 @@ Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
     // exposure metadata for brightness matching within a burst (0 = unknown)
     const double shutter = raw->imgdata.other.shutter, iso = raw->imgdata.other.iso_speed;
     if (shutter > 0.0 && iso > 0.0) img.exposure = (f32)(shutter * iso);
-    // GCam robustness (core/rob63s): exposure time and ISO as GCam 6.3's reader takes them (EXIF rational / SHORT), and
-    // the reference's AsShotNeutral rationals (GCam's white-balance gains are f32(1 / neutral))
-    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled) {
-        DngGcamTags t;
-        read_dng_gcam_tags(path, t);
+    // RCam robustness (core/rob63s): exposure time and ISO as RCam 6.3's reader takes them (EXIF rational / SHORT), and
+    // the reference's AsShotNeutral rationals (RCam's white-balance gains are f32(1 / neutral))
+    if (cfg.robustness_enabled && cfg.robustness_rcam_enabled) {
+        DngRcamTags t;
+        read_dng_rcam_tags(path, t);
         img.shutter_s = t.has_exp ? t.exp_s : shutter;
         img.iso = t.has_iso ? (double)t.iso : iso;
         if (is_reference) {

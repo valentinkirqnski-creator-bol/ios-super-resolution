@@ -2,7 +2,7 @@
 
 Merged linear RAW -> JPEG with no Google library and no Google data: our own code, our own numbers.
 Settings > JPEG Finishing > FuzeFrame (default). It is tuned to look like Google Camera 8.4's JPEG, but it is
-not bit-exact. For a byte-exact GCam JPEG, use "GCam 8.4" with the imported library (core/gcam84/finish).
+not bit-exact. For a byte-exact RCam JPEG, use "RCam 8.4" with the imported library (core/rcam84/finish).
 
 ## Stages (ff_finish.cpp)
 1. **Linearise.** Camera RGB comes from the merge levels. White balance = 1 / AsShotNeutral. The colour matrix is the
@@ -26,25 +26,25 @@ not bit-exact. For a byte-exact GCam JPEG, use "GCam 8.4" with the imported libr
 7. **Sharpening** of display luma in three bands (Y-b1, b1-b2, b2-b4; b = [1 4 6 4 1] blurs), with coring and a
    limit.
 8. **Baseline JPEG** with the standard tables of ITU-T T.81 Annex K. The Huffman tables and zig-zag order were
-   checked equal to the ones GCam's encoder uses; the quantisation is IJG's standard tables at quality 95.
+   checked equal to the ones RCam's encoder uses; the quantisation is IJG's standard tables at quality 95.
 
 ## How the numbers were chosen
-The parameters were fitted on 5 bursts against GCam 8.4's own finishing of the same merges (denoise off, no RAISR):
+The parameters were fitted on 5 bursts against RCam 8.4's own finishing of the same merges (denoise off, no RAISR):
 - bursts 4, 6, 11 and 12 as 2x zoom crops at 2016 x 1512;
 - burst 9 at 1x, 4032 x 3024.
 
 What was compared:
 - **Tone and colour:** CIE Lab colour difference at 1/16 scale, plus the 1/4-scale local detail of L*.
-- **Sharpening:** the luma detail energy of each band at full resolution, matched to GCam's (within 4 %).
+- **Sharpening:** the luma detail energy of each band at full resolution, matched to RCam's (within 4 %).
 
 The harness is the PC tool ffh, in the session scratchpad.
 
 Result: mean colour difference about 3.3 at 1/16 scale.
-- Most of what remains is exposure per scene: about ±2.5 L*. GCam's AE is learned from its training data; ours is
+- Most of what remains is exposure per scene: about ±2.5 L*. RCam's AE is learned from its training data; ours is
   two rules.
 - The rest is tone in large sunlit surfaces.
 
 Time and memory on the PC:
 - 12 MP: 0.87 s, 207 MB peak.
 - 48 MP: 3.4 s.
-- For comparison, the GCam finishing took 4 s at 12 MP (about 10 s at 48 MP) and 1.8 GB.
+- For comparison, the RCam finishing took 4 s at 12 MP (about 10 s at 48 MP) and 1.8 GB.
