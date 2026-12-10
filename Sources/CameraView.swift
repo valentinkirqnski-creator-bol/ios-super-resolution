@@ -1226,7 +1226,7 @@ struct CameraView: View {
                         }
                     }
                     .disabled(!cam.astroEnabled)
-                    Text("For a tripod or a steady surface. The shutter takes long exposures for the total time and merges them as they arrive; tap the shutter again (✕) to stop early and save what was captured.")
+                    Text("For a tripod or a steady surface. The shutter takes long exposures for the total time and merges them as they arrive; tap the shutter again (✕) to stop early and save what was captured. Always merged at 1x (native resolution), even with 48MP selected.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 

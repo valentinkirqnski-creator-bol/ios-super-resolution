@@ -575,6 +575,9 @@ final class CameraModel: NSObject, ObservableObject {
         let verKey = "TuningParamsDefaultsVersion"
         if UserDefaults.standard.integer(forKey: verKey) < defaultsVersion {
             UserDefaults.standard.set(defaultsVersion, forKey: verKey)
+            // A fresh preset already has Save Robustness Mask off: the one-time switch-off below must not undo a
+            // choice made from here on.
+            UserDefaults.standard.set(true, forKey: "TuningParamsSaveMaskOffOnce")
             let params = TuningParams.appDefaults
             if let data = try? JSONEncoder().encode(params) {
                 UserDefaults.standard.set(data, forKey: "TuningParams")
@@ -600,6 +603,19 @@ final class CameraModel: NSObject, ObservableObject {
                 params.dng_codec = TuningParams.appDefaults.dng_codec
                 if let repaired = try? JSONEncoder().encode(params) {
                     UserDefaults.standard.set(repaired, forKey: "TuningParams")
+                }
+            }
+            // Save Robustness Mask is off by default, but a preset saved while it was on (its default when the
+            // toggle was added, fbac8dd) keeps loading it on. Switch it off once, and only it; turning it on
+            // afterwards sticks.
+            let maskOffKey = "TuningParamsSaveMaskOffOnce"
+            if !UserDefaults.standard.bool(forKey: maskOffKey) {
+                UserDefaults.standard.set(true, forKey: maskOffKey)
+                if params.robustness_save_mask {
+                    params.robustness_save_mask = false
+                    if let repaired = try? JSONEncoder().encode(params) {
+                        UserDefaults.standard.set(repaired, forKey: "TuningParams")
+                    }
                 }
             }
             return params
@@ -1982,7 +1998,6 @@ final class CameraModel: NSObject, ObservableObject {
         let manualISO: Float? = isoIsAuto ? nil : isoValue
         let tuning = makeTuningDict()
         let saveMask = tuningParams.robustness_save_mask
-        let selectedScale = outputResolutionMode.algorithmScale
 
         sessionQueue.async(qos: .userInteractive) {
             self.pipelineBusy = true
@@ -2030,9 +2045,11 @@ final class CameraModel: NSObject, ObservableObject {
             self.captureKind = .astro
             self.astroRunning = true
 
+            // Astro always merges at 1x (native RAW resolution), whatever the 12MP / 48MP selection or a crop zoom:
+            // long exposures of a still scene gain noise, not resolution, from the extra frames.
             let cropZoom = Float(max(1, self.activeCropZoom))
-            let scale: Float = cropZoom <= 1.0001 ? selectedScale : 2.0
-            let outURL = dir.appendingPathComponent(scale <= 1.01 ? "handheld_sr_x1.dng" : "handheld_sr_x2.dng")
+            let scale: Float = 1.0
+            let outURL = dir.appendingPathComponent("handheld_sr_x1.dng")
 
             // One-shot: the exposure callback and its fallback both land here (sessionQueue).
             var started = false
