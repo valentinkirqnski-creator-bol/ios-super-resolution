@@ -206,7 +206,7 @@ void shot84_frame(Shot84 &s, const RawFrame &b, const RawFrame &fk, int k) {
 }
 
 Shot84 setup_shot84(const std::vector<RawFrame> &fr, int SW, int SH, int cx0, int cy0, int bayer, const MergeOptions84 *mo,
-                    int out_scale) {
+                    int out_scale, float snr_scale) {
     Shot84 s;
     s.SW = SW; s.SH = SH; s.cx0 = cx0; s.cy0 = cy0;
     s.W = fr[0].w; s.H = fr[0].h; s.GW = s.W / 2; s.GH = s.H / 2;
@@ -224,6 +224,7 @@ Shot84 setup_shot84(const std::vector<RawFrame> &fr, int SW, int SH, int cx0, in
     const int rect[4] = {0, W, 0, H};
     s.msl = mean_signal_level(b.px.data(), W, H, rect, bayer, b.black, b.white);
     s.snr = estimate_snr(s.msl, (float)b.noise_s, (float)b.noise_o);
+    if (snr_scale > 0.0f && snr_scale != 1.0f) s.snr *= snr_scale;   // APP option (see the header); 1 = exact
     s.snr_merged = s.snr * std::sqrt((float)s.N);
     // ---- TileLayout (MergeRaw: tile from MergeOptions' merge-tile curve at the base SNR, stride = tile / 2), rects
     s.merge_tile = mo ? merge_tile_size84(*mo, s.snr) : 16;

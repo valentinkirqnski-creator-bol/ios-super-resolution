@@ -793,8 +793,10 @@ struct CameraView: View {
 
     // MARK: - Lens picker (over viewfinder)
 
-    /// RCam's vertical lens column on the right edge: longest lens on top. Only the
-    /// physical lenses this device has (the 2x sensor crop stays on the zoom ruler).
+    /// RCam's lens pill: the physical lenses this device has, plus 2x on the main lens. 2x is not a lens: each burst
+    /// frame is still a full 12 MP capture, the bridge crops its centre 2016 x 1512 (3 MP, Bayer phase kept) before
+    /// the merge, and the merge runs at scale 2 (cropZoom 2 -> SRBridge processRawFrames / processDNGs), so the
+    /// 3 MP crop comes out at 12 MP. Night Sight / Astrophotography ignore the zoom (full frame).
     private var backLensPicker: some View {
         HStack(spacing: 14) {
             if cam.availableCameras.contains(.ultraWide) {
@@ -806,6 +808,12 @@ struct CameraView: View {
             if cam.availableCameras.contains(.wide) {
                 lensChip(title: "1x", selected: cam.isAtZoom(1)) {
                     cam.setLensZoom(.wide1x)
+                }
+                // a 2x telephoto (e.g. iPhone 12 / 13 Pro) is the real 2x there: zoom 2 picks that lens, no crop chip
+                if !(cam.availableCameras.contains(.telephoto) && cam.telephotoNativeZoom <= 2.01) {
+                    lensChip(title: "2x", selected: cam.isAtZoom(2)) {
+                        cam.setLensZoom(.wide2x)
+                    }
                 }
             }
             if cam.availableCameras.contains(.telephoto) {
@@ -1397,6 +1405,22 @@ struct CameraView: View {
             }
             .pickerStyle(.menu)
             Text("Tile size of the frame alignment in Night Sight and Astrophotography. Default 64: larger tiles align noisy night frames more robustly (less noise mistaken for motion). GCam auto: Google's own rule from the base frame's signal-to-noise ratio (16 above SNR 2.7, 64 between 0.5 and 2.7, 32 below), which picks 16 for most night shots.")
+                .font(.footnote).foregroundColor(.secondary)
+            Picker("Merge Sharpness", selection: $cam.lowLightMergeSNRScale) {
+                Text("GCam").tag(1.0)
+                Text("Sharper (2x)").tag(2.0)
+                Text("Sharpest (4x)").tag(4.0)
+            }
+            .pickerStyle(.menu)
+            Text("How much Google's merge smooths in Night Sight and Astrophotography. Google picks its merge kernels from how noisy a single frame is, so dark, short frames get the widest, most smoothing kernels. Sharper / Sharpest tell the merge the frames are 2x / 4x cleaner: it keeps more fine texture and also more grain (best with many frames, e.g. astro). GCam = Google's own choice.")
+                .font(.footnote).foregroundColor(.secondary)
+            Picker("Hot Pixels", selection: $cam.lowLightHotPixels) {
+                Text("GCam").tag(0)
+                Text("Gentle").tag(2)
+                Text("Off").tag(1)
+            }
+            .pickerStyle(.menu)
+            Text("Hot-pixel removal in Night Sight and Astrophotography. GCam: Google's rule (a pixel much brighter than its neighbours is replaced by them, in every frame). On dark iPhone frames this also hits noise and point-like stars: hundreds of thousands of pixels on an astro shot, which smooths the image and can erase faint stars. Gentle: only pixels flagged in every one of the first frames (real sensor defects). Off: nothing is replaced.")
                 .font(.footnote).foregroundColor(.secondary)
             Toggle("Astrophotography", isOn: $cam.astroMode)
             Text("Forces Google Camera 8.4's astrophotography on (turns Night Sight on): while this is on, EVERY shot is an astro shot, handheld or on a tripod, dark or bright (the viewfinder shows \"Astro on\"). Google Camera itself only takes one after about 2 seconds steady on a tripod in a dark scene; that gate is skipped here, so use a tripod or a steady surface. Google's tripod plan, with one change: Google limits each frame to 1/3 s, here frames are as long as this camera allows (1 s on iPhone 15) and the total exposure Google's plan wants is taken as more frames, up to 4 minutes, merged one by one as they arrive. A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening, sky denoising). Needs the imported Google Camera 8.4 library.")

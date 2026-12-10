@@ -233,11 +233,40 @@ const RunConsts* run_consts(const Lib& lib) {
     return ok ? &k : nullptr;
 }
 
+// The AE exemplars, copied out of the library image.  training_load() points into lib.image(), and the app opens the
+// 7.1 library per shot and frees it when the finishing returns (rcam71_jpeg.cpp): a cache of those pointers read the
+// freed image of the previous shot (SIGSEGV in run_ae on the 2nd / 3rd Night Sight or astro shot of a session).
+// The library is md5-checked, so the exemplars are the same for every shot: copied once (~1.2 MB), kept.
 const Training* cached_training(const Lib& lib) {
-    static std::once_flag once;
+    static std::mutex mu;
     static Training t;
-    static bool ok = false;
-    std::call_once(once, [&] { ok = training_load(lib, &t); });
+    static std::vector<uint8_t> store;
+    static bool loaded = false, ok = false;
+    std::lock_guard<std::mutex> g(mu);
+    if (!loaded) {
+        loaded = true;
+        Training n;
+        ok = training_load(lib, &n);
+        if (ok) {
+            size_t total = 0;
+            for (const TrainingMode& m : n.mode)
+                total += (size_t)m.count * (0x5c + (m.tags ? 0x8c : 0));
+            store.assign(total, 0);
+            size_t off = 0;
+            for (TrainingMode& m : n.mode) {
+                const size_t ni = (size_t)m.count * 0x5c, nt = m.tags ? (size_t)m.count * 0x8c : 0;
+                if (ni) std::memcpy(store.data() + off, m.inst, ni);
+                m.inst = store.data() + off;
+                off += ni;
+                if (m.tags) {
+                    std::memcpy(store.data() + off, m.tags, nt);
+                    m.tags = store.data() + off;
+                    off += nt;
+                }
+            }
+            t = n;
+        }
+    }
     return ok ? &t : nullptr;
 }
 

@@ -64,8 +64,12 @@ struct Shot84 {
 // flow normalisation stay on the raw grid, as Run with the reference tool's 2x-grid register patches): the merge,
 // normalise and resolve run on S W x S H and the frame_border_padded uniforms come from the output size.
 struct MergeOptions84;
+// snr_scale (APP, NOT RCam; 1 = exact): the base frame's EstimateSnr x this before RCam derives the merge tile, the merge
+// kernel curves (over snr x sqrt(N / 12)), the alignment tile and force_reference_color_rgb from it. Lets a burst of short
+// frames pick the parameters RCam uses for longer frames of the same scene (e.g. sqrt(16 s / 1 s) = 4 for 1 s astro frames
+// standing in for a Pixel's 16 s ones). The noise models (rejection) stay the frames' own.
 Shot84 setup_shot84(const std::vector<RawFrame> &fr, int SW, int SH, int cx0, int cy0, int bayer,
-                    const MergeOptions84 *mo = nullptr, int out_scale = 1);
+                    const MergeOptions84 *mo = nullptr, int out_scale = 1, float snr_scale = 1.0f);
 void mode_crop84(int SW, int SH, double zoom, int &cx0, int &cy0, int &cw, int &ch);
 int bayer_enum(const RawFrame &f);
 

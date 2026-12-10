@@ -319,7 +319,7 @@ bool StreamMerge84::begin(RawFrame &base, const StreamOptions84 &opt, std::strin
             for (int c = 0; c < 3; ++c) m.neutral[c] = meta[0].neutral[c];
             for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) m.cfa[i][j] = meta[0].cfa[i][j];
         }
-        I.s = setup_shot84(meta, I.SW, I.SH, cx0, cy0, I.bayer, &mo, 1);
+        I.s = setup_shot84(meta, I.SW, I.SH, cx0, cy0, I.bayer, &mo, 1, opt.snr_scale);
         base = std::move(meta[0]);
     }
     if (LIB.bad) return I.fail(why, "libgcastartup.so: " + LIB.bad_what);

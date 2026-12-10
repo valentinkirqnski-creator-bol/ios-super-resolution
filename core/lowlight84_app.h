@@ -75,6 +75,13 @@ struct LowLightOptions {
     // Alignment tile size of the merge (NOT RCam; Settings > Night Sight > Alignment Tile): 0 = RCam's SNR curve
     // (16 above SNR 2.7, 64 from 0.5 to 2.7, 32 below), else forced 16 / 32 / 64 (batch and streaming merge).
     int align_tile = 0;
+    // Merge parameter SNR scale (NOT RCam; Settings > Night Sight > "Merge Sharpness"): RCam picks the merge kernels from
+    // the base frame's SNR; x this (e.g. 4 = as for frames 16x longer). 1 = RCam's own (exact).
+    float merge_snr_scale = 1.0f;
+    // Hot-pixel removal (NOT RCam; Settings > Night Sight > "Hot Pixels"): 0 = RCam's (exact), 1 = off,
+    // 2 = gentle: only pixels RCam's single-frame detector flags in EVERY one of the first frames (sensor defects are
+    // hot in all of them, noise is not); no burst detector.
+    int hot_pixels = 0;
     // TEST (lowlight84_run_dngs): the Astrophotography path (LowLightStream) on the DNGs: the first prefix_frames
     // start the stream, the others arrive one by one
     bool streaming = false;

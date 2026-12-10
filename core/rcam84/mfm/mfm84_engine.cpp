@@ -466,7 +466,9 @@ bool run_mfm84(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     // ------------------------------------------------------------ shot setup
     progress("SABRE 8.4: shot setup", 0.02f);
     const int OS = mode_out_scale(opt.mode);   // output grid scale (2x grid: rects A / B and the merge framebuffer in 2x px)
-    Shot84 s = setup_shot84(frames, SW, SH, cx0, cy0, bayer, &mo, OS);
+    Shot84 s = setup_shot84(frames, SW, SH, cx0, cy0, bayer, &mo, OS, opt.snr_scale);
+    if (opt.snr_scale > 0.0f && opt.snr_scale != 1.0f)
+        dg_notes += "merge parameters from SNR x " + std::to_string(opt.snr_scale) + "; ";
     if (LIB.bad) return fail("libgcastartup.so: " + LIB.bad_what);
     const int W = s.W, H = s.H, GW = s.GW, GH = s.GH, QW = GW / 2, QH = GH / 2;
     const int OW = s.OW, OH = s.OH;   // merge framebuffer = rect A in output pixels

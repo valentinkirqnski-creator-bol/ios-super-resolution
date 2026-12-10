@@ -39,6 +39,7 @@ struct StreamOptions84 {
     int verify_stride = 4099;      // GPU self-check stride (0 = off), as EngineOptions::verify_stride
     int preview_max_side = 1024;
     int align_tile = 0;            // alignment tile size: 0 = RCam's SNR curve (exact), else forced 16 / 32 / 64
+    float snr_scale = 1.0f;        // merge parameter SNR x this (setup_shot84); 1 = exact
     std::function<void(const std::string &, float)> progress;
 };
 

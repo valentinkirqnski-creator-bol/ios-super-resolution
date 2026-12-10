@@ -111,6 +111,7 @@ struct EngineOptions {
     // its device: Metal (mfm84_app.cpp: wr84::make_metal_device) / the msl_shim (PC); empty or nullptr = the CPU device
     std::function<std::unique_ptr<wr84::Device84>(std::string *why)> wronski_device;
     int align_tile = 0;            // alignment tile size: 0 = RCam's SNR curve (exact path), else forced 16 / 32 / 64
+    float snr_scale = 1.0f;        // merge parameter SNR x this (setup_shot84); 1 = exact
     bool prealign_affine = true;   // pre-alignment model: true = 6-DOF affine (default: fits hand-rotation keystone better),
                                    //   false = similarity (rotation, scale, translation)
     double prealign_thr_cap = 2.0; // cap of the fit's inlier threshold (guide px): the model follows the dominant motion

@@ -189,7 +189,23 @@ bool prefix_stage(std::vector<mfm84::RawFrame>& frames, const std::vector<std::s
         raster_gains(awb.gains, bayer, rg);
         n84::HotPixelQ q = n84::hp_params(b.black, rg, b.white, ht.t_lo, ht.t_hi, res.hot_kth);
         P.hot = n84::hp_detect(b.px.data(), b.w, b.h, b.w, q);
-        if (res.hot_mode == 1 || res.hot_mode == 2) {
+        if (opt.hot_pixels == 1) {
+            P.hot.clear();
+        } else if (opt.hot_pixels == 2) {   // gentle: flagged in every frame (each with its own black levels)
+            // the base frame's list filtered in its own order (the suppression is order-dependent)
+            std::vector<uint8_t> seen((size_t)b.w * b.h);
+            for (size_t i = 0; i < frames.size() && !P.hot.empty(); ++i) {
+                if ((int)i == res.base) continue;
+                const mfm84::RawFrame& f = frames[i];
+                const n84::HotPixelQ qi = n84::hp_params(f.black, rg, f.white, ht.t_lo, ht.t_hi, res.hot_kth);
+                std::fill(seen.begin(), seen.end(), (uint8_t)0);
+                for (const n84::HotPixel& h : n84::hp_detect(f.px.data(), f.w, f.h, f.w, qi)) seen[(size_t)h.y * b.w + h.x] = 1;
+                std::vector<n84::HotPixel> keep;
+                for (const n84::HotPixel& h : P.hot)
+                    if (seen[(size_t)h.y * b.w + h.x]) keep.push_back(h);
+                P.hot.swap(keep);
+            }
+        } else if (res.hot_mode == 1 || res.hot_mode == 2) {
             std::vector<const uint16_t*> raws;
             std::vector<std::array<float, 4>> blacks;
             for (auto& f : frames) {
@@ -203,6 +219,8 @@ bool prefix_stage(std::vector<mfm84::RawFrame>& frames, const std::vector<std::s
         }
         for (auto& f : frames) n84::hp_suppress(f.px.data(), f.w, f.h, f.w, P.hot);
         res.hot_pixels = P.hot.size();
+        if (opt.hot_pixels == 1 || opt.hot_pixels == 2)
+            logf(res, "[hot] FuzeFrame hot-pixel option: %s", opt.hot_pixels == 1 ? "off" : "gentle (flagged in every frame)");
         logf(res, "[hot] hot-pixel mode %d (k = %d): %zu hot pixels (burst detector %zu over %zu frames), suppressed in %zu frames",
              res.hot_mode, res.hot_kth, res.hot_pixels, res.hot_burst, frames.size(), frames.size());
     }
@@ -319,6 +337,7 @@ bool run_chain(std::vector<mfm84::RawFrame>& frames, const std::vector<std::stri
         eo.mode = mfm84::Mode::X1;
         eo.max_frames = (int)P.mf.size();
         eo.align_tile = opt.align_tile;
+        eo.snr_scale = opt.merge_snr_scale;
         eo.frame_selection = false;      // done above (ux_mode 4); the frames are in merge order
         eo.keep_rgb = true;
         eo.dng_path = opt.dng_path;
@@ -455,6 +474,7 @@ bool LowLightStream::begin_frames(std::vector<mfm84::RawFrame>& frames, const st
     // RCam's N-dependent values: the frames RCam's selection kept + every frame still to come
     so.planned_frames = (int)I.P.mf.size() + (planned_total - prefix_n);
     so.align_tile = opt.align_tile;
+    so.snr_scale = opt.merge_snr_scale;
     int min_iso = I.P.mf[0].iso;
     for (auto& f : I.P.mf) min_iso = std::min(min_iso, f.iso);
     so.min_iso = min_iso;

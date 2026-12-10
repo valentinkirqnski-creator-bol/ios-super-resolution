@@ -1118,6 +1118,25 @@ final class CameraModel: NSObject, ObservableObject {
     }() {
         didSet { UserDefaults.standard.set(lowLightAlignTile, forKey: "lowlight_align_tile") }
     }
+    /// Merge sharpness of Night Sight / Astrophotography (Settings > Night Sight > "Merge Sharpness", key
+    /// "lowlight_merge_snr_scale", default 1 = GCam; NOT RCam): GCam picks its merge kernels from the base frame's SNR;
+    /// the bridge multiplies that SNR by this (2 / 4: the kernels GCam uses for cleaner frames, less smoothing).
+    static let mergeSharpnessChoices: [Double] = [1, 2, 4]
+    @Published var lowLightMergeSNRScale: Double = {
+        let v = UserDefaults.standard.object(forKey: "lowlight_merge_snr_scale") as? Double ?? 1
+        return CameraModel.mergeSharpnessChoices.contains(v) ? v : 1
+    }() {
+        didSet { UserDefaults.standard.set(lowLightMergeSNRScale, forKey: "lowlight_merge_snr_scale") }
+    }
+    /// Hot-pixel removal of Night Sight / Astrophotography (Settings > Night Sight > "Hot Pixels", key
+    /// "lowlight_hot_pixels", default 0; NOT RCam): 0 = GCam's, 1 = off, 2 = gentle (only pixels flagged in every one
+    /// of the first frames).
+    @Published var lowLightHotPixels: Int = {
+        let v = UserDefaults.standard.integer(forKey: "lowlight_hot_pixels")
+        return [0, 1, 2].contains(v) ? v : 0
+    }() {
+        didSet { UserDefaults.standard.set(lowLightHotPixels, forKey: "lowlight_hot_pixels") }
+    }
     /// Astrophotography at the camera's limits (Settings > Night Sight > "Astro: Longest Shutter + Max ISO", key
     /// "astro_max_all", default off; NOT RCam): every astro frame at activeFormat.maxExposureDuration and maxISO; the
     /// frame count keeps the plan's total exposure time (or Astro: Total time when set).

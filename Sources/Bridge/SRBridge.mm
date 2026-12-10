@@ -1465,6 +1465,19 @@ static int LowLightAlignTile() {
     return (t == 0 || t == 16 || t == 32 || t == 64) ? t : 64;
 }
 
+// Settings > Night Sight > Merge Sharpness (NOT RCam): the merge-parameter SNR x 1 (GCam) / 2 / 4
+static float LowLightMergeSNRScale() {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"lowlight_merge_snr_scale"];
+    const float s = [v isKindOfClass:NSNumber.class] ? [(NSNumber *)v floatValue] : 1.0f;
+    return (s == 2.0f || s == 4.0f) ? s : 1.0f;
+}
+
+// Settings > Night Sight > Hot Pixels (NOT RCam): 0 = GCam, 1 = off, 2 = gentle
+static int LowLightHotPixels() {
+    const NSInteger h = [NSUserDefaults.standardUserDefaults integerForKey:@"lowlight_hot_pixels"];
+    return (h == 1 || h == 2) ? (int)h : 0;
+}
+
 static void NightCaptureOptions(NSDictionary *frame0, const hhsr::LowLightFrame &nf0, hhsr::LowLightOptions &o) {
     // capture metadata: Exif of the JPEG, IFD0 tags of the DNG (no source DNG for captured frames)
     Config cfg;
@@ -1808,6 +1821,8 @@ static bool AstroStart() {
     o.software = "FuzeFrame Night Sight (GCam 8.4.167 Night Sight replica: planner, frame selection, AWB, hot pixels, SABRE)";
     o.nr_luma = o.nr_chroma = LowLightNR();
     o.align_tile = LowLightAlignTile();   // Settings > Night Sight > Alignment Tile (default 64)
+    o.merge_snr_scale = LowLightMergeSNRScale();   // Settings > Night Sight > Merge Sharpness (default GCam)
+    o.hot_pixels = LowLightHotPixels();            // Settings > Night Sight > Hot Pixels (default GCam)
     o.lib71_path = LowLightFinish71Lib();   // RCam 7.1 finishing (Settings > Low Light > Finishing)
     o.make_device = [](std::string *why) { return mfm84::make_metal_device(why); };
     if (progress) {
@@ -1876,6 +1891,8 @@ static bool AstroStart() {
     A.opt.sky = true;   // RCam's sky processing (SegmentSky, DarkenSky, sky denoise) in the Low Light finishing
     A.opt.nr_luma = A.opt.nr_chroma = LowLightNR();
     A.opt.align_tile = LowLightAlignTile();   // Settings > Night Sight > Alignment Tile (default 64)
+    A.opt.merge_snr_scale = LowLightMergeSNRScale();   // Settings > Night Sight > Merge Sharpness (default GCam)
+    A.opt.hot_pixels = LowLightHotPixels();            // Settings > Night Sight > Hot Pixels (default GCam)
     A.opt.lib71_path = LowLightFinish71Lib();   // RCam 7.1 finishing (Settings > Low Light > Finishing)
     A.opt.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
     A.opt.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
