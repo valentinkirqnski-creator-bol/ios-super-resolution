@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <mutex>
 
 #include "../gcam63/align/gcam63_align.h"
@@ -495,46 +496,10 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::memcpy(one[0].cfa, base.cfa, sizeof base.cfa);
     one[0].noise_s = base.noise_s; one[0].noise_o = base.noise_o;
     one[0].px.swap(base.px);
-    std::vector<uint8_t> unb = sabre63::unblocker(one, shp, s.uw, s.uh);
-    // Config::gcam63_unblocker off: an all-zero map (same size), so the rejection pass's min(1 - unblocker, w) = w
-    if (!cfg.gcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
-    PS.lap("rob63s:shot:unblocker");
-    // ---- Config::gcam63_align_enabled: GCam 6.3's aligner on the base frame (cpu/shot.cpp setup_shot: TileLayout of
-    // the gray (raw / 2) grid with tile 16 / stride 8, align origin -2 x offset, flow_scale_offset; sabre63_engine.cpp:
-    // AlignLayout out = tw x th, tile = sabre_align_tile_size(snr); cpu/noise_unb.cpp Aligner::init / wrap: RAW16, the
-    // CFA-site black levels, white, base gain X_base / X_base)
-    if (cfg.gcam63_align_enabled) {
-        s.a63 = true;
-        s.L63 = sabre63::make_tile_layout(s.GW, s.GH, 16, 8);
-        const sabre63::TileLayout &L = s.L63;
-        s.a63_x0 = -2 * L.ox;
-        s.a63_y0 = -2 * L.oy;
-        s.a63_tile = sabre63::sabre_align_tile_size(s.snr);
-        const float fGW = (float)s.GW, fGH = (float)s.GH;
-        s.fso63[0] = fGW / (float)(L.stride * (L.tw + 1));
-        s.fso63[1] = fGH / (float)(L.stride * (L.th + 1));
-        s.fso63[2] = (float)(-L.ox) * (1.0f / fGW);
-        s.fso63[3] = (float)(-L.oy) * (1.0f / fGH);
-        s.prm63 = gcam63::AlignParams();
-        s.prm63.max_displacement = 256; s.prm63.flow_stride = 8; s.prm63.tile_size = s.a63_tile;
-        s.prm63.lk_iters_finest = 2; s.prm63.lk_iters_coarser = 3; s.prm63.white_level = s.white;
-        s.prm63.out_w = L.tw; s.prm63.out_h = L.th; s.prm63.out_x0 = 0; s.prm63.out_y0 = 0;
-        gcam63::RawFrame rf;
-        rf.format = gcam63::RawFormat::RAW16;
-        rf.data = one[0].px.data(); rf.width = s.W; rf.height = s.H;
-        rf.x0 = s.a63_x0; rf.y0 = s.a63_y0;
-        for (int c = 0; c < 4; ++c) rf.black[c] = s.black_site[c];
-        float bx0 = 1.0f, bxk = 1.0f;
-        exposure_pair(s, ref, bx0, bxk);
-        rf.gain = align_gain(bx0, bx0);
-        try {
-            s.bp63 = gcam63::build_base(rf, s.prm63);
-        } catch (const std::exception &e) {
-            return fail(std::string("GCam 6.3 alignment (base frame): ") + e.what());
-        }
-        if (s.bp63.ent.empty() || !s.bp63.ent[0].active) return fail("GCam 6.3 alignment: the frame is too small to align");
-    }
-    PS.lap("rob63s:shot:align63-base");
+    // Speed (same values): the base guide + base reference filter are submitted to the GPU first, and the GPU runs them
+    // while the CPU computes the unblocker and, at the same time on another thread, the GCam 6.3 aligner's base pyramid.
+    // The three read the base frame's sensor values only and write separate outputs; the unblocker map is uploaded
+    // after the GPU work was submitted (only the per-frame rejection pass reads it).
     // ---- device (chosen above): Metal on Apple (the 6.3 kernels), else the CPU
     s.dump_dir = !cfg.rob63s_dump_dir.empty() ? cfg.rob63s_dump_dir
                                               : (std::getenv("ROB63S_DUMP_DIR") ? std::getenv("ROB63S_DUMP_DIR") : "");
@@ -560,19 +525,18 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     PS.lap("rob63s:shot:unorm8-table");
     const std::vector<float> tgx = tc_table(s.GW), tgy = tc_table(s.GH);
     s.tgx = D.alloc(tgx.size() * 4); s.tgy = D.alloc(tgy.size() * 4);
-    s.lut = D.alloc(40 * 4); s.unb = D.alloc((size_t)std::max(1, s.uw * s.uh));
+    s.lut = D.alloc(40 * 4);
     s.baseref = D.alloc(gpx * 8); s.alt = D.alloc(gpx * 8); s.cov = D.alloc(gpx * 4);
     s.rej = D.alloc(gpx); s.dil = D.alloc(gpx); s.rawk = D.alloc(rpx * 2);
     SbBuf guide0 = D.alloc(gpx * 8);
-    if (!s.tgx || !s.tgy || !s.lut || !s.unb || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !guide0)
+    if (!s.tgx || !s.tgy || !s.lut || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !guide0)
         return fail("out of memory");
     std::memcpy(s.tgx.cpu, tgx.data(), tgx.size() * 4);
     std::memcpy(s.tgy.cpu, tgy.data(), tgy.size() * 4);
     std::memcpy(s.lut.cpu, lut.data(), 160);
-    if (s.uw * s.uh > 0) std::memcpy(s.unb.cpu, unb.data(), (size_t)s.uw * s.uh);
     std::memcpy(s.rawk.cpu, one[0].px.data(), rpx * 2);
     PS.lap("rob63s:shot:alloc+upload");
-    // ---- base guide + base reference filter (X_base / X_base: the engine's guide(0))
+    // ---- base guide + base reference filter (X_base / X_base: the engine's guide(0)): submitted, not waited for yet
     float x0 = 1.0f, xk = 1.0f;
     exposure_pair(s, ref, x0, xk);
     SbBaseRefP BP;
@@ -582,12 +546,75 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     D.guide(guide_params(s, x0, x0), s.alu, s.rawk, s.lut, s.tgx, s.tgy, guide0, s.cov);
     D.baseref(BP, s.alu, guide0, s.tgx, s.tgy, s.baseref);
     D.commit();
-    if (!D.wait(&w)) {
+    // every return below first waits for the submitted GPU work, then frees guide0
+    auto gpu_done = [&](std::string *werr) {
+        const bool ok = D.wait(werr);
         D.release(guide0);
-        return fail("GPU: " + w);
+        return ok;
+    };
+    // ---- Config::gcam63_align_enabled: GCam 6.3's aligner on the base frame (cpu/shot.cpp setup_shot: TileLayout of
+    // the gray (raw / 2) grid with tile 16 / stride 8, align origin -2 x offset, flow_scale_offset; sabre63_engine.cpp:
+    // AlignLayout out = tw x th, tile = sabre_align_tile_size(snr); cpu/noise_unb.cpp Aligner::init / wrap: RAW16, the
+    // CFA-site black levels, white, base gain X_base / X_base). The pyramid is built on its own thread while this
+    // thread computes the unblocker.
+    std::future<gcam63::BasePyramid> base_fut;
+    if (cfg.gcam63_align_enabled) {
+        s.a63 = true;
+        s.L63 = sabre63::make_tile_layout(s.GW, s.GH, 16, 8);
+        const sabre63::TileLayout &L = s.L63;
+        s.a63_x0 = -2 * L.ox;
+        s.a63_y0 = -2 * L.oy;
+        s.a63_tile = sabre63::sabre_align_tile_size(s.snr);
+        const float fGW = (float)s.GW, fGH = (float)s.GH;
+        s.fso63[0] = fGW / (float)(L.stride * (L.tw + 1));
+        s.fso63[1] = fGH / (float)(L.stride * (L.th + 1));
+        s.fso63[2] = (float)(-L.ox) * (1.0f / fGW);
+        s.fso63[3] = (float)(-L.oy) * (1.0f / fGH);
+        s.prm63 = gcam63::AlignParams();
+        s.prm63.max_displacement = 256; s.prm63.flow_stride = 8; s.prm63.tile_size = s.a63_tile;
+        s.prm63.lk_iters_finest = 2; s.prm63.lk_iters_coarser = 3; s.prm63.white_level = s.white;
+        s.prm63.out_w = L.tw; s.prm63.out_h = L.th; s.prm63.out_x0 = 0; s.prm63.out_y0 = 0;
+        gcam63::RawFrame rf;
+        rf.format = gcam63::RawFormat::RAW16;
+        rf.data = one[0].px.data(); rf.width = s.W; rf.height = s.H;
+        rf.x0 = s.a63_x0; rf.y0 = s.a63_y0;
+        for (int c = 0; c < 4; ++c) rf.black[c] = s.black_site[c];
+        float bx0 = 1.0f, bxk = 1.0f;
+        exposure_pair(s, ref, bx0, bxk);
+        rf.gain = align_gain(bx0, bx0);
+        const gcam63::AlignParams prm = s.prm63;
+        base_fut = std::async(std::launch::async, [rf, prm]() { return gcam63::build_base(rf, prm); });
     }
-    D.release(guide0);
-    PS.lap("rob63s:shot:base-guide(gpu)");
+    // ---- unblocker of the base frame (this thread, while the GPU and the base pyramid run)
+    std::vector<uint8_t> unb = sabre63::unblocker(one, shp, s.uw, s.uh);
+    // Config::gcam63_unblocker off: an all-zero map (same size), so the rejection pass's min(1 - unblocker, w) = w
+    if (!cfg.gcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
+    PS.lap("rob63s:shot:unblocker");
+    if (base_fut.valid()) {
+        std::string base_err;
+        try {
+            s.bp63 = base_fut.get();
+        } catch (const std::exception &e) {
+            base_err = e.what();
+        }
+        if (!base_err.empty()) {
+            gpu_done(nullptr);
+            return fail(std::string("GCam 6.3 alignment (base frame): ") + base_err);
+        }
+        if (s.bp63.ent.empty() || !s.bp63.ent[0].active) {
+            gpu_done(nullptr);
+            return fail("GCam 6.3 alignment: the frame is too small to align");
+        }
+    }
+    PS.lap("rob63s:shot:align63-base(wait)");
+    s.unb = D.alloc((size_t)std::max(1, s.uw * s.uh));
+    if (!s.unb) {
+        gpu_done(nullptr);
+        return fail("out of memory");
+    }
+    if (s.uw * s.uh > 0) std::memcpy(s.unb.cpu, unb.data(), (size_t)s.uw * s.uh);
+    if (!gpu_done(&w)) return fail("GPU: " + w);
+    PS.lap("rob63s:shot:base-guide(gpu, wait)");
     merge_tail((int)std::lround((double)s.W * (double)cfg.scale), (int)std::lround((double)s.H * (double)cfg.scale));
     PS.lap("rob63s:shot:merge-tail");
     std::fprintf(stderr, "[rob63s] %s\n", describe(s).c_str());

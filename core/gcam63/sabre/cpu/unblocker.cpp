@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include "../../../parallel.h"
 // Bit-exactness: IEEE float / double, no contraction of a*b+c (PC: -ffp-contract=off; Xcode: these pragmas).
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -47,35 +49,54 @@ void unblocker_core(const uint16_t *raw, int W, int H, const UnblockerParams &p,
     OH = (PH + T - 1) / T;
     const int ga_x = p.green_on_even ? 0 : 1, ga_y = 0;        // first green site in the quad
     const int gb_x = p.green_on_even ? 1 : 0, gb_y = 1;        // second green site
-    auto G = [&](int qx, int qy, int gx, int gy) {
-        const int X = 2 * mirror(qx, PW) + gx, Y = 2 * mirror(qy, PH) + gy;
-        return (long long)raw[(size_t)Y * W + X];
-    };
-    auto AG = [&](int qx, int qy) { return (int)((G(qx, qy, ga_x, ga_y) + G(qx, qy, gb_x, gb_y) + 1) >> 1); };
+    // Speed (same values): the mirrored quad indices are tabulated once instead of a modulo per read, the average
+    // green of a quad is computed once instead of three times, and rows / tile rows run on the thread pool. Every
+    // value is integer up to the per-tile score, which is computed per tile exactly as before, so the order in which
+    // the rows run changes nothing.
     // vertical then horizontal rounding-halving blur over quads -T-1 .. (O+1)*T
     const int qx0 = -T - 1, qy0 = -T - 1, QW = (OW + 2) * T + 2, QH = (OH + 2) * T + 2;
-    std::vector<int> vb((size_t)QW * QH);
-    for (int j = 0; j < QH; ++j)
+    std::vector<int> mxq((size_t)QW), myq((size_t)QH + 2);   // raw X / Y of the quad's (0,0) site
+    for (int i = 0; i < QW; ++i) mxq[(size_t)i] = 2 * mirror(qx0 + i, PW);
+    for (int j = 0; j < QH + 2; ++j) myq[(size_t)j] = 2 * mirror(qy0 - 1 + j, PH);
+    // AG (average green) of quads qy0-1 .. qy0+QH (rows), qx0 .. qx0+QW-1 (columns)
+    std::vector<int> ag((size_t)QW * (QH + 2));
+    hhsr::parallel_rows(QH + 2, 0, [&](int j) {
+        const uint16_t *ra = raw + (size_t)(myq[(size_t)j] + ga_y) * W + ga_x;
+        const uint16_t *rb = raw + (size_t)(myq[(size_t)j] + gb_y) * W + gb_x;
+        int *o = &ag[(size_t)j * QW];
         for (int i = 0; i < QW; ++i) {
-            const int qx = qx0 + i, qy = qy0 + j;
-            vb[(size_t)j * QW + i] = halve(halve(AG(qx, qy - 1), AG(qx, qy + 1)), AG(qx, qy));
+            const int X = mxq[(size_t)i];
+            o[i] = (int)(((long long)ra[X] + (long long)rb[X] + 1) >> 1);
         }
+    });
+    std::vector<int> vb((size_t)QW * QH);
+    hhsr::parallel_rows(QH, 0, [&](int j) {   // quad row qy = qy0 + j: AG rows qy - 1, qy + 1, qy = ag rows j, j + 2, j + 1
+        const int *up = &ag[(size_t)j * QW], *dn = &ag[(size_t)(j + 2) * QW], *md = &ag[(size_t)(j + 1) * QW];
+        int *o = &vb[(size_t)j * QW];
+        for (int i = 0; i < QW; ++i) o[i] = halve(halve(up[i], dn[i]), md[i]);
+    });
     auto VB = [&](int qx, int qy) { return vb[(size_t)(qy - qy0) * QW + (qx - qx0)]; };
     auto BL = [&](int qx, int qy) { return (long long)halve(halve(VB(qx - 1, qy), VB(qx + 1, qy)), VB(qx, qy)); };
     const int SW = OW + 2, SH = OH + 2;
     std::vector<int> score((size_t)SW * SH);
     const long long NA = 2LL * T * T, NB = (long long)T * T;
-    for (int ty = -1; ty <= OH; ++ty)
+    hhsr::parallel_rows(OH + 2, 0, [&](int tyi) {   // tile rows in parallel (each writes its own score row)
+        const int ty = tyi - 1;
         for (int tx = -1; tx <= OW; ++tx) {
             long long SA = 0, SA2 = 0, SB = 0, SB2 = 0;
-            for (int y = 0; y < T; ++y)
+            for (int y = 0; y < T; ++y) {
+                const int qy = ty * T + y;
+                const int Y = myq[(size_t)(qy - qy0 + 1)];
+                const uint16_t *r0 = raw + (size_t)Y * W, *r1 = raw + (size_t)(Y + 1) * W;
                 for (int x = 0; x < T; ++x) {
-                    const int qx = tx * T + x, qy = ty * T + y;
+                    const int qx = tx * T + x;
+                    const int X = mxq[(size_t)(qx - qx0)];
                     // window A reads the sites (1,0) and (0,1) of each quad whatever green_on_even says (GCam behaviour)
-                    const long long a = G(qx, qy, 1, 0), b = G(qx, qy, 0, 1), c = BL(qx, qy);
+                    const long long a = r0[X + 1], b = r1[X], c = BL(qx, qy);
                     SA += a + b; SA2 += a * a + b * b;
                     SB += c; SB2 += c * c;
                 }
+            }
             const long long varA = fdiv(NA * SA2 - SA * SA + NA * NA / 2, NA * NA);
             const long long varB = fdiv(NB * SB2 - SB * SB + NB * NB / 2, NB * NB);
             const long long meanA = fdiv(SA + NA / 2, NA);
@@ -92,6 +113,7 @@ void unblocker_core(const uint16_t *raw, int W, int H, const UnblockerParams &p,
             u = u > 0.0f ? u : 0.0f;
             score[(size_t)(ty + 1) * SW + (tx + 1)] = (int)(u * 255.0f);
         }
+    });
     out.assign((size_t)OW * OH, 0);
     auto SC = [&](int x, int y) { return score[(size_t)(y + 1) * SW + (x + 1)]; };
     for (int ty = 0; ty < OH; ++ty)
