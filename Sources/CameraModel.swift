@@ -1103,6 +1103,22 @@ final class CameraModel: NSObject, ObservableObject {
             sessionQueue.async { self.updateAstroTicker() }
         }
     }
+    /// Astrophotography at the camera's highest ISO (Settings > Night Sight > "Astro: Shoot at Max ISO", key
+    /// "astro_max_iso", default off; NOT RCam): every astro frame keeps the planned exposure time and frame count but is
+    /// captured at activeFormat.maxISO instead of the planned ISO (brighter frames, lower read noise, earlier clipping).
+    @Published var astroMaxISO: Bool = UserDefaults.standard.bool(forKey: "astro_max_iso") {
+        didSet { UserDefaults.standard.set(astroMaxISO, forKey: "astro_max_iso") }
+    }
+    /// Astrophotography total capture time (Settings > Night Sight > "Astro: Total time", key "astro_total_seconds";
+    /// NOT RCam): 0 = Auto (Google's tripod plan decides, up to 4 min); else the frames keep the planned exposure and
+    /// their number is this time / that exposure (at least 2).
+    @Published var astroTotalSeconds: Int = {
+        let v = UserDefaults.standard.integer(forKey: "astro_total_seconds")
+        return CameraModel.astroTotalChoices.contains(v) ? v : 0
+    }() {
+        didSet { UserDefaults.standard.set(astroTotalSeconds, forKey: "astro_total_seconds") }
+    }
+    static let astroTotalChoices = [0, 15, 30, 60, 120, 180, 240]
     /// Low Light noise reduction (Settings > Low Light, key "lowlight_nr", default 0.05; NOT RCam): RCam's luma and
     /// chroma denoisers in the Low Light / astro finishing see the noise x this (1 = Google's own denoise, 0 = off).
     /// Read by the bridge when a Low Light shot is finished (SRBridge LowLightNR).
@@ -3921,8 +3937,25 @@ extension CameraModel {
             abortBurst("Night Sight: \(why)")
             return
         }
-        nightPlan = frames
         nightPlanNote = (plan["note"] as? String) ?? ""
+        if nightAstro && UserDefaults.standard.bool(forKey: "astro_max_iso"), let d = device {
+            // Settings > Astro: Shoot at Max ISO: the planned exposures and frame count, every frame at the highest ISO
+            let maxISO = d.activeFormat.maxISO
+            if maxISO > 0 {
+                let planned = frames.first?.iso ?? 0
+                frames = frames.map { (exposure: $0.exposure, iso: maxISO) }
+                nightPlanNote += String(format: " \u{00B7} max ISO %.0f (planned %.0f)", maxISO, planned)
+            }
+        }
+        let astroTotal = UserDefaults.standard.integer(forKey: "astro_total_seconds")
+        if nightAstro, astroTotal > 0, CameraModel.astroTotalChoices.contains(astroTotal), let f0 = frames.first, f0.exposure > 0 {
+            // Settings > Astro: Total time: the planned exposure per frame, as many frames as fit in the chosen time
+            let count = max(2, Int((Double(astroTotal) / f0.exposure).rounded()))
+            let planned = frames.count
+            frames = Array(repeating: f0, count: count)
+            nightPlanNote += String(format: " \u{00B7} total time %d s: %d frames (planned %d)", astroTotal, count, planned)
+        }
+        nightPlan = frames
         CrashLog.breadcrumb(nightPlanNote)
         currentBurstTotal = frames.count
         capturesRequested = 0

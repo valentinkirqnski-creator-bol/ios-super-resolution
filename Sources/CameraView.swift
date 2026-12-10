@@ -1392,6 +1392,19 @@ struct CameraView: View {
             Toggle("Astrophotography", isOn: $cam.astroMode)
             Text("Forces Google Camera 8.4's astrophotography on (turns Night Sight on): while this is on, EVERY shot is an astro shot, handheld or on a tripod, dark or bright (the viewfinder shows \"Astro on\"). Google Camera itself only takes one after about 2 seconds steady on a tripod in a dark scene; that gate is skipped here, so use a tripod or a steady surface. Google's tripod plan, with one change: Google limits each frame to 1/3 s, here frames are as long as this camera allows (1 s on iPhone 15) and the total exposure Google's plan wants is taken as more frames, up to 4 minutes, merged one by one as they arrive. A countdown shows the frames and time left; Cancel keeps the frames merged so far. The finishing adds Google's sky processing (sky segmentation, sky darkening, sky denoising). Needs the imported Google Camera 8.4 library.")
                 .font(.footnote).foregroundColor(.secondary)
+            Picker("Astro: Total time", selection: $cam.astroTotalSeconds) {
+                ForEach(CameraModel.astroTotalChoices, id: \.self) { s in
+                    Text(s == 0 ? "Auto" : (s < 60 ? "\(s) s" : "\(s / 60) min")).tag(s)
+                }
+            }
+            .pickerStyle(.menu)
+            .disabled(!cam.astroMode)
+            Text("How long an astro shot captures. Auto: Google's tripod plan decides (up to 4 minutes). A fixed time keeps the exposure of each frame Google's plan chose and takes as many frames as fit in that time. Cancel still stops early and keeps what was merged.")
+                .font(.footnote).foregroundColor(.secondary)
+            Toggle("Astro: Shoot at Max ISO", isOn: $cam.astroMaxISO)
+                .disabled(!cam.astroMode)
+            Text("Astrophotography only: every astro frame is captured at this camera's highest ISO instead of the ISO Google's plan chose. The exposure time of each frame and the number of frames stay as planned, so each frame is brighter and the sensor's read noise matters less (Google's plan keeps astro frames at a low ISO, which on an iPhone leaves a dark, noisy RAW); stars and bright lights clip sooner. Best under a dark sky.")
+                .font(.footnote).foregroundColor(.secondary)
             Picker("Night Sight Finishing", selection: $cam.lowLightFinishing) {
                 ForEach(LowLightFinishing.allCases) { f in Text(f.label).tag(f) }
             }
