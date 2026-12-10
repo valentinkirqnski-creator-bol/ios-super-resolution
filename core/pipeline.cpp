@@ -2,6 +2,7 @@
 #include "stages.h"
 #include "dng_writer.h"
 #include "snr_tuning.h"
+#include "parallel.h"
 #include <vector>
 #include <fstream>
 #include <algorithm>
@@ -38,15 +39,22 @@ bool write_robustness_mask_pgm(const Image& acc_rob, int n_comp_frames,
     std::ofstream out(path, std::ios::binary);
     if (!out) return false;
     out << "P5\n" << out_w << " " << out_h << "\n255\n";
-    for (int y = 0; y < out_h; ++y) {
+    // Speed (same bytes): the source columns are tabulated once, rows are converted on the thread pool into one buffer
+    // and written with a single call (it was one put() per pixel).
+    std::vector<int> sxs((size_t)out_w);
+    for (int x = 0; x < out_w; ++x) sxs[(size_t)x] = std::min(acc_rob.w - 1, (int)((int64_t)x * acc_rob.w / out_w));
+    std::vector<unsigned char> buf((size_t)out_w * (size_t)out_h);
+    parallel_rows(out_h, 0, [&](int y) {
         const int sy = std::min(acc_rob.h - 1, (int)((int64_t)y * acc_rob.h / out_h));
+        unsigned char* o = &buf[(size_t)y * (size_t)out_w];
         for (int x = 0; x < out_w; ++x) {
-            const int sx = std::min(acc_rob.w - 1, (int)((int64_t)x * acc_rob.w / out_w));
+            const int sx = sxs[(size_t)x];
             // Mean robustness in [0,1] → 8-bit (white = fully trusted)
             f32 v = clampf(acc_rob.at(sy, sx) * inv_n, 0.f, 1.f);
-            out.put((char)(unsigned char)(v * 255.f + 0.5f));
+            o[x] = (unsigned char)(v * 255.f + 0.5f);
         }
-    }
+    });
+    out.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)buf.size());
     return (bool)out;
 }
 

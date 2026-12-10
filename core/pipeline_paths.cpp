@@ -2061,6 +2061,21 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         traj_ready = !traj.flow.empty();
     }
 
+    // Speed (same values), GCam 6.3 Alignment (exact): the aligner of the NEXT comparison frame runs on the decode-prefetch
+    // thread right after its decode, so it overlaps this frame's robustness, kernels and merge upload (mostly GPU waits)
+    // instead of running after them. rob63s::align_frame reads only the shot's base pyramid / layout (fixed after the
+    // reference stage) and the frame's own sensor values, so its flow is the same whichever thread runs it and when.
+    // Only frames whose decode kept the sensor values (Image::dn) are pre-aligned; the others are aligned in the loop as
+    // before (on Apple they may need the GPU slice of the frame being analysed). The first comparison frame's decode is
+    // launched before the shot exists, so it is aligned in the loop.
+    struct PreAlign63 {
+        int k = -1;
+        bool done = false, ok = false;
+        FlowField flow;
+        std::string why;
+        double ms = 0.0;
+    };
+    std::shared_ptr<PreAlign63> pre63_next, pre63_cur;
     // pref_k / pref_fut are declared above: the first comparison decode is
     // already in flight, launched before the reference analysis began.
     std::future<bool> spill_fut;
@@ -2145,6 +2160,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         const double t_decode = prof_now_ms();
         if (pref_k == k && pref_fut.valid()) {
             comp = pref_fut.get();
+            pre63_cur = std::move(pre63_next);   // the prefetch thread's pre-alignment of this frame (or none)
+            pre63_next.reset();
             pref_k = -1;
             // Stall only. Near-zero here means the prefetch fully hid the decode.
             prof_add_cpu("comp:decode-wait(prefetched)", prof_now_ms() - t_decode);
@@ -2176,9 +2193,27 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             const double t_pf = prof_now_ms();
             const int nk = comp_indices[(size_t)pos + 1u];
             pref_k = nk;
-            pref_fut = std::async(std::launch::async, [&, nk]() {
+            std::shared_ptr<PreAlign63> pa;
+            int njit = pos + 2;   // the frame's GCam 8.4 grid jitter index: its position among the comparison frames + 1
+            bool pre_ok = a63 && ref_stats.rob63s != nullptr;
+#if !defined(__APPLE__)
+            if (std::getenv("ROB63S_INJECT_DIR")) pre_ok = false;
+            if (std::getenv("ROB63S_JITTER0")) njit = 0;
+            if (std::getenv("ROB63S_NO_PREALIGN")) pre_ok = false;   // PC: the loop-only order, for comparison
+#endif
+            if (pre_ok) {
+                pa = std::make_shared<PreAlign63>();
+                pa->k = nk;
+            }
+            pre63_next = pa;
+            pref_fut = std::async(std::launch::async, [&, nk, pa, njit]() {
                 worker_qos();
-                return loader(nk, work, false, ref_h, ref_w);
+                Image im = loader(nk, work, false, ref_h, ref_w);
+                if (pa && im.h > 0 && im.dn && im.dn->size() == (size_t)im.h * (size_t)im.w) {
+                    pa->ok = rob63s::align_frame(im, *ref_stats.rob63s, work, pa->flow, &pa->why, &pa->ms, njit);
+                    pa->done = true;
+                }
+                return im;
             });
             prof_add_cpu("comp:prefetch-launch", prof_now_ms() - t_pf);
         }
@@ -2398,7 +2433,16 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
 #if !defined(__APPLE__)
                 if (std::getenv("ROB63S_JITTER0")) jitter_index = 0;
 #endif
-                a_ok = rob63s::align_frame(*asrc, *ref_stats.rob63s, work, flow, &awhy, &a_ms, jitter_index);
+                if (pre63_cur && pre63_cur->k == k && pre63_cur->done) {   // aligned on the prefetch thread
+                    a_ok = pre63_cur->ok;
+                    flow = std::move(pre63_cur->flow);
+                    awhy = pre63_cur->why;
+                    a_ms = pre63_cur->ms;
+                    prof_add_cpu("comp:align63(prefetched)", 1.0);
+                } else {
+                    a_ok = rob63s::align_frame(*asrc, *ref_stats.rob63s, work, flow, &awhy, &a_ms, jitter_index);
+                }
+                pre63_cur.reset();
             }
             if (!a_ok) {
                 report("Error: GCam 6.3 Alignment failed on frame " + std::to_string(k + 1) + ": " +
