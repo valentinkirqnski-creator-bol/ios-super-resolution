@@ -24,6 +24,7 @@
 #include "core/gcam84/fz84_finish.h"
 #include "core/gcam84/sabre/sabre84_libimport.h"
 #include "core/rob63s/rob63s.h"
+#include "core/night/night_plan.h"
 
 using namespace hhsr;
 
@@ -2037,6 +2038,37 @@ static void RunGcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     g_capture_meta_path = outPath.UTF8String;
     if (previewOut) *previewOut = UIImageFromPreview(preview);
     return YES;
+}
+
++ (NSDictionary<NSString *, id> *)planNightShot:(NSDictionary<NSString *, NSNumber *> *)input
+                                            why:(NSString * _Nullable * _Nullable)why {
+    auto num = [&](NSString* k, double d) -> double {
+        NSNumber* n = input[k];
+        return [n isKindOfClass:[NSNumber class]] ? n.doubleValue : d;
+    };
+    nightmode::Metering m;
+    m.exposure_s = num(@"exposure_s", 0);
+    m.iso = (float)num(@"iso", 0);
+    m.target_offset_ev = (float)num(@"target_offset_ev", 0);
+    nightmode::Device d;
+    d.min_exposure_s = num(@"min_exposure_s", 0);
+    d.max_exposure_s = num(@"max_exposure_s", 0);
+    d.min_iso = (float)num(@"min_iso", 0);
+    d.max_iso = (float)num(@"max_iso", 0);
+    d.focal_px = (float)num(@"focal_px", 0);
+    const nightmode::Shot s = nightmode::plan_shot(m, d, (float)num(@"gyro_rad_s", -1));
+    if (!s.ok || s.frames < 1) {
+        if (why) *why = [NSString stringWithUTF8String:(s.why.empty() ? "no plan" : s.why.c_str())];
+        return nil;
+    }
+    return @{
+        @"frames": @(s.frames),
+        @"exposure_s": @(s.exposure_s),
+        @"iso": @(s.iso),
+        @"tet_ms": @(s.tet_ms),
+        @"clamped": @(s.clamped),
+        @"note": [NSString stringWithUTF8String:s.note.c_str()] ?: @"",
+    };
 }
 
 + (BOOL)processRawFrameStream:(NSInteger)plannedFrames

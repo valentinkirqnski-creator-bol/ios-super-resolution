@@ -5,6 +5,7 @@ import SwiftUI
 import Combine
 import ImageIO
 import AudioToolbox
+import CoreMotion
 
 /// Final save format after SR (DNG always produced; JPG is a tone-mapped export).
 enum ExportFormat: String, CaseIterable, Identifiable, Codable {
@@ -530,7 +531,10 @@ final class CameraModel: NSObject, ObservableObject {
     /// merged with the burst algorithm while it runs; a second tap stops it early and saves what was captured.
     /// Persisted; default off.
     @Published var astroEnabled: Bool = UserDefaults.standard.bool(forKey: "AstroMode") {
-        didSet { UserDefaults.standard.set(astroEnabled, forKey: "AstroMode") }
+        didSet {
+            UserDefaults.standard.set(astroEnabled, forKey: "AstroMode")
+            if astroEnabled && nightEnabled { nightEnabled = false }
+        }
     }
     /// Total capture time of an astro shot, in seconds (Settings). Persisted; default 1 minute.
     @Published var astroTotalSeconds: Int = {
@@ -540,6 +544,10 @@ final class CameraModel: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(astroTotalSeconds, forKey: "AstroTotalSeconds") }
     }
     static let astroTotalChoices = [15, 30, 60, 120, 180, 240]
+    /// Optical image stabilization during astro shots (Settings). Persisted; default ON.
+    @Published var astroOIS: Bool = UserDefaults.standard.object(forKey: "AstroOIS") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(astroOIS, forKey: "AstroOIS") }
+    }
     /// Upper bound on the frames one astro shot asks the merge for (short exposures in bright scenes).
     static let astroMaxFrames = 600
     /// True from the astro shutter press until the capture ends: the shutter shows the progress ring and the X.
@@ -558,6 +566,12 @@ final class CameraModel: NSObject, ObservableObject {
     private var astroStopRequested = false
     private var astroDeadline = Date.distantPast
     private var astroExposure: Double = 0
+    private var astroISO: Float = 0
+    /// Lens stabilization requested for this shot's frames (taken as RAW brackets, see astroScheduleNext).
+    private var astroOISOn = false
+    /// Frames in the request being exposed (a bracket can hold several) and frames the camera reported OIS active for.
+    private var astroInFlight = 1
+    private var astroOISActive = 0
     private var astroRequested = 0
     private var astroPlanned = 0
     private var astroCaptureFailed = false
@@ -567,6 +581,43 @@ final class CameraModel: NSObject, ObservableObject {
     private var astroDelivered = 0
     private var astroAsked = 0
     private var astroEnded = false
+
+    // MARK: Night mode
+
+    /// Night mode: the shutter takes a night shot planned like Google Camera's Night Sight (core/night/night_plan.h:
+    /// its planner picks the frame count, the exposure time and the ISO from the camera's metering and the gyro),
+    /// the frames merged at 1x with the burst algorithm as they arrive (the astro capture machinery). Persisted;
+    /// default off. Night mode and Astrophotography exclude each other.
+    @Published var nightEnabled: Bool = UserDefaults.standard.bool(forKey: "NightMode") {
+        didSet {
+            UserDefaults.standard.set(nightEnabled, forKey: "NightMode")
+            if nightEnabled && astroEnabled { astroEnabled = false }
+            updateNightMotion()
+        }
+    }
+    /// Optical image stabilization during Night mode shots (Settings). Persisted; default ON.
+    @Published var nightOIS: Bool = UserDefaults.standard.object(forKey: "NightOIS") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(nightOIS, forKey: "NightOIS") }
+    }
+    /// True from the Night mode shutter press until the capture ends: the viewfinder shows the progress ring
+    /// (astroProgress) and "Hold still".
+    @Published var nightActive = false
+    /// The running stream capture is a Night mode shot (set before the capture starts, read by its callbacks).
+    private var streamIsNight = false
+    // Main-thread state of the Night mode progress ring.
+    private var nightPlannedUI = 0
+    private var nightFrameSecondsUI: Double = 0.3
+    private var nightLastFrameDate: Date?
+    // Gyro (device motion, bias-corrected): the planner's motion input = mean angular speed over the last 0.5 s.
+    private let nightMotion = CMMotionManager()
+    private let nightMotionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        q.name = "night.motion"
+        return q
+    }()
+    private let nightMotionLock = NSLock()
+    private var nightGyroSamples: [(t: TimeInterval, w: Double)] = []
 
     @Published var zslBufferReady = 0
     @Published var tuningParams: TuningParams = {
@@ -847,6 +898,7 @@ final class CameraModel: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(subjectAreaDidChange),
             name: .AVCaptureDeviceSubjectAreaDidChange, object: nil)
+        updateNightMotion()
     }
 
     deinit {
@@ -908,10 +960,10 @@ final class CameraModel: NSObject, ObservableObject {
     func setAppActive(_ active: Bool) {
         sessionQueue.async {
             self.isAppActive = active
-            // Leaving the app during an astro shot ends the capture; what was taken is merged and saved.
+            // Leaving the app during an astro / Night mode shot ends the capture; what was taken is merged and saved.
             if !active && self.astroRunning {
                 self.astroStopRequested = true
-                self.sessionQueue.asyncAfter(deadline: .now() + self.astroExposure + 3.0) {
+                self.sessionQueue.asyncAfter(deadline: .now() + self.astroStopWait) {
                     if self.astroRunning { self.astroEndCapture() }
                 }
             }
@@ -1985,6 +2037,7 @@ final class CameraModel: NSObject, ObservableObject {
         isCapturing = true
         isProcessing = false
         progress = 0
+        streamIsNight = false
         astroActive = true
         astroProgress = 0
         astroRemaining = Int(total)
@@ -1998,6 +2051,7 @@ final class CameraModel: NSObject, ObservableObject {
         let manualISO: Float? = isoIsAuto ? nil : isoValue
         let tuning = makeTuningDict()
         let saveMask = tuningParams.robustness_save_mask
+        let ois = astroOIS
 
         sessionQueue.async(qos: .userInteractive) {
             self.pipelineBusy = true
@@ -2030,71 +2084,201 @@ final class CameraModel: NSObject, ObservableObject {
             e = min(maxS, max(minS, min(e, total)))
             let iso = Float(min(maxISO, max(minISO, manualISO.map { Double($0) } ?? (tet / e))))
             let planned = min(Self.astroMaxFrames, max(2, Int((total / e).rounded(.up)) + 1))
+            self.streamCaptureBegin(device: d, dir: dir, exposure: e, iso: iso, planned: planned,
+                                    timeLimit: total, ois: ois, tuning: tuning, saveMask: saveMask)
+        }
+    }
 
-            self.astroCond.lock()
-            self.astroFrames.removeAll()
-            self.astroDelivered = 0
-            self.astroAsked = 0
-            self.astroEnded = false
-            self.astroCond.unlock()
-            self.astroStopRequested = false
-            self.astroCaptureFailed = false
-            self.astroRequested = 0
-            self.astroPlanned = planned
-            self.astroExposure = e
-            self.captureKind = .astro
-            self.astroRunning = true
+    /// sessionQueue: the start shared by astro and Night mode shots. Locks focus, white balance and the exposure
+    /// (`exposure` s at `iso`), then requests `planned` frames one after the other (ending early once `timeLimit`
+    /// seconds have passed, when given) while the merge (runAstroMerge) takes them as they arrive.
+    /// Both modes merge at 1x (native RAW resolution), whatever the 12MP / 48MP selection or a crop zoom: the
+    /// extra frames of a long / night exposure buy noise, not resolution.
+    /// `ois`: optical image stabilization for the frames (when the camera supports it in bracketed captures).
+    private func streamCaptureBegin(device d: AVCaptureDevice, dir: URL, exposure e: Double, iso: Float, planned: Int,
+                                    timeLimit: Double?, ois: Bool, tuning: [String: NSNumber], saveMask: Bool) {
+        astroCond.lock()
+        astroFrames.removeAll()
+        astroDelivered = 0
+        astroAsked = 0
+        astroEnded = false
+        astroCond.unlock()
+        astroStopRequested = false
+        astroCaptureFailed = false
+        astroRequested = 0
+        astroPlanned = planned
+        astroExposure = e
+        astroISO = iso
+        astroOISOn = ois && photoOutput.isLensStabilizationDuringBracketedCaptureSupported
+        astroInFlight = 1
+        astroOISActive = 0
+        if ois && !astroOISOn { NSLog("OIS: lens stabilization in bracketed captures not supported on this camera") }
+        captureKind = .astro
+        astroRunning = true
 
-            // Astro always merges at 1x (native RAW resolution), whatever the 12MP / 48MP selection or a crop zoom:
-            // long exposures of a still scene gain noise, not resolution, from the extra frames.
-            let cropZoom = Float(max(1, self.activeCropZoom))
-            let scale: Float = 1.0
-            let outURL = dir.appendingPathComponent("handheld_sr_x1.dng")
+        let cropZoom = Float(max(1, activeCropZoom))
+        let scale: Float = 1.0
+        let outURL = dir.appendingPathComponent("handheld_sr_x1.dng")
 
-            // One-shot: the exposure callback and its fallback both land here (sessionQueue).
-            var started = false
-            let begin: () -> Void = {
-                if started { return }
-                started = true
-                let now = Date()
-                self.astroDeadline = now.addingTimeInterval(total)
-                DispatchQueue.main.async { self.astroStartTicker(at: now) }
-                self.processingQueue.async {
-                    self.runAstroMerge(planned: planned, outURL: outURL, scale: scale, cropZoom: cropZoom,
-                                       tuning: tuning, saveMask: saveMask, burstDir: dir)
-                }
-                self.astroScheduleNext()
+        // One-shot: the exposure callback and its fallback both land here (sessionQueue).
+        var started = false
+        let begin: () -> Void = {
+            if started { return }
+            started = true
+            let now = Date()
+            self.astroDeadline = timeLimit.map { now.addingTimeInterval($0) } ?? .distantFuture
+            DispatchQueue.main.async { self.astroStartTicker(at: now) }
+            self.processingQueue.async {
+                self.runAstroMerge(planned: planned, outURL: outURL, scale: scale, cropZoom: cropZoom,
+                                   tuning: tuning, saveMask: saveMask, burstDir: dir)
             }
-            guard (try? d.lockForConfiguration()) != nil else {
-                begin()
+            self.astroScheduleNext()
+        }
+        guard (try? d.lockForConfiguration()) != nil else {
+            begin()
+            return
+        }
+        if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
+        if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
+        if d.isExposureModeSupported(.custom) {
+            d.setExposureModeCustom(duration: CMTimeMakeWithSeconds(e, preferredTimescale: 1_000_000_000),
+                                    iso: iso) { [weak self] _ in
+                self?.sessionQueue.async { begin() }
+            }
+            // Same reason as lockForBurst: never start in the middle of the exposure change.
+            sessionQueue.asyncAfter(deadline: .now() + 2.0 + 2.0 * e) { begin() }
+        } else {
+            if d.isExposureModeSupported(.locked) { d.exposureMode = .locked }
+            sessionQueue.async { begin() }
+        }
+        d.unlockForConfiguration()
+    }
+
+    // MARK: - Night mode
+
+    /// Starts a Night mode shot: the camera's metering (its auto exposure's exposure x ISO and target offset) and
+    /// the gyro go to the Night Sight planner (SRBridge.planNightShot), which returns the frame count and the
+    /// per-frame exposure / ISO; the frames are captured at that locked exposure and merged at 1x as they arrive.
+    /// The viewfinder shows the progress ring and "Hold still" until the last frame is in.
+    func captureNight() {
+        guard !isBusy else { return }
+        flushPendingLensSwitch()
+        playShutterSound()
+        isBusy = true
+        isCapturing = true
+        isProcessing = false
+        progress = 0
+        streamIsNight = true
+        nightActive = true
+        astroProgress = 0
+        astroFramesTaken = 0
+        astroStartDate = nil
+        nightLastFrameDate = nil
+        statusText = ""
+        UIApplication.shared.isIdleTimerDisabled = true
+        let tuning = makeTuningDict()
+        let saveMask = tuningParams.robustness_save_mask
+        let gyro = nightGyroSpeed()
+        let ois = nightOIS
+
+        sessionQueue.async(qos: .userInteractive) {
+            self.pipelineBusy = true
+            self.pauseZSLForProcessing()
+            if self.cachedRawPixelFormat == nil {
+                self.cachedRawPixelFormat = self.photoOutput.availableRawPhotoPixelFormatTypes.first
+            }
+            guard self.cachedRawPixelFormat != nil, let d = self.device else {
+                self.astroAbortBeforeStart("RAW capture not supported on this camera")
                 return
             }
-            if d.isFocusModeSupported(.locked) { d.focusMode = .locked }
-            if d.isWhiteBalanceModeSupported(.locked) { d.whiteBalanceMode = .locked }
-            if d.isExposureModeSupported(.custom) {
-                d.setExposureModeCustom(duration: CMTimeMakeWithSeconds(e, preferredTimescale: 1_000_000_000),
-                                        iso: iso) { [weak self] _ in
-                    self?.sessionQueue.async { begin() }
-                }
-                // Same reason as lockForBurst: never start in the middle of the exposure change.
-                self.sessionQueue.asyncAfter(deadline: .now() + 2.0 + 2.0 * e) { begin() }
-            } else {
-                if d.isExposureModeSupported(.locked) { d.exposureMode = .locked }
-                self.sessionQueue.async { begin() }
+            // Metering: what the auto exposure is doing right now (before the exposure is locked for the shot).
+            let fov = Double(d.activeFormat.videoFieldOfView) * .pi / 180.0
+            let focalPx = fov > 0.01 && fov < 3.1 ? 2016.0 / tan(fov / 2.0) : 0.0
+            let input: [String: NSNumber] = [
+                "exposure_s": NSNumber(value: CMTimeGetSeconds(d.exposureDuration)),
+                "iso": NSNumber(value: d.iso),
+                "target_offset_ev": NSNumber(value: d.exposureTargetOffset),
+                "min_exposure_s": NSNumber(value: CMTimeGetSeconds(d.activeFormat.minExposureDuration)),
+                "max_exposure_s": NSNumber(value: CMTimeGetSeconds(d.activeFormat.maxExposureDuration)),
+                "min_iso": NSNumber(value: d.activeFormat.minISO),
+                "max_iso": NSNumber(value: d.activeFormat.maxISO),
+                "focal_px": NSNumber(value: focalPx),
+                "gyro_rad_s": NSNumber(value: gyro),
+            ]
+            var why: NSString?
+            guard let plan = SRBridge.planNightShot(input, why: &why),
+                  let n = (plan["frames"] as? NSNumber)?.intValue, n >= 1,
+                  let e = (plan["exposure_s"] as? NSNumber)?.doubleValue, e > 0,
+                  let iso = (plan["iso"] as? NSNumber)?.floatValue, iso > 0 else {
+                self.astroAbortBeforeStart("Night mode: " + ((why as String?) ?? "no plan"))
+                return
             }
-            d.unlockForConfiguration()
+            if let note = plan["note"] as? String { NSLog("%@", note) }
+            self.ensureReadyBurstDir()
+            guard let dir = self.readyBurstDir else {
+                self.astroAbortBeforeStart("Could not create capture folder")
+                return
+            }
+            self.burstDir = dir
+            self.readyBurstDir = nil
+            self.capturedRawFrames.removeAll()
+            self.capturedDNGs.removeAll()
+            // The merge needs 2 frames; the planner asks for at least 6.
+            let planned = max(2, n)
+            DispatchQueue.main.async {
+                self.nightPlannedUI = planned
+                self.nightFrameSecondsUI = max(0.05, e + 0.1)
+            }
+            self.streamCaptureBegin(device: d, dir: dir, exposure: e, iso: iso, planned: planned,
+                                    timeLimit: nil, ois: ois, tuning: tuning, saveMask: saveMask)
         }
+    }
+
+    /// Starts / stops the gyro with the Night mode toggle.
+    private func updateNightMotion() {
+        if nightEnabled {
+            guard nightMotion.isDeviceMotionAvailable, !nightMotion.isDeviceMotionActive else { return }
+            nightMotion.deviceMotionUpdateInterval = 1.0 / 50.0
+            nightMotion.startDeviceMotionUpdates(to: nightMotionQueue) { [weak self] m, _ in
+                guard let self, let m else { return }
+                let r = m.rotationRate
+                let w = (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot()
+                self.nightMotionLock.lock()
+                self.nightGyroSamples.append((t: m.timestamp, w: w))
+                let cutoff = m.timestamp - 0.5
+                if let k = self.nightGyroSamples.firstIndex(where: { $0.t >= cutoff }), k > 0 {
+                    self.nightGyroSamples.removeFirst(k)
+                }
+                self.nightMotionLock.unlock()
+            }
+        } else {
+            if nightMotion.isDeviceMotionActive { nightMotion.stopDeviceMotionUpdates() }
+            nightMotionLock.lock()
+            nightGyroSamples.removeAll()
+            nightMotionLock.unlock()
+        }
+    }
+
+    /// Mean angular speed (rad/s) over the last 0.5 s; -1 when the gyro has no recent samples (the planner then
+    /// uses its schedule without motion information).
+    private func nightGyroSpeed() -> Float {
+        nightMotionLock.lock()
+        defer { nightMotionLock.unlock() }
+        guard let last = nightGyroSamples.last,
+              ProcessInfo.processInfo.systemUptime - last.t < 0.5 else { return -1 }
+        let sum = nightGyroSamples.reduce(0.0) { $0 + $1.w }
+        return Float(sum / Double(nightGyroSamples.count))
     }
 
     /// Second shutter tap during an astro shot: no new frames; the one being exposed finishes, then everything
     /// captured so far is merged and saved.
     func stopAstro() {
-        guard astroActive else { return }
+        guard astroActive || nightActive else { return }
         sessionQueue.async {
             guard self.astroRunning else { return }
             self.astroStopRequested = true
             // Normally the frame in flight ends the capture (didFinishCaptureFor); this covers a lost callback.
-            let wait = self.astroExposure + 3.0
+            let wait = self.astroStopWait
             self.sessionQueue.asyncAfter(deadline: .now() + wait) {
                 if self.astroRunning && self.astroStopRequested { self.astroEndCapture() }
             }
@@ -2124,7 +2308,36 @@ final class CameraModel: NSObject, ObservableObject {
             astroEndCapture()
             return
         }
+        if astroOISOn {
+            // OIS: iOS turns lens stabilization on explicitly only for a BRACKETED capture, so the frames are taken
+            // as RAW brackets, every element at exactly the shot's locked exposure and ISO, with
+            // isLensStabilizationEnabled. Several frames per bracket (up to maxBracketedCapturePhotoCount, the
+            // planned count and the time left) keep the gaps between frames short; each photo still arrives through
+            // didFinishProcessingPhoto and the next request starts from didFinishCaptureFor.
+            var n = max(1, min(photoOutput.maxBracketedCapturePhotoCount, astroPlanned - astroRequested))
+            let left = astroDeadline.timeIntervalSinceNow
+            if left < 1e6 { n = max(1, min(n, Int(((left + 0.5 * astroExposure) / max(astroExposure, 1e-3)).rounded(.down)))) }
+            let items: [AVCaptureBracketedStillImageSettings] = (0..<n).map { _ in
+                AVCaptureManualExposureBracketedStillImageSettings.manualExposureSettings(
+                    exposureDuration: CMTimeMakeWithSeconds(astroExposure, preferredTimescale: 1_000_000_000),
+                    iso: astroISO)
+            }
+            let bracket = AVCapturePhotoBracketSettings(rawPixelFormatType: rawFormat,
+                                                        processedFormat: nil,
+                                                        bracketedSettings: items)
+            bracket.isLensStabilizationEnabled = true
+            bracket.flashMode = .off
+            bracket.photoQualityPrioritization = .speed
+            bracket.isAutoStillImageStabilizationEnabled = false
+            applyRawCaptureLimits(to: bracket)
+            applyShutterSoundSuppression(to: bracket)
+            astroRequested += n
+            astroInFlight = n
+            photoOutput.capturePhoto(with: bracket, delegate: self)
+            return
+        }
         astroRequested += 1
+        astroInFlight = 1
         let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
         settings.flashMode = .off
         settings.photoQualityPrioritization = .speed
@@ -2134,6 +2347,9 @@ final class CameraModel: NSObject, ObservableObject {
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
+    /// How long a forced end waits for the request being exposed (all of its frames) before giving up on it.
+    private var astroStopWait: Double { astroExposure * Double(max(1, astroInFlight)) + 3.0 }
+
     /// sessionQueue: the capture is over (time up, stopped, or a capture error). The merge gets every frame
     /// delivered so far and nil for the rest.
     private func astroEndCapture() {
@@ -2142,10 +2358,12 @@ final class CameraModel: NSObject, ObservableObject {
         astroCond.lock()
         let taken = astroDelivered
         astroCond.unlock()
+        if astroOISOn { NSLog("OIS active on %d/%d frames", astroOISActive, taken) }
         // UI first, so anything the merge thread posts after seeing astroEnded comes later on the main queue.
         DispatchQueue.main.async {
             self.astroStopTicker()
             self.astroActive = false
+            self.nightActive = false
             self.isCapturing = false
             self.isProcessing = true
             self.statusText = taken >= 2 ? "Merging \(taken) frames…" : ""
@@ -2163,6 +2381,7 @@ final class CameraModel: NSObject, ObservableObject {
         DispatchQueue.main.async {
             self.astroStopTicker()
             self.astroActive = false
+            self.nightActive = false
             self.isBusy = false
             self.isCapturing = false
             self.isProcessing = false
@@ -2181,6 +2400,7 @@ final class CameraModel: NSObject, ObservableObject {
         let idx = astroDelivered
         let ended = astroEnded
         astroCond.unlock()
+        if photo.lensStabilizationStatus == .active { sessionQueue.async { self.astroOISActive += 1 } }
         if ended { return }   // a frame after a forced end: the merge has already been told there are no more
         let url = dir.appendingPathComponent("astro_\(idx).raw16")
         let frame = autoreleasepool { rawFrameDictionary(from: photo, writingTo: url) }
@@ -2199,7 +2419,10 @@ final class CameraModel: NSObject, ObservableObject {
         astroDelivered = idx + 1
         astroCond.broadcast()
         astroCond.unlock()
-        DispatchQueue.main.async { self.astroFramesTaken = idx + 1 }
+        DispatchQueue.main.async {
+            self.astroFramesTaken = idx + 1
+            self.nightLastFrameDate = Date()
+        }
     }
 
     /// The merge's frame provider (worker threads): blocks until frame `idx` is captured; nil once the capture
@@ -2244,7 +2467,7 @@ final class CameraModel: NSObject, ObservableObject {
         sessionQueue.async {
             if self.astroRunning {
                 self.astroStopRequested = true
-                let wait = self.astroExposure + 3.0
+                let wait = self.astroStopWait
                 self.sessionQueue.asyncAfter(deadline: .now() + wait) {
                     if self.astroRunning { self.astroEndCapture() }
                 }
@@ -2266,23 +2489,33 @@ final class CameraModel: NSObject, ObservableObject {
         } else {
             removeBurstDir(burstDir)
             self.burstDir = nil
+            let mode = streamIsNight ? "Night mode" : "Astrophotography"
             finish(success: false,
-                   message: taken < 2 ? "Astrophotography: stopped before 2 frames were captured"
-                                      : (lastPipelineError.isEmpty ? "Astrophotography merge failed" : lastPipelineError))
+                   message: taken < 2 ? "\(mode): stopped before 2 frames were captured"
+                                      : (lastPipelineError.isEmpty ? "\(mode) merge failed" : lastPipelineError))
         }
     }
 
     private func astroStartTicker(at start: Date) {
-        guard astroActive else { return }
+        guard astroActive || nightActive else { return }
         astroStartDate = start
         astroTicker?.invalidate()
-        astroTicker = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        astroTicker = Timer.scheduledTimer(withTimeInterval: nightActive ? 0.1 : 0.25, repeats: true) { [weak self] _ in
             self?.astroTick()
         }
         astroTick()
     }
 
     private func astroTick() {
+        if nightActive {
+            // Night mode: the frames captured plus the running frame's share (at most 90% of it), never backwards.
+            guard let s = astroStartDate else { return }
+            let n = Double(max(1, nightPlannedUI))
+            let since = Date().timeIntervalSince(nightLastFrameDate ?? s)
+            let partial = min(0.9, max(0, since / max(0.05, nightFrameSecondsUI)))
+            astroProgress = max(astroProgress, min(1, (Double(astroFramesTaken) + partial) / n))
+            return
+        }
         guard let s = astroStartDate, astroTotal > 0 else { return }
         let elapsed = Date().timeIntervalSince(s)
         astroProgress = min(1, max(0, elapsed / astroTotal))

@@ -164,6 +164,29 @@ struct CameraView: View {
                 .transition(.opacity)
             }
 
+            if cam.nightActive {
+                // Night mode capture: the ring fills as the frames come in; "Hold still" below it.
+                VStack(spacing: 14) {
+                    ZStack {
+                        Circle()
+                            .stroke(Color.white.opacity(0.3), lineWidth: 4)
+                        Circle()
+                            .trim(from: 0, to: max(0.01, CGFloat(cam.astroProgress)))
+                            .stroke(Color.white, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .animation(.linear(duration: 0.1), value: cam.astroProgress)
+                    }
+                    .frame(width: 96, height: 96)
+                    Text("Hold still")
+                        .font(.system(size: 17, weight: .semibold))
+                }
+                .foregroundColor(.white)
+                .shadow(color: .black.opacity(0.5), radius: 8)
+                .frame(width: width, height: height)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+
             if cam.isCountingDown {
                 Text("\(cam.countdownRemaining)")
                     .font(.system(size: 92, weight: .thin, design: .rounded).monospacedDigit())
@@ -749,6 +772,8 @@ struct CameraView: View {
             cam.startSelfTimer {
                 if cam.astroEnabled {
                     cam.captureAstro()
+                } else if cam.nightEnabled {
+                    cam.captureNight()
                 } else {
                     cam.captureBurst()
                 }
@@ -783,6 +808,10 @@ struct CameraView: View {
                         .foregroundColor(.black.opacity(0.75))
                 } else if cam.astroEnabled && !cam.isBusy && !outOfFreeCaptures {
                     Image(systemName: "moon.stars.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundColor(.black.opacity(0.6))
+                } else if cam.nightEnabled && !cam.isBusy && !outOfFreeCaptures {
+                    Image(systemName: "moon.fill")
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundColor(.black.opacity(0.6))
                 }
@@ -1213,6 +1242,19 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
+                Section(header: Text("Night mode")) {
+                    Toggle(isOn: $cam.nightEnabled) {
+                        settingsRowLabel("Night mode") {
+                            Image(systemName: "moon")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Toggle("Optical Image Stabilization", isOn: $cam.nightOIS)
+                        .disabled(!cam.nightEnabled)
+                    Text("For dark scenes, handheld. The shutter meters the scene and plans the shot: up to 11 frames of up to 1/5 s each, about 6 s at most, with shorter frames when the phone moves. Hold still while the ring fills. Always merged at 1x (native resolution), even with 48MP selected. Optical image stabilization (on by default) works on cameras that support it in bracketed RAW captures. Turning it on turns Astrophotography off.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
                 Section(header: Text("Astrophotography")) {
                     Toggle(isOn: $cam.astroEnabled) {
                         settingsRowLabel("Astrophotography") {
@@ -1226,7 +1268,9 @@ struct CameraView: View {
                         }
                     }
                     .disabled(!cam.astroEnabled)
-                    Text("For a tripod or a steady surface. The shutter takes long exposures for the total time and merges them as they arrive; tap the shutter again (✕) to stop early and save what was captured. Always merged at 1x (native resolution), even with 48MP selected.")
+                    Toggle("Optical Image Stabilization", isOn: $cam.astroOIS)
+                        .disabled(!cam.astroEnabled)
+                    Text("For a tripod or a steady surface. The shutter takes long exposures for the total time and merges them as they arrive; tap the shutter again (✕) to stop early and save what was captured. Always merged at 1x (native resolution), even with 48MP selected. Optical image stabilization is on by default (cameras that support it in bracketed RAW captures). Turning it on turns Night mode off.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 

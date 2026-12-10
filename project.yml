@@ -107,6 +107,12 @@ targets:
         includes:
           - "gcam63_align.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # Night mode's shot planner (Google Camera's Night Sight planner algorithm, our code and written-down tuning).
+      # Strict FP so it rounds like the reference it was checked against.
+      - path: core/night
+        includes:
+          - "night_plan.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

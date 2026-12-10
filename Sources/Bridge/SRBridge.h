@@ -29,6 +29,13 @@ NS_ASSUME_NONNULL_BEGIN
                 progress:(nullable void (^)(NSString *stage, float fraction))progress
              previewImage:(UIImage * _Nullable * _Nullable)previewOut;
 
+// Night mode: how many frames to take and at which exposure time / ISO (Google Camera's Night Sight planner,
+// core/night/night_plan.h). Input keys: exposure_s, iso, target_offset_ev (the camera's auto exposure),
+// min_exposure_s, max_exposure_s, min_iso, max_iso, focal_px (a 4032-wide frame), gyro_rad_s (< 0 = unknown).
+// Returns frames (NSNumber int), exposure_s, iso, tet_ms, clamped (BOOL), note (NSString); nil + *why on failure.
++ (nullable NSDictionary<NSString *, id> *)planNightShot:(NSDictionary<NSString *, NSNumber *> *)input
+                                                     why:(NSString * _Nullable * _Nullable)why;
+
 // Astrophotography: the processRawFrames algorithm, merging while the capture runs. `provider(index)` is called on
 // worker threads, in increasing index order (frame 0 first, on the calling thread); it blocks until that frame
 // dictionary exists and returns nil once the capture has ended without it (those frames are skipped). Runs until
