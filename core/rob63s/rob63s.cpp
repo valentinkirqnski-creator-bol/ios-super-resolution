@@ -565,6 +565,8 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         s.a63_x0 = -2 * L.ox;
         s.a63_y0 = -2 * L.oy;
         s.a63_tile = sabre63::sabre_align_tile_size(s.snr);
+        if (cfg.gcam63_align_tile == 16 || cfg.gcam63_align_tile == 32 || cfg.gcam63_align_tile == 64)
+            s.a63_tile = cfg.gcam63_align_tile;   // forced (Night mode / Astrophotography: 64)
         const float fGW = (float)s.GW, fGH = (float)s.GH;
         s.fso63[0] = fGW / (float)(L.stride * (L.tw + 1));
         s.fso63[1] = fGH / (float)(L.stride * (L.th + 1));

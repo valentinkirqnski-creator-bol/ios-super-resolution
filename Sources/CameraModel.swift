@@ -544,6 +544,20 @@ final class CameraModel: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(astroTotalSeconds, forKey: "AstroTotalSeconds") }
     }
     static let astroTotalChoices = [15, 30, 60, 120, 180, 240]
+    /// Alignment tile size of Night mode and Astrophotography shots (Settings > Night mode > Alignment Tile, key
+    /// "NightAlignTile", default 64): forced on GCam 6.3's aligner (tuning "gcam63_align_tile"); 0 = GCam's SNR rule.
+    @Published var nightAlignTile: Int = {
+        let v = UserDefaults.standard.object(forKey: "NightAlignTile") as? Int ?? 64
+        return [0, 16, 32, 64].contains(v) ? v : 64
+    }() {
+        didSet { UserDefaults.standard.set(nightAlignTile, forKey: "NightAlignTile") }
+    }
+    /// makeTuningDict() plus the Night mode / Astrophotography alignment tile.
+    private func nightTuningDict() -> [String: NSNumber] {
+        var t = makeTuningDict()
+        t["gcam63_align_tile"] = NSNumber(value: nightAlignTile)
+        return t
+    }
     /// Optical image stabilization during astro shots (Settings). Persisted; default ON.
     @Published var astroOIS: Bool = UserDefaults.standard.object(forKey: "AstroOIS") as? Bool ?? true {
         didSet { UserDefaults.standard.set(astroOIS, forKey: "AstroOIS") }
@@ -2062,7 +2076,7 @@ final class CameraModel: NSObject, ObservableObject {
         // A manual shutter / ISO is the user's own per-frame exposure; on auto the frames are planned from metering.
         let manualShutter: Double? = shutterIsAuto ? nil : durationFromSlider(shutterSlider)
         let manualISO: Float? = isoIsAuto ? nil : isoValue
-        let tuning = makeTuningDict()
+        let tuning = nightTuningDict()
         let saveMask = tuningParams.robustness_save_mask
         let ois = astroOIS
         AstroCrashLog.beginSession("Astrophotography", details: [
@@ -2217,7 +2231,7 @@ final class CameraModel: NSObject, ObservableObject {
         nightLastFrameDate = nil
         statusText = ""
         UIApplication.shared.isIdleTimerDisabled = true
-        let tuning = makeTuningDict()
+        let tuning = nightTuningDict()
         let saveMask = tuningParams.robustness_save_mask
         let gyro = nightGyroSpeed()
         let ois = nightOIS

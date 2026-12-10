@@ -1947,6 +1947,9 @@ struct Config {
     // refinements, flow consensus / FB confidence, NN mask refiners, global pre-alignment). If the 6.3
     // aligner cannot run, the burst fails with the reason (no other aligner stands in). CPU, as GCam (Halide).
     bool  gcam63_align_enabled       = false;
+    // The 6.3 aligner's tile size (tuning key "gcam63_align_tile"; NOT GCam): 0 = GCam 6.3's SNR rule
+    // (sabre_align_tile_size), else forced 16 / 32 / 64. The app sets 64 for Night mode and Astrophotography.
+    int   gcam63_align_tile          = 0;
     // Resources/gcam63/sabre63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
     std::string gcam_rob63_alu_path;
     // The burst's lowest ISO (GCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's

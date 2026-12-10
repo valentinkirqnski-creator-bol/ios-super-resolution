@@ -1251,6 +1251,15 @@ struct CameraView: View {
                     }
                     Toggle("Optical Image Stabilization", isOn: $cam.nightOIS)
                         .disabled(!cam.nightEnabled)
+                    Picker("Alignment Tile", selection: $cam.nightAlignTile) {
+                        Text("Auto").tag(0)
+                        Text("16").tag(16)
+                        Text("32").tag(32)
+                        Text("64").tag(64)
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Alignment tile size for Night mode and Astrophotography shots. Default 64: larger tiles align noisy night frames more robustly. Auto: GCam 6.3's own rule from the reference frame's signal-to-noise ratio (16 for most shots).")
+                        .font(.footnote).foregroundColor(.secondary)
                     Text("For dark scenes, handheld. The shutter meters the scene and plans the shot: up to 11 frames of up to 1/5 s each, about 6 s at most, with shorter frames when the phone moves. Hold still while the ring fills. Always merged at 1x (native resolution), even with 48MP selected. Optical image stabilization (on by default) works on cameras that support it in bracketed RAW captures. Turning it on turns Astrophotography off.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
