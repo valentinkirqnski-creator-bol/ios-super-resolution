@@ -1425,6 +1425,10 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const bool ref_pass_demosaic = work.internal_reference_pass && work.bayer_mode &&
                                    (work.ref_demosaic_hard || work.ref_demosaic_fallback);
     if (ref_pass_demosaic) work.ref_demosaic_hard = true;
+    // Least-squares SR merge (Config::lsq_merge_enabled, merge.cpp lsq_refine): refines the finished kernel merge, so
+    // it needs the whole output image and every frame's flow / robustness / raw on the host -- banded merge only (no
+    // online accumulator, no GPU residency), frames kept on the host after their GPU upload.
+    const bool lsq_on = work.lsq_merge_enabled && work.bayer_mode && !ref_pass_demosaic;
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
@@ -1666,7 +1670,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // keep residency there; only the Wronski resident path (mask produced inside a GPU
     // slice, no host copy) still has to give it up for them.
     const bool host_mask_editors = work.hfnn_enabled || work.mann_enabled || work.fb_conf_enabled;
-    frames_resident = (work.merge_arch != 2) && !work.rob_mask_nn_enabled && !work.cref_enabled &&
+    frames_resident = (work.merge_arch != 2) && !lsq_on && !work.rob_mask_nn_enabled && !work.cref_enabled &&
                       !(host_mask_editors && !work.robustness_gcam_enabled) &&
                       metal_frames_begin(frame_count, ref.h, ref.w,
                                          frames_tile_size, work);
@@ -1930,6 +1934,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // Save Reference pass: no comparison frame merges, and the online accumulator is only allocated by the first
     // comparison flush -- the banded / fused merges handle zero comparison frames.
     if (ref_pass_demosaic) use_online = false;
+    if (lsq_on) use_online = false;   // lsq_refine needs the banded merge (see lsq_on)
     // Burst consensus scales each frame's mask AFTER every frame is aligned; online would
     // already have merged them. An explicit merge_arch == 2 keeps online (check skipped).
     if (work.fb_consensus_enabled && work.merge_arch != 2) use_online = false;
@@ -2949,7 +2954,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             // cache would duplicate ~110MB per frame for nothing.
             if (frames_resident) {
                 uploaded_to_gpu = true;
-            } else if (rob_has_nonzero && comp.h > 0 && comp.w > 0 && headroom_ok) {
+            } else if (rob_has_nonzero && comp.h > 0 && comp.w > 0 && headroom_ok && !lsq_on) {
                 uploaded_to_gpu = metal_merge_prefetch_frame(comp, flow, covs, rob, k);
             }
 #endif
@@ -3216,7 +3221,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             if (!meta.rob_has_nonzero) continue;
             if (metal_merge_has_frame(meta.index)) {
                 // Uploaded during analysis; nothing to reload.
-                if (heavy_1x) {
+                if (heavy_1x && !lsq_on) {
                     meta.rob = Image();
                     meta.covs = CovField();
                     meta.flow = FlowField();
@@ -3225,7 +3230,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             }
             if (!load_streamed_comp_raw(meta.index, comp_scratch)) continue;
             if (metal_merge_prefetch_frame(comp_scratch, meta.flow, meta.covs, meta.rob,
-                                           meta.index)) {
+                                           meta.index) && !lsq_on) {
                 meta.rob = Image();
                 meta.covs = CovField();
                 meta.flow = FlowField();
@@ -3236,7 +3241,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     } else {
         for (CachedCompFrame& fc : cached) {
             if (!fc.rob_has_nonzero) continue;
-            if (metal_merge_prefetch_frame(fc.comp, fc.flow, fc.covs, fc.rob, fc.index)) {
+            if (metal_merge_prefetch_frame(fc.comp, fc.flow, fc.covs, fc.rob, fc.index) && !lsq_on) {
                 fc.comp = Image();
                 if (heavy_1x) {
                     fc.rob = Image();
@@ -3251,6 +3256,27 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     prof_mark_memory("merge:frames-resident");
 #endif
 
+    // lsq_on: the bands' normalised merge collects here (output grid, 3 channels) instead of going to the writer;
+    // lsq_refine runs on the whole image after the band loop, then it is encoded.
+    Image lsq_y;
+    if (lsq_on) {
+        try {
+            lsq_y = Image(Hs, Ws, 3);
+        } catch (...) {
+            report("Error: out of memory (least-squares SR merge)", 1.f);
+            writer.close();
+            if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
+            return Image();
+        }
+    }
+    auto lsq_stash = [&](const Image& nb, const Image& db, int sy0, int sbh) {
+        parallel_rows(sbh, work.num_threads, [&](int i) {
+            const f32* np = &nb.at(i, 0, 0);
+            const f32* dp = &db.at(i, 0, 0);
+            f32* yp = &lsq_y.at(sy0 + i, 0, 0);
+            for (size_t q = 0; q < (size_t)Ws * 3u; ++q) yp[q] = dp[q] > 0.f ? np[q] / dp[q] : 0.f;
+        });
+    };
     AccumDiag diag;
     MergeDebugStats merge_debug;
 #if defined(__APPLE__)
@@ -3519,6 +3545,10 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 out16.resize((size_t)ebh * (size_t)Ws * 3u);
             encode_thr = std::thread([&, er, ey0, ebh]() {
                 worker_qos();
+                if (lsq_on) {
+                    lsq_stash(num_bands[er], den_bands[er], ey0, ebh);
+                    return;
+                }
                 encode_band_rows(num_bands[er], den_bands[er], ey0, ebh, work, nch,
                                  preview, pscale, ph, pw, Ws, out16);
                 writer.write_rows(out16.data(), ebh);
@@ -3544,8 +3574,12 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         }
         if (row16.size() < (size_t)ready_bh * (size_t)Ws * 3u)
             row16.resize((size_t)ready_bh * (size_t)Ws * 3u);
-        encode_band_rows(rn, rd, ready_y0, ready_bh, work, nch, preview, pscale, ph, pw, Ws, row16);
-        writer.write_rows(row16.data(), ready_bh);
+        if (lsq_on) {
+            lsq_stash(rn, rd, ready_y0, ready_bh);
+        } else {
+            encode_band_rows(rn, rd, ready_y0, ready_bh, work, nch, preview, pscale, ph, pw, Ws, row16);
+            writer.write_rows(row16.data(), ready_bh);
+        }
         report("Merging output", 0.48f + 0.50f * (float)(ready_y0 + ready_bh) / Hs);
     }
     metal_merge_set_single_acc_slot(false);
@@ -3599,11 +3633,58 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                            den_band.data.data(), den_band.data.size());
         }
 
-        encode_band_rows(num_band, den_band, y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16);
-        writer.write_rows(row16.data(), bh);
+        if (lsq_on) {
+            lsq_stash(num_band, den_band, y0, bh);
+        } else {
+            encode_band_rows(num_band, den_band, y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16);
+            writer.write_rows(row16.data(), bh);
+        }
         report("Merging output", 0.48f + 0.50f * (float)(y0 + bh) / Hs);
     }
 #endif
+
+    if (lsq_on) {
+        // Least-squares SR merge: refine the kernel merge with every frame that reached it, then write it.
+        const double t_lsq = prof_now_ms();
+        std::vector<LsqFrame> lsq_frames;
+        if (stream_comp_raw) {
+            for (size_t q = 0; q < cached_meta.size(); ++q) {
+                const CachedCompMeta& m = cached_meta[q];
+                if (!m.rob_has_nonzero) continue;
+                lsq_frames.push_back({(int)q, &m.flow, &m.rob, &m.rob8});
+            }
+        } else {
+            for (size_t q = 0; q < cached.size(); ++q) {
+                const CachedCompFrame& f = cached[q];
+                if (!f.rob_has_nonzero || f.comp.h <= 0) continue;
+                lsq_frames.push_back({(int)q, &f.flow, &f.rob, &f.rob8});
+            }
+        }
+        const LsqLoader lsq_load = [&](int q, Image& scratch) -> const Image* {
+            if (!stream_comp_raw) return &cached[(size_t)q].comp;
+            return load_streamed_comp_raw(cached_meta[(size_t)q].index, scratch) ? &scratch : nullptr;
+        };
+        std::string lsq_note;
+        const bool lsq_ok = lsq_refine(lsq_y, ref, lsq_frames, lsq_load, merge_ts, work,
+                                       [&](int d, int t) {
+                                           report("Least-squares SR merge",
+                                                  0.98f + 0.01f * (float)d / (float)std::max(1, t));
+                                       },
+                                       &lsq_note);
+        std::fprintf(stderr, "%s%s\n", lsq_note.c_str(), lsq_ok ? "" : " (kernel merge kept)");
+        prof_add_cpu("merge:least-squares-sr", prof_now_ms() - t_lsq);
+        // encode: the refined image is already normalised, so den = 1
+        std::vector<f32> ones((size_t)band_rows * (size_t)Ws * 3u, 1.f);
+        for (int y0 = 0; y0 < Hs; y0 += band_rows) {
+            const int bh = std::min(band_rows, Hs - y0);
+            if (row16.size() < (size_t)bh * (size_t)Ws * 3u) row16.resize((size_t)bh * (size_t)Ws * 3u);
+            encode_band_rows_ptr(&lsq_y.at(y0, 0, 0), ones.data(), y0, bh, work, nch, preview, pscale, ph, pw,
+                                 Ws, row16);
+            writer.write_rows(row16.data(), bh);
+            report("Writing output", 0.99f);
+        }
+        lsq_y = Image();
+    }
 
     const double t_close = prof_now_ms();
     writer.close();

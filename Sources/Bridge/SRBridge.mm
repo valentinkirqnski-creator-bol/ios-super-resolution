@@ -734,6 +734,10 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         NSString *spv = [[NSBundle mainBundle] pathForResource:@"spv" ofType:nil];
         if (spv) cfg.rawlens_spv_dir = spv.UTF8String;
     }
+    // Least-Squares SR Merge (core/merge.cpp lsq_refine): refines the kernel merge toward the weighted least-squares
+    // fit of every frame's raw samples; iterations 1..8.
+    if (tuning[@"lsq_merge"]) cfg.lsq_merge_enabled = tuning[@"lsq_merge"].boolValue;
+    if (tuning[@"lsq_merge_cycles"]) cfg.lsq_merge_cycles = std::max(1, std::min(8, tuning[@"lsq_merge_cycles"].intValue));
     if (tuning[@"gcam_unblocker_scale"]) cfg.gcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
     if (tuning[@"gcam_unblocker_offset"]) cfg.gcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
     if (tuning[@"gcam_structure_tau_strength"]) cfg.gcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;

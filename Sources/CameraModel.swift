@@ -381,6 +381,11 @@ struct TuningParams: Equatable, Codable {
     /// RawLens MFSR Merge (core key "rawlens_mfsr" -> Config::rawlens_mfsr_enabled): the whole burst through RawLens's own
     /// MFSR (core/rawlens_pipeline.h) instead of this app's merge. A new key, so no value saved by an older build applies.
     var rawlens_mfsr: Bool = false
+    /// Least-Squares SR Merge (core keys "lsq_merge" / "lsq_merge_cycles" -> Config::lsq_merge_enabled / lsq_merge_cycles):
+    /// refines the kernel merge toward the weighted least-squares fit of every frame's raw samples (core/merge.cpp
+    /// lsq_refine). New keys, so no value saved by an older build applies.
+    var lsq_merge: Bool = false
+    var lsq_merge_iterations: Int = 2
     /// GCam mode: request optical image stabilization (OIS) for every burst frame.
     var gcam_burst_ois: Bool = false
     var gcam_sabre_bilinear_upscale: Bool = false
@@ -758,7 +763,7 @@ struct TuningParams: Equatable, Codable {
         case gcam_sabre_green_factor, gcam_sabre_clip_point, gcam_sabre_k_rgb, gcam_sabre_k_green, gcam_sabre_rob_noise
         case gcam_sabre_mult_rgb, gcam_sabre_mult_green, gcam_sabre_boost, gcam_sabre_boost_var_mult, gcam_sabre_motion_thresh
         case gcam_sabre_gpu_guide = "gcam_sabre_gpu_guide_v2"
-        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam63_unblocker, gcam63_rob_exact, gcam63_rob_cpu, rob63s_debug_dump, gcam63_align, rawlens_mfsr, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
+        case gcam_sabre_dilate_deadzone, gcam_sabre_dilate_div, gcam_sabre_gpu = "gcam_sabre_gpu_v2", gcam_sabre_noise_model, gcam_sabre_dilate_2x, gcam_sabre_raw_res, gcam_save_reference, gcam63_unblocker, gcam63_rob_exact, gcam63_rob_cpu, rob63s_debug_dump, gcam63_align, rawlens_mfsr, lsq_merge, lsq_merge_iterations, gcam_burst_ois, gcam_sabre_bilinear_upscale, gcam_sabre_min5x5, gcam_sabre_merge_res, gcam_sabre_min_window, gcam_sabre_rejection_only, gcam_sabre_flow_bilinear, gcam_sabre_kernel, gcam_cov_scale,
              gcam_unblocker_enabled, gcam_unblocker_scale, gcam_unblocker_offset,
              gcam_structure_match, gcam_structure_tau_strength, gcam_structure_tau_angle, gcam_structure_noise_k, gcam_structure_min_window
         case ref_demosaic_hard, blur_drop_enabled
@@ -939,6 +944,8 @@ struct TuningParams: Equatable, Codable {
         rob63s_debug_dump = try c.decodeIfPresent(Bool.self, forKey: .rob63s_debug_dump) ?? rob63s_debug_dump
         gcam63_align = try c.decodeIfPresent(Bool.self, forKey: .gcam63_align) ?? gcam63_align
         rawlens_mfsr = try c.decodeIfPresent(Bool.self, forKey: .rawlens_mfsr) ?? rawlens_mfsr
+        lsq_merge = try c.decodeIfPresent(Bool.self, forKey: .lsq_merge) ?? lsq_merge
+        lsq_merge_iterations = try c.decodeIfPresent(Int.self, forKey: .lsq_merge_iterations) ?? lsq_merge_iterations
         gcam_burst_ois = try c.decodeIfPresent(Bool.self, forKey: .gcam_burst_ois) ?? gcam_burst_ois
         gcam_sabre_bilinear_upscale = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_bilinear_upscale) ?? gcam_sabre_bilinear_upscale
         gcam_sabre_min5x5 = try c.decodeIfPresent(Bool.self, forKey: .gcam_sabre_min5x5) ?? gcam_sabre_min5x5
@@ -3034,6 +3041,8 @@ final class CameraModel: NSObject, ObservableObject {
             "rob63s_debug_dump": NSNumber(value: tuningParams.rob63s_debug_dump),
             "gcam63_align": NSNumber(value: tuningParams.gcam63_align),
             "rawlens_mfsr": NSNumber(value: tuningParams.rawlens_mfsr),
+            "lsq_merge": NSNumber(value: tuningParams.lsq_merge),
+            "lsq_merge_cycles": NSNumber(value: tuningParams.lsq_merge_iterations),
             "gcam_sabre_bilinear_upscale": NSNumber(value: tuningParams.gcam_sabre_bilinear_upscale),
             "gcam_sabre_min5x5": NSNumber(value: tuningParams.gcam_sabre_min5x5),
             "gcam_sabre_merge_res": NSNumber(value: tuningParams.gcam_sabre_merge_res),

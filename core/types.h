@@ -1955,6 +1955,11 @@ struct Config {
     // 1.5x wider at 2x), RawLens app tuning. Reference = frame 0; 1x and 2x (Config::scale). The other merge options
     // do not apply to it. If it cannot run, the standard merge produces the DNG (the status says why).
     bool  rawlens_mfsr_enabled       = false;
+    // "Least-Squares SR Merge" (tuning key "lsq_merge"): after the kernel merge, a few steepest-descent steps (exact
+    // line search) toward the robustness-weighted least-squares fit of all frames' raw samples on the output grid
+    // (core/merge.cpp lsq_refine), starting from the kernel merge. Bayer bursts; forces the banded merge.
+    bool  lsq_merge_enabled          = false;
+    int   lsq_merge_cycles           = 2;   // iterations, 1..8 (each reads the burst twice; tuning key "lsq_merge_cycles")
     // MFSR alignment tile size: 0 = RawLens's SNR rule (64 / 32 / 16), else 16 / 32 / 64. Not in Settings.
     int   rawlens_mfsr_tile_size     = 0;
     // The bundled folder of the MFSR SPIR-V modules (app bundle "spv"; core/rawlens/srp/spv).

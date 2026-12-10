@@ -1478,6 +1478,13 @@ struct CameraView: View {
                     Toggle("RawLens MFSR Merge", isOn: $cam.tuningParams.rawlens_mfsr)
                     Text("Merges the burst with RawLens's MFSR (Wronski et al. handheld multi-frame super-resolution as RawLens builds it) instead of this app's alignment, robustness and merge. Its motion is a smooth B-spline field instead of one vector per tile, frames are rejected softly, every merge kernel is at least 0.64 px wide and red / blue are rebuilt as colour differences from green (1.5x wider at 2x), so fine lines and wires come out single and sharp instead of doubled or thickened. RawLens's app tuning; reference = the first frame; 1x and 2x. The robustness, kernel, alignment and GCam options below do not apply while it is on (Save Robustness Mask does: RawLens's mean keep weight). Runs on the GPU (RawLens's Vulkan compute shaders through MoltenVK). If it cannot run, the burst is merged as usual and the status says why. Off by default.")
                         .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Least-Squares SR Merge", isOn: $cam.tuningParams.lsq_merge)
+                    if cam.tuningParams.lsq_merge {
+                        Stepper("Iterations: \(cam.tuningParams.lsq_merge_iterations)",
+                                value: $cam.tuningParams.lsq_merge_iterations, in: 1...8)
+                    }
+                    Text("After the usual merge, refines the image toward the best weighted least-squares fit of every frame's raw samples: each frame's samples are placed on the output grid with the merge's own alignment and weighted with its own robustness (rejected areas keep the merge), then a few steepest-descent steps with an exact line search pull the image toward all of them at once. The step is smoothed over two raw pixels so colours stay continuous where only one frame contributes. Slightly cleaner, less grainy detail; each iteration reads the burst twice, so it adds a few seconds per iteration (CPU). Bayer bursts, 1x and 2x; not with RawLens MFSR Merge. Off by default.")
+                        .font(.footnote).foregroundColor(.secondary)
                 }
 
                 Section(header: Text("Advanced")) {

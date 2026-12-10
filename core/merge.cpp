@@ -16,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <chrono>
+#include <functional>
 
 namespace hhsr {
 
@@ -702,6 +704,473 @@ std::string format_accum_diag(const AccumDiag& d) {
         d.only_green, d.rgb_all_zero,
         d.den_nonfinite[0] + d.den_nonfinite[1] + d.den_nonfinite[2]);
     return std::string(buf);
+}
+
+// ====================================================================================== least-squares SR merge
+// Config::lsq_merge_enabled ("Least-Squares SR Merge"). The kernel merge above makes each output pixel a weighted
+// average of the raw samples near it. This step refines that image y (three channels at every output pixel) toward
+// the weighted least-squares fit of every frame's raw samples:
+//   E(y) = sum over frames, sum over the frame's raw samples of  w * (bilinear(y_c, Q) - x)^2
+// x = the raw sample (CFA colour c), Q = where it lands on the output grid (the merge's own flow for that frame,
+// inverted per sample), w = the robustness weight the merge reads at that output pixel (the reference: 1).
+// Steepest descent with an exact line search (the step that minimises E along the gradient), Config::lsq_merge_cycles
+// iterations. y starts as the kernel merge, so output pixels no sample reaches keep their merged value.
+namespace {
+
+inline int lsq_clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// The merge's geometry for one frame (accumulate_comp): the flow vector and the robustness weight it uses at each
+// output pixel. flow == nullptr: the reference (no motion, weight 1).
+struct LsqGeom {
+    const FlowField* flow = nullptr;
+    const Image* rob = nullptr;
+    const Mask8* rob8 = nullptr;
+    const Config* cfg = nullptr;
+    int Ws = 0, Hs = 0, lr_w = 0, lr_h = 0, ts = 16;
+    f32 scale = 1.f;
+    bool ctr = true;
+    bool dense = false, affine = false, bil = false;
+    const std::vector<float>* r63_tail = nullptr;
+    bool use_m8 = false, rob_raw = false, rob_bilinear = false;
+    std::vector<int> col_t, row_t;   // the flow tile / texel of each output column / row (tile flow)
+
+    f32 lr_of(int o) const { return ctr ? ((f32)o + 0.5f) / scale - 0.5f : (f32)o / scale; }
+    f32 out_of(f32 lr) const { return ctr ? (lr + 0.5f) * scale - 0.5f : lr * scale; }
+
+    void init(const FlowField* f, const Image* r, const Mask8* r8, int lrh, int lrw, int ws, int hs, int tsz,
+              const Config& c) {
+        flow = f; rob = r; rob8 = r8; cfg = &c;
+        lr_h = lrh; lr_w = lrw; Ws = ws; Hs = hs; ts = tsz;
+        scale = c.scale;
+        ctr = c.merge_center_sample;
+        if (!flow) return;
+        const Image& robustness = *rob;
+        // the same selection as accumulate_comp
+        use_m8 = rob8 && !rob8->empty();
+        const bool rob_nearest = use_m8 ||
+            !(c.merge_robustness_bilinear || c.robustness_guide_res_bilinear || c.rob63s_mask_uv ||
+              (c.gcam_sabre_bilinear_upscale && !c.gcam_sabre_raw_res));
+        if (c.rob63s_mask_uv && !use_m8 && robustness.c == 1 &&
+            robustness.data.size() == (size_t)robustness.h * robustness.w) {
+            const std::vector<float>& t = rob63s::merge_tail(Ws, (int)std::lround((double)lr_h * (double)scale));
+            if (!t.empty()) r63_tail = &t;
+        }
+        rob_raw = !use_m8 && robustness.h == lr_h && robustness.w == lr_w;
+        const bool rob_guide = !use_m8 && !rob_raw && c.bayer_mode;
+        rob_bilinear = c.merge_robustness_bilinear || c.robustness_guide_res_bilinear ||
+                       (c.gcam_sabre_bilinear_upscale && !c.gcam_sabre_raw_res);
+        dense = flow->has_dense();
+        affine = !dense && c.affine_flow_enabled && flow->has_affine();
+        bil = !dense && !affine && c.gcam_flow_bilinear_active();
+        if (dense || affine || bil) return;
+        const int rob_nh = use_m8 ? rob8->h : robustness.h, rob_nw = use_m8 ? rob8->w : robustness.w;
+        auto seam_tile = [&](f32 lr, int hr, int rob_n, int nt, int off) -> int {
+            if (!rob_nearest) return offset_tile(lr + 0.5f, off, ts, nt);
+            f32 raw;
+            if (use_m8) {
+                raw = ((f32)hr + 0.5f) / scale - 0.5f;
+            } else if (rob_guide) {
+                const int g = std::min(rob_n - 1, std::max(0, (int)std::floor((lr - 0.5f) / 2.f + 0.5f)));
+                raw = 2.f * (f32)g + 0.5f;
+            } else {
+                raw = (f32)std::min(rob_n - 1, std::max(0, (int)std::floor(lr + 0.5f)));
+            }
+            return offset_tile(raw, off, ts, nt);
+        };
+        const bool gtex = flow->gcam_tex && flow->gcam_tw == flow->nx && flow->gcam_th == flow->ny;
+        const int out_h_g = (int)std::lround((double)lr_h * (double)scale);
+        std::vector<float> gtex_tail;
+        const float* gtex_t = (gtex && r63_tail && rob63s::texel_tail(*flow, robustness.w, robustness.h, gtex_tail))
+                                  ? gtex_tail.data() : nullptr;
+        col_t.resize((size_t)Ws);
+        row_t.resize((size_t)Hs);
+        for (int x = 0; x < Ws; ++x)
+            col_t[(size_t)x] = gtex_t ? rob63s_texel_x(gtex_t, x)
+                             : gtex   ? rob63s::gcam_texel(x, Ws, flow->gcam_fso[0], flow->gcam_fso[2], flow->nx)
+                                      : seam_tile(lr_of(x), x, rob_nw, flow->nx, flow->tile_off_x);
+        for (int y = 0; y < Hs; ++y)
+            row_t[(size_t)y] = gtex_t ? rob63s_texel_y(gtex_t, y)
+                             : gtex   ? rob63s::gcam_texel(y, out_h_g, flow->gcam_fso[1], flow->gcam_fso[3], flow->ny)
+                                      : seam_tile(lr_of(y), y, rob_nh, flow->ny, flow->tile_off_y);
+    }
+
+    // the displacement the merge applies at output pixel (X, Y): frame position = lr(X, Y) + (fx, fy)
+    void flow_at(int X, int Y, f32& fx, f32& fy) const {
+        if (!flow) { fx = fy = 0.f; return; }
+        X = lsq_clampi(X, 0, Ws - 1);
+        Y = lsq_clampi(Y, 0, Hs - 1);
+        const f32 lx = lr_of(X), ly = lr_of(Y);
+        if (dense) flow->sample_dense(ly, lx, fx, fy);
+        else if (affine) flow->sample_affine(ly, lx, ts, fx, fy);
+        else if (bil) flow->sample_bilinear(ly, lx, ts, fx, fy);
+        else {
+            fx = flow->dx(row_t[(size_t)Y], col_t[(size_t)X]);
+            fy = flow->dy(row_t[(size_t)Y], col_t[(size_t)X]);
+        }
+    }
+
+    // the robustness weight the merge reads at output pixel (X, Y) for CFA colour c
+    f32 weight_at(int X, int Y, int c) const {
+        if (!flow) return 1.f;
+        X = lsq_clampi(X, 0, Ws - 1);
+        Y = lsq_clampi(Y, 0, Hs - 1);
+        if (r63_tail) return rob63s_fetch_mt(rob->data.data(), r63_tail->data(), rob->w, rob->h, X, Y);
+        if (use_m8) return rob8->keep(lsq_clampi(Y, 0, rob8->h - 1), lsq_clampi(X, 0, rob8->w - 1));
+        f32 ry = lr_of(Y), rx = lr_of(X);
+        if (!rob_raw && cfg->bayer_mode) {
+            ry = (ry - 0.5f) / 2.f;
+            rx = (rx - 0.5f) / 2.f;
+        }
+        if (rob_bilinear) return sample_robustness_bilinear(*rob, ry, rx, c);
+        const int iy = std::min(rob->h - 1, std::max(0, (int)std::floor(ry + 0.5f)));
+        const int ix = std::min(rob->w - 1, std::max(0, (int)std::floor(rx + 0.5f)));
+        return rob->at(iy, ix, c < rob->c ? c : rob->c - 1);
+    }
+};
+
+// One frame's raw samples on the output grid, binned by the output row their bilinear footprint starts on.
+struct LsqSamples {
+    std::vector<float> qx, qy, w, x, r;
+    std::vector<uint8_t> ch;
+    std::vector<uint32_t> order, row_start;
+    size_t n() const { return qx.size(); }
+};
+
+void lsq_build(const Image& img, const LsqGeom& g, const Config& cfg, LsqSamples& S) {
+    const int H = img.h, W = img.w, Hs = g.Hs;
+    // Raw rows in blocks: each block evaluates its samples once into its own buffers, then everything is laid out in
+    // raw order and counting-sorted by output row, block-parallel (the result does not depend on the thread count).
+    constexpr int kRowsPerBlock = 32;
+    const int nb = (H + kRowsPerBlock - 1) / kRowsPerBlock;
+    struct Block {
+        std::vector<float> qx, qy, w, x;
+        std::vector<uint8_t> ch;
+        std::vector<uint32_t> hist;   // samples per output row (by the first row of the bilinear footprint)
+    };
+    std::vector<Block> blk((size_t)nb);
+    parallel_rows(nb, cfg.num_threads, [&](int b) {
+        Block& B = blk[(size_t)b];
+        const int i0 = b * kRowsPerBlock, i1 = std::min(H, i0 + kRowsPerBlock);
+        B.qx.reserve((size_t)(i1 - i0) * W);
+        B.qy.reserve((size_t)(i1 - i0) * W);
+        B.w.reserve((size_t)(i1 - i0) * W);
+        B.x.reserve((size_t)(i1 - i0) * W);
+        B.ch.reserve((size_t)(i1 - i0) * W);
+        B.hist.assign((size_t)Hs, 0u);
+        for (int i = i0; i < i1; ++i) {
+            const f32* row = &img.at(i, 0);
+            for (int j = 0; j < W; ++j) {
+                const int c = (int)cfg.cfa.p[i & 1][j & 1];
+                if (c < 0 || c > 2) continue;
+                const f32 xv = row[j];
+                if (!std::isfinite(xv)) continue;
+                f32 qx = (f32)j, qy = (f32)i;
+                if (g.flow) {
+                    // The merge maps output pixel o to frame position lr(o) + f(o). Invert per sample by fixed-point
+                    // steps q = j - f(o(q)) from the flow at the sample's own position, and keep the sample only if
+                    // the flow of the output pixel it lands on maps back onto it (within half a raw pixel): where
+                    // neighbouring tiles' vectors disagree (a rejected tile's failed vector, occlusion), a sample the
+                    // merge never reads there must not enter that pixel under that pixel's weight.
+                    f32 fx, fy;
+                    g.flow_at((int)std::floor(g.out_of((f32)j) + 0.5f), (int)std::floor(g.out_of((f32)i) + 0.5f), fx,
+                              fy);
+                    bool ok = false;
+                    for (int it = 0; it < 3 && !ok; ++it) {
+                        qx = (f32)j - fx;
+                        qy = (f32)i - fy;
+                        f32 gx, gy;
+                        g.flow_at((int)std::floor(g.out_of(qx) + 0.5f), (int)std::floor(g.out_of(qy) + 0.5f), gx, gy);
+                        ok = std::fabs(gx - fx) <= 0.5f && std::fabs(gy - fy) <= 0.5f;
+                        fx = gx;
+                        fy = gy;
+                    }
+                    if (!ok) continue;
+                }
+                const f32 QX = g.out_of(qx), QY = g.out_of(qy);
+                if (!(QX >= 0.f && QX <= (f32)(g.Ws - 1) && QY >= 0.f && QY <= (f32)(Hs - 1))) continue;
+                const f32 w = g.weight_at((int)std::floor(QX + 0.5f), (int)std::floor(QY + 0.5f), c);
+                if (!std::isfinite(w) || !(w > 0.f)) continue;
+                B.qx.push_back(QX);
+                B.qy.push_back(QY);
+                B.w.push_back(w);
+                B.x.push_back(xv);
+                B.ch.push_back((uint8_t)c);
+                ++B.hist[(size_t)std::min((int)QY, Hs - 2)];
+            }
+        }
+    });
+    // raw-order offsets of each block, and of each (output row, block) in the sorted order
+    std::vector<size_t> base((size_t)nb + 1, 0);
+    for (int b = 0; b < nb; ++b) base[(size_t)b + 1] = base[(size_t)b] + blk[(size_t)b].qx.size();
+    const size_t n = base[(size_t)nb];
+    S.row_start.assign((size_t)Hs + 1, 0u);
+    for (int r = 0; r < Hs; ++r) {
+        uint32_t s = 0;
+        for (int b = 0; b < nb; ++b) s += blk[(size_t)b].hist[(size_t)r];
+        S.row_start[(size_t)r + 1] = S.row_start[(size_t)r] + s;
+    }
+    // hist[r] becomes block b's first slot within row r (rows in parallel)
+    parallel_rows(Hs, cfg.num_threads, [&](int r) {
+        uint32_t o = S.row_start[(size_t)r];
+        for (int b = 0; b < nb; ++b) {
+            uint32_t& h = blk[(size_t)b].hist[(size_t)r];
+            const uint32_t c = h;
+            h = o;
+            o += c;
+        }
+    });
+    S.qx.resize(n); S.qy.resize(n); S.w.resize(n); S.x.resize(n); S.r.assign(n, 0.f); S.ch.resize(n);
+    S.order.resize(n);
+    parallel_rows(nb, cfg.num_threads, [&](int b) {
+        Block& B = blk[(size_t)b];
+        const size_t o = base[(size_t)b], m = B.qx.size();
+        std::copy(B.qx.begin(), B.qx.end(), S.qx.begin() + (std::ptrdiff_t)o);
+        std::copy(B.qy.begin(), B.qy.end(), S.qy.begin() + (std::ptrdiff_t)o);
+        std::copy(B.w.begin(), B.w.end(), S.w.begin() + (std::ptrdiff_t)o);
+        std::copy(B.x.begin(), B.x.end(), S.x.begin() + (std::ptrdiff_t)o);
+        std::copy(B.ch.begin(), B.ch.end(), S.ch.begin() + (std::ptrdiff_t)o);
+        for (size_t k = 0; k < m; ++k)
+            S.order[B.hist[(size_t)std::min((int)B.qy[k], Hs - 2)]++] = (uint32_t)(o + k);
+        B = Block();
+    });
+}
+
+inline f32 lsq_bilinear(const Image& im, f32 QX, f32 QY, int c, int Ws, int Hs, int& x0, int& y0, f32& fx, f32& fy) {
+    x0 = std::min((int)QX, Ws - 2);
+    y0 = std::min((int)QY, Hs - 2);
+    fx = QX - (f32)x0;
+    fy = QY - (f32)y0;
+    return (1.f - fy) * ((1.f - fx) * im.at(y0, x0, c) + fx * im.at(y0, x0 + 1, c)) +
+           fy * ((1.f - fx) * im.at(y0 + 1, x0, c) + fx * im.at(y0 + 1, x0 + 1, c));
+}
+
+constexpr size_t kLsqChunk = 1u << 16;
+
+// r = w (A y - x) for every sample; returns the frame's weighted squared error sum w (A y - x)^2
+double lsq_residual(const Image& y, LsqSamples& S, const Config& cfg) {
+    const size_t n = S.n();
+    if (n == 0) return 0.0;
+    const int nchunks = (int)((n + kLsqChunk - 1) / kLsqChunk);
+    std::vector<double> part((size_t)nchunks, 0.0);
+    parallel_rows(nchunks, cfg.num_threads, [&](int k) {
+        const size_t a = (size_t)k * kLsqChunk, b = std::min(n, a + kLsqChunk);
+        double e = 0.0;
+        int x0, y0;
+        f32 fx, fy;
+        for (size_t s = a; s < b; ++s) {
+            const f32 d = lsq_bilinear(y, S.qx[s], S.qy[s], S.ch[s], y.w, y.h, x0, y0, fx, fy) - S.x[s];
+            S.r[s] = S.w[s] * d;
+            e += (double)S.w[s] * (double)d * (double)d;
+        }
+        part[(size_t)k] = e;
+    });
+    double e = 0.0;
+    for (double p : part) e += p;
+    return e;
+}
+
+// G += A^T r (half the gradient of the frame's term), gathered by output row -- row Y takes the samples whose
+// bilinear footprint starts on row Y or Y - 1, so every row is written by one thread (deterministic)
+void lsq_gather_add(Image& G, const LsqSamples& S, const Config& cfg) {
+    const int Hs = G.h, Ws = G.w;
+    if (S.n() == 0) return;
+    parallel_rows(Hs, cfg.num_threads, [&](int Y) {
+        f32* gr = &G.at(Y, 0, 0);
+        for (int b = Y - 1; b <= Y; ++b) {
+            if (b < 0 || b > Hs - 2) continue;
+            for (uint32_t t = S.row_start[(size_t)b]; t < S.row_start[(size_t)b + 1]; ++t) {
+                const uint32_t s = S.order[t];
+                const int x0 = std::min((int)S.qx[s], Ws - 2);
+                const f32 fx = S.qx[s] - (f32)x0;
+                const f32 fy = S.qy[s] - (f32)b;
+                const f32 v = S.r[s] * ((b == Y) ? 1.f - fy : fy);
+                const int c = S.ch[s];
+                gr[(size_t)x0 * 3u + c] += v * (1.f - fx);
+                gr[(size_t)(x0 + 1) * 3u + c] += v * fx;
+            }
+        }
+    });
+}
+
+// sum w (A G)^2 over the frame's samples (the curvature along G)
+double lsq_curvature(const Image& G, const LsqSamples& S, const Config& cfg) {
+    const size_t n = S.n();
+    if (n == 0) return 0.0;
+    const int nchunks = (int)((n + kLsqChunk - 1) / kLsqChunk);
+    std::vector<double> part((size_t)nchunks, 0.0);
+    parallel_rows(nchunks, cfg.num_threads, [&](int k) {
+        const size_t a = (size_t)k * kLsqChunk, b = std::min(n, a + kLsqChunk);
+        double h = 0.0;
+        int x0, y0;
+        f32 fx, fy;
+        for (size_t s = a; s < b; ++s) {
+            const f32 ag = lsq_bilinear(G, S.qx[s], S.qy[s], S.ch[s], G.w, G.h, x0, y0, fx, fy);
+            h += (double)S.w[s] * (double)ag * (double)ag;
+        }
+        part[(size_t)k] = h;
+    });
+    double h = 0.0;
+    for (double p : part) h += p;
+    return h;
+}
+
+// In-place normalised box filter of width 2h + 1 along x and then y, zero outside the image (a symmetric operator B,
+// so B B is the symmetric tent filter of radius 2h and <G, B B G> = |B G|^2 >= 0). Rows / column strips in parallel.
+void lsq_box(Image& G, int h, const Config& cfg) {
+    if (h <= 0) return;
+    const int H = G.h, W = G.w, C = G.c;
+    const f32 inv = 1.f / (f32)(2 * h + 1);
+    parallel_rows(H, cfg.num_threads, [&](int y) {
+        f32* row = &G.at(y, 0, 0);
+        std::vector<f32> src(row, row + (size_t)W * C);
+        for (int c = 0; c < C; ++c) {
+            double s = 0.0;
+            for (int x = 0; x <= std::min(h, W - 1); ++x) s += src[(size_t)x * C + c];
+            for (int x = 0; x < W; ++x) {
+                row[(size_t)x * C + c] = (f32)s * inv;
+                const int xa = x + h + 1, xr = x - h;
+                if (xa < W) s += src[(size_t)xa * C + c];
+                if (xr >= 0) s -= src[(size_t)xr * C + c];
+            }
+        }
+    });
+    constexpr int kStrip = 64;
+    const int ns = (W + kStrip - 1) / kStrip;
+    parallel_rows(ns, cfg.num_threads, [&](int st) {
+        const int x0 = st * kStrip, x1 = std::min(W, x0 + kStrip);
+        const size_t sw = (size_t)(x1 - x0) * C;
+        std::vector<f32> col((size_t)H * sw);
+        for (int y = 0; y < H; ++y) std::copy(&G.at(y, x0, 0), &G.at(y, x0, 0) + sw, &col[(size_t)y * sw]);
+        std::vector<double> s(sw, 0.0);
+        for (int y = 0; y <= std::min(h, H - 1); ++y)
+            for (size_t k = 0; k < sw; ++k) s[k] += col[(size_t)y * sw + k];
+        for (int y = 0; y < H; ++y) {
+            f32* out = &G.at(y, x0, 0);
+            for (size_t k = 0; k < sw; ++k) out[k] = (f32)s[k] * inv;
+            const int ya = y + h + 1, yr = y - h;
+            if (ya < H) for (size_t k = 0; k < sw; ++k) s[k] += col[(size_t)ya * sw + k];
+            if (yr >= 0) for (size_t k = 0; k < sw; ++k) s[k] -= col[(size_t)yr * sw + k];
+        }
+    });
+}
+
+} // namespace
+
+bool lsq_refine(Image& y, const Image& ref, const std::vector<LsqFrame>& frames, const LsqLoader& load,
+                int tile_size, const Config& cfg, const std::function<void(int, int)>& progress, std::string* note) {
+    if (!cfg.bayer_mode || y.c != 3 || y.h < 2 || y.w < 2 || ref.h <= 0 || ref.w <= 0) {
+        if (note) *note = "least-squares SR merge: needs a Bayer burst";
+        return false;
+    }
+    // Steepest descent on the whole burst's objective E(y) = sum over frames of sum w (A y - x)^2: per iteration one
+    // pass over the frames for the residuals and the gradient G, one for the exact line search along the direction
+    // d (G through a tent filter, below), then y -= alpha d with alpha the minimum of E on that line. Frames are rebuilt from the
+    // loader in each pass, so only one frame's samples are held at a time.
+    const int iters = std::max(1, std::min(8, cfg.lsq_merge_cycles));
+    const int nf = 1 + (int)frames.size();
+    // build frame fi (-1 = the reference) into S; false = the frame is not used
+    int skipped = 0;
+    std::vector<uint8_t> usable((size_t)nf, 1u);
+    using lsq_clock = std::chrono::steady_clock;
+    auto ms_since = [](lsq_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(lsq_clock::now() - t).count();
+    };
+    double ms_load = 0.0, ms_build = 0.0, ms_solve = 0.0;
+    auto build = [&](int fi, LsqSamples& S) -> bool {
+        if (!usable[(size_t)(fi + 1)]) return false;
+        const auto t0 = lsq_clock::now();
+        LsqGeom geo;
+        if (fi < 0) {
+            geo.init(nullptr, nullptr, nullptr, ref.h, ref.w, y.w, y.h, tile_size, cfg);
+            lsq_build(ref, geo, cfg, S);
+            ms_build += ms_since(t0);
+            return true;
+        }
+        const LsqFrame& f = frames[(size_t)fi];
+        Image scratch;
+        const Image* img = nullptr;
+        // a global pre-alignment warp is not inverted here: such frames keep only their kernel-merge contribution
+        if (f.flow && f.rob && !f.flow->has_global_h && load) img = load(f.index, scratch);
+        ms_load += ms_since(t0);
+        const auto t1 = lsq_clock::now();
+        if (!img || img->h != ref.h || img->w != ref.w) {
+            usable[(size_t)(fi + 1)] = 0u;
+            ++skipped;
+            return false;
+        }
+        geo.init(f.flow, f.rob, f.rob8, ref.h, ref.w, y.w, y.h, tile_size, cfg);
+        lsq_build(*img, geo, cfg, S);
+        ms_build += ms_since(t1);
+        return true;
+    };
+    Image G(y.h, y.w, 3);
+    const int total = iters * 2 * nf;
+    int done = 0, steps = 0;
+    std::string log;
+    for (int it = 0; it < iters; ++it) {
+        std::fill(G.data.begin(), G.data.end(), 0.f);
+        double e = 0.0;
+        size_t ns = 0;
+        for (int fi = -1; fi < (int)frames.size(); ++fi) {
+            if (progress) progress(done, total);
+            ++done;
+            LsqSamples S;
+            if (!build(fi, S)) continue;
+            const auto t0 = lsq_clock::now();
+            e += lsq_residual(y, S, cfg);
+            lsq_gather_add(G, S, cfg);
+            ms_solve += ms_since(t0);
+            ns += S.n();
+        }
+        // The descent direction is the gradient through the tent filter T = B B (radius 2h = two raw pixels, the
+        // Bayer spacing of one colour): the raw gradient only touches the output pixels next to each colour's sample
+        // sites, so where few frames contribute (the reference alone, under rejection) a plain step paints the CFA
+        // mosaic into the image. d = T G is still a descent direction (T is positive semi-definite) and the exact
+        // line search along it is alpha = <G, d> / sum w (A d)^2, with <G, d> = |B G|^2.
+        const int bh = std::max(1, (int)std::lround(cfg.scale));
+        lsq_box(G, bh, cfg);
+        double gg = 0.0;
+        for (f32 v : G.data) gg += (double)v * (double)v;
+        lsq_box(G, bh, cfg);
+        double hh = 0.0;
+        for (int fi = -1; fi < (int)frames.size(); ++fi) {
+            if (progress) progress(done, total);
+            ++done;
+            LsqSamples S;
+            if (!build(fi, S)) continue;
+            const auto t0 = lsq_clock::now();
+            hh += lsq_curvature(G, S, cfg);
+            ms_solve += ms_since(t0);
+        }
+        char b[200];
+        if (!(gg > 0.0) || !(hh > 0.0) || ns == 0) {
+            std::snprintf(b, sizeof b, "%siteration %d: no step", log.empty() ? "" : "; ", it + 1);
+            log += b;
+            break;
+        }
+        const double alpha = gg / hh;
+        const f32 af = (f32)alpha;
+        parallel_rows(y.h, cfg.num_threads, [&](int Y) {
+            f32* yr = &y.at(Y, 0, 0);
+            const f32* gr = &G.at(Y, 0, 0);
+            for (size_t i = 0; i < (size_t)y.w * 3u; ++i) yr[i] -= af * gr[i];
+        });
+        ++steps;
+        // E on the line: E(alpha) = E - 2 alpha <G, d> + alpha^2 sum w (A d)^2 (exact: A is linear)
+        const double e1 = std::max(0.0, e - 2.0 * alpha * gg + alpha * alpha * hh);
+        std::snprintf(b, sizeof b, "%siteration %d: rms %.5f -> %.5f (alpha %.3g)", log.empty() ? "" : "; ", it + 1,
+                      std::sqrt(e / (double)ns), std::sqrt(e1 / (double)ns), alpha);
+        log += b;
+    }
+    if (note) {
+        char b[400];
+        std::snprintf(b, sizeof b,
+                      "least-squares SR merge: %d frames, %d of %d steps, %d skipped (%s) [load %.0f ms, samples %.0f "
+                      "ms, solve %.0f ms]",
+                      nf, steps, iters, skipped, log.c_str(), ms_load, ms_build, ms_solve);
+        *note = b;
+    }
+    return steps > 0;
 }
 
 } // namespace hhsr

@@ -5,6 +5,7 @@
 //
 #include "types.h"
 #include <memory>
+#include <functional>
 #include <vector>
 
 namespace rob63s { struct Shot; }
@@ -574,6 +575,22 @@ void merge_comp(const Image& comp_raw, const FlowField& flow, const CovField& co
 void merge_ref(const Image& ref_raw, const CovField& covs,
                Image& num, Image& den, const Config& cfg,
                const Image* acc_rob = nullptr);
+
+// Least-squares SR merge (Config::lsq_merge_enabled): refines the normalised kernel merge y (output grid, 3
+// channels) toward the weighted least-squares fit of every frame's raw samples, using each frame's own flow and
+// robustness exactly as the merge read them. ref = the reference raw frame; frames = the comparison frames that
+// reached the merge; load(index, scratch) gives comparison frame `index` as the merge loaded it. progress(done, total).
+struct LsqFrame {
+    int index = -1;                     // the key handed to the loader
+    const FlowField* flow = nullptr;    // the flow / robustness the merge used for this frame
+    const Image* rob = nullptr;
+    const Mask8* rob8 = nullptr;
+};
+// returns the frame's raw image (either a resident one, or `scratch` filled), nullptr = unavailable
+using LsqLoader = std::function<const Image*(int index, Image& scratch)>;
+bool lsq_refine(Image& y, const Image& ref, const std::vector<LsqFrame>& frames, const LsqLoader& load,
+                int tile_size, const Config& cfg, const std::function<void(int, int)>& progress,
+                std::string* note);
 
 // Accumulator health before num/den (for green/black speckle debugging).
 struct AccumDiag {
