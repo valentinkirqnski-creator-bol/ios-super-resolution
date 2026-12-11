@@ -558,6 +558,11 @@ final class CameraModel: NSObject, ObservableObject {
         t["gcam63_align_tile"] = NSNumber(value: nightAlignTile)
         return t
     }
+    /// Astrophotography: every frame at the camera's longest shutter (capped at the total time) and its highest ISO,
+    /// instead of the metered exposure (Settings > Astrophotography, key "AstroMaxAll"). Default off.
+    @Published var astroMaxAll: Bool = UserDefaults.standard.bool(forKey: "AstroMaxAll") {
+        didSet { UserDefaults.standard.set(astroMaxAll, forKey: "AstroMaxAll") }
+    }
     /// Optical image stabilization during astro shots (Settings). Persisted; default ON.
     @Published var astroOIS: Bool = UserDefaults.standard.object(forKey: "AstroOIS") as? Bool ?? true {
         didSet { UserDefaults.standard.set(astroOIS, forKey: "AstroOIS") }
@@ -2128,8 +2133,10 @@ final class CameraModel: NSObject, ObservableObject {
         let tuning = nightTuningDict()
         let saveMask = tuningParams.robustness_save_mask
         let ois = astroOIS
+        let maxAll = astroMaxAll
         AstroCrashLog.beginSession("Astrophotography", details: [
             "Total time: \(Int(total)) s",
+            "Longest shutter + max ISO: " + (maxAll ? "on" : "off"),
             "Shutter: " + (manualShutter.map { String(format: "manual %.4f s", $0) } ?? "auto"),
             "ISO: " + (manualISO.map { String(format: "manual %.0f", $0) } ?? "auto"),
             "OIS: " + (ois ? "on" : "off"),
@@ -2171,7 +2178,13 @@ final class CameraModel: NSObject, ObservableObject {
                 * (isoNow.isFinite && isoNow > 0 ? max(isoNow, minISO) : minISO)
             var e = manualShutter ?? (tet / max(minISO, 1))
             e = min(maxS, max(minS, min(e, total)))
-            let iso = Float(min(maxISO, max(minISO, manualISO.map { Double($0) } ?? (tet / e))))
+            var iso = Float(min(maxISO, max(minISO, manualISO.map { Double($0) } ?? (tet / e))))
+            if maxAll {
+                // Longest shutter + max ISO (Settings): the device's longest exposure (within the total time) at its
+                // highest ISO, whatever the metering or the manual shutter / ISO.
+                e = min(maxS, max(minS, total))
+                iso = Float(maxISO)
+            }
             let planned = min(Self.astroMaxFrames, max(2, Int((total / e).rounded(.up)) + 1))
             self.streamCaptureBegin(device: d, dir: dir, exposure: e, iso: iso, planned: planned,
                                     timeLimit: total, ois: ois, tuning: tuning, saveMask: saveMask)
