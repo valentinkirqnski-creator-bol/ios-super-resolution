@@ -41,7 +41,7 @@ Image process_burst_to_dng(const std::vector<Image>& burst, const Config& cfg,
 // analysis to temp files, streams the output DNG. Peak RAM ≈ 1 ref + 1 comp frame.
 // ref_index_out (optional): the frame the merge used as its reference (global
 // pre-alignment may choose one other than frame 0), e.g. the base frame of the
-// GCam 8.4 JPEG finishing (gcam84_jpeg.h).
+// RCam 8.4 JPEG finishing (rcam84_jpeg.h).
 Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg,
                                  const std::string& dng_path, const ProgressFn& progress,
                                  int maxPreviewDim = 512, int* ref_index_out = nullptr);

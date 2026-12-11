@@ -95,7 +95,7 @@ static bool load_image(const fs::path& p, Image& im) {
 struct CachedCompFrame {
     FlowField flow;
     Image rob;
-    Mask8 rob8;        // gcam_sabre_merge_res: 8-bit 48MP mask (rob stays empty then)
+    Mask8 rob8;        // rcam_mfm_merge_res: 8-bit 48MP mask (rob stays empty then)
     CovField covs;
     Image comp;
     std::vector<uint8_t> rob_rows_nonzero;
@@ -106,7 +106,7 @@ struct CachedCompFrame {
 struct CachedCompMeta {
     FlowField flow;
     Image rob;
-    Mask8 rob8;        // gcam_sabre_merge_res: 8-bit 48MP mask (rob stays empty then)
+    Mask8 rob8;        // rcam_mfm_merge_res: 8-bit 48MP mask (rob stays empty then)
     CovField covs;
     std::vector<uint8_t> rob_rows_nonzero;
     bool rob_has_nonzero = true;
@@ -245,7 +245,7 @@ static inline int round_away_to_int(f32 x) {
 // rob_nearest (merge-res Mask8 masks are always read 1:1 and are handled as rob_is_output).
 static bool robustness_fetch_bilinear(const Config& w) {
     return w.merge_robustness_bilinear || w.robustness_guide_res_bilinear ||
-           (w.gcam_sabre_bilinear_upscale && !w.gcam_sabre_raw_res);
+           (w.rcam_mfm_bilinear_upscale && !w.rcam_mfm_raw_res);
 }
 
 static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
@@ -254,7 +254,7 @@ static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
                                            bool bilinear = false, bool rob63s_fetch = false) {
     if (rows.empty()) return true;
     const int rh = (int)rows.size();
-    // GCam 6.3 robustness (Config::rob63s_mask_uv): the merge reads guide rows i0 and i0 + 1 (clamped) of the output
+    // RCam 6.3 robustness (Config::rob63s_mask_uv): the merge reads guide rows i0 and i0 + 1 (clamped) of the output
     // row's fixed-point coordinate (rob63s_fetch_shared.h); the band contributes if either is active
     if (rob63s_fetch && bayer_mode && rh == raw_h / 2) {
         const int out_h = round_away_to_int((f32)raw_h * scale);
@@ -268,13 +268,13 @@ static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
     }
     // Map the output band row to the mask row the SAME way the merge fetch does
     // (merge.cpp accumulate_comp): decided by the mask's ACTUAL resolution, not a
-    // flag. A raw-resolution mask (gcam_sabre_raw_res, or the standard raw-res path)
+    // flag. A raw-resolution mask (rcam_mfm_raw_res, or the standard raw-res path)
     // has one row per raw/lr pixel (rh == raw_h) and is indexed at lr_y directly; a
     // guide-res mask has rh == raw_h/2 and is indexed at (lr_y-0.5)/2. Using the guide
     // mapping on a raw-res mask would only ever test the top half of the rows and
     // wrongly skip bands lower in the frame.
     const bool rob_is_raw = (rh == raw_h);
-    // gcam_sabre_merge_res: one mask row per OUTPUT row (rh == raw_h*scale), indexed by
+    // rcam_mfm_merge_res: one mask row per OUTPUT row (rh == raw_h*scale), indexed by
     // the output row directly (merge reads it 1:1).
     const int out_h = round_away_to_int((f32)raw_h * scale);
     const bool rob_is_output = (rh == out_h);
@@ -811,7 +811,7 @@ static void absorb_robustness_sum(Image& acc_rob, const Image& rob, bool& have) 
         acc_rob.data[i] += rob.data[i];
 }
 
-// gcam_sabre_merge_res: the mask is cached 8-bit (Mask8); dequantise (v/255) into the
+// rcam_mfm_merge_res: the mask is cached 8-bit (Mask8); dequantise (v/255) into the
 // fp32 accumulator for the save-mask dump. Same running sum as absorb_robustness_sum.
 static void absorb_robustness_sum_u8(Image& acc_rob, const Mask8& m, bool& have) {
     if (m.empty()) return;
@@ -1154,18 +1154,18 @@ struct GlobalWarp {
 
 // Config::align_grid_offset_enabled applies only when every stage that reads the flow tiles reads them through the
 // offset: the merge, the standard robustness (the Dodgson-upscaled raw-resolution mask, and the guide-resolution
-// one) and the GCam robustness (CPU and Metal). Any other flow reader -- the GCam unblocker / structure match /
+// one) and the RCam robustness (CPU and Metal). Any other flow reader -- the RCam unblocker / structure match /
 // merge-resolution / bilinear-upscale options, HF-artifact rejection, NN masks, bilinear / affine / dense flow, flow
 // refinements, consensus, FB confidence, global pre-alignment -- switches it off.
 static bool grid_offset_supported(const Config& w) {
     return w.align_grid_offset_enabled && w.bayer_mode && w.grey_method == GreyMethod::FFT &&
-           !(w.robustness_gcam_enabled && (w.gcam_unblocker_enabled || w.gcam_sabre_merge_res ||
-                                           w.gcam_sabre_bilinear_upscale)) &&
+           !(w.robustness_rcam_enabled && (w.rcam_unblocker_enabled || w.rcam_mfm_merge_res ||
+                                           w.rcam_mfm_bilinear_upscale)) &&
            !w.hf_artifact_removal_enabled &&
-           !w.gcam_flow_bilinear_active() && !w.affine_flow_enabled && !w.dense_flow_enabled &&
+           !w.rcam_flow_bilinear_active() && !w.affine_flow_enabled && !w.dense_flow_enabled &&
            !w.halftile_refine_enabled && !w.feat_metric_refine_enabled && !w.flow_consensus_enabled &&
            !w.fb_conf_enabled && !w.fb_consensus_enabled && !w.rob_mask_nn_enabled && !w.cref_enabled &&
-           !w.hfnn_enabled && !w.mann_enabled && !w.robust_nn_enabled && !w.gcam_structure_match &&
+           !w.hfnn_enabled && !w.mann_enabled && !w.robust_nn_enabled && !w.rcam_structure_match &&
            !w.global_homography_enabled && !w.isa_prealign_enabled && !w.gyro_prealign_enabled &&
            !w.flow_fb_consistency_enabled && !w.lk_every_level_enabled && !w.bm_subpixel_enabled;
 }
@@ -1299,8 +1299,8 @@ static Image compute_mask_nn_consensus(const RawFrameLoaderFn& loader,
                                      cons_ts, work.r_Mt, work.num_threads,
                                      work.grey_tile_size(cons_ts));
         if (gw.warped) { for (int i = 0; i < 9; ++i) flow.global_h[i] = gw.H[i]; flow.has_global_h = true; }
-        // The consensus is built from the flow the merge will use (GCam: 3x3 median).
-        if (work.robustness_gcam_enabled) median3x3_tile_flow(flow);
+        // The consensus is built from the flow the merge will use (RCam: 3x3 median).
+        if (work.robustness_rcam_enabled) median3x3_tile_flow(flow);
         Image aligned = warp_comp_grey_to_ref(comp_grey, flow, cons_ts, work.num_threads);
         if (aligned.h != ref_grey.h || aligned.w != ref_grey.w) continue;
         for (size_t i = 0; i < sum.size(); ++i) sum[i] += (double)aligned.data[i];
@@ -1357,7 +1357,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                     sat[s] = ok ? c.white_balance[col] / c.white_balance[1] : exp_ref_max[s];
                 }
                 apply_raw_gain(im, g, sat);
-                im.raw_gain = g;   // GCam robustness recovers sensor values through it when it has no copy (Image::dn)
+                im.raw_gain = g;   // RCam robustness recovers sensor values through it when it has no copy (Image::dn)
             }
         }
         return im;
@@ -1368,40 +1368,40 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const double t_burst = prof_now_ms();
 
     Config work = cfg;
-    // GCam robustness section options: only while GCam robustness is on
-    if (!(work.robustness_enabled && work.robustness_gcam_enabled)) {
+    // RCam robustness section options: only while RCam robustness is on
+    if (!(work.robustness_enabled && work.robustness_rcam_enabled)) {
         work.ref_demosaic_hard = false;
         work.blur_drop_enabled = false;
     }
-    // GCam robustness toggle = GCam 6.3.017 SABRE's exact robustness (core/rob63s). Only the robustness changes: the
-    // older GCam operator's knobs that reach the merge or the flow are pinned off (the 6.3 weight is graded on the tile
-    // flow the merge reads, nearest per tile), and gcam_sabre_raw_res keeps the frames' host pixels / the non-resident
+    // RCam robustness toggle = RCam 6.3.017 MFM's exact robustness (core/rob63s). Only the robustness changes: the
+    // older RCam operator's knobs that reach the merge or the flow are pinned off (the 6.3 weight is graded on the tile
+    // flow the merge reads, nearest per tile), and rcam_mfm_raw_res keeps the frames' host pixels / the non-resident
     // merge, which uploads the 6.3 mask with its fetch table. If rob63s cannot run on this burst, the burst fails (below).
     work.rob63s_mask_uv = false;
-    if (work.robustness_enabled && work.robustness_gcam_enabled) {
-        work.gcam_sabre_merge_res = false;
-        work.gcam_sabre_bilinear_upscale = false;
-        work.gcam_sabre_flow_bilinear = false;
-        work.gcam_unblocker_enabled = false;
-        work.gcam_structure_match = false;
-        work.gcam_sabre_raw_res = true;
+    if (work.robustness_enabled && work.robustness_rcam_enabled) {
+        work.rcam_mfm_merge_res = false;
+        work.rcam_mfm_bilinear_upscale = false;
+        work.rcam_mfm_flow_bilinear = false;
+        work.rcam_unblocker_enabled = false;
+        work.rcam_structure_match = false;
+        work.rcam_mfm_raw_res = true;
         work.merge_robustness_bilinear = false;
         work.robustness_guide_res_bilinear = false;
         work.rob63s_mask_uv = true;
     }
-    // "GCam 6.3 Alignment (exact)" (Config::gcam63_align_enabled): only with the GCam robustness (rob63s). The comparison
-    // frames' flow is then GCam 6.3's own aligner's (rob63s::align_frame) and reaches the robustness and the merge as GCam
+    // "RCam 6.3 Alignment (exact)" (Config::rcam63_align_enabled): only with the RCam robustness (rob63s). The comparison
+    // frames' flow is then RCam 6.3's own aligner's (rob63s::align_frame) and reaches the robustness and the merge as RCam
     // 6.3's flow texture, so everything that reads THIS app's tile flow or seeds this app's aligner is pinned off: this
-    // app's own per-frame grid offset mechanism (the 6.3 path ALWAYS applies GCam 8.4's grid jitter itself, in the 6.3
+    // app's own per-frame grid offset mechanism (the 6.3 path ALWAYS applies RCam 8.4's grid jitter itself, in the 6.3
     // aligner and the frame's flow_scale_offset: rob63s::align_frame), the flow refinements, flow consensus / FB
     // confidence, the NN mask refiners and the global pre-alignment warps.
 #if !defined(__APPLE__)
     // PC verification (environment variable ROB63S_INJECT_DIR): the same path, the 6.3 engine's exported flow textures
     // in place of the aligner's output (rob63s::inject_flow)
-    if (work.rob63s_mask_uv && std::getenv("ROB63S_INJECT_DIR")) work.gcam63_align_enabled = true;
+    if (work.rob63s_mask_uv && std::getenv("ROB63S_INJECT_DIR")) work.rcam63_align_enabled = true;
 #endif
-    if (!work.rob63s_mask_uv || !work.bayer_mode) work.gcam63_align_enabled = false;
-    if (work.gcam63_align_enabled) {
+    if (!work.rob63s_mask_uv || !work.bayer_mode) work.rcam63_align_enabled = false;
+    if (work.rcam63_align_enabled) {
         work.align_grid_offset_enabled = false;
         work.affine_flow_enabled = false;
         work.dense_flow_enabled = false;
@@ -1427,11 +1427,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     if (ref_pass_demosaic) work.ref_demosaic_hard = true;
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
-    // The misalignment NN replaces all three (HF rule, HF NN, SABRE Unblocker).
+    // The misalignment NN replaces all three (HF rule, HF NN, MFM Unblocker).
     if (work.mann_enabled) {
         work.hf_artifact_removal_enabled = false;
         work.hfnn_enabled = false;
-        work.gcam_unblocker_enabled = false;
+        work.rcam_unblocker_enabled = false;
     }
     // Drives the reference-kernel enlargement; not a tuning knob.
     work.burst_frame_count = frame_count;
@@ -1625,11 +1625,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                               grid_offset_supported(work));
 #endif
     // 460-main block matching circular-pads the reference before pyramid construction.
-    // GCam 6.3 Alignment (exact) aligns on its own grey (core/gcam63/align) and turns off everything else that reads
+    // RCam 6.3 Alignment (exact) aligns on its own grey (core/rcam63/align) and turns off everything else that reads
     // this one (this app's aligner, flow refiners, consensus, NN masks, global pre-alignment), so it is built only for
     // the coarse frame gate (the full-resolution FFT grey is the burst's biggest setup cost otherwise).
     Image ref_grey;
-    if (!work.gcam63_align_enabled || work.frame_drop_enabled)
+    if (!work.rcam63_align_enabled || work.frame_drop_enabled)
         ref_grey = compute_grey(ref, work.bayer_mode, work.grey_method);
     debug_dump_bin("cpp_ref_grey", ref_grey.data.data(), ref_grey.data.size());
 
@@ -1661,13 +1661,13 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // uploads -- the whole net path then runs host-side with no Metal kernel and
     // the device result is bit-identical to the CPU path.
     // The HF NN, the misalignment NN and the forward-backward confidence edit the HOST
-    // mask. With GCam that mask is host-side anyway (GCam returns a host mask, and it is
+    // mask. With RCam that mask is host-side anyway (RCam returns a host mask, and it is
     // pushed into the frame's slot by metal_frame_put_rob only AFTER those steps), so they
     // keep residency there; only the Wronski resident path (mask produced inside a GPU
     // slice, no host copy) still has to give it up for them.
     const bool host_mask_editors = work.hfnn_enabled || work.mann_enabled || work.fb_conf_enabled;
     frames_resident = (work.merge_arch != 2) && !work.rob_mask_nn_enabled && !work.cref_enabled &&
-                      !(host_mask_editors && !work.robustness_gcam_enabled) &&
+                      !(host_mask_editors && !work.robustness_rcam_enabled) &&
                       metal_frames_begin(frame_count, ref.h, ref.w,
                                          frames_tile_size, work);
     if (frames_resident) {
@@ -1793,9 +1793,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         if (i != ref_index) comp_indices.push_back(i);
     }
 
-    // GCam 6.3 Alignment (exact): this app's aligner does not run; the reference pyramid is built only for the coarse
+    // RCam 6.3 Alignment (exact): this app's aligner does not run; the reference pyramid is built only for the coarse
     // frame gate
-    const bool a63 = work.gcam63_align_enabled;
+    const bool a63 = work.rcam63_align_enabled;
     const double t_pyr = prof_now_ms();
     Pyramid ref_pyr;
     if (!a63 || work.frame_drop_enabled) {
@@ -1868,11 +1868,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         ref_stats = init_robustness(ref, work);
         ref_covs = ref_cov_fut.get();
     }
-    // GCam robustness is GCam 6.3's (user choice "replace"): if it cannot run, the burst fails with the reason -- no
+    // RCam robustness is RCam 6.3's (user choice "replace"): if it cannot run, the burst fails with the reason -- no
     // other operator stands in for it.
     if (work.rob63s_mask_uv && !ref_stats.rob63s) {
         const std::string why = rob63s::last_error();
-        report("Error: GCam SABRE Robustness (GCam 6.3) cannot run: " + (why.empty() ? std::string("unknown reason") : why), 1.f);
+        report("Error: RCam MFM Robustness (RCam 6.3) cannot run: " + (why.empty() ? std::string("unknown reason") : why), 1.f);
         return Image();
     }
     prof_add_cpu("ref:robustness+kernels", prof_now_ms() - t_ref_analyze);
@@ -2064,7 +2064,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         traj_ready = !traj.flow.empty();
     }
 
-    // Speed (same values), GCam 6.3 Alignment (exact): the aligner of the NEXT comparison frame runs on the decode-prefetch
+    // Speed (same values), RCam 6.3 Alignment (exact): the aligner of the NEXT comparison frame runs on the decode-prefetch
     // thread right after its decode, so it overlaps this frame's robustness, kernels and merge upload (mostly GPU waits)
     // instead of running after them. rob63s::align_frame reads only the shot's base pyramid / layout (fixed after the
     // reference stage) and the frame's own sensor values, so its flow is the same whichever thread runs it and when.
@@ -2203,7 +2203,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             const int nk = comp_indices[(size_t)pos + 1u];
             pref_k = nk;
             std::shared_ptr<PreAlign63> pa;
-            int njit = pos + 2;   // the frame's GCam 8.4 grid jitter index: its position among the comparison frames + 1
+            int njit = pos + 2;   // the frame's RCam 8.4 grid jitter index: its position among the comparison frames + 1
             bool pre_ok = a63 && ref_stats.rob63s != nullptr;
 #if !defined(__APPLE__)
             if (std::getenv("ROB63S_INJECT_DIR")) pre_ok = false;
@@ -2302,7 +2302,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             prof_add_cpu("debug:structure-map", prof_now_ms() - t_sm);
         }
         const double t_comp_grey = prof_now_ms();
-        // (GCam 6.3 Alignment: the 6.3 aligner builds its own grey from the sensor values; this one only for the gate)
+        // (RCam 6.3 Alignment: the 6.3 aligner builds its own grey from the sensor values; this one only for the gate)
         Image comp_grey = (a63 && !gate_on) ? Image() : compute_grey(comp, work.bayer_mode, work.grey_method);
         prof_add_cpu("comp:grey", prof_now_ms() - t_comp_grey);
         debug_dump_bin("cpp_mov_grey_" + std::to_string(pos),
@@ -2395,20 +2395,20 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // A warped comp is already globally registered, so the per-tile match
         // starts from zero; otherwise seed from the thumbnail pre-align.
         const bool warped = gw.warped;
-        // Config::align_grid_offset_enabled: GCam's per-frame flow-grid offset (core/grid_offset.h). The reference
+        // Config::align_grid_offset_enabled: RCam's per-frame flow-grid offset (core/grid_offset.h). The reference
         // and comparison greys are shifted by the frame's offset (edge-clamped) so the tile grid starts at a
         // different place in every frame; the vectors do not change with the shift. By the frame's position among
         // the comparison frames; the offset is the table's fraction of the alignment tile (any of 8 / 16 / 32 / 64,
-        // 16 = GCam's exact values). The flow consumers index the tiles through it at that same tile size (merge_ts
+        // 16 = RCam's exact values). The flow consumers index the tiles through it at that same tile size (merge_ts
         // == tile_size here: half-tile refinement switches the offset off).
         int ao_x = 0, ao_y = 0;
         if (grid_offset_supported(work) && !warped && tile_size >= 8 && merge_ts == tile_size &&
             ref_grey.w == comp.w && ref_grey.h == comp.h && align_comp->w == comp.w && align_comp->h == comp.h &&
             !ref_grey.data.empty() && align_comp->data.size() >= (size_t)comp.w * (size_t)comp.h)
-            gcam_grid_offset_raw(pos + 1, ao_x, ao_y, tile_size);
+            rcam_grid_offset_raw(pos + 1, ao_x, ao_y, tile_size);
         FlowField flow;
         if (a63) {
-            // GCam 6.3 Alignment (exact): GCam 6.3's own aligner on this frame's sensor values against the reference
+            // RCam 6.3 Alignment (exact): RCam 6.3's own aligner on this frame's sensor values against the reference
             // (rob63s::align_frame), its flow texture as the FlowField the robustness and the merge read. No fallback:
             // a frame it cannot align fails the burst with the reason.
             std::string awhy;
@@ -2422,7 +2422,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             else
 #endif
             {
-                // the frame's pixels on the host (as the GCam robustness takes them, compute_robustness)
+                // the frame's pixels on the host (as the RCam robustness takes them, compute_robustness)
                 const Image* asrc = &comp;
 #if defined(__APPLE__)
                 Image ahost;
@@ -2435,9 +2435,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                     asrc = &ahost;
                 }
 #endif
-                // GCam 8.4's per-frame grid jitter, always, by the frame's position among the comparison frames (8.4:
+                // RCam 8.4's per-frame grid jitter, always, by the frame's position among the comparison frames (8.4:
                 // frame index, base 0). PC verification only: environment variable ROB63S_JITTER0 = no jitter
-                // (GCam 6.3's own alignment exactly).
+                // (RCam 6.3's own alignment exactly).
                 int jitter_index = pos + 1;
 #if !defined(__APPLE__)
                 if (std::getenv("ROB63S_JITTER0")) jitter_index = 0;
@@ -2454,14 +2454,14 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 pre63_cur.reset();
             }
             if (!a_ok) {
-                report("Error: GCam 6.3 Alignment failed on frame " + std::to_string(k + 1) + ": " +
+                report("Error: RCam 6.3 Alignment failed on frame " + std::to_string(k + 1) + ": " +
                            (awhy.empty() ? std::string("unknown reason") : awhy), 1.f);
                 if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
                 return Image();
             }
             prof_add_cpu("comp:align63", a_ms);
-            std::fprintf(stderr, "[rob63s] frame %d: GCam 6.3 alignment %.1f ms (flow texture %dx%d, fso.zw %.9g %.9g)\n",
-                         k + 1, a_ms, flow.gcam_tw, flow.gcam_th, (double)flow.gcam_fso[2], (double)flow.gcam_fso[3]);
+            std::fprintf(stderr, "[rob63s] frame %d: RCam 6.3 alignment %.1f ms (flow texture %dx%d, fso.zw %.9g %.9g)\n",
+                         k + 1, a_ms, flow.rcam_tw, flow.rcam_th, (double)flow.rcam_fso[2], (double)flow.rcam_fso[3]);
         } else if (ao_x != 0 || ao_y != 0) {
             auto shifted = [&](const Image& in) {
                 Image o(in.h, in.w, 1);
@@ -2516,7 +2516,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // raw_coordinate / tile_size and add raw pixels. Convert here, before
         // anything downstream sees it. No-op when the grey is full resolution,
         // so the FFT path is unaffected.
-        if (!a63)   // (GCam 6.3's flow texture is already in raw px per texel)
+        if (!a63)   // (RCam 6.3's flow texture is already in raw px per texel)
             flow = flow_to_raw_tile_grid(flow, comp.h, comp.w,
                                          comp_grey.h, comp_grey.w, cons_ts,
                                          work.r_Mt, work.num_threads,
@@ -2639,17 +2639,17 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // fetches) BEFORE comp_grey is freed; the refine consumes it against the
         // consensus below. Empty consensus (pre-pass skipped/failed, incl. the
         // device path) leaves it empty and the refine no-ops.
-        // GCam SABRE (§4.1): clean the finalized per-tile flow with a 3x3
+        // RCam MFM (§4.1): clean the finalized per-tile flow with a 3x3
         // per-component median before anyone reads it. Both robustness AND merge
         // consume the median-filtered field (nothing downstream reads the raw
         // flow), which is what rejects the tile-edge / rotation / parallax
-        // outliers. Applied to the shared flow by design, gated on the gcam
+        // outliers. Applied to the shared flow by design, gated on the rcam
         // toggle so every other path keeps its exact flow. Done before the GPU
         // upload below so the resident merge reads the same median field, and
         // before the aligned-grey capture so the refiners see the merged flow.
-        // (Not on GCam 6.3's flow texture: its ConvertAlignment medians are in it already, and the texture is what the
+        // (Not on RCam 6.3's flow texture: its ConvertAlignment medians are in it already, and the texture is what the
         // robustness reads.)
-        if (work.robustness_gcam_enabled && !a63 && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
+        if (work.robustness_rcam_enabled && !a63 && flow.ny > 0 && flow.nx > 0 && !flow.flow.empty())
             median3x3_tile_flow(flow);
         Image mask_nn_aligned_grey;
         // (The HF-artifact NN needs only this frame's warped grey -- no consensus, no pre-pass.)
@@ -2659,7 +2659,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             mask_nn_aligned_grey = warp_comp_grey_to_ref(comp_grey, flow, merge_ts,
                                                          work.num_threads);
         // Forward-backward flow confidence (Config::fb_conf_enabled): per-tile round-trip
-        // error of the FINAL merge flow (after the GCam median), measured now while the
+        // error of the FINAL merge flow (after the RCam median), measured now while the
         // comparison grey still exists; applied to the mask after every mask stage below.
         if (work.fb_consensus_enabled && !use_online && flow.ny > 0 && flow.nx > 0 &&
             flow.flow.size() >= (size_t)flow.ny * (size_t)flow.nx * 2u) {
@@ -2685,7 +2685,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             continue;
         }
 
-        // (The GCam 3x3 flow median ran above, before the aligned-grey capture.)
+        // (The RCam 3x3 flow median ran above, before the aligned-grey capture.)
 
 #if defined(__APPLE__)
         // The flow is the one per-frame analysis result the host still owns: the
@@ -2697,7 +2697,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         }
 #endif
         Image rob;
-        Mask8 rob8;   // gcam_sabre_merge_res: operator writes the 48MP mask here at 8-bit
+        Mask8 rob8;   // rcam_mfm_merge_res: operator writes the 48MP mask here at 8-bit
         CovField covs;
         std::vector<uint8_t> rob_rows_nonzero;
         bool rob_has_nonzero = true;
@@ -2748,11 +2748,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                                                   &rob_accept_frac, &rob8);
             covs = cov_fut.get();
         }
-        // GCam robustness (GCam 6.3, rob63s): a frame it could not grade fails the burst (no other operator stands
+        // RCam robustness (RCam 6.3, rob63s): a frame it could not grade fails the burst (no other operator stands
         // in). A frame without alignment contributes nothing, as on every robustness path.
         if (work.rob63s_mask_uv && (rob.h <= 0 || rob.w <= 0) && flow.ny > 0 && flow.nx > 0) {
             const std::string why = rob63s::last_error();
-            report("Error: GCam SABRE Robustness (GCam 6.3) failed on frame " + std::to_string(k + 1) + ": " +
+            report("Error: RCam MFM Robustness (RCam 6.3) failed on frame " + std::to_string(k + 1) + ": " +
                        (why.empty() ? std::string("unknown reason") : why), 1.f);
             if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
             return Image();
@@ -2809,7 +2809,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             prof_add_cpu("comp:fb-apply", prof_now_ms() - t_fba);
             prof_add_cpu("fb#mean-conf", mean_c);
         }
-        // gcam_sabre_merge_res: the operator wrote the 48MP mask straight into rob8 at
+        // rcam_mfm_merge_res: the operator wrote the 48MP mask straight into rob8 at
         // 8-bit (~48MB/frame, the raw-res budget) -- no 48MP fp32 mask was ever built,
         // so the per-frame transient stays small. rob is empty here.
         // Frame discard (Config::frame_discard_enabled): a comparison frame whose
@@ -2839,13 +2839,13 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             rob_mask_nn_refine(rob, ref_grey, mask_nn_aligned_grey, mask_nn_consensus,
                                flow, merge_ts, work);
 #if defined(__APPLE__)
-        // GCam SABRE returns a HOST mask (guide resolution); the resident fused
-        // merge reads the GPU rob slot, which the gcam path never wrote (the
+        // RCam MFM returns a HOST mask (guide resolution); the resident fused
+        // merge reads the GPU rob slot, which the rcam path never wrote (the
         // standard resident robustness writes it in-kernel). Push the finished mask
         // into slot k and mark its robustness ready, so the fused merge accepts the
         // frame instead of refusing it ("rob 0"). No-op off the resident path --
         // there the online / non-fused merge consumes the host mask directly.
-        if (work.robustness_gcam_enabled && frames_resident && rob_has_nonzero &&
+        if (work.robustness_rcam_enabled && frames_resident && rob_has_nonzero &&
             !rob.data.empty())
             metal_frame_put_rob(k, rob);
 #endif
@@ -3625,11 +3625,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     if (work.robustness_save_mask && have_acc_rob) {
         // Save at raw resolution (nearest-upsampled from the guide grid),
         // matching 1.4's full-res mask export. No-op if already raw-res.
-        // gcam_sabre_merge_res: the mask is already at the output grid (48MP) --
+        // rcam_mfm_merge_res: the mask is already at the output grid (48MP) --
         // dump it natively so the per-output-pixel detail is preserved, instead of
         // downsampling it back to raw.
-        const int rob_tgt_h = work.gcam_sabre_merge_res ? acc_rob.h : ref.h;
-        const int rob_tgt_w = work.gcam_sabre_merge_res ? acc_rob.w : ref.w;
+        const int rob_tgt_h = work.rcam_mfm_merge_res ? acc_rob.h : ref.h;
+        const int rob_tgt_w = work.rcam_mfm_merge_res ? acc_rob.w : ref.w;
         if (write_robustness_mask_pgm(acc_rob, comp_loaded, dng_path, "", rob_tgt_h, rob_tgt_w))
             report("Wrote robustness mask", 0.985f);
         // Same normalisation as the combined mask, so the three are directly
@@ -3734,7 +3734,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         preview = process_burst_loader_to_dng_impl(frame_count, loader_in, main_cfg, dng_path, progress,
                                                    maxPreviewDim, &ref_index);
     if (ref_index_out) *ref_index_out = ref_index;
-    if (preview.h <= 0 || !cfg.robustness_gcam_enabled || !cfg.gcam_save_reference) return preview;
+    if (preview.h <= 0 || !cfg.robustness_rcam_enabled || !cfg.rcam_save_reference) return preview;
 
     // Save Reference Frame: the reference alone through the same merge. The merge needs a comparison frame,
     // so the reference is loaded as both: the copy aligns at zero motion and adds exactly the reference's own
@@ -3763,10 +3763,10 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
 Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg_in,
                                  const std::string& dng_path, const ProgressFn& progress,
                                  int maxPreviewDim, int* ref_index_out) {
-    // GCam robustness (core/rob63s): GCam's exposure normalisation divides every frame's ISO by the burst's lowest
+    // RCam robustness (core/rob63s): RCam's exposure normalisation divides every frame's ISO by the burst's lowest
     // (cpu/shot.cpp setup_shot); the frames are decoded one at a time, so it is read from the files' EXIF up front
     Config cfg = cfg_in;
-    if (cfg.robustness_enabled && cfg.robustness_gcam_enabled && cfg.gcam_rob_min_iso <= 0.0) {
+    if (cfg.robustness_enabled && cfg.robustness_rcam_enabled && cfg.rcam_rob_min_iso <= 0.0) {
         int mn = 0;
         for (const std::string& p : paths) {
             double t = 0.0;
@@ -3774,7 +3774,7 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
             if (!read_exif_exposure_iso(p, &t, &iso) || iso <= 0) { mn = 0; break; }
             mn = mn == 0 ? iso : std::min(mn, iso);
         }
-        cfg.gcam_rob_min_iso = (double)mn;
+        cfg.rcam_rob_min_iso = (double)mn;
     }
     return process_burst_loader_to_dng(
         (int)paths.size(),

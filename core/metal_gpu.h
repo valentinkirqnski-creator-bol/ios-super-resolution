@@ -194,14 +194,14 @@ void metal_release_host_ref_stats(RefStats& ref_stats); // free host pixels; kee
 // Returns false if the buffers are missing or the dimensions disagree.
 bool metal_fetch_host_ref_stats(RefStats& ref_stats);
 // Read the ACTIVE frame's resident raw plane back to a host Image (h,w,1), the
-// inverse of metal_frame_put_raw. The GCam SABRE guide is built on the host, but on
+// inverse of metal_frame_put_raw. The RCam MFM guide is built on the host, but on
 // the capture path the Bayer frame lives only in the GPU slot (header-only host
-// shell), so the gcam path calls this to recover the pixels. False if residency is
+// shell), so the rcam path calls this to recover the pixels. False if residency is
 // off or the slot has no raw.
 bool metal_fetch_host_raw(Image& out);
 
 // Copy the reference's GPU-resident HF variance-loss map (guide grid, built by
-// init_robustness_metal when hf_artifact_removal_enabled) to the host. The GCam
+// init_robustness_metal when hf_artifact_removal_enabled) to the host. The RCam
 // path applies HF rejection on the host, once per burst. False if absent.
 bool metal_fetch_ref_hf_loss(Image& out);
 
@@ -211,9 +211,9 @@ bool metal_fetch_ref_hf_loss(Image& out);
 bool metal_set_ref_demosaic(const Image& rgb);
 void metal_clear_ref_demosaic();
 // Upload a host robustness mask into slot's resident rob slice and mark it ready.
-// The GCam SABRE path returns a host guide-resolution mask; the fused merge reads
+// The RCam MFM path returns a host guide-resolution mask; the fused merge reads
 // the GPU rob slot, so this pushes it in (mirrors what the standard resident mask
-// kernel does in-place). The resident slot is guide-res / rob_nch -- the gcam mask
+// kernel does in-place). The resident slot is guide-res / rob_nch -- the rcam mask
 // matches it. Returns false on a shape mismatch (frame then stays "not ready").
 bool metal_frame_put_rob(int slot, const Image& mask);
 // s_select_out, when non-null, also receives a per-pixel record of which motion
@@ -228,22 +228,22 @@ Image compute_robustness_metal(const Image& comp_raw, const RefStats& ref_stats,
                                Image* s_select_out = nullptr,
                                bool* refined_out = nullptr);
 
-// GCam SABRE operator on the GPU (Config::gcam_sabre_gpu). Builds the 4-channel
-// sqrt guides on the host (compute_gcam_guide), runs the §5 ComputeFrameWeight as
-// the rob_gcam_sabre kernel, reads back, and applies the §7 dilation on the CPU
-// (robustness_gcam_dilate) -- returning a guide-resolution host keep mask the
+// RCam MFM operator on the GPU (Config::rcam_mfm_gpu). Builds the 4-channel
+// sqrt guides on the host (compute_rcam_guide), runs the §5 ComputeFrameWeight as
+// the rob_rcam_mfm kernel, reads back, and applies the §7 dilation on the CPU
+// (robustness_rcam_dilate) -- returning a guide-resolution host keep mask the
 // merge consumes exactly as the CPU operator's. Returns an empty Image if the
 // kernel/guide are unavailable so the caller can fall back to the CPU operator.
-// compute_gcam_guide(raw, cfg, /*prefilter_ref=*/true) on the GPU (the same kernels the
+// compute_rcam_guide(raw, cfg, /*prefilter_ref=*/true) on the GPU (the same kernels the
 // operator uses for the comparison guide), read back to the host. Empty on failure.
-Image compute_gcam_guide_metal(const Image& raw, const Config& cfg);
+Image compute_rcam_guide_metal(const Image& raw, const Config& cfg);
 
-Image compute_robustness_gcam_sabre_metal(const Image& comp_raw, const RefStats& ref_stats,
+Image compute_robustness_rcam_mfm_metal(const Image& comp_raw, const RefStats& ref_stats,
                                           const FlowField& flow, int tile_size,
                                           const Config& cfg, Image* s_select_out = nullptr);
 
 // Structure tensors on the GPU (sm_* kernels; twins of core/structure_map.cpp and
-// gcam_structure_match_apply). All take a HOST raw (1-channel Bayer) and return
+// rcam_structure_match_apply). All take a HOST raw (1-channel Bayer) and return
 // empty / false / 0 when Metal or the kernels are unavailable, so callers fall back
 // to the CPU code.
 //  structure_tensor_metal: half-res tensor read back as Image(h/2, w/2, 4) (the

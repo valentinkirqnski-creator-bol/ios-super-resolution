@@ -1,5 +1,5 @@
 #pragma once
-// Blurry-frame drop (Config::blur_drop_enabled), in the spirit of GCam's frame selection (MeasureSharpnessRaw):
+// Blurry-frame drop (Config::blur_drop_enabled), in the spirit of RCam's frame selection (MeasureSharpnessRaw):
 // our own implementation and our own numbers, no Google data.
 //
 // Sharpness of a frame = the energy of its finest green detail in the central part of the frame: for every green

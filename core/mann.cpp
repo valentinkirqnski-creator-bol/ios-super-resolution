@@ -17,10 +17,10 @@ const int kMannDil[kMannLayers] = {1, 2, 4, 1};
 bool mann_available() { return kMannTrained; }
 
 float mann_motion_thresh(int tile_size, const Config& cfg) {
-    // Same conversion as compute_robustness_gcam_sabre (GCam UV threshold -> raw px of
+    // Same conversion as compute_robustness_rcam_mfm (RCam UV threshold -> raw px of
     // our 3x3 tile neighbourhood).
-    constexpr float kGcamTilesAcross = 4128.f / 16.f;
-    return cfg.gcam_sabre_motion_thresh * (float)std::max(1, tile_size) * kGcamTilesAcross;
+    constexpr float kRcamTilesAcross = 4128.f / 16.f;
+    return cfg.rcam_mfm_motion_thresh * (float)std::max(1, tile_size) * kRcamTilesAcross;
 }
 
 std::vector<float> mann_tile_irregularity(const FlowField& flow) {

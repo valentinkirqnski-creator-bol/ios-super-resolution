@@ -285,11 +285,11 @@ struct TuningParams: Equatable, Codable {
     // exactly; they were tuned against real DNG/reference pairs, so changing one
     // here without changing the other silently splits the two.
     var jpeg_match_python14: Bool = false
-    /// JPG output through the GCam 8.4.167 finishing (as the FuzeFrame SABRE replica) instead of this app's finish.
+    /// JPG output through the RCam 8.4.167 finishing (as the FuzeFrame MFM replica) instead of this app's finish.
     /// Needs the imported Google Camera 8.4 library; falls back to the app's finish (with a note) when it cannot run.
-    var gcam84_finish: Bool = true
-    /// With gcam84_finish: GCam 8.4's Night Sight finishing (its own white balance + night exposure), the replica's default.
-    var gcam84_nightsight: Bool = true
+    var rcam84_finish: Bool = true
+    /// With rcam84_finish: RCam 8.4's Low Light finishing (its own white balance + night exposure), the replica's default.
+    var rcam84_lowlight: Bool = true
     var isp_enabled: Bool = true
     var isp_exposure_ev: Float = 0.0
     var isp_highlight_knee: Float = 0.90   // highlight recovery
@@ -343,7 +343,7 @@ struct TuningParams: Equatable, Codable {
         case hdr_black_percentile, hdr_vibrance
         case hdrplus_gain, hdrplus_compression
         case jpeg_match_python14
-        case gcam84_finish, gcam84_nightsight
+        case rcam84_finish = "gcam84_finish", rcam84_lowlight = "gcam84_nightsight"
         case isp_enabled, isp_exposure_ev, isp_local_strength, isp_highlight
         case isp_shadow, isp_black_point, isp_warmth, isp_contrast
         case isp_vibrance, isp_saturation, isp_local_contrast, isp_skin_protect
@@ -401,8 +401,8 @@ struct TuningParams: Equatable, Codable {
         dng_store_unwhitened = try c.decodeIfPresent(Bool.self, forKey: .dng_store_unwhitened) ?? dng_store_unwhitened
         merge_arch = try c.decodeIfPresent(Int32.self, forKey: .merge_arch) ?? merge_arch
         jpeg_match_python14 = try c.decodeIfPresent(Bool.self, forKey: .jpeg_match_python14) ?? jpeg_match_python14
-        gcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .gcam84_finish) ?? gcam84_finish
-        gcam84_nightsight = try c.decodeIfPresent(Bool.self, forKey: .gcam84_nightsight) ?? gcam84_nightsight
+        rcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam84_finish) ?? rcam84_finish
+        rcam84_lowlight = try c.decodeIfPresent(Bool.self, forKey: .rcam84_lowlight) ?? rcam84_lowlight
         isp_enabled = try c.decodeIfPresent(Bool.self, forKey: .isp_enabled) ?? isp_enabled
         isp_exposure_ev = try c.decodeIfPresent(Float.self, forKey: .isp_exposure_ev) ?? isp_exposure_ev
         isp_highlight_knee = try c.decodeIfPresent(Float.self, forKey: .isp_highlight_knee) ?? isp_highlight_knee
@@ -545,7 +545,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
     static let astroTotalChoices = [15, 30, 60, 120, 180, 240]
     /// Alignment tile size of Night mode and Astrophotography shots (Settings > Night mode > Alignment Tile, key
-    /// "NightAlignTile", default 64): forced on GCam 6.3's aligner (tuning "gcam63_align_tile"); 0 = GCam's SNR rule.
+    /// "NightAlignTile", default 64): forced on RCam 6.3's aligner (tuning "rcam63_align_tile"); 0 = RCam's SNR rule.
     @Published var nightAlignTile: Int = {
         let v = UserDefaults.standard.object(forKey: "NightAlignTile") as? Int ?? 64
         return [0, 16, 32, 64].contains(v) ? v : 64
@@ -615,7 +615,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     // MARK: Night mode
 
-    /// Night mode: the shutter takes a night shot planned like Google Camera's Night Sight (core/night/night_plan.h:
+    /// Night mode: the shutter takes a night shot planned like Google Camera's Low Light (core/night/night_plan.h:
     /// its planner picks the frame count, the exposure time and the ISO from the camera's metering and the gyro),
     /// the frames merged at 1x with the burst algorithm as they arrive (the astro capture machinery). Persisted;
     /// default off. Night mode and Astrophotography exclude each other.
@@ -2278,7 +2278,7 @@ final class CameraModel: NSObject, ObservableObject {
     // MARK: - Night mode
 
     /// Starts a Night mode shot: the camera's metering (its auto exposure's exposure x ISO and target offset) and
-    /// the gyro go to the Night Sight planner (SRBridge.planNightShot), which returns the frame count and the
+    /// the gyro go to the Low Light planner (SRBridge.planNightShot), which returns the frame count and the
     /// per-frame exposure / ISO; the frames are captured at that locked exposure and merged at 1x as they arrive.
     /// The viewfinder shows the progress ring and "Hold still" until the last frame is in.
     func captureNight() {
@@ -3119,8 +3119,8 @@ final class CameraModel: NSObject, ObservableObject {
             "hdrplus_gain": NSNumber(value: tuningParams.hdrplus_gain),
             "hdrplus_compression": NSNumber(value: tuningParams.hdrplus_compression),
             "hdr_mode": NSNumber(value: hdrMode),
-            "gcam84_finish_jpeg": NSNumber(value: false),   // GCam 8.4 finishing removed from Settings: JPG uses the app's finish
-            "gcam84_nightsight": NSNumber(value: tuningParams.gcam84_nightsight),
+            "gcam84_finish_jpeg": NSNumber(value: false),   // RCam 8.4 finishing removed from Settings: JPG uses the app's finish
+            "gcam84_nightsight": NSNumber(value: tuningParams.rcam84_lowlight),
         ]
     }
 
@@ -3314,10 +3314,10 @@ final class CameraModel: NSObject, ObservableObject {
     private static func renderExportJPEG(fromDNG dngURL: URL) -> URL? {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
-        // GCam 8.4 finishing, written by the bridge right after the merge (<stem>.gcam84.jpg)
-        let gcam = dngURL.deletingPathExtension().appendingPathExtension("gcam84.jpg")
-        if FileManager.default.fileExists(atPath: gcam.path),
-           (try? FileManager.default.moveItem(at: gcam, to: outURL)) != nil {
+        // RCam 8.4 finishing, written by the bridge right after the merge (<stem>.rcam84.jpg)
+        let rcam = dngURL.deletingPathExtension().appendingPathExtension("gcam84.jpg")
+        if FileManager.default.fileExists(atPath: rcam.path),
+           (try? FileManager.default.moveItem(at: rcam, to: outURL)) != nil {
             return outURL
         }
         let ok = SRBridge.exportHDRJPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
@@ -3432,10 +3432,10 @@ final class CameraModel: NSObject, ObservableObject {
                 DispatchQueue.main.async {
                     self.lastThumbnail = ispThumb
                     // No success banner above the shutter; only report failures (and a JPEG that could not use the
-                    // GCam 8.4 finishing, with the reason).
-                    let note = format == .jpg ? SRBridge.gcam84LastFinishNote() : ""
+                    // RCam 8.4 finishing, with the reason).
+                    let note = format == .jpg ? SRBridge.rcam84LastFinishNote() : ""
                     self.finish(success: success,
-                                message: success ? (note.isEmpty ? "" : "JPG: app finish used (GCam 8.4 finishing: \(note))")
+                                message: success ? (note.isEmpty ? "" : "JPG: app finish used (RCam 8.4 finishing: \(note))")
                                                  : "Could not save to Photos")
                 }
                 self.removeBurstDir(burstDir)

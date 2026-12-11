@@ -1,6 +1,6 @@
 #pragma once
 // Consensus refiner (Config::cref_enabled): a small CNN that REFINES the existing
-// robustness mask (Wronski / Alg. 6 or GCam) of one comparison frame using the
+// robustness mask (Wronski / Alg. 6 or RCam) of one comparison frame using the
 // multi-frame consensus.
 //
 // Why consensus: at the finest detail a correctly aligned frame does not match the
@@ -47,7 +47,7 @@ extern const int kCrefDil[kCrefLayers];
 bool cref_available();
 
 // Per-tile flow disagreement D = |f - median3x3(f)| (raw px, per-component median),
-// ny x nx; the flow the merge uses (post-median on the GCam path).
+// ny x nx; the flow the merge uses (post-median on the RCam path).
 std::vector<float> cref_flow_disagreement(const FlowField& flow);
 
 // Features 6 and 7 for image rows [ylo, yhi) (valid rows), all columns, into

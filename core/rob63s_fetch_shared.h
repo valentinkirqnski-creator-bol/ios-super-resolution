@@ -1,6 +1,6 @@
-// rob63s_fetch_shared.h - the merge's read of the GCam-robustness frame weight (Config::rob63s_mask_uv), exactly as
-// GCam 6.3.017's merge shader reads the dilated weight: sb_sample_u8(alu, dil, GW, GH, tc_x, tc_y) of
-// core/gcam63/sabre/gpu/sb_passes.h (sb_merge_pixel's frame weight), where tc = the GPU's fragment texture coordinate
+// rob63s_fetch_shared.h - the merge's read of the RCam-robustness frame weight (Config::rob63s_mask_uv), exactly as
+// RCam 6.3.017's merge shader reads the dilated weight: sb_sample_u8(alu, dil, GW, GH, tc_x, tc_y) of
+// core/rcam63/mfm/gpu/sb_passes.h (sb_merge_pixel's frame weight), where tc = the GPU's fragment texture coordinate
 // of the output pixel (gpu::frag_tc), the coordinate is the GPU's 8-bit fixed point (sb_fixcoord), the four unorm8
 // codes are combined with the integer bilinear rule (sb_unorm_q, 8 fractional bits, round to nearest even) and the
 // result is the measured filtered-unorm8 value (the ALU blob's SB_ALU_UNORM8 table). Integer arithmetic and a table
@@ -11,8 +11,8 @@
 //   r[GW*GH + 2 ...]          65281 floats          filtered unorm8 value of q (SB_ALU_UNORM8)
 //   then OW floats, then OH floats                  fixed-point coordinate q = i0 * 256 + k of each output column / row
 //                                                   (sb_fixcoord(frag_tc(x, OW), GW)), stored as exact floats
-//   with GCam 6.3's aligner (Config::gcam63_align_enabled; per frame, rob63s::texel_tail) then OW floats, then OH floats:
-//                                                   the flow-texture texel column / row GCam 6.3's merge shader reads
+//   with RCam 6.3's aligner (Config::rcam63_align_enabled; per frame, rob63s::texel_tail) then OW floats, then OH floats:
+//                                                   the flow-texture texel column / row RCam 6.3's merge shader reads
 //                                                   at each output column / row through THIS frame's flow_scale_offset
 //                                                   (its grid jitter; sb_merge_pixel:
 //                                                   sb_nearest_index(sb_mad(frag_tc(x, OW), fso.x, fso.z), tw), y alike)
@@ -60,7 +60,7 @@ ROB63S_INLINE float rob63s_fetch(ROB63S_DEV float *r, int GW, int GH, int x, int
     return rob63s_fetch_mt(r, r + GW * GH, GW, GH, x, y);
 }
 
-// GCam 6.3's aligner (the texel tables above, t = the tail): the flow texel of output column x / row y
+// RCam 6.3's aligner (the texel tables above, t = the tail): the flow texel of output column x / row y
 ROB63S_INLINE int rob63s_texel_x(ROB63S_DEV float *t, int x) {
     const int OW = (int)t[0], OH = (int)t[1];
     x = x < 0 ? 0 : (x > OW - 1 ? OW - 1 : x);

@@ -68,10 +68,10 @@ targets:
           - "preset_lut.cpp"
           - "render_isp.cpp"
           - "finish_hdr.cpp"
-          # GCam 8.4.167 finishing for JPG output (core/gcam84: the FuzeFrame SABRE replica's finishing + library import)
-          - "gcam84/finish/*.cpp"
-          - "gcam84/fz84_finish.cpp"
-          - "gcam84/sabre/sabre84_libimport.cpp"
+          # RCam 8.4.167 finishing for JPG output (core/rcam84: the FuzeFrame MFM replica's finishing + library import)
+          - "rcam84/finish/*.cpp"
+          - "rcam84/fz84_finish.cpp"
+          - "rcam84/mfm/mfm84_libimport.cpp"
           - "metal_gpu.mm"
           - "mps_fft.mm"
           - "debug_utils.mm"
@@ -82,32 +82,32 @@ targets:
           # RawLens MFSR Merge glue (Config::rawlens_mfsr_enabled, never set in this app): core/rawlens is not vendored
           # here, so it builds as the stub that reports "MFSR engine not built"; pipeline_paths.cpp links to it.
           - "rawlens_pipeline.cpp"
-      # The burst algorithm (commit 81860f1, FuzeFrame fuzeframe-c78-gcam-options): GCam SABRE Robustness (core/rob63s =
-      # GCam 6.3.017 SABRE's exact robustness passes, native fast Metal kernels), GCam 6.3's unblocker, GCam 6.3 Alignment
-      # (exact) with GCam 8.4's per-frame grid offsets. Settings fixed in SRBridge.mm SabreProfile().
-      # core/gcam63/sabre = the GCam 6.3 SABRE engine's own files: gpu/sb_passes.h over the GPU model gpu/sb_gpu_model.h +
-      # Resources/gcam63/sabre63_alu.bin (deflate-compressed; only the exact path reads it), cpu/unblocker, cpu/noise_unb,
-      # cpu/preproc; GCam's scalars compiled in (sabre63_consts.h). The Metal kernels are NOT a target source:
-      # sabre63_metal.mm compiles sabre63_metal_src.h at run time. Strict FP (no contraction) so the CPU code rounds
+      # The burst algorithm (commit 81860f1, FuzeFrame fuzeframe-c78-rcam-options): RCam MFM Robustness (core/rob63s =
+      # RCam 6.3.017 MFM's exact robustness passes, native fast Metal kernels), RCam 6.3's unblocker, RCam 6.3 Alignment
+      # (exact) with RCam 8.4's per-frame grid offsets. Settings fixed in SRBridge.mm MfmProfile().
+      # core/rcam63/mfm = the RCam 6.3 MFM engine's own files: gpu/sb_passes.h over the GPU model gpu/sb_gpu_model.h +
+      # Resources/rcam63/mfm63_alu.bin (deflate-compressed; only the exact path reads it), cpu/unblocker, cpu/noise_unb,
+      # cpu/preproc; RCam's scalars compiled in (mfm63_consts.h). The Metal kernels are NOT a target source:
+      # mfm63_metal.mm compiles mfm63_metal_src.h at run time. Strict FP (no contraction) so the CPU code rounds
       # like the reference.
       - path: core/rob63s
         includes:
           - "rob63s.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      - path: core/gcam63/sabre
+      - path: core/rcam63/mfm
         includes:
           - "cpu/unblocker.cpp"
           - "cpu/noise_unb.cpp"
           - "cpu/preproc.cpp"
-          - "sabre63_metal.mm"
+          - "mfm63_metal.mm"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # GCam 6.3 Alignment (exact): GCam 6.3.017 SABRE's own aligner. Bit-exactness needs IEEE float, no contraction of
+      # RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner. Bit-exactness needs IEEE float, no contraction of
       # a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).
-      - path: core/gcam63/align
+      - path: core/rcam63/align
         includes:
-          - "gcam63_align.cpp"
+          - "rcam63_align.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # Night mode's shot planner (Google Camera's Night Sight planner algorithm, our code and written-down tuning).
+      # Night mode's shot planner (Google Camera's Low Light planner algorithm, our code and written-down tuning).
       # Strict FP so it rounds like the reference it was checked against.
       - path: core/night
         includes:

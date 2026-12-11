@@ -1,5 +1,5 @@
-// night_plan.cpp - see night_plan.h. Our own code (the algorithm of Google Camera 8.4.167's Night Sight planner,
-// reproduced bit-exactly against the library on the PC; no Google code). Float arithmetic follows GCam's operation
+// night_plan.cpp - see night_plan.h. Our own code (the algorithm of Google Camera 8.4.167's Low Light planner,
+// reproduced bit-exactly against the library on the PC; no Google code). Float arithmetic follows RCam's operation
 // order (single precision, no fused multiply-add: built with -ffp-contract=off); the absl::Duration parts use absl's
 // integer / double algorithms.
 #include "night_plan.h"
@@ -106,12 +106,12 @@ TetModel payload_tet_model(const PlanTuning& t, float motion, int ux_mode, bool 
         return m;
     }
     if (ux_mode != 4) return m;                              // only Night mode (ux_mode 4)
-    if (motion < 0.0f) {                                     // default schedule 0x297349c
+    if (motion < 0.0f) {                                     // default schedule
         for (auto& p : t.default_tbl) push(m, p.first, p.second);
         push(m, std::fmax(t150, t.inf_exp), std::fmax(t10c, t.inf_gain));
         return m;
     }
-    // GenerateTetModelFromMotion 0x299d978
+    // GenerateTetModelFromMotion
     float p[6];
     p[0] = ((t.motion_k / t.t0) * t.eighth) * t.k08;
     p[1] = t150;
@@ -136,7 +136,7 @@ TetModel payload_tet_model(const PlanTuning& t, float motion, int ux_mode, bool 
     return m;
 }
 
-// FactorizeTetInternal 0x2a5d408
+// FactorizeTetInternal
 struct FacOpts { float min_exp, max_exp, max_gain; bool b0c, b0d; };
 
 static void factorize_internal(const PlanTuning& t, const TetModel& m, const FacOpts& o, float tet, float ref,
@@ -201,7 +201,7 @@ static void factorize_internal(const PlanTuning& t, const TetModel& m, const Fac
     out_g = std::fmax(gg, 1.0f);
 }
 
-// FactorizeTet 0x2a5d280
+// FactorizeTet
 static void factorize(const PlanTuning& t, const TetModel& m, const FacOpts& o, float tet, float ref, float fps,
                       float x, float& out_e, float& out_g) {
     const float mx = o.max_exp * o.max_gain;
@@ -249,7 +249,7 @@ struct Entry { PlanFrame f; int mn = 0, mx = 0, cnt = -1; };
 static float frame_dur(const PlanInput& in, const Entry& e) {
     return (in.readout_ms <= e.f.exposure_ms) ? e.f.exposure_ms : in.readout_ms;
 }
-static double total_of(const PlanInput& in, const std::vector<Entry>& es) {     // double accumulator (0x2807ffc..)
+static double total_of(const PlanInput& in, const std::vector<Entry>& es) {     // double accumulator
     double tot = 0.0;
     for (auto& e : es)
         if (e.cnt > 0) tot = tot + (double)frame_dur(in, e) * (double)e.cnt;
@@ -277,7 +277,7 @@ PlanResult plan(const PlanTuning& t, const PlanInput& in) {
     const bool use_tripod = in.tripod && !in.has_md70;
     R.model = payload_tet_model(t, R.motion, in.ux_mode, use_tripod);
     if (R.model.n == 0) { R.note = "ux_mode not reproduced"; return R; }
-    // ---- factorisation options (0x297425c on the capped tuning copy)
+    // ---- factorisation options (on the capped tuning copy)
     FacOpts o;
     o.min_exp = ((t.motion_k / t.t0) * t.eighth) * t.k08;
     o.max_exp = max_exp;
@@ -331,7 +331,7 @@ PlanResult plan(const PlanTuning& t, const PlanInput& in) {
             es[i].mx = mx[i];
         }
     };
-    auto greedy = [&](std::vector<Entry>& es) {             // 0x2807e00
+    auto greedy = [&](std::vector<Entry>& es) {
         const double lim = (double)(cap * t.fit_tol);
         double tot = total_of(in, es);
         if (!(tot < lim)) return;
@@ -363,7 +363,7 @@ PlanResult plan(const PlanTuning& t, const PlanInput& in) {
         }
     }
     if (!done) {
-        // 0x2807184: the largest exposure with which the counts fit (double arithmetic as GCam)
+        //: the largest exposure with which the counts fit (double arithmetic as RCam)
         float newmax = 0.0f;
         {
             int n = 0;
@@ -408,7 +408,7 @@ PlanResult plan(const PlanTuning& t, const PlanInput& in) {
         for (auto& e : es) e.cnt = e.mn;
         greedy(es);
     }
-    // ---- emit round-robin (0x29075c0)
+    // ---- emit round-robin
     bool any = true;
     while (any) {
         any = false;
@@ -451,8 +451,8 @@ Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s) {
     in.night_factor = -1.0f;
     in.min_iso = dev.min_iso;
     in.max_analog_iso = dev.max_iso;
-    in.tripod = false;              // a Night Sight shot is never a tripod shot (only astro sets the flag)
-    // motion: GCam's filtered motion speed is in px / ms of the 64 x 48 motion image; from the gyro: angular speed x
+    in.tripod = false;              // a Low Light shot is never a tripod shot (only astro sets the flag)
+    // motion: RCam's filtered motion speed is in px / ms of the 64 x 48 motion image; from the gyro: angular speed x
     // focal length (px of the 4032-wide frame) / 1000 = px / ms at full size, x hypot(64, 48) / hypot(4032, 3024)
     if (gyro_rad_s >= 0.0f && dev.focal_px > 0.0f) {
         const double full = (double)gyro_rad_s * (double)dev.focal_px / 1000.0;

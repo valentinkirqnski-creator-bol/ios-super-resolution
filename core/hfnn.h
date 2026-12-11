@@ -7,7 +7,7 @@
 // the comparison frame's own aligned grey from the main loop.
 //
 // Inputs (grey grid = raw resolution), per pixel:
-//   0  R                       the existing mask (Wronski / GCam), on the grey grid
+//   0  R                       the existing mask (Wronski / RCam), on the grey grid
 //   1  c((comp - ref) / sd)    flow-warped comparison vs reference
 //   2  c(hp(ref)  / s1)        reference fine structure (3x3 high-pass)
 //   3  c(hp(comp) / s1)        comparison fine structure

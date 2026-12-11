@@ -25,7 +25,7 @@ std::vector<Image> load_raw_burst(const std::vector<std::string>& paths, Config&
 Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
                      int crop_h = 0, int crop_w = 0);
 
-// A DNG's EXIF ExposureTime (s, the rational) and ISOSpeedRatings, as GCam 6.3 SABRE's reader takes them (GCam
+// A DNG's EXIF ExposureTime (s, the rational) and ISOSpeedRatings, as RCam 6.3 MFM's reader takes them (RCam
 // robustness, core/rob63s). False when either is missing.
 bool read_exif_exposure_iso(const std::string& path, double* exp_s, int* iso);
 

@@ -733,11 +733,11 @@ void prewarm_noise_curves(const Config& cfg) {
     // (The linear curve is no longer built here: noise_std_at_brightness computes the
     // one value it needs directly, see noise_std_single.)
 
-    // GCam robustness replaces the mask that reads these curves (it has its own
-    // Monte-Carlo LUT, build_gcam_noise_lut), so skip ~1 s of background Monte Carlo that
+    // RCam robustness replaces the mask that reads these curves (it has its own
+    // Monte-Carlo LUT, build_rcam_noise_lut), so skip ~1 s of background Monte Carlo that
     // competed with the reference stage for the CPU. A fallback to the standard mask
-    // (no GCam reference guide) still builds them lazily, with identical results.
-    if (cfg.robustness_gcam_enabled) return;
+    // (no RCam reference guide) still builds them lazily, with identical results.
+    if (cfg.robustness_rcam_enabled) return;
     // The mask's curves: mask_noise_curves_channel / mask_noise_curves. Not
     // needed until the first comparison frame is scored, which is several
     // hundred milliseconds of reference work away.
@@ -984,7 +984,7 @@ static f32 sample_dogson(const Image& stats, f32 LR_y, f32 LR_x, int ch) {
     return buf / w_acc;
 }
 
-// GCam SampleBiquadraticAbsolute (the REJECTION_ONLY BaseFrameRefColor filter):
+// RCam SampleBiquadraticAbsolute (the REJECTION_ONLY BaseFrameRefColor filter):
 // Dodgson's approximating biquadratic, implemented EXACTLY as the shader's 4-bilinear-
 // tap ABS form. gy/gx are guide texel coordinates (texel i centred at i). The shader
 // works in GL texel space P = coord + 0.5, computes c = fract(P)^2 - fract(P) + 0.5,
@@ -1014,7 +1014,7 @@ static f32 sample_biquad_abs(const Image& g, f32 gy, f32 gx, int ch) {
 }
 
 // Cubic B-spline basis weights for fractional offset a in [0,1), exactly the
-// w0..w3 of SABRE's SampleBicubic (a smoothing/approximating spline; all four
+// w0..w3 of MFM's SampleBicubic (a smoothing/approximating spline; all four
 // weights are non-negative, so no overshoot). Sum to 1.
 static inline void cubic_bspline_w(f32 a, f32 w[4]) {
     w[0] = (1.f / 6.f) * (a * (a * (-a + 3.f) - 3.f) + 1.f);  // (1-a)^3 / 6
@@ -1025,10 +1025,10 @@ static inline void cubic_bspline_w(f32 a, f32 w[4]) {
 
 // Catmull-Rom cubic weights (a = -0.5 cubic convolution): the INTERPOLATING
 // bicubic that passes through the sample points, sums to 1, can go slightly
-// negative. NOTE: this is NOT GCam's SampleBicubic -- the recovered shader's
+// negative. NOTE: this is NOT RCam's SampleBicubic -- the recovered shader's
 // ComputeBicubicParameters uses the cubic B-SPLINE weights (cubic_bspline_w
-// above), which GCam's own comment calls "B-Spline bicubic". This Catmull helper
-// is retained only for experiments; the faithful GCam sampler is cubic_bspline_w
+// above), which RCam's own comment calls "B-Spline bicubic". This Catmull helper
+// is retained only for experiments; the faithful RCam sampler is cubic_bspline_w
 // (bicubic) and sample_biquad_abs (the REJECTION_ONLY biquadratic variant).
 // Twin of cubic_catmull_w in HHSRKernels.metal.
 static inline void cubic_catmull_w(f32 a, f32 w[4]) {
@@ -1039,7 +1039,7 @@ static inline void cubic_catmull_w(f32 a, f32 w[4]) {
     w[3] = 0.5f * (a3 - a2);
 }
 
-// Bicubic Catmull-Rom sampling of the half-res guide stats (GCam SampleBicubic).
+// Bicubic Catmull-Rom sampling of the half-res guide stats (RCam SampleBicubic).
 // Same OOB semantics as sample_dogson (+inf -> R=0). Twin of
 // rob_sample_catmull_or_inf in HHSRKernels.metal.
 static f32 sample_catmull(const Image& stats, f32 LR_y, f32 LR_x, int ch) {
@@ -1060,7 +1060,7 @@ static f32 sample_catmull(const Image& stats, f32 LR_y, f32 LR_x, int ch) {
     return buf;  // Catmull-Rom weights sum to 1 exactly; no renormalisation.
 }
 
-// Cubic B-spline sampling of the half-res guide stats (SABRE SampleBicubic). The
+// Cubic B-spline sampling of the half-res guide stats (MFM SampleBicubic). The
 // GPU trick folds the 16-tap cubic into 4 hardware-bilinear fetches; our buffers
 // are not sampler textures, so this is the mathematically identical 16-tap form
 // with the same weights. Same OOB semantics as sample_dogson (+inf -> R=0).
@@ -1632,14 +1632,14 @@ static Image local_min_5x5(const Image& R) {
 // R is evaluated per raw pixel (the toggle's point), but the spatial
 // safety margin is Wronski's own, on Wronski's own grid.
 static Image local_min_5x5_on_guide(const Image& R);
-// Soft version for the GCam path: blends the hard 5x5-min with the pre-dilation
-// value (soft in [0,1]; 1 = hard min). See Config::gcam_dilate_soft.
+// Soft version for the RCam path: blends the hard 5x5-min with the pre-dilation
+// value (soft in [0,1]; 1 = hard min). See Config::rcam_dilate_soft.
 static Image local_min_5x5_on_guide_soft(const Image& R, f32 soft);
 // Bilinear-upsample version (paper step 3): same 2x2-reduce + 5x5 guide min, but
 // bilinearly upsampled back to raw instead of nearest. See
 // Config::robustness_guide_res_bilinear.
 static Image local_min_5x5_on_guide_bilinear(const Image& R);
-// GCam dilate pass: GROW rejection by a weighted 5x5 sum of (1-R)/3, re-invert.
+// RCam dilate pass: GROW rejection by a weighted 5x5 sum of (1-R)/3, re-invert.
 // _grow_direct runs at R's own resolution (guide-res path); _on_guide_grow does
 // the 2x2 min-reduce to the guide lattice first (raw-res path). See the exact
 // formula in local_min_5x5_grow_direct.
@@ -1647,10 +1647,10 @@ static Image local_min_5x5_grow_direct(const Image& R, f32 soft);
 static Image local_min_5x5_on_guide_grow(const Image& R, f32 soft);
 
 // ======================================================================
-// GCam SABRE EXACT robustness (SABRE_robustness_exact_instructions.md).
-// A self-contained reimplementation of GCam's ComputeFrameWeight, active only
-// when Config::robustness_gcam_enabled. It replaces the standard Eq.5-9 mask,
-// the learned mask, and the earlier gcam approximation entirely, and runs in
+// RCam MFM EXACT robustness (MFM_robustness_exact_instructions.md).
+// A self-contained reimplementation of RCam's ComputeFrameWeight, active only
+// when Config::robustness_rcam_enabled. It replaces the standard Eq.5-9 mask,
+// the learned mask, and the earlier rcam approximation entirely, and runs in
 // SQUARE-ROOT colour space on its own 4-channel guide (rgb + signed variance).
 // ======================================================================
 
@@ -1658,18 +1658,18 @@ static Image local_min_5x5_on_guide_grow(const Image& R, f32 soft);
 // have one calibration so both rows share our affine model (alpha*b+beta),
 // evaluated per guide channel. Returns per-channel VARIANCE at the given luma.
 // guide_noise_var already halves green (the guide green is the mean of two Bayer
-// greens). The ROBUSTNESS operator scales this by gcam_sabre_rob_noise (0 on the
+// greens). The ROBUSTNESS operator scales this by rcam_mfm_rob_noise (0 on the
 // measured device, §3.6); the GUIDE's green-only decision uses it unscaled.
 // NOTE: our model is linear-domain affine indexed here by a sqrt-space luma -- an
 // approximation the spec itself flags (the MC generator is reconstructed, only
 // the read path is exact). It only sets the green-only gate scale; with the
 // operator noise-blind by default it does not enter the rejection arithmetic.
-static void gcam_noise_lut(const Config& cfg, f32 luma, f32 out[3]) {
+static void rcam_noise_lut(const Config& cfg, f32 luma, f32 out[3]) {
     for (int c = 0; c < 3; ++c)
         out[c] = std::max(guide_noise_var(cfg, 3, c, luma), 0.f);
 }
 
-// §3 Monte-Carlo noise LUT builder (Config::gcam_sabre_noise_model). For each of
+// §3 Monte-Carlo noise LUT builder (Config::rcam_mfm_noise_model). For each of
 // 10 sqrt-space luma bins L = i/9 and each guide channel, propagate the raw noise
 // variance S*p+O through the WB gain, white clip, sqrt, and (for green) the
 // two-green average, by Monte Carlo -- the nonlinear steps (clip, sqrt) are why a
@@ -1679,8 +1679,8 @@ static void gcam_noise_lut(const Config& cfg, f32 luma, f32 out[3]) {
 // individual; the guide reads it x2). Fixed RNG seed so every build -- reference
 // guide, comparison guide, CPU operator, GPU upload -- is bit-identical. Rows 0
 // (reference) and 1 (comparison) are identical here (single ISO/exposure).
-GcamNoiseLut build_gcam_noise_lut(const Config& cfg) {
-    GcamNoiseLut lut{};
+RcamNoiseLut build_rcam_noise_lut(const Config& cfg) {
+    RcamNoiseLut lut{};
     constexpr int kTrials = 20000;
     f32 S[3], O[3], g[3];
     for (int c = 0; c < 3; ++c) {
@@ -1699,7 +1699,7 @@ GcamNoiseLut build_gcam_noise_lut(const Config& cfg) {
     static std::mutex s_lut_mu;
     static bool s_lut_have = false;
     static f32 s_lut_key[9];
-    static GcamNoiseLut s_lut;
+    static RcamNoiseLut s_lut;
     f32 key[9];
     for (int c = 0; c < 3; ++c) { key[c] = S[c]; key[3 + c] = O[c]; key[6 + c] = g[c]; }
     {
@@ -1742,9 +1742,9 @@ GcamNoiseLut build_gcam_noise_lut(const Config& cfg) {
 }
 
 // §5 LUT read: uv.x = luma*0.9+0.05 -> texel position 9*luma over the 10 columns;
-// bilinear. row 0 = reference, row 1 = comparison. Twin of gcam_lut_sample in
+// bilinear. row 0 = reference, row 1 = comparison. Twin of rcam_lut_sample in
 // HHSRKernels.metal.
-static f32 gcam_lut_sample(const GcamNoiseLut& lut, f32 luma, int row, int ch) {
+static f32 rcam_lut_sample(const RcamNoiseLut& lut, f32 luma, int row, int ch) {
     const f32 tx = clampf(9.f * luma, 0.f, 9.f);
     const int i0 = (int)std::floor(tx);
     const int i1 = std::min(i0 + 1, 9);
@@ -1758,8 +1758,8 @@ static f32 gcam_lut_sample(const GcamNoiseLut& lut, f32 luma, int row, int ch) {
 // grid (fract=0 -> the separable [1,4,1]/6 smoothing), abs() of each tap (the
 // variance channel's sign carries the green-only flag), sign restored from the
 // center's original variance. So the operator reads the reference with a plain
-// lookup and still gets the B-spline-filtered base GCam assumes.
-static Image gcam_prefilter_ref(const Image& g) {
+// lookup and still gets the B-spline-filtered base RCam assumes.
+static Image rcam_prefilter_ref(const Image& g) {
     static constexpr f32 w1d[3] = {1.f / 6.f, 4.f / 6.f, 1.f / 6.f};
     Image out(g.h, g.w, g.c);
     const int vch = g.c - 1;                  // variance channel
@@ -1798,7 +1798,7 @@ static Image gcam_prefilter_ref(const Image& g) {
 // the 18-sample green variance, the green-only sign-flag branch, and the clipped-
 // highlight guard. Channel 3 is the SIGNED reference variance (negative =
 // green-only). prefilter_ref applies §2.10 (reference frame only).
-Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref) {
+Image compute_rcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref) {
     // The guide is built from host pixels. On the capture path the Bayer frame is
     // decoded straight into the GPU slot, leaving a header-only host shell (h/w set,
     // data empty) -- reading raw.at() there is a null deref. Bail to an empty guide
@@ -1814,7 +1814,7 @@ Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref
                 const f32 s = std::sqrt(std::max(0.f, raw.at(y, x)));
                 g.at(y, x, 0) = s; g.at(y, x, 1) = s; g.at(y, x, 2) = s; g.at(y, x, 3) = 0.f;
             }
-        return prefilter_ref ? gcam_prefilter_ref(g) : g;
+        return prefilter_ref ? rcam_prefilter_ref(g) : g;
     }
     const int gh = raw.h / 2, gw = raw.w / 2;
     Image guide(gh, gw, 4);
@@ -1830,9 +1830,9 @@ Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref
                 if (c == 0) vR = v; else if (c == 2) vB = v;
                 else { if (gi == 0) g0 = v; else g1 = v; ++gi; }
             }
-        // GCam parity: ExtractBayer's +1e-4 is applied in the SENSOR domain at raw
+        // RCam parity: ExtractBayer's +1e-4 is applied in the SENSOR domain at raw
         // load (raw_io.cpp), so it is already baked into these values -- do NOT add
-        // it again here (that would be ~1000x GCam's floor). Plain sqrt, matching
+        // it again here (that would be ~1000x RCam's floor). Plain sqrt, matching
         // ComputeGuideImage's sqrt(max(0, rggb)).
         sR  = std::sqrt(std::max(0.f, vR));
         sB  = std::sqrt(std::max(0.f, vB));
@@ -1842,8 +1842,8 @@ Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref
     // §3/§6: the green-only gate's noise comes from the Monte-Carlo LUT when the
     // noise model is on, else the reconstructed affine stand-in. Built once here
     // (fixed seed), outside the pixel loop.
-    const bool use_mc = cfg.gcam_sabre_noise_model;
-    const GcamNoiseLut mc_lut = use_mc ? build_gcam_noise_lut(cfg) : GcamNoiseLut{};
+    const bool use_mc = cfg.rcam_mfm_noise_model;
+    const RcamNoiseLut mc_lut = use_mc ? build_rcam_noise_lut(cfg) : RcamNoiseLut{};
     // Per-guide-pixel stats in bands of guide rows (bands independent -> parallel;
     // dispatch_apply on Apple). Each quad's four square roots used to be recomputed by
     // all nine neighbours that read it; now a band first computes them once for its
@@ -1892,20 +1892,20 @@ Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref
             const f32 avg_luma = 0.25f * avg[0] + 0.5f * avg[1] + 0.25f * avg[2];
             f32 green_noise;                             // §2.6 recover per-green variance (x2)
             if (use_mc) {
-                green_noise = 2.f * gcam_lut_sample(mc_lut, avg_luma, /*row=*/1, /*ch=*/1);
+                green_noise = 2.f * rcam_lut_sample(mc_lut, avg_luma, /*row=*/1, /*ch=*/1);
             } else {
-                f32 nl[3]; gcam_noise_lut(cfg, avg_luma, nl);
+                f32 nl[3]; rcam_noise_lut(cfg, avg_luma, nl);
                 green_noise = 2.f * nl[1];
             }
             f32 col[3], var;
-            if (green_var > cfg.gcam_sabre_green_factor * green_noise) {   // §2.7 green-only
+            if (green_var > cfg.rcam_mfm_green_factor * green_noise) {   // §2.7 green-only
                 col[0] = avg[0]; col[1] = center_green; col[2] = avg[2];
                 var = -std::max(rgb_var[1], green_var);   // NEGATIVE = green-only flag
             } else {
                 col[0] = avg[0]; col[1] = avg[1]; col[2] = avg[2];
                 var = (rgb_var[0] + rgb_var[1] + rgb_var[2]) / 3.f;        // POSITIVE
             }
-            if (center_green >= cfg.gcam_sabre_clip_point)                 // §2.8 clip guard
+            if (center_green >= cfg.rcam_mfm_clip_point)                 // §2.8 clip guard
                 col[0] = col[1] = col[2] = 10000.f;
             guide.at(y, x, 0) = col[0];
             guide.at(y, x, 1) = col[1];
@@ -1914,20 +1914,20 @@ Image compute_gcam_guide(const Image& raw, const Config& cfg, bool prefilter_ref
         }
       }
     });
-    return prefilter_ref ? gcam_prefilter_ref(guide) : guide;
+    return prefilter_ref ? rcam_prefilter_ref(guide) : guide;
 }
 
-// GCam ComputeGuideImage SECOND output (o_gauss_cov): the merge KERNEL covariance from
+// RCam ComputeGuideImage SECOND output (o_gauss_cov): the merge KERNEL covariance from
 // local structure-tensor analysis, in sqrt (perceptual) space. EXACT port of
 // ComputeStructureTensorFromGreen -> RotateStructureTensor -> AnalyzeStructureTensor ->
-// ComputeGradientBlurring -> ConstructGaussianCovariance (bayer_4.glsl). GCam's result
+// ComputeGradientBlurring -> ConstructGaussianCovariance (bayer_4.glsl). RCam's result
 // rr is the PRECISION (inverse covariance) consumed as exp2(-0.5 o^T rr o); our merge is
 // exp(-0.5 o^T P o) over a stored COVARIANCE C=inv(P) that interp_inv_cov inverts. So we
-// set P = ln2 * gcam_cov_scale * rr and store C=inv(P): the merge reproduces GCam's exp2
+// set P = ln2 * rcam_cov_scale * rr and store C=inv(P): the merge reproduces RCam's exp2
 // kernel (scale=1). Guide resolution (raw/2), matching estimate_kernels' grey-decimate
-// grid. The rr off-diagonal uses transpose(R)*D*R (see memory gcam-cfa-stencil-and-rr01).
+// grid. The rr off-diagonal uses transpose(R)*D*R (see memory rcam-cfa-stencil-and-rr01).
 // PACK/UNPACK (10-bit RGB10_A2 quantization) is intentionally dropped -- float is exact.
-CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg) {
+CovField compute_rcam_kernel_cov(const Image& raw, const Config& cfg) {
     if (raw.h <= 0 || raw.w <= 0 || !cfg.bayer_mode ||
         raw.data.size() < (size_t)raw.h * (size_t)raw.w)
         return CovField();
@@ -1957,11 +1957,11 @@ CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg) {
         Gr = std::sqrt(std::max(0.f, vGr)); Gb = std::sqrt(std::max(0.f, vGb));
     };
 
-    const bool use_mc = cfg.gcam_sabre_noise_model;
-    const GcamNoiseLut mc_lut = use_mc ? build_gcam_noise_lut(cfg) : GcamNoiseLut{};
+    const bool use_mc = cfg.rcam_mfm_noise_model;
+    const RcamNoiseLut mc_lut = use_mc ? build_rcam_noise_lut(cfg) : RcamNoiseLut{};
     static constexpr f32 W3[3] = {0.25f, 0.5f, 0.25f};
     const f32 LN2 = 0.69314718056f;
-    const f32 kprec = LN2 * ((cfg.gcam_cov_scale != 0.f) ? cfg.gcam_cov_scale : 1.f);
+    const f32 kprec = LN2 * ((cfg.rcam_cov_scale != 0.f) ? cfg.rcam_cov_scale : 1.f);
     auto mix = [](f32 a, f32 b, f32 t) { return a + (b - a) * t; };
 
     parallel_rows(gh, cfg.num_threads, [&](int y) {
@@ -1984,8 +1984,8 @@ CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg) {
             const f32 green_var = std::max(0.f, gm1 / 18.f - gmean * gmean);
             const f32 avg_luma = 0.25f * avg[0] + 0.5f * avg[1] + 0.25f * avg[2];
             f32 green_var_noise;
-            if (use_mc) green_var_noise = 2.f * gcam_lut_sample(mc_lut, avg_luma, 1, 1);
-            else { f32 nl[3]; gcam_noise_lut(cfg, avg_luma, nl); green_var_noise = 2.f * nl[1]; }
+            if (use_mc) green_var_noise = 2.f * rcam_lut_sample(mc_lut, avg_luma, 1, 1);
+            else { f32 nl[3]; rcam_noise_lut(cfg, avg_luma, nl); green_var_noise = 2.f * nl[1]; }
 
             // ---- ComputeStructureTensorFromGreen (sqrt space) ----
             f32 st[4] = {0, 0, 0, 0};      // Sxx, Syy, Sxy, N
@@ -2036,10 +2036,10 @@ CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg) {
             const f32 coherence = (sv1 - sv2) / (sv1 + sv2 + 1e-6f);
             const f32 green_std = std::sqrt(green_var * green_var / (green_var + green_var_noise + 1e-30f));
             // ConstructGaussianCovariance
-            const f32 base = cfg.gcam_cov_base_sigma, shrk = cfg.gcam_cov_shrinked_sigma;
-            const f32 strc = cfg.gcam_cov_stretched_sigma, blur = cfg.gcam_cov_blurred_sigma;
-            const f32 dom = std::max(strength, green_std) - cfg.gcam_cov_gradient_clip;
-            const f32 gb  = clampf(1.f - dom * cfg.gcam_cov_gradient_transition, 0.f, 1.f);  // ComputeGradientBlurring
+            const f32 base = cfg.rcam_cov_base_sigma, shrk = cfg.rcam_cov_shrinked_sigma;
+            const f32 strc = cfg.rcam_cov_stretched_sigma, blur = cfg.rcam_cov_blurred_sigma;
+            const f32 dom = std::max(strength, green_std) - cfg.rcam_cov_gradient_clip;
+            const f32 gb  = clampf(1.f - dom * cfg.rcam_cov_gradient_transition, 0.f, 1.f);  // ComputeGradientBlurring
             const f32 aniso = mix(base, shrk, std::min(coherence, strength * 5.f));
             const f32 svp1 = mix(aniso, blur, gb);
             const f32 svp2 = mix(mix(base, strc, coherence), blur, gb);
@@ -2048,12 +2048,12 @@ CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg) {
             const f32 rr00 = nev1 * e1x * e1x + nev2 * e1y * e1y;
             const f32 rr11 = nev1 * e2x * e2x + nev2 * e2y * e2y;
             const f32 rr01 = nev1 * e1x * e2x + nev2 * e1y * e2y;
-            // Store the PRECISION P = kprec * rr DIRECTLY (not inv(P)): GCam's merge
+            // Store the PRECISION P = kprec * rr DIRECTLY (not inv(P)): RCam's merge
             // bilinearly interpolates this precision and uses it as-is in exp2(-0.5 o^T P o)
-            // (kernel_covariance_texture). Our merge, on the gcam-kernel path, reads it with
+            // (kernel_covariance_texture). Our merge, on the rcam-kernel path, reads it with
             // interp_inv_cov(..., no_invert=true) -- interpolate, no inversion -- so the
-            // interpolation happens in the SAME (precision) domain as GCam. kprec folds in
-            // ln2 so our exp(-0.5 z) reproduces GCam's exp2.
+            // interpolation happens in the SAME (precision) domain as RCam. kprec folds in
+            // ln2 so our exp(-0.5 z) reproduces RCam's exp2.
             f32* c = out.at(y, x);
             c[0] = kprec * rr00;   // Pxx
             c[1] = kprec * rr01;   // Pxy
@@ -2066,7 +2066,7 @@ CovField compute_gcam_kernel_cov(const Image& raw, const Config& cfg) {
 
 // §5.3 MirrorUVs in guide-pixel space: reflect a sample coordinate back into
 // [0, n-1] (one reflection per side) so border regions still compare.
-static inline f32 gcam_mirror(f32 v, f32 n) {
+static inline f32 rcam_mirror(f32 v, f32 n) {
     const f32 hi = n - 1.f;
     if (v < 0.f) v = -v;
     if (v > hi)  v = 2.f * hi - v;
@@ -2075,7 +2075,7 @@ static inline f32 gcam_mirror(f32 v, f32 n) {
 
 // §5.4 SampleBicubicAbsolute: cubic B-spline of the comparison guide with abs() of
 // each tap (edge-clamped; the caller mirrors first). Twin of the inline form in
-// rob_gcam_sabre (HHSRKernels.metal). B-spline weights sum to 1.
+// rob_rcam_mfm (HHSRKernels.metal). B-spline weights sum to 1.
 static f32 sample_bicubic_abs(const Image& g, f32 fy, f32 fx, int ch) {
     const int iy = (int)std::floor(fy), ix = (int)std::floor(fx);
     f32 wy[4], wx[4];
@@ -2163,12 +2163,12 @@ static inline void sample_biquad_abs4(const Image& g, f32 gy, f32 gx, f32 out[4]
     }
 }
 
-// GCam Rejection samples alt_flow_texture with texture() = BILINEAR interpolation of the
+// RCam Rejection samples alt_flow_texture with texture() = BILINEAR interpolation of the
 // per-tile flow (x,y) AND the packed min-max motion extent (z). Tile (i,j) represents the
 // raw tile CENTRE at (i+0.5)*tile_size, so a raw position maps to tile coordinate
 // raw/tile - 0.5; blend the 4 surrounding tiles, edge-clamped (matches GL_LINEAR). Twin of
-// the inline form in rob_gcam_sabre (HHSRKernels.metal).
-static inline void gcam_tile_bilinear(f32 raw_y, f32 raw_x, int tile_size,
+// the inline form in rob_rcam_mfm (HHSRKernels.metal).
+static inline void rcam_tile_bilinear(f32 raw_y, f32 raw_x, int tile_size,
                                       const FlowField& flow, const std::vector<f32>& irr,
                                       f32& fdx, f32& fdy, f32& fz) {
     const int ny = flow.ny, nx = flow.nx;
@@ -2196,10 +2196,10 @@ static inline void gcam_tile_bilinear(f32 raw_y, f32 raw_x, int tile_size,
 // downsample is dropped -- staying at guide resolution is a strictly finer mask
 // that plugs into our merge's nearest guide-res read; the contrast math is
 // unchanged. Edge-clamped.
-Image robustness_gcam_dilate(const Image& R, const Config& cfg) {
+Image robustness_rcam_dilate(const Image& R, const Config& cfg) {
     if (R.h <= 0 || R.w <= 0) return R;
-    const f32 dz = cfg.gcam_sabre_dilate_deadzone;
-    const f32 dv = (cfg.gcam_sabre_dilate_div != 0.f) ? cfg.gcam_sabre_dilate_div : 1.f;
+    const f32 dz = cfg.rcam_mfm_dilate_deadzone;
+    const f32 dv = (cfg.rcam_mfm_dilate_div != 0.f) ? cfg.rcam_mfm_dilate_div : 1.f;
     // 5x5 sum of neighbour rejection (1 - keep) centred at (cy,cx) -> keep weight,
     // via the (sum - deadzone)/div contrast rule. Edge-clamped.
     auto dilate_at = [&](int cy, int cx) -> f32 {
@@ -2214,10 +2214,10 @@ Image robustness_gcam_dilate(const Image& R, const Config& cfg) {
         return clampf(1.f - (sum - dz) / dv, 0.f, 1.f);
     };
     Image out(R.h, R.w, 1);
-    if (cfg.gcam_sabre_dilate_2x) {
-        // GCam §7: dilate AND 2x-downsample (guide-res -> quarter-Bayer). The centre
+    if (cfg.rcam_mfm_dilate_2x) {
+        // RCam §7: dilate AND 2x-downsample (guide-res -> quarter-Bayer). The centre
         // is EXACT: output pixel o maps to source texel tc*source_size = 2*o+1, and
-        // GCam's 25-texel gather footprint is source rows/cols 2*o-1 .. 2*o+3 -- a 5x5
+        // RCam's 25-texel gather footprint is source rows/cols 2*o-1 .. 2*o+3 -- a 5x5
         // centred at 2*o+1, which is exactly what dilate_at(2*oy+1, 2*ox+1) with its
         // +-2 window sums. The coarse mask is then nearest-upsampled back to guide
         // resolution (each decision filling its 2x2 block) so our guide-res merge
@@ -2226,10 +2226,10 @@ Image robustness_gcam_dilate(const Image& R, const Config& cfg) {
         // floor(floor((hr+1)/4)/2) == floor((hr+1)/8) by the nested-floor identity,
         // the same index a direct quarter fetch (rob=(lr-1.5)/4) yields -- so there
         // is NO double-rounding seam; reworking the merge to quarter-res changes
-        // nothing. The only residual vs GCam is our merge's nearest-sampler half-
+        // nothing. The only residual vs RCam is our merge's nearest-sampler half-
         // pixel convention (floor((hr+1)/8)) vs GL UV-nearest (floor((hr+0.5)/8)): a
         // 1-output-pixel shift at block edges, shared by every mask read in our merge
-        // (raw/guide/quarter) and unverifiable without GCam's merge source.
+        // (raw/guide/quarter) and unverifiable without RCam's merge source.
         const int dh = std::max(1, R.h / 2), dw = std::max(1, R.w / 2);
         Image coarse(dh, dw, 1);
         parallel_rows(dh, 0, [&](int oy) {
@@ -2244,7 +2244,7 @@ Image robustness_gcam_dilate(const Image& R, const Config& cfg) {
         });
         return out;
     }
-    // Finer: keep the mask at full guide resolution (dropped GCam's downsample).
+    // Finer: keep the mask at full guide resolution (dropped RCam's downsample).
     // Bands of rows are independent -> parallel (dispatch_apply on Apple, thread pool
     // else). Each band first computes the rejection 1 - clamp(R) of its rows +-2 once,
     // edge-replicated 2 px left/right, into a small buffer (~1 MB) -- instead of every
@@ -2280,17 +2280,17 @@ Image robustness_gcam_dilate(const Image& R, const Config& cfg) {
 }
 
 // Paper Alg. 6 ComputeLocalMin: the HARD minimum keep weight over a 5x5 window
-// (R_hat = min_{j in N5} R(j)), edge-clamped. Used by the raw-res gcam path
-// (gcam_sabre_raw_res) as the §7 refinement -- the paper's literal morphological min,
-// in place of GCam's soft reject-grow (robustness_gcam_dilate), now that R is computed
-// per raw pixel. Exported so the Metal gcam driver can apply it to the GPU-computed R.
+// (R_hat = min_{j in N5} R(j)), edge-clamped. Used by the raw-res rcam path
+// (rcam_mfm_raw_res) as the §7 refinement -- the paper's literal morphological min,
+// in place of RCam's soft reject-grow (robustness_rcam_dilate), now that R is computed
+// per raw pixel. Exported so the Metal rcam driver can apply it to the GPU-computed R.
 // Generalised hard local-minimum over an n x n window (R_hat(p) = min over the
 // n-neighbourhood). Separable: a horizontal n-min then a vertical n-min, which
 // equals the 2D box min exactly but costs O(n) per pixel instead of O(n^2), so
 // large windows (e.g. 20x20) stay fast. The window spans exactly n samples per
 // axis, centred: offsets [-(n-1)/2 .. n/2] (so n=5 -> [-2..2], matching the old
 // 5x5; n=6 -> [-2..3]; n=20 -> [-9..10]). Edge-clamped.
-Image robustness_gcam_min_window(const Image& R, int n) {
+Image robustness_rcam_min_window(const Image& R, int n) {
     if (R.h <= 0 || R.w <= 0) return R;
     if (n < 1) n = 1;
     const int lo = -((n - 1) / 2), hi = n / 2;
@@ -2326,13 +2326,13 @@ Image robustness_gcam_min_window(const Image& R, int n) {
 }
 
 // Back-compat wrapper: the paper's literal 5x5 ComputeLocalMin.
-Image robustness_gcam_min_5x5(const Image& R) { return robustness_gcam_min_window(R, 5); }
+Image robustness_rcam_min_5x5(const Image& R) { return robustness_rcam_min_window(R, 5); }
 
 // n x n hard local-minimum directly on an 8-bit Mask8 (separable, parallel). Because
 // quantisation (round, monotonic) commutes with min, min-on-uint8 == quantise(min on
-// fp32), so this is bit-identical to robustness_gcam_min_window on the fp32 mask then
+// fp32), so this is bit-identical to robustness_rcam_min_window on the fp32 mask then
 // quantised -- but never allocates a 48MP fp32 buffer. Used by the merge-res path.
-Mask8 robustness_gcam_min_window_u8(const Mask8& in, int n) {
+Mask8 robustness_rcam_min_window_u8(const Mask8& in, int n) {
     if (in.empty()) return in;
     if (n < 1) n = 1;
     const int lo = -((n - 1) / 2), hi = n / 2;
@@ -2367,7 +2367,7 @@ Mask8 robustness_gcam_min_window_u8(const Mask8& in, int n) {
 }
 
 // Quantise a single-channel keep mask (R in [0,1]) to 8-bit (round-half-up). Lets
-// the gcam merge-output-res mask be cached at 1 byte/pixel instead of 4. Parallel.
+// the rcam merge-output-res mask be cached at 1 byte/pixel instead of 4. Parallel.
 Mask8 quantize_mask_u8(const Image& R) {
     Mask8 m;
     if (R.h <= 0 || R.w <= 0) return m;
@@ -2386,7 +2386,7 @@ Mask8 quantize_mask_u8(const Image& R) {
 
 // §4.1 per-component 3x3 median of the per-tile flow vectors (edge-clamped), in
 // place. Cleans isolated outlier vectors before robustness AND merge read the
-// field. Leaves affine/dense/global_h untouched (off in the gcam-faithful config).
+// field. Leaves affine/dense/global_h untouched (off in the rcam-faithful config).
 void median3x3_tile_flow(FlowField& flow) {
     const int ny = flow.ny, nx = flow.nx;
     if (ny <= 0 || nx <= 0 || flow.flow.empty()) return;
@@ -2410,10 +2410,10 @@ void median3x3_tile_flow(FlowField& flow) {
     flow.flow = std::move(out);
 }
 
-// Structure match (Config::gcam_structure_match): per reference half-res pixel, compare
+// Structure match (Config::rcam_structure_match): per reference half-res pixel, compare
 // the reference structure tensor with the comparison frame's at the flow-warped position
-// (the same tile vector the GCam operator uses: nearest, or bilinear under
-// gcam_sabre_flow_bilinear), and multiply the finished GCam mask by
+// (the same tile vector the RCam operator uses: nearest, or bilinear under
+// rcam_mfm_flow_bilinear), and multiply the finished RCam mask by
 //   S = exp(-0.5 ((D_strength / tau_s)^2 + (D_angle / tau_a)^2)).
 // Each tensor first has its noise part (nv I) removed from the eigenvalues, so
 // strength = l1 + l2 and coherence = (l1 - l2) / (l1 + l2) describe signal only:
@@ -2423,29 +2423,29 @@ void median3x3_tile_flow(FlowField& flow) {
 // spread by a local min, then mapped onto R's grid (guide-, raw- or merge-res; nearest
 // half-res pixel) or onto the 8-bit merge-res mask.
 // The reference tensor, once per burst: resident on the GPU (only the header kept on
-// the host) when the GCam GPU path is on, else on the host.
-static void gcam_structure_ref(RefStats& st, const Image& ref_raw, const Config& cfg) {
+// the host) when the RCam GPU path is on, else on the host.
+static void rcam_structure_ref(RefStats& st, const Image& ref_raw, const Config& cfg) {
 #ifdef __APPLE__
-    if (cfg.gcam_sabre_gpu) {
-        const uint64_t gen = structure_ref_tensor_metal(ref_raw, cfg, cfg.gcam_structure_sigma);
+    if (cfg.rcam_mfm_gpu) {
+        const uint64_t gen = structure_ref_tensor_metal(ref_raw, cfg, cfg.rcam_structure_sigma);
         if (gen != 0) {
-            st.gcam_struct = Image();
-            st.gcam_struct.h = ref_raw.h / 2;
-            st.gcam_struct.w = ref_raw.w / 2;
-            st.gcam_struct.c = 4;
-            st.gcam_struct_gpu_gen = gen;
+            st.rcam_struct = Image();
+            st.rcam_struct.h = ref_raw.h / 2;
+            st.rcam_struct.w = ref_raw.w / 2;
+            st.rcam_struct.c = 4;
+            st.rcam_struct_gpu_gen = gen;
             return;
         }
     }
 #endif
-    st.gcam_struct = structure_tensor_half(ref_raw, cfg, cfg.gcam_structure_sigma);
-    st.gcam_struct_gpu_gen = 0;
+    st.rcam_struct = structure_tensor_half(ref_raw, cfg, cfg.rcam_structure_sigma);
+    st.rcam_struct_gpu_gen = 0;
 }
 
-static void gcam_structure_match_apply(Image* R, Mask8* m8, const Image& comp_raw,
+static void rcam_structure_match_apply(Image* R, Mask8* m8, const Image& comp_raw,
                                        const RefStats& rs, const FlowField& flow,
                                        int tile_size, const Config& cfg) {
-    const Image& Jr = rs.gcam_struct;
+    const Image& Jr = rs.rcam_struct;
     if (Jr.h <= 0 || Jr.w <= 0 || Jr.c != 4 || tile_size <= 0 || flow.ny <= 0 || flow.nx <= 0) return;
     const int gh = Jr.h, gw = Jr.w;
     const int nt = cfg.num_threads;
@@ -2454,21 +2454,21 @@ static void gcam_structure_match_apply(Image* R, Mask8* m8, const Image& comp_ra
 #ifdef __APPLE__
     // GPU: comparison tensor + match + local min in one command buffer against the
     // resident reference tensor (sm_* kernels).
-    if (rs.gcam_struct_gpu_gen != 0) {
+    if (rs.rcam_struct_gpu_gen != 0) {
         int sh = 0, sw = 0;
-        have_s = structure_match_metal(comp_raw, rs.gcam_struct_gpu_gen, flow, tile_size, cfg, S, sh, sw) &&
+        have_s = structure_match_metal(comp_raw, rs.rcam_struct_gpu_gen, flow, tile_size, cfg, S, sh, sw) &&
                  sh == gh && sw == gw && S.size() == (size_t)gh * gw;
         if (!have_s) return;   // reference only on the GPU: nothing to fall back to
     }
 #endif
     if (!have_s) {
     if (Jr.data.size() != (size_t)gh * gw * 4) return;
-    Image Jc = structure_tensor_half(comp_raw, cfg, cfg.gcam_structure_sigma);
+    Image Jc = structure_tensor_half(comp_raw, cfg, cfg.rcam_structure_sigma);
     if (Jc.h != Jr.h || Jc.w != Jr.w || Jc.c != 4) return;
-    const f32 kts = 1.f / std::max(1e-3f, cfg.gcam_structure_tau_strength);
-    const f32 kta = 1.f / std::max(1e-3f, cfg.gcam_structure_tau_angle);
-    const f32 ksig = std::max(0.f, cfg.gcam_structure_noise_k);
-    const bool bil = cfg.gcam_flow_bilinear_active();
+    const f32 kts = 1.f / std::max(1e-3f, cfg.rcam_structure_tau_strength);
+    const f32 kta = 1.f / std::max(1e-3f, cfg.rcam_structure_tau_angle);
+    const f32 ksig = std::max(0.f, cfg.rcam_structure_noise_k);
+    const bool bil = cfg.rcam_flow_bilinear_active();
     const std::vector<f32> no_irr;
     // Noise-subtracted eigen-description of one tensor.
     struct Desc { f32 s, coh, ux, uy; };
@@ -2491,7 +2491,7 @@ static void gcam_structure_match_apply(Image* R, Mask8* m8, const Image& comp_ra
             f32 fdx, fdy;
             if (bil) {
                 f32 fz;
-                gcam_tile_bilinear(ry, rx, tile_size, flow, no_irr, fdx, fdy, fz);
+                rcam_tile_bilinear(ry, rx, tile_size, flow, no_irr, fdx, fdy, fz);
             } else {
                 const int ty = std::min(flow.ny - 1, std::max(0, (int)(ry / (f32)tile_size)));
                 const int tx = std::min(flow.nx - 1, std::max(0, (int)(rx / (f32)tile_size)));
@@ -2521,7 +2521,7 @@ static void gcam_structure_match_apply(Image* R, Mask8* m8, const Image& comp_ra
         }
     });
     // Spread like the mask's own dilation: separable local min.
-    const int mr = std::max(0, cfg.gcam_structure_min_window / 2);
+    const int mr = std::max(0, cfg.rcam_structure_min_window / 2);
     if (mr > 0) {
         std::vector<f32> T(S.size());
         parallel_rows(gh, nt, [&](int y) {
@@ -2565,18 +2565,18 @@ static void gcam_structure_match_apply(Image* R, Mask8* m8, const Image& comp_ra
     }
 }
 
-// HF-artifact rejection (Config::hf_artifact_removal_enabled) on the GCam path.
-// The GCam operator returns before the Eq.5-9 paths that hold this rule, so the
-// toggle used to do nothing with GCam on. Same rule as those paths: force the
+// HF-artifact rejection (Config::hf_artifact_removal_enabled) on the RCam path.
+// The RCam operator returns before the Eq.5-9 paths that hold this rule, so the
+// toggle used to do nothing with RCam on. Same rule as those paths: force the
 // weight to 0 where the reference is almost entirely high-frequency texture
 // (hf_loss > hf_variance_loss_threshold, guide grid) AND the tile's flow is
 // irregular (compute_s's r_Mt test), spread by Eq. 9's 5x5 guide min exactly as on
 // the Wronski path. Applied to whichever grid the mask is on
 // (guide, raw, or the 8-bit merge-res mask) by nearest mapping.
-static void gcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const FlowField& flow,
+static void rcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const FlowField& flow,
                                  int tile_size, const Config& cfg) {
     const Image& L = rs.hf_loss;
-    // Settings makes the HF rule and the SABRE Unblocker exclusive, but a preset saved
+    // Settings makes the HF rule and the MFM Unblocker exclusive, but a preset saved
     // by an older build can carry both: then both apply rather than the HF rule being
     // silently dropped.
     if (!cfg.hf_artifact_removal_enabled || L.h <= 0 || L.w <= 0 ||
@@ -2604,7 +2604,7 @@ static void gcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const 
     if (!any) return;
     // Spread like the Wronski path does: there the HF zero is written BEFORE Eq. 9
     // (2x2 min-reduce to the guide lattice, then a 5x5 min), so every flagged guide
-    // pixel rejects its whole 5x5 guide neighbourhood (~10x10 raw px). Here the GCam
+    // pixel rejects its whole 5x5 guide neighbourhood (~10x10 raw px). Here the RCam
     // mask is already dilated, so apply that same 5x5 (radius-2) spread to the
     // reject map itself -- otherwise only the speckled flagged pixels are zeroed.
     {
@@ -2658,9 +2658,9 @@ static void gcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const 
 
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
     if (!cfg.robustness_enabled) return RefStats();
-    // GCam robustness toggle: GCam 6.3.017 SABRE's exact robustness (core/rob63s) instead of every other mask path.
+    // RCam robustness toggle: RCam 6.3.017 MFM's exact robustness (core/rob63s) instead of every other mask path.
     // If it cannot run (non-BGGR sensor, missing ALU tables, ...) the pipeline fails the burst with the reason.
-    if (cfg.robustness_gcam_enabled) {
+    if (cfg.robustness_rcam_enabled) {
         RefStats st;
         const Image* src = &ref_raw;
         Image host;
@@ -2676,7 +2676,7 @@ RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
 #endif
         std::string why;
         st.rob63s = rob63s::init_shot(*src, cfg, &why);
-        if (!st.rob63s) std::fprintf(stderr, "[rob63s] GCam 6.3 robustness unavailable: %s\n", why.c_str());
+        if (!st.rob63s) std::fprintf(stderr, "[rob63s] RCam 6.3 robustness unavailable: %s\n", why.c_str());
         // No fallback to another operator: without st.rob63s the pipeline fails the burst with rob63s::last_error().
         return st;
     }
@@ -2684,33 +2684,33 @@ RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
     // Metal GPU only — same math as the CPU path below (golden reference).
     RefStats gpu = init_robustness_metal(ref_raw, cfg);
     if (gpu.means.h > 0 && gpu.means.w > 0) {
-        // GCam SABRE (§2): the reference's 4-channel sqrt guide, pre-filtered
+        // RCam MFM (§2): the reference's 4-channel sqrt guide, pre-filtered
         // (§2.10), built once per burst on the host. The CPU operator reads it on
         // device; the opt-in Metal twin uploads it. Other paths leave it empty.
         // If the reference raw is a header-only shell (decoded into the GPU slot),
         // pull it back from the resident buffer first (same as the comp path).
-        if (cfg.robustness_gcam_enabled) {
+        if (cfg.robustness_rcam_enabled) {
             // The reference guide on the GPU when the comparison guides are built there
             // (same kernels, so reference and comparison guides come from the same code);
             // the host build is the fallback.
-            const bool gpu_guide = cfg.gcam_sabre_gpu && cfg.gcam_sabre_gpu_guide;
+            const bool gpu_guide = cfg.rcam_mfm_gpu && cfg.rcam_mfm_gpu_guide;
             auto ref_guide = [&](const Image& src) {
-                Image g = gpu_guide ? compute_gcam_guide_metal(src, cfg) : Image();
-                return (g.h > 0 && g.w > 0) ? g : compute_gcam_guide(src, cfg, /*prefilter_ref=*/true);
+                Image g = gpu_guide ? compute_rcam_guide_metal(src, cfg) : Image();
+                return (g.h > 0 && g.w > 0) ? g : compute_rcam_guide(src, cfg, /*prefilter_ref=*/true);
             };
             if (ref_raw.data.size() >= (size_t)ref_raw.h * (size_t)ref_raw.w) {
-                gpu.gcam_guide = ref_guide(ref_raw);
-                if (cfg.gcam_structure_match) gcam_structure_ref(gpu, ref_raw, cfg);
+                gpu.rcam_guide = ref_guide(ref_raw);
+                if (cfg.rcam_structure_match) rcam_structure_ref(gpu, ref_raw, cfg);
             } else {
                 Image ref_host;
                 if (metal_fetch_host_raw(ref_host) &&
                     ref_host.h == ref_raw.h && ref_host.w == ref_raw.w) {
-                    gpu.gcam_guide = ref_guide(ref_host);
-                    if (cfg.gcam_structure_match) gcam_structure_ref(gpu, ref_host, cfg);
+                    gpu.rcam_guide = ref_guide(ref_host);
+                    if (cfg.rcam_structure_match) rcam_structure_ref(gpu, ref_host, cfg);
                 }
             }
-            // HF-artifact rejection on the GCam path is applied on the host
-            // (gcam_hf_reject_apply), so bring the GPU-resident map across once.
+            // HF-artifact rejection on the RCam path is applied on the host
+            // (rcam_hf_reject_apply), so bring the GPU-resident map across once.
             if (cfg.hf_artifact_removal_enabled) metal_fetch_ref_hf_loss(gpu.hf_loss);
         }
         return gpu;
@@ -2741,10 +2741,10 @@ RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
         local_stats_3x3(lp_guide, lp_means, lp_vars);
         st.hf_loss = high_frequency_loss_map_adaptive(st.means, st.stds, lp_vars, cfg);
     }
-    // The raw-res Dodgson upscale is for the standard path only. The GCam SABRE
+    // The raw-res Dodgson upscale is for the standard path only. The RCam MFM
     // path computes at guide resolution and never reads means_hires/stds_hires,
-    // so skip the big raw-res buffers entirely when gcam is enabled.
-    if (cfg.robustness_raw_resolution_active() && !cfg.robustness_gcam_enabled) {
+    // so skip the big raw-res buffers entirely when rcam is enabled.
+    if (cfg.robustness_raw_resolution_active() && !cfg.robustness_rcam_enabled) {
         // is_ref=true: no flow warp, just the Dodgson upscale (Algorithm 6
         // never warps the reference's own stats -- only Gn's). Once per
         // burst here, not once per comparison frame.
@@ -2759,12 +2759,12 @@ RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
                                            cfg.robustness_bicubic_guide,
                                            /*catmull=*/false);
     }
-    // GCam SABRE (§2): the reference's 4-channel sqrt guide, pre-filtered (§2.10),
+    // RCam MFM (§2): the reference's 4-channel sqrt guide, pre-filtered (§2.10),
     // built once per burst. Read by the operator (CPU) / uploaded by the Metal
     // twin. Other paths leave it empty.
-    if (cfg.robustness_gcam_enabled) {
-        st.gcam_guide = compute_gcam_guide(ref_raw, cfg, /*prefilter_ref=*/true);
-        if (cfg.gcam_structure_match) gcam_structure_ref(st, ref_raw, cfg);
+    if (cfg.robustness_rcam_enabled) {
+        st.rcam_guide = compute_rcam_guide(ref_raw, cfg, /*prefilter_ref=*/true);
+        if (cfg.rcam_structure_match) rcam_structure_ref(st, ref_raw, cfg);
     }
     return st;
 #endif
@@ -2784,13 +2784,13 @@ RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
 // feature, not built here) -- mapped down from the raw pixel to its parent
 // guide pixel for that one lookup. Not the common case this toggle is meant
 // for; it stays correct, just at its existing granularity rather than the new one.
-// Per-tile flow irregularity for the GCam-form robustness boost: the length of
+// Per-tile flow irregularity for the RCam-form robustness boost: the length of
 // the min-max extent of the tile flow vectors over the 3x3 tile neighbourhood,
 // in raw pixels. Large where neighbouring tiles disagree -- rotation, parallax,
 // moving-object seams, block-match blunders -- which is where a one-vector-per-
 // tile fetch is most likely wrong. (Measured to catch the gross/irregular ghosts,
-// not the subtle sub-pixel band; see Config::robustness_gcam_enabled.)
-std::vector<f32> gcam_unblocker_map(const Image& comp_raw, const FlowField& flow, int tile_size,
+// not the subtle sub-pixel band; see Config::robustness_rcam_enabled.)
+std::vector<f32> rcam_unblocker_map(const Image& comp_raw, const FlowField& flow, int tile_size,
                                     const Config& cfg) {
     const int ny = flow.ny, nx = flow.nx;
     std::vector<f32> out((size_t)std::max(0, ny) * std::max(0, nx), 0.f);
@@ -2827,7 +2827,7 @@ std::vector<f32> gcam_unblocker_map(const Image& comp_raw, const FlowField& flow
         }
     });
     const float alpha = std::max(0.f, cfg.alpha_dng[1]), beta = std::max(0.f, cfg.beta_dng[1]);
-    const float kDen = 128.f / 9.f, scale = cfg.gcam_unblocker_scale, offset = cfg.gcam_unblocker_offset;
+    const float kDen = 128.f / 9.f, scale = cfg.rcam_unblocker_scale, offset = cfg.rcam_unblocker_offset;
     const float tile_g = 0.5f * (float)tile_size;
     const int half = 4;                                   // 8x8 green window (= one 16x16 Bayer tile)
     parallel_rows(ny, nt, [&](int ty) {
@@ -2883,18 +2883,18 @@ std::vector<f32> compute_flow_irregularity(const FlowField& flow) {
     return irr;
 }
 
-// EXACT SABRE ComputeFrameWeight -> frame weight (linear guide space), shared by
-// both GCam CPU branches (raw-res and guide-res) so the operator lives in one
+// EXACT MFM ComputeFrameWeight -> frame weight (linear guide space), shared by
+// both RCam CPU branches (raw-res and guide-res) so the operator lives in one
 // place. Inputs are per-channel guide means (ref/comp), per-channel measured
 // variances (ref/comp), and the per-channel single-frame noise variance at the
 // reference luma (already green-halved by guide_noise_var). Matches the real
-// shader (see Config::robustness_gcam_enabled): d2 unscaled; noise = 2*k*nv (the
+// shader (see Config::robustness_rcam_enabled): d2 unscaled; noise = 2*k*nv (the
 // summed two-frame noise, Var(X-Y)=Var X+Var Y); the measured term is ONE scalar
-// pv = 2*k*min(mean ref var, mean comp var) broadcast over channels (GCam's single
+// pv = 2*k*min(mean ref var, mean comp var) broadcast over channels (RCam's single
 // .w, doubled); per-channel num/den averaged; boost passed in by the caller
-// (needs the tile flow irregularity). k = gcam_filter_var_scale. NO Wiener shrink.
+// (needs the tile flow irregularity). k = rcam_filter_var_scale. NO Wiener shrink.
 // Twin of the inline operator in rob_make_mask / rob_make_mask_raw (HHSRKernels.metal).
-static inline f32 gcam_frame_weight(const f32* ref_mean, const f32* comp_mean,
+static inline f32 rcam_frame_weight(const f32* ref_mean, const f32* comp_mean,
                                     const f32* ref_var, const f32* comp_var,
                                     const f32* noise_var, int nch, f32 k,
                                     f32 mult, f32 thresh, f32 boost) {
@@ -2928,14 +2928,14 @@ static inline f32 gcam_frame_weight(const f32* ref_mean, const f32* comp_mean,
 // mask unwarped at the reference-frame position (matching §8). Returns a guide-
 // resolution keep mask, dilated per §7. Empty if the reference guide was not
 // built (robustness toggled on mid-burst) so the caller can fall through. Twin
-// of the inline operator in rob_gcam_sabre (HHSRKernels.metal).
-Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_stats,
+// of the inline operator in rob_rcam_mfm (HHSRKernels.metal).
+Image compute_robustness_rcam_mfm(const Image& comp_raw, const RefStats& ref_stats,
                                            const FlowField& flow, int tile_size,
                                            const Config& cfg, Image* s_select_out,
                                            Mask8* out8) {
-    const Image& refg = ref_stats.gcam_guide;
+    const Image& refg = ref_stats.rcam_guide;
     if (refg.h <= 0 || refg.w <= 0 || refg.c < 4 || tile_size <= 0) return Image();
-    // gcam_sabre_raw_res (paper Alg. 6): instead of computing R on the ~3MP guide, the
+    // rcam_mfm_raw_res (paper Alg. 6): instead of computing R on the ~3MP guide, the
     // guide statistics are Dodgson x2 upscaled + flow-warped to the INPUT-FRAME (raw)
     // resolution and R + the 5x5 are computed THERE (one weight per raw pixel, 4x the
     // guide detail; the merge reads it via its existing raw-res path). compg is then
@@ -2946,24 +2946,24 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
     // merge_res wins over raw_res when both are set (mutually exclusive -- they drive
     // different target grids). Both run the SAME operator in guide space; only the
     // target resolution (and hence the Dodgson upscale factor) differs.
-    const bool merge_res = cfg.gcam_sabre_merge_res;
-    const bool raw_res = cfg.gcam_sabre_raw_res && !merge_res;
+    const bool merge_res = cfg.rcam_mfm_merge_res;
+    const bool raw_res = cfg.rcam_mfm_raw_res && !merge_res;
     const bool resample = raw_res || merge_res;   // upsample both guides to the target grid
-    // GCam's two BaseFrameRefColor/Rejection sampler variants, on EVERY path (guide-res
+    // RCam's two BaseFrameRefColor/Rejection sampler variants, on EVERY path (guide-res
     // AND raw/merge-res): off = SampleBicubicAbsolute (#else, cubic B-spline) + the bicubic
     // kFilterVarianceScale pair; on = SampleBiquadraticAbsolute (#ifdef REJECTION_ONLY,
     // sharper Dodgson) + the biquadratic pair. The resample paths sample at the upsampled
     // (Dodgson-mapped) coordinates, still with the shader-exact kernel.
-    const bool rej_only = cfg.gcam_sabre_rejection_only;
-    const f32 k_rgb_eff   = rej_only ? cfg.gcam_sabre_k_rgb_biquad   : cfg.gcam_sabre_k_rgb;
-    const f32 k_green_eff = rej_only ? cfg.gcam_sabre_k_green_biquad : cfg.gcam_sabre_k_green;
-    // Prefilter BOTH guides identically (GCam builds every frame's guide the same way
+    const bool rej_only = cfg.rcam_mfm_rejection_only;
+    const f32 k_rgb_eff   = rej_only ? cfg.rcam_mfm_k_rgb_biquad   : cfg.rcam_mfm_k_rgb;
+    const f32 k_green_eff = rej_only ? cfg.rcam_mfm_k_green_biquad : cfg.rcam_mfm_k_green;
+    // Prefilter BOTH guides identically (RCam builds every frame's guide the same way
     // via ComputeGuideImage -- no asymmetric blur). The reference guide
-    // (ref_stats.gcam_guide) is always prefiltered, so the comparison guide must be too,
+    // (ref_stats.rcam_guide) is always prefiltered, so the comparison guide must be too,
     // or an IDENTICAL frame reads ref=blurred vs comp=sharp -> d!=0 -> self-rejection.
     // Was `resample`, which prefiltered the comp only on the raw/merge-res paths and left
     // guide-res asymmetric (identical frames mean 236/255, 41% rejected).
-    const Image compg = compute_gcam_guide(comp_raw, cfg, /*prefilter_ref=*/true);
+    const Image compg = compute_rcam_guide(comp_raw, cfg, /*prefilter_ref=*/true);
     if (compg.h != refg.h || compg.w != refg.w || compg.c != 4 || refg.c != 4) return Image();
     const int gh = refg.h, gw = refg.w;
     const int rh = comp_raw.h, rw = comp_raw.w;   // input-frame (raw) resolution
@@ -2971,27 +2971,27 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
     const int oh = (int)std::llround((double)rh * (double)cfg.scale);
     const int ow = (int)std::llround((double)rw * (double)cfg.scale);
     const std::vector<f32> irr = compute_flow_irregularity(flow);  // §4.2 local motion extent (raw px)
-    // SABRE Unblocker (per tile, gated per pixel below by the same flow.z threshold).
-    const std::vector<f32> unb = cfg.gcam_unblocker_enabled
-        ? gcam_unblocker_map(comp_raw, flow, tile_size, cfg) : std::vector<f32>();
-    // GCam's flow.z threshold (gcam_sabre_motion_thresh, normalized UV) was measured
+    // MFM Unblocker (per tile, gated per pixel below by the same flow.z threshold).
+    const std::vector<f32> unb = cfg.rcam_unblocker_enabled
+        ? rcam_unblocker_map(comp_raw, flow, tile_size, cfg) : std::vector<f32>();
+    // RCam's flow.z threshold (rcam_mfm_motion_thresh, normalized UV) was measured
     // over a 3x3 neighbourhood of its ~16-raw-px tiles (258 across a 4128px frame,
     // spec §1). Our M (compute_flow_irregularity) is the flow spread in RAW PIXELS
     // over OUR 3x3 tile neighbourhood, whose span is 2*tile_size raw px -- so M scales
     // with OUR tile size, not the frame width. Convert the UV threshold to raw px as
-    // thresh * tile_size * (GCam frame / GCam tile) so the boost arms at the same flow
-    // GRADIENT GCam does, regardless of grid density or sensor resolution. This is
-    // identical to the old "* raw_width" at GCam's exact config (4128px, 16px tiles),
+    // thresh * tile_size * (RCam frame / RCam tile) so the boost arms at the same flow
+    // GRADIENT RCam does, regardless of grid density or sensor resolution. This is
+    // identical to the old "* raw_width" at RCam's exact config (4128px, 16px tiles),
     // but corrects the under-firing when half-tile/dense subdivides the grid (smaller
     // tiles -> smaller M) or the sensor is wider than 4128 ("* raw_width" ran too high).
-    constexpr f32 kGcamTilesAcross = 4128.f / 16.f;   // spec §1: 258 tiles / 4128px frame
-    const f32 motion_thresh = cfg.gcam_sabre_motion_thresh * (f32)std::max(1, tile_size) * kGcamTilesAcross;
+    constexpr f32 kRcamTilesAcross = 4128.f / 16.f;   // spec §1: 258 tiles / 4128px frame
+    const f32 motion_thresh = cfg.rcam_mfm_motion_thresh * (f32)std::max(1, tile_size) * kRcamTilesAcross;
     const bool aff = cfg.affine_flow_enabled && flow.has_affine();
-    const bool flow_bilin = cfg.gcam_flow_bilinear_active();   // smooth field for mask + merge
+    const bool flow_bilin = cfg.rcam_flow_bilinear_active();   // smooth field for mask + merge
     // §3/§6: Monte-Carlo noise for the operator when the model is on (built once,
     // fixed seed -> matches the guide's and the GPU's copy). Off -> affine stand-in.
-    const bool noise_model = cfg.gcam_sabre_noise_model;
-    const GcamNoiseLut mc_lut = noise_model ? build_gcam_noise_lut(cfg) : GcamNoiseLut{};
+    const bool noise_model = cfg.rcam_mfm_noise_model;
+    const RcamNoiseLut mc_lut = noise_model ? build_rcam_noise_lut(cfg) : RcamNoiseLut{};
     // target grid: merge-output (48MP) > raw (Alg.6) > guide (default).
     // target grid: merge-output (48MP) > raw (Alg.6) > guide (default). merge_res
     // computes R genuinely per OUTPUT pixel (stats sampled inline at guide res, so no
@@ -3028,10 +3028,10 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
                 gx = clampf(((f32)rx + 0.5f) * g_per_tx - 0.5f, 0.f, (f32)(gw - 1));
             } else { gy = (f32)ry; gx = (f32)rx; }
             // §5.1 flow at the raw position (2*g ~ raw); halved to guide units because the
-            // stats are sampled in guide coords. gcam_sabre_flow_bilinear ON: the flow AND
+            // stats are sampled in guide coords. rcam_mfm_flow_bilinear ON: the flow AND
             // the motion extent are bilinearly blended over the surrounding tiles
-            // (gcam_tile_bilinear) -- the same smooth field the merge fetches. OFF: the
-            // containing tile's vector + extent (GCam's NEAREST alt_flow_texture, and the
+            // (rcam_tile_bilinear) -- the same smooth field the merge fetches. OFF: the
+            // containing tile's vector + extent (RCam's NEAREST alt_flow_texture, and the
             // merge's nearest fetch). (The affine-flow path keeps its own affine sampling.)
             // through the frame's flow-grid offset (FlowField::tile_off_x / y; 0 = the plain grid)
             const bool toff = flow.tile_off_x != 0 || flow.tile_off_y != 0;
@@ -3050,7 +3050,7 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
                 motion_extent = (pidx < irr.size()) ? irr[pidx] : 0.f;
             } else if (flow_bilin) {
                 f32 fdx, fdy, fz;
-                gcam_tile_bilinear(2.f * gy + 0.5f + (f32)flow.tile_off_y, 2.f * gx + 0.5f + (f32)flow.tile_off_x,
+                rcam_tile_bilinear(2.f * gy + 0.5f + (f32)flow.tile_off_y, 2.f * gx + 0.5f + (f32)flow.tile_off_x,
                                    tile_size, flow, irr, fdx, fdy, fz);
                 flow_x = 0.5f * fdx; flow_y = 0.5f * fdy; motion_extent = fz;
             } else {
@@ -3069,9 +3069,9 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
                 apply_homography(flow.global_h, 2.f * sx, 2.f * sy, hx, hy);
                 sx = 0.5f * hx; sy = 0.5f * hy;
             }
-            sx = gcam_mirror(sx, (f32)gw);                 // §5.3
-            sy = gcam_mirror(sy, (f32)gh);
-            // §5.4 GCam BaseFrameRefColor + Rejection current_values, IDENTICAL on every
+            sx = rcam_mirror(sx, (f32)gw);                 // §5.3
+            sy = rcam_mirror(sy, (f32)gh);
+            // §5.4 RCam BaseFrameRefColor + Rejection current_values, IDENTICAL on every
             // path: the reference (unwarped) and the comparison (flow-warped) guides are
             // SampleBicubicAbsolute (cubic-B-spline abs) -- or SampleBiquadraticAbsolute
             // (sharper Dodgson) when rej_only -- with the green-only flag from a POINT
@@ -3100,19 +3100,19 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
             f32 ref_a = std::fabs(ref_var_signed);
             // §5.5 noise at the reference luma. MC model on: ref/cur from the LUT
             // rows at full strength (the paper's noise subtraction). Off: the affine
-            // stand-in scaled by gcam_sabre_rob_noise (0 = device noise-blind).
+            // stand-in scaled by rcam_mfm_rob_noise (0 = device noise-blind).
             const f32 luma = green_only ? refc[1] : (refc[0] + refc[1] + refc[2]) / 3.f;
             f32 ref_noise[3], cur_noise[3];
             if (noise_model) {
                 for (int c = 0; c < 3; ++c) {
-                    ref_noise[c] = gcam_lut_sample(mc_lut, luma, /*row=*/0, c);
-                    cur_noise[c] = gcam_lut_sample(mc_lut, luma, /*row=*/1, c);
+                    ref_noise[c] = rcam_lut_sample(mc_lut, luma, /*row=*/0, c);
+                    cur_noise[c] = rcam_lut_sample(mc_lut, luma, /*row=*/1, c);
                 }
             } else {
-                f32 nlut[3]; gcam_noise_lut(cfg, luma, nlut);
+                f32 nlut[3]; rcam_noise_lut(cfg, luma, nlut);
                 for (int c = 0; c < 3; ++c) {
-                    ref_noise[c] = cfg.gcam_sabre_rob_noise * nlut[c];
-                    cur_noise[c] = cfg.gcam_sabre_rob_noise * nlut[c];
+                    ref_noise[c] = cfg.rcam_mfm_rob_noise * nlut[c];
+                    cur_noise[c] = cfg.rcam_mfm_rob_noise * nlut[c];
                 }
             }
             // §5.6 filter-variance scale on noise AND the measured variances.
@@ -3128,11 +3128,11 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
             const f32 min_variance = green_only
                 ? ref_noise[1]
                 : (ref_noise[0] + ref_noise[1] + ref_noise[2]) / 3.f;
-            // motion_extent (= GCam flow.z, bilinearly sampled above) drives the boost.
+            // motion_extent (= RCam flow.z, bilinearly sampled above) drives the boost.
             const bool motion_prior = motion_extent > motion_thresh;
             f32 boost = 1.f;
-            if (ref_a > cfg.gcam_sabre_boost_var_mult * min_variance && motion_prior)
-                boost = cfg.gcam_sabre_boost;
+            if (ref_a > cfg.rcam_mfm_boost_var_mult * min_variance && motion_prior)
+                boost = cfg.rcam_mfm_boost;
             // §5.9 noise-corrected normalized distance -> weight.
             f32 diff2n[3];
             for (int c = 0; c < 3; ++c) {
@@ -3142,15 +3142,15 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
                 diff2n[c] = diff2 / var_rgb;
             }
             f32 distance = green_only
-                ? cfg.gcam_sabre_mult_green * diff2n[1]
-                : cfg.gcam_sabre_mult_rgb * (diff2n[0] + diff2n[1] + diff2n[2]) / 3.f;
+                ? cfg.rcam_mfm_mult_green * diff2n[1]
+                : cfg.rcam_mfm_mult_rgb * (diff2n[0] + diff2n[1] + diff2n[2]) / 3.f;
             distance *= boost;
             f32 arg = -distance;
             if (arg > 0.f) arg = 0.f;
             f32 w = std::exp2(arg);
             if (!std::isfinite(w)) w = 0.f;
             f32 wc = clampf(w, 0.f, 1.f);                  // keep weight
-            // SABRE Unblocker: off where the flow is smooth (flow.z below the same
+            // MFM Unblocker: off where the flow is smooth (flow.z below the same
             // threshold that arms the boost); elsewhere weight = min(1 - unblocker, w).
             if (!unb.empty() && motion_extent > motion_thresh) {
                 const int uy = std::min(std::max(patch_idy, 0), std::max(0, flow.ny - 1));
@@ -3161,37 +3161,37 @@ Image compute_robustness_gcam_sabre(const Image& comp_raw, const RefStats& ref_s
             else     R.at(ry, rx, 0) = wc;
         }
     });
-    const int min_win = std::max(1, cfg.gcam_sabre_min_window);  // n x n window (default 5)
+    const int min_win = std::max(1, cfg.rcam_mfm_min_window);  // n x n window (default 5)
     // merge-res: §7 HARD n x n min directly on the 8-bit mask (identical to fp32 min +
     // 8-bit, but no 48MP fp32 buffer). Returns an empty Image; the mask is in *out8.
     if (to8) {
-        *out8 = robustness_gcam_min_window_u8(*out8, min_win);
-        if (cfg.gcam_sabre_min5x5) *out8 = robustness_gcam_min_window_u8(*out8, min_win);
+        *out8 = robustness_rcam_min_window_u8(*out8, min_win);
+        if (cfg.rcam_mfm_min5x5) *out8 = robustness_rcam_min_window_u8(*out8, min_win);
         if (s_select_out) {
             *s_select_out = Image(th, tw, 1);
             std::fill(s_select_out->data.begin(), s_select_out->data.end(), 1.f);
         }
         return Image();
     }
-    // §7 refinement = GCam's soft reject-grow (DilateMask) in BOTH cases -- "gcam follows
-    // its computations". Guide-res: robustness_gcam_dilate honouring gcam_sabre_dilate_2x
+    // §7 refinement = RCam's soft reject-grow (DilateMask) in BOTH cases -- "rcam follows
+    // its computations". Guide-res: robustness_rcam_dilate honouring rcam_mfm_dilate_2x
     // (the shader's guide->quarter 2x downsample). Raw-res: the SAME soft dilate at the
     // input-frame grid, but with the 2x downsample forced OFF -- we are already finer than
     // the guide, so downsampling raw->half-raw would throw away the localization the
     // upsample bought. (The paper's hard ComputeLocalMin is still available as the opt-in
-    // extra-darkening pass gcam_sabre_min5x5 below.)
+    // extra-darkening pass rcam_mfm_min5x5 below.)
     Image dil;
     if (resample) {
-        Config c2 = cfg; c2.gcam_sabre_dilate_2x = false;
-        dil = robustness_gcam_dilate(R, c2);
+        Config c2 = cfg; c2.rcam_mfm_dilate_2x = false;
+        dil = robustness_rcam_dilate(R, c2);
     } else {
-        dil = robustness_gcam_dilate(R, cfg);
+        dil = robustness_rcam_dilate(R, cfg);
     }
     // Opt-in extra darkening: an additional HARD n x n ComputeLocalMin (R_hat = min over
     // the n-window) applied ON TOP of the §7 result. min(window) <= center always, so
     // turning this on can only darken the mask (grows each rejection into its neighbours),
-    // regardless of which §7 branch ran above. Window size = gcam_sabre_min_window.
-    if (cfg.gcam_sabre_min5x5) dil = robustness_gcam_min_window(dil, min_win);
+    // regardless of which §7 branch ran above. Window size = rcam_mfm_min_window.
+    if (cfg.rcam_mfm_min5x5) dil = robustness_rcam_min_window(dil, min_win);
     // The operator makes no s1/s2 prior choice; report the strict prior uniformly
     // so the debug split masks stay well-formed (matches the learned-mask path).
     if (s_select_out) {
@@ -3239,34 +3239,34 @@ static Image compute_robustness_raw_res(const Image& comp_raw, const RefStats& r
     // never materialised at all (folded into apply_noise_model_fused), so the
     // peak is the upscaled comp_means plus the two scalar outputs rather than
     // the whole chain at once.
-    // GCam-form robustness (Config::robustness_gcam_enabled) needs the comparison
+    // RCam-form robustness (Config::robustness_rcam_enabled) needs the comparison
     // frame's LOCAL VARIANCE too (for std_dev = max(min(std_ref, std_comp),
     // min_std)); the standard mask uses only the reference variance, so the comp
-    // variance is normally the discarded byproduct of local_stats_3x3. When GCam
+    // variance is normally the discarded byproduct of local_stats_3x3. When RCam
     // is on we keep it and Dodgson-upscale+warp it the same way as comp_means
     // (one extra hires buffer -- opt-in RAM cost).
-    const bool gcam = cfg.robustness_gcam_enabled;
+    const bool rcam = cfg.robustness_rcam_enabled;
     Image comp_means, comp_vars;
     {
         Image comp_means_guide, comp_vars_guide;
         {
             Image guide = compute_guide(comp_raw, cfg);
             local_stats_3x3(guide, comp_means_guide, comp_vars_guide);
-            if (!gcam) comp_vars_guide = Image();  // free unless GCam needs std_comp
+            if (!rcam) comp_vars_guide = Image();  // free unless RCam needs std_comp
         }
-        // GCam's SampleBicubic is a cubic B-spline; force that interpolant for the
-        // gcam comp-stats warp (not Catmull-Rom).
-        const bool gcam_bicubic = cfg.robustness_bicubic_guide || gcam;
+        // RCam's SampleBicubic is a cubic B-spline; force that interpolant for the
+        // rcam comp-stats warp (not Catmull-Rom).
+        const bool rcam_bicubic = cfg.robustness_bicubic_guide || rcam;
         comp_means = upscale_warp_stats(comp_means_guide, /*is_ref=*/false, &flow,
                                         tile_size, cfg.num_threads,
-                                        /*bilinear_flow=*/cfg.gcam_flow_bilinear_active(),
-                                        cfg.affine_flow_enabled, gcam_bicubic,
+                                        /*bilinear_flow=*/cfg.rcam_flow_bilinear_active(),
+                                        cfg.affine_flow_enabled, rcam_bicubic,
                                         /*catmull=*/false);
-        if (gcam)
+        if (rcam)
             comp_vars = upscale_warp_stats(comp_vars_guide, /*is_ref=*/false, &flow,
                                            tile_size, cfg.num_threads,
-                                           /*bilinear_flow=*/cfg.gcam_flow_bilinear_active(),
-                                           cfg.affine_flow_enabled, gcam_bicubic,
+                                           /*bilinear_flow=*/cfg.rcam_flow_bilinear_active(),
+                                           cfg.affine_flow_enabled, rcam_bicubic,
                                            /*catmull=*/false);
     }
 
@@ -3300,9 +3300,9 @@ static Image compute_robustness_raw_res(const Image& comp_raw, const RefStats& r
         motion_irregular.assign(S.size(), 0u);
     const bool have_hf_loss = !ref_stats.hf_loss.data.empty();
 
-    // Per-tile flow irregularity for the GCam strictness boost.
-    std::vector<f32> gcam_irr;
-    if (gcam) gcam_irr = compute_flow_irregularity(flow);
+    // Per-tile flow irregularity for the RCam strictness boost.
+    std::vector<f32> rcam_irr;
+    if (rcam) rcam_irr = compute_flow_irregularity(flow);
 
     // Per-channel robustness (ISA, Config::robustness_per_channel). Default off
     // => a single channel-summed weight (Wronski Eq. 6), exactly as before.
@@ -3403,9 +3403,9 @@ static Image compute_robustness_raw_res(const Image& comp_raw, const RefStats& r
             // An out-of-bounds Dodgson sample writes +inf into comp_means by
             // design ("infinite will imply R = 0"); it becomes the 1e15 sentinel
             // below so the noise-corrected difference is huge and w collapses to 0.
-            if (gcam) {
-                // EXACT SABRE ComputeFrameWeight (raw-res path). The operator lives in
-                // gcam_frame_weight (shared with the guide-res branch, twinned in
+            if (rcam) {
+                // EXACT MFM ComputeFrameWeight (raw-res path). The operator lives in
+                // rcam_frame_weight (shared with the guide-res branch, twinned in
                 // HHSRKernels.metal). Build the per-channel inputs here; the boost gate
                 // needs the per-tile flow irregularity, computed from ref variance and
                 // the noise floor.
@@ -3427,12 +3427,12 @@ static Image compute_robustness_raw_res(const Image& comp_raw, const RefStats& r
                 const f32 inv_ncl = 1.f / (f32)std::max(1, ncl);
                 const f32 ref_std = std::sqrt(std::max(0.f, ref_var_sum * inv_ncl));
                 const f32 min_std = std::sqrt(std::max(0.f, noise_var_sum * inv_ncl));  // noise floor
-                const bool textured = ref_std > cfg.gcam_tex_gate * min_std;           // high-detail
-                const f32 irr = (pidx < gcam_irr.size()) ? gcam_irr[pidx] : 0.f;
-                const f32 boost = (textured && irr > cfg.gcam_irr_gate) ? cfg.gcam_boost : 1.f;
-                const f32 r_val = gcam_frame_weight(mr, mc, rv, cv, nv, ncl,
-                                                    cfg.gcam_filter_var_scale,
-                                                    cfg.gcam_mult, cfg.gcam_thresh, boost);
+                const bool textured = ref_std > cfg.rcam_tex_gate * min_std;           // high-detail
+                const f32 irr = (pidx < rcam_irr.size()) ? rcam_irr[pidx] : 0.f;
+                const f32 boost = (textured && irr > cfg.rcam_irr_gate) ? cfg.rcam_boost : 1.f;
+                const f32 r_val = rcam_frame_weight(mr, mc, rv, cv, nv, ncl,
+                                                    cfg.rcam_filter_var_scale,
+                                                    cfg.rcam_mult, cfg.rcam_thresh, boost);
                 for (int ch = 0; ch < rch; ++ch) R.at(y, x, ch) = r_val;
             } else if (per_channel) {
                 for (int ch = 0; ch < rch; ++ch) {
@@ -3451,12 +3451,12 @@ static Image compute_robustness_raw_res(const Image& comp_raw, const RefStats& r
         }
     }
     // Eq. 9 on Wronski's own lattice: 2x2 min-reduce to guide, 5x5 min
-    // there (= the paper's 10x10-raw footprint), nearest-upsample back. The GCam
+    // there (= the paper's 10x10-raw footprint), nearest-upsample back. The RCam
     // path uses its own dilate instead: GROW rejection by the weighted 5x5 sum/3
     // on the guide lattice (Super Res Zoom's dilate pass), blended by
-    // gcam_dilate_soft. (robustness_guide_res_bilinear does not reach here -- it
+    // rcam_dilate_soft. (robustness_guide_res_bilinear does not reach here -- it
     // routes to the guide-res mask path instead.)
-    return gcam ? local_min_5x5_on_guide_grow(R, cfg.gcam_dilate_soft)
+    return rcam ? local_min_5x5_on_guide_grow(R, cfg.rcam_dilate_soft)
                 : local_min_5x5_on_guide(R);
 }
 
@@ -3472,12 +3472,12 @@ Image robustness_local_min_on_guide_bilinear(const Image& R) {
 
 // Public soft variant for the Metal raw-res host (which runs Eq.9 on the CPU
 // after readback). soft = 1 is the hard min; < 1 softens the spread for the
-// GCam path (Config::gcam_dilate_soft). Declared locally in metal_gpu.mm.
+// RCam path (Config::rcam_dilate_soft). Declared locally in metal_gpu.mm.
 Image robustness_local_min_on_guide_soft(const Image& R, f32 soft) {
     return local_min_5x5_on_guide_soft(R, soft);
 }
 
-// Public GCam dilate-GROW variant for the Metal raw-res host: 2x2 reduce to the
+// Public RCam dilate-GROW variant for the Metal raw-res host: 2x2 reduce to the
 // guide lattice, weighted-5x5 grow of rejection, nearest-upsample. See
 // local_min_5x5_on_guide_grow. Declared locally in metal_gpu.mm.
 Image robustness_local_min_on_guide_grow(const Image& R, f32 soft) {
@@ -3557,11 +3557,11 @@ static Image local_min_5x5_on_guide_bilinear(const Image& R) {
     return out;
 }
 
-// Soft 5x5 dilation for the GCam path. Same guide-lattice footprint as
+// Soft 5x5 dilation for the RCam path. Same guide-lattice footprint as
 // local_min_5x5_on_guide, but each output cell is a blend of the hard 5x5 min
 // (M) and the pre-dilation guide value (G, the 2x2 min-reduce): soft = 1 is the
 // hard min exactly; soft < 1 lets the cell keep part of its own weight, so a
-// single rejected neighbour no longer nukes the whole 5x5 window. GCam spreads
+// single rejected neighbour no longer nukes the whole 5x5 window. RCam spreads
 // the mask more gently than a pure min (Wronski's hard Eq.9 min over-erodes
 // clean detail); this is the tunable soft analogue, not the exact compiled form.
 // Twin of the blend in rob_local_min_5x5 (HHSRKernels.metal).
@@ -3603,13 +3603,13 @@ static Image local_min_5x5_on_guide_soft(const Image& R, f32 soft) {
     return out;
 }
 
-// GCam dilate pass (grows rejection) applied DIRECTLY at R's resolution -- the
-// guide-res path, where R is already the half-res guide mask GCam builds. For
+// RCam dilate pass (grows rejection) applied DIRECTLY at R's resolution -- the
+// guide-res path, where R is already the half-res guide mask RCam builds. For
 // each cell: rejection = sum over a 5x5 of w*(1-R), w = 1 inner 3x3 / 0.5 outer
 // ring ("inner ring full, outer ring partial"); divide by 3; keep = 1-rejection.
 // The weights sum to 17/3 > 1 so a small rejected cluster spreads outward
 // (clamped). soft blends the grown keep with the original R. Twin of the
-// gcam_dilate branch in rob_local_min_5x5 (HHSRKernels.metal).
+// rcam_dilate branch in rob_local_min_5x5 (HHSRKernels.metal).
 static Image local_min_5x5_grow_direct(const Image& R, f32 soft) {
     soft = soft < 0.f ? 0.f : (soft > 1.f ? 1.f : soft);
     const int nc = R.c, H = R.h, W = R.w;
@@ -3635,8 +3635,8 @@ static Image local_min_5x5_grow_direct(const Image& R, f32 soft) {
     return out;
 }
 
-// GCam dilate pass for the RAW-res path: 2x2 min-reduce to the guide lattice
-// (where GCam's mask natively lives), apply the same weighted-5x5 grow there,
+// RCam dilate pass for the RAW-res path: 2x2 min-reduce to the guide lattice
+// (where RCam's mask natively lives), apply the same weighted-5x5 grow there,
 // then nearest-upsample back. Mirrors local_min_5x5_on_guide_soft's structure
 // with the grow operator in place of the min.
 static Image local_min_5x5_on_guide_grow(const Image& R, f32 soft) {
@@ -3824,24 +3824,24 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
         return r;
     }
 
-    // GCam SABRE exact robustness (Config::robustness_gcam_enabled): a self-
+    // RCam MFM exact robustness (Config::robustness_rcam_enabled): a self-
     // contained ComputeFrameWeight port that REPLACES the standard Eq.5-9 mask,
-    // the learned mask, and the earlier gcam approximation. ALL gcam routing is
-    // handled here, before the NN / Metal / raw-res dispatch, so gcam can never
-    // fall through to those. With gcam_sabre_gpu the §5 operator runs as the
-    // rob_gcam_sabre Metal kernel (guides built on the host); otherwise -- and
+    // the learned mask, and the earlier rcam approximation. ALL rcam routing is
+    // handled here, before the NN / Metal / raw-res dispatch, so rcam can never
+    // fall through to those. With rcam_mfm_gpu the §5 operator runs as the
+    // rob_rcam_mfm Metal kernel (guides built on the host); otherwise -- and
     // whenever the GPU twin is unavailable -- it runs the VERIFIED CPU operator,
     // which runs on device too. On an empty return (reference guide not built,
     // e.g. robustness toggled on mid-burst) fall through to the standard paths.
-    if (cfg.robustness_gcam_enabled) {
+    if (cfg.robustness_rcam_enabled) {
         // merge-res: produce the 48MP mask straight into the 8-bit out8 (no 48MP fp32
         // buffer). On success out8 is filled and an empty Image is returned as the
         // "handled" signal (the caller reads out8, not the Image).
-        const bool want8 = (cfg.gcam_sabre_merge_res && out8 != nullptr);
+        const bool want8 = (cfg.rcam_mfm_merge_res && out8 != nullptr);
         const Image* craw = &comp_raw;
 #ifdef __APPLE__
         // Capture path: the Bayer frame is decoded straight into the GPU slot, so
-        // comp_raw is a header-only host shell (no pixels). The gcam guide is built
+        // comp_raw is a header-only host shell (no pixels). The rcam guide is built
         // on the host, so pull the resident raw back first. (Import path keeps host
         // pixels, so the fetch is skipped.)
         Image comp_host;
@@ -3852,31 +3852,31 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
         // merge-res uses the CPU operator (below), which writes the keep weight
         // straight to 8-bit -- no 48MP fp32 mask on GPU or host. The Metal kernel
         // would allocate a 48MP fp32 buffer (the on-device OOM), so skip it here.
-        if (cfg.gcam_sabre_gpu && !want8) {
-            Image g = compute_robustness_gcam_sabre_metal(*craw, ref_stats, flow,
+        if (cfg.rcam_mfm_gpu && !want8) {
+            Image g = compute_robustness_rcam_mfm_metal(*craw, ref_stats, flow,
                                                           tile_size, cfg, s_select_out);
             if (g.h > 0 && g.w > 0) {
-                if (cfg.gcam_structure_match)
-                    gcam_structure_match_apply(&g, nullptr, *craw, ref_stats, flow, tile_size, cfg);
-                gcam_hf_reject_apply(&g, nullptr, ref_stats, flow, tile_size, cfg);
+                if (cfg.rcam_structure_match)
+                    rcam_structure_match_apply(&g, nullptr, *craw, ref_stats, flow, tile_size, cfg);
+                rcam_hf_reject_apply(&g, nullptr, ref_stats, flow, tile_size, cfg);
                 return g;
             }
             // GPU twin unavailable -> fall through to the CPU operator below.
         }
 #endif
-        Image r = compute_robustness_gcam_sabre(*craw, ref_stats, flow, tile_size,
+        Image r = compute_robustness_rcam_mfm(*craw, ref_stats, flow, tile_size,
                                                 cfg, s_select_out, want8 ? out8 : nullptr);
         if (want8) {
             if (out8 && !out8->empty()) {
-                if (cfg.gcam_structure_match)
-                    gcam_structure_match_apply(nullptr, out8, *craw, ref_stats, flow, tile_size, cfg);
-                gcam_hf_reject_apply(nullptr, out8, ref_stats, flow, tile_size, cfg);
+                if (cfg.rcam_structure_match)
+                    rcam_structure_match_apply(nullptr, out8, *craw, ref_stats, flow, tile_size, cfg);
+                rcam_hf_reject_apply(nullptr, out8, ref_stats, flow, tile_size, cfg);
                 return Image();
             }
         } else if (r.h > 0 && r.w > 0) {
-            if (cfg.gcam_structure_match)
-                gcam_structure_match_apply(&r, nullptr, *craw, ref_stats, flow, tile_size, cfg);
-            gcam_hf_reject_apply(&r, nullptr, ref_stats, flow, tile_size, cfg);
+            if (cfg.rcam_structure_match)
+                rcam_structure_match_apply(&r, nullptr, *craw, ref_stats, flow, tile_size, cfg);
+            rcam_hf_reject_apply(&r, nullptr, ref_stats, flow, tile_size, cfg);
             return r;
         }
     }
@@ -3970,8 +3970,8 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
     // single-curve LUT is loaded (Config parity mode) skip Metal and run the
     // VERIFIED CPU path below instead. Robustness then runs on CPU for this
     // frame, but the expensive runtime Monte-Carlo curve build is skipped (the
-    // LUT replaces it), so it is not necessarily slower overall. The GCam-form
-    // (robustness_gcam_enabled) has Metal twins in BOTH rob_make_mask (guide-res)
+    // LUT replaces it), so it is not necessarily slower overall. The RCam-form
+    // (robustness_rcam_enabled) has Metal twins in BOTH rob_make_mask (guide-res)
     // and rob_make_mask_raw (raw-res) -- and since a Bayer burst always takes the
     // raw-res path (robustness_raw_resolution_active == bayer_mode), the raw-res
     // twin is the one that actually runs on device. So it runs on the GPU here --
@@ -3983,13 +3983,13 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
         return Image();
     }
 #endif
-    // GCam-form robustness normally uses the raw-res twin, EXCEPT the guide-res
-    // combo (robustness_guide_res_bilinear): then GCam R is computed at guide
-    // resolution and the MERGE bilinearly upsamples it (GCam SABRE sec. 4-5), so
+    // RCam-form robustness normally uses the raw-res twin, EXCEPT the guide-res
+    // combo (robustness_guide_res_bilinear): then RCam R is computed at guide
+    // resolution and the MERGE bilinearly upsamples it (RCam MFM sec. 4-5), so
     // it must take the guide-res path below -- exactly as compute_robustness_metal
     // routes (robustness_raw_resolution_active() == bayer && !guide_res_bilinear).
     if (cfg.robustness_raw_resolution_active() ||
-        (cfg.robustness_gcam_enabled && !cfg.robustness_guide_res_bilinear)) {
+        (cfg.robustness_rcam_enabled && !cfg.robustness_guide_res_bilinear)) {
         Image raw_res = compute_robustness_raw_res(comp_raw, ref_stats, flow, tile_size,
                                                     cfg, s_select_out);
         if (raw_res.h > 0 && raw_res.w > 0) return raw_res;
@@ -4022,16 +4022,16 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
     local_stats_3x3(guide, comp_means, comp_vars);
 
     const int h = comp_means.h, w = comp_means.w;
-    // GCam guide-res combo (sec. 4-5): compute the EXACT ComputeFrameWeight at
+    // RCam guide-res combo (sec. 4-5): compute the EXACT ComputeFrameWeight at
     // guide resolution here; the merge bilinearly upsamples R to the merge grid.
     // Twin of the raw-res CPU branch, except the comparison stats are SAMPLED at
     // the warped guide coordinate (comp_vars gives the real min(std_ref,std_comp)).
-    const bool gcam = cfg.robustness_gcam_enabled;
+    const bool rcam = cfg.robustness_rcam_enabled;
     const int nch_g = ref_stats.means.c;
-    std::vector<f32> gcam_irr;
-    if (gcam) gcam_irr = compute_flow_irregularity(flow);
-    Image R_gcam;
-    if (gcam) R_gcam = Image(h, w, 1);
+    std::vector<f32> rcam_irr;
+    if (rcam) rcam_irr = compute_flow_irregularity(flow);
+    Image R_rcam;
+    if (rcam) R_rcam = Image(h, w, 1);
     Image d_p(h, w, ref_stats.means.c);
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
@@ -4050,7 +4050,7 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
                 }
                 if (aff) {
                     flow.sample_affine((f32)y, (f32)x, tile_size, flow_x, flow_y);
-                } else if (cfg.gcam_flow_bilinear_active()) {   // merge's smooth field
+                } else if (cfg.rcam_flow_bilinear_active()) {   // merge's smooth field
                     flow.sample_bilinear((f32)y, (f32)x, tile_size, flow_x, flow_y);
                 } else {
                     flow_x = flow.dx(patch_idy, patch_idx);
@@ -4070,7 +4070,7 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
                                        tile_size, rdx, rdy);
                     flow_x = 0.5f * rdx;
                     flow_y = 0.5f * rdy;
-                } else if (cfg.gcam_flow_bilinear_active()) {   // merge's smooth field
+                } else if (cfg.rcam_flow_bilinear_active()) {   // merge's smooth field
                     f32 rdx, rdy;
                     flow.sample_bilinear(2.f * (f32)y + 0.5f, 2.f * (f32)x + 0.5f,
                                          tile_size, rdx, rdy);
@@ -4113,10 +4113,10 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
                     : std::numeric_limits<f32>::infinity();
                 d_p.at(y, x, ch) = dp;
             }
-            if (gcam) {
-                // EXACT SABRE ComputeFrameWeight at guide resolution (twin of the
-                // raw-res branch; operator in gcam_frame_weight). Comparison stats are
-                // SAMPLED warped here with GCam's SampleBicubic (cubic B-spline),
+            if (rcam) {
+                // EXACT MFM ComputeFrameWeight at guide resolution (twin of the
+                // raw-res branch; operator in rcam_frame_weight). Comparison stats are
+                // SAMPLED warped here with RCam's SampleBicubic (cubic B-spline),
                 // matching the fetch the merge will make.
                 f32 mr[3], mc[3], rv[3], cv[3], nv[3];
                 const int ncl = std::min(nch_g, 3);
@@ -4136,13 +4136,13 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
                 const f32 inv_ncl = 1.f / (f32)std::max(1, ncl);
                 const f32 ref_std = std::sqrt(std::max(0.f, ref_var_sum * inv_ncl));
                 const f32 min_std = std::sqrt(std::max(0.f, noise_var_sum * inv_ncl));
-                const bool textured = ref_std > cfg.gcam_tex_gate * min_std;
+                const bool textured = ref_std > cfg.rcam_tex_gate * min_std;
                 const size_t pidx = (size_t)patch_idy * flow.nx + patch_idx;
-                const f32 irr = (pidx < gcam_irr.size()) ? gcam_irr[pidx] : 0.f;
-                const f32 boost = (textured && irr > cfg.gcam_irr_gate) ? cfg.gcam_boost : 1.f;
-                R_gcam.at(y, x, 0) = gcam_frame_weight(mr, mc, rv, cv, nv, ncl,
-                                                       cfg.gcam_filter_var_scale,
-                                                       cfg.gcam_mult, cfg.gcam_thresh, boost);
+                const f32 irr = (pidx < rcam_irr.size()) ? rcam_irr[pidx] : 0.f;
+                const f32 boost = (textured && irr > cfg.rcam_irr_gate) ? cfg.rcam_boost : 1.f;
+                R_rcam.at(y, x, 0) = rcam_frame_weight(mr, mc, rv, cv, nv, ncl,
+                                                       cfg.rcam_filter_var_scale,
+                                                       cfg.rcam_mult, cfg.rcam_thresh, boost);
             }
         }
     }
@@ -4278,10 +4278,10 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
             const bool hard_reject = geom_reject || hf_reject;
             if (hard_reject) {
                 for (int ch = 0; ch < rch; ++ch) R.at(y, x, ch) = 0.f;
-            } else if (gcam) {
-                // GCam guide-res weight precomputed above (sec. 4-5). Single
+            } else if (rcam) {
+                // RCam guide-res weight precomputed above (sec. 4-5). Single
                 // channel-summed R, broadcast to every output channel.
-                const f32 r_val = R_gcam.at(y, x, 0);
+                const f32 r_val = R_rcam.at(y, x, 0);
                 for (int ch = 0; ch < rch; ++ch) R.at(y, x, ch) = r_val;
             } else if (per_channel) {
                 for (int ch = 0; ch < rch; ++ch) {
@@ -4299,11 +4299,11 @@ static Image compute_robustness_core(const Image& comp_raw, const RefStats& ref_
         }
     }
     // Eq. 9 min. R is ALREADY at guide resolution here, so the dilate runs
-    // directly on it (no 2x2 reduce -- that is the raw-res path's job). GCam's
+    // directly on it (no 2x2 reduce -- that is the raw-res path's job). RCam's
     // dilate pass (sec. 4) GROWS rejection by the weighted 5x5 sum/3 at guide
-    // resolution, blended by gcam_dilate_soft; the merge then bilinearly
-    // upsamples. Non-GCam keeps the hard Eq.9 5x5 min.
-    if (gcam) return local_min_5x5_grow_direct(R, cfg.gcam_dilate_soft);
+    // resolution, blended by rcam_dilate_soft; the merge then bilinearly
+    // upsamples. Non-RCam keeps the hard Eq.9 5x5 min.
+    if (rcam) return local_min_5x5_grow_direct(R, cfg.rcam_dilate_soft);
     return local_min_5x5(R);
 }
 
@@ -4765,9 +4765,9 @@ bool apply_robustness_refinement(Image& R, const Image& comp_raw,
 Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
                          const FlowField& flow, int tile_size, const Config& cfg,
                          Image* s_select_out, Mask8* out8) {
-    // GCam robustness toggle: GCam 6.3.017 SABRE's per-frame weight (core/rob63s), guide resolution, read by the merge
-    // as GCam 6.3's merge shader does (Config::rob63s_mask_uv). Nothing is applied on top.
-    if (cfg.robustness_gcam_enabled && ref_stats.rob63s) {
+    // RCam robustness toggle: RCam 6.3.017 MFM's per-frame weight (core/rob63s), guide resolution, read by the merge
+    // as RCam 6.3's merge shader does (Config::rob63s_mask_uv). Nothing is applied on top.
+    if (cfg.robustness_rcam_enabled && ref_stats.rob63s) {
         if (s_select_out) *s_select_out = Image();
         const Image* src = &comp_raw;
         Image host;
@@ -4787,7 +4787,7 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
     Image R = compute_robustness_core(comp_raw, ref_stats, flow, tile_size, cfg,
                                       s_select_out, &refined_on_gpu, out8);
     // merge-res: the mask is in *out8 (empty R); learned refinement isn't used with
-    // the gcam operator, so return the empty R and let the caller read out8.
+    // the rcam operator, so return the empty R and let the caller read out8.
     if (out8 && !out8->empty()) return R;
     // The Metal path refines inside its own command buffer -- one kernel over
     // the finished mask, with the guide, the statistics and the flow already in

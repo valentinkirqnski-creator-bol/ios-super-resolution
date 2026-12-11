@@ -1,13 +1,13 @@
 // night_plan.h - Night mode shot planner (Settings > Night mode).
 //
 // How many frames a Night mode shot takes and at which exposure time / ISO. The algorithm is Google Camera 8.4.167's
-// Night Sight planner (Shot::BuildPayloadBurstSpec, ux_mode 4), our own clean-room code (written from the observed
+// Low Light planner (Shot::BuildPayloadBurstSpec, ux_mode 4), our own clean-room code (written from the observed
 // behaviour of the library; no Google code): the TET model (the exposure-time / gain schedule chosen from the scene
 // motion), the TET factorisation (longest exposure first, log-interpolated between the schedule's waypoints), the
 // frame count (11 frames, at least 6) and the fit of the frames into the maximum capture time (6 s).
 //
 // The planner's tuning values are written down in night_plan.cpp (Pixel 3 "blueline" tuning; no library is read at
-// run time). What is NOT Google's: the metering. GCam meters with its own AE / AWB on a viewfinder frame; here the
+// run time). What is NOT Google's: the metering. RCam meters with its own AE / AWB on a viewfinder frame; here the
 // total exposure the camera's auto exposure wants (exposure x ISO, corrected by its exposure target offset) is the
 // planner's TET, and the scene motion comes from the gyro.
 //

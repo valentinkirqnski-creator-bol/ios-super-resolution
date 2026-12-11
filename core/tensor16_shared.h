@@ -1,17 +1,17 @@
 // 16-gradient structure tensor for the merge-kernel covariance (Config::kernel_tensor16).
 //
-// GCam's ComputeStructureTensorFromGreen: per Bayer quad, the green samples of the 3x3
+// RCam's ComputeStructureTensorFromGreen: per Bayer quad, the green samples of the 3x3
 // neighbouring quads (edge-clamped) give, at each of 2x2 positions, four gradients -- one
 // at the blue site, one at the red site (both interpolated from the surrounding greens)
 // and one along each green diagonal -- so 4 x 4 = 16 gradients, summed and divided by 16,
 // then rotated by 45 degrees (the green gradients are taken along the diagonals).
 //
-// Differences from GCam's kernel (which this does NOT use): the greens are taken in the
+// Differences from RCam's kernel (which this does NOT use): the greens are taken in the
 // GAT domain (the noise-stabilised domain the standard estimator's thresholds D_th / D_tr
 // are tuned in) instead of sqrt space, and the result is expressed in the standard
 // estimator's units and axes -- (xx, xy, yy) with y pointing down and the same magnitude
 // as its sum of four 2x2-cell gradients on a ramp -- so it drops straight into the
-// standard compute_k / covariance construction. GCam's ConstructGaussianCovariance and
+// standard compute_k / covariance construction. RCam's ConstructGaussianCovariance and
 // merge kernel are not involved.
 //
 // One text for the CPU (core/kernels.cpp) and Metal (kernel_estimate_cov16 in
@@ -89,7 +89,7 @@ T16_INLINE void t16_structure(T16_DEVICE const float* raw, int raw_w, int gh, in
     const float nx = c0 + sxy, ny = c0 - sxy, nz = c1;
     // Standard-estimator units and axes. Calibrated on linear ramps in every direction
     // and all four CFA layouts: the standard tensor (sum of four 2x2-cell gradients) is
-    // exactly 2x this rotated average, and GCam's rotated frame has y pointing up, so the
+    // exactly 2x this rotated average, and RCam's rotated frame has y pointing up, so the
     // cross term flips sign.
     S[0] = 2.f * nx;
     S[1] = -2.f * nz;
