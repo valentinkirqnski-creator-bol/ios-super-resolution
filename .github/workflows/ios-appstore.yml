@@ -36,7 +36,7 @@ on:
 
 jobs:
   upload:
-    runs-on: macos-15
+    runs-on: xcode-27   # the only GitHub-hosted image with Xcode 27 / the iOS 27 SDK
 
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -50,16 +50,16 @@ jobs:
       - uses: actions/checkout@v4
 
       # ---------------------------------------------------------
-      # Select Xcode 26 and verify the iOS SDK
+      # Select Xcode 27 and verify the iOS SDK
       # ---------------------------------------------------------
-      - name: Select Xcode 26
+      - name: Select Xcode 27
         run: |
           set -e
           echo "Installed Xcodes:"
           ls -d /Applications/Xcode*.app || true
-          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
           if [ -z "$XC" ]; then
-            echo "ERROR: Xcode 26 was not found on this runner."
+            echo "ERROR: Xcode 27 was not found on this runner."
             exit 1
           fi
           echo "Selecting: $XC"
@@ -67,8 +67,14 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           XCODE_MAJOR=$(xcodebuild -version | awk '/Xcode/ {print $2}' | cut -d. -f1)
-          if [ "$XCODE_MAJOR" -lt 26 ]; then
-            echo "ERROR: Xcode 26 or newer is required."
+          if [ "$XCODE_MAJOR" -lt 27 ]; then
+            echo "ERROR: Xcode 27 or newer is required."
+            exit 1
+          fi
+          # App Store Connect requires uploads built with the iOS 27 SDK or later from April 2027
+          IOS_SDK_MAJOR=$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)
+          if [ "$IOS_SDK_MAJOR" -lt 27 ]; then
+            echo "ERROR: iOS 27 SDK or newer is required."
             exit 1
           fi
 
