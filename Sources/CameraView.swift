@@ -656,11 +656,14 @@ struct CameraView: View {
                     lensChip(title: "1×", selected: cam.isAtZoom(1)) {
                         cam.setLensZoom(.wide1x)
                     }
-                    // No hard-coded 2× chip: the lens buttons reflect only the
-                    // physical lenses this device actually has (ultra-wide 0.5×,
-                    // wide 1×, and the telephoto's native factor), so a base
-                    // iPhone shows 0.5/1 and a Pro shows 0.5/1/<tele>. The 2×
-                    // sensor-crop remains reachable via the zoom slider.
+                    // 2x mode: each RAW frame of the burst keeps only the wide sensor's centre 3 MP as it arrives, and
+                    // that 3 MP burst is merged at 2x (12 MP). Hidden where the telephoto is itself the 2x lens
+                    // (e.g. iPhone 12 / 13 Pro): zoom 2 selects that lens there.
+                    if !(cam.availableCameras.contains(.telephoto) && cam.telephotoNativeZoom <= 2.01) {
+                        lensChip(title: "2×", selected: cam.isAtZoom(2)) {
+                            cam.setLensZoom(.wide2x)
+                        }
+                    }
                 }
                 if cam.availableCameras.contains(.telephoto) {
                     lensChip(title: cam.telephotoLensLabel,
@@ -1258,9 +1261,7 @@ struct CameraView: View {
                         Text("64").tag(64)
                     }
                     .pickerStyle(.segmented)
-                    Text("Alignment tile size for Night mode and Astrophotography shots. Default 64: larger tiles align noisy night frames more robustly. Auto: GCam 6.3's own rule from the reference frame's signal-to-noise ratio (16 for most shots).")
-                        .font(.footnote).foregroundColor(.secondary)
-                    Text("For dark scenes, handheld. The shutter meters the scene and plans the shot: up to 11 frames of up to 1/5 s each, about 6 s at most, with shorter frames when the phone moves. Hold still while the ring fills. Always merged at 1x (native resolution), even with 48MP selected. Optical image stabilization (on by default) works on cameras that support it in bracketed RAW captures. Turning it on turns Astrophotography off.")
+                    Text("Alignment tile size for Night mode and Astrophotography shots. Default 64: larger tiles align noisy night frames more robustly.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 

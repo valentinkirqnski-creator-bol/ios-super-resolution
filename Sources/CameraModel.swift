@@ -864,7 +864,8 @@ final class CameraModel: NSObject, ObservableObject {
         return first.map { NSNumber(value: $0) }
     }
 
-    private func rawFrameDictionary(from photo: AVCapturePhoto, writingTo url: URL? = nil) -> [String: Any]? {
+    private func rawFrameDictionary(from photo: AVCapturePhoto, writingTo url: URL? = nil,
+                                    centerCrop: Int = 1) -> [String: Any]? {
         guard photo.isRawPhoto, let pixelBuffer = photo.pixelBuffer else { return nil }
         let metadata = photo.metadata
         guard Self.hasEssentialDirectRawMetadata(metadata) else { return nil }
@@ -896,15 +897,44 @@ final class CameraModel: NSObject, ObservableObject {
             return nil
         }
 
-        let byteCount = bytesPerRow * height
-        let data = Data(bytes: baseAddress, count: byteCount)
+        // 2x mode (the 2x lens button, centerCrop 2): only the sensor's centre (width / 2) x (height / 2) is kept -- a
+        // 3 MP Bayer frame out of the 12 MP readout -- before the frame is saved, so the burst on disk and the burst the
+        // merge receives are 3 MP. The same box the merge's input crop takes (SRBridge DecodeRawFrameDictionary): extents
+        // and origin even, so the CFA phase, and the "cfa" entry below, are unchanged.
+        let crop = max(1, centerCrop)
+        var outW = width, outH = height, outRowBytes = bytesPerRow
+        let data: Data
+        if crop > 1 {
+            let z = Float(crop)
+            let ch = Int(Float(height) / z + 1e-4) & ~1
+            let cw = Int(Float(width) / z + 1e-4) & ~1
+            guard ch > 0, cw > 0 else { return nil }
+            let y0 = ((height - ch) / 2) & ~1
+            let x0 = ((width - cw) / 2) & ~1
+            let px = MemoryLayout<UInt16>.stride
+            let rowBytes = cw * px
+            var cropped = Data(count: rowBytes * ch)
+            cropped.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                guard let d = dst.baseAddress else { return }
+                for y in 0..<ch {
+                    memcpy(d + y * rowBytes, baseAddress + (y0 + y) * bytesPerRow + x0 * px, rowBytes)
+                }
+            }
+            data = cropped
+            outW = cw
+            outH = ch
+            outRowBytes = rowBytes
+        } else {
+            data = Data(bytes: baseAddress, count: bytesPerRow * height)
+        }
         var frame: [String: Any] = [
-            "width": NSNumber(value: width),
-            "height": NSNumber(value: height),
-            "bytesPerRow": NSNumber(value: bytesPerRow),
+            "width": NSNumber(value: outW),
+            "height": NSNumber(value: outH),
+            "bytesPerRow": NSNumber(value: outRowBytes),
             "pixelFormat": NSNumber(value: format),
             "cfa": cfa,
-            "metadata": metadata as NSDictionary
+            "metadata": metadata as NSDictionary,
+            "captureCrop": NSNumber(value: crop)
         ]
         if let url {
             do {
@@ -1866,6 +1896,22 @@ final class CameraModel: NSObject, ObservableObject {
     private func publishCropZoom() {
         let c = cropZoom
         sessionQueue.async { self.activeCropZoom = c }
+        // 2x mode: the wide camera at exactly 2x (the 2x lens button, or the zoom slider resting on 2x). A device whose
+        // telephoto is the 2x lens selects that lens instead, so its frames are not cropped.
+        let twoX = cameraSelection != .front && lensFor(zoomFactor) == .wide && abs(zoomFactor - 2) < 0.02
+        rawCaptureCropLock.lock()
+        rawCaptureCropValue = twoX ? 2 : 1
+        rawCaptureCropLock.unlock()
+    }
+
+    /// The burst capture crop of the RAW frames as they arrive (photo delegate threads): 2 in 2x mode (each 12 MP frame
+    /// keeps its centre 3 MP, rawFrameDictionary), else 1. Written on the main thread by publishCropZoom.
+    private let rawCaptureCropLock = NSLock()
+    private var rawCaptureCropValue = 1
+    private func rawCaptureCrop() -> Int {
+        rawCaptureCropLock.lock()
+        defer { rawCaptureCropLock.unlock() }
+        return rawCaptureCropValue
     }
 
     /// Native framing of each lens in 1x-wide units, measured from field of view
@@ -3051,7 +3097,15 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func processBurst() {
-        let rawFrames = capturedRawFrames
+        var rawFrames = capturedRawFrames
+        // 2x mode: the frames were cropped to the centre 3 MP as they arrived ("captureCrop" 2). A ZSL ring can still
+        // hold frames from before the mode changed; only frames with the newest frame's crop go into one merge.
+        let frameCrop = max(1, (rawFrames.last?["captureCrop"] as? NSNumber)?.intValue ?? 1)
+        let otherCrop: ([String: Any]) -> Bool = { (($0["captureCrop"] as? NSNumber)?.intValue ?? 1) != frameCrop }
+        for f in rawFrames where otherCrop(f) {
+            if let p = f["path"] as? String { try? FileManager.default.removeItem(atPath: p) }
+        }
+        rawFrames.removeAll(where: otherCrop)
         var paths = capturedDNGs.map { $0.path }
         var usingDocDNGs = false
 
@@ -3071,11 +3125,15 @@ final class CameraModel: NSObject, ObservableObject {
             return
         }
         // Documents debug DNGs: no centre-crop, to match the full-frame Python run.
-        let cropZoomForCapture: Float = usingDocDNGs ? 1 : Float(max(1, activeCropZoom))
+        let viewCrop: Float = usingDocDNGs ? 1 : Float(max(1, activeCropZoom))
+        // Frames cropped at capture (2x mode) already carry frameCrop of the zoom; the merge crops only the rest.
+        let capturedCrop: Float = (usingDocDNGs || rawFrames.count < 2) ? 1 : Float(frameCrop)
+        let cropZoomForCapture: Float = max(1, viewCrop / capturedCrop)
         // The output-resolution choice only means anything when nothing is
         // cropped away; any zoom is realised as crop-then-2x, which is what the
-        // 2x lens button always did and is now what every magnification does.
-        let useSelectedOutputScale = !usingDocDNGs && cropZoomForCapture <= 1.0001
+        // 2x lens button always did and is now what every magnification does
+        // (2x mode: the 3 MP burst merged at 2x, a 12 MP picture).
+        let useSelectedOutputScale = !usingDocDNGs && viewCrop <= 1.0001 && capturedCrop <= 1.0001
         // HDR mode runs the HDR+ pipeline at native resolution — the 12/48 choice
         // does not apply, so the scale is forced to 1 regardless.
         let algorithmScale: Float = hdrMode
@@ -3440,7 +3498,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                 switch burstInputMode {
                 case .undecided:
                     let rawURL = dir.appendingPathComponent("frame_\(capturedRawFrames.count).raw16")
-                    if let rawFrame = rawFrameDictionary(from: photo, writingTo: rawURL) {
+                    if let rawFrame = rawFrameDictionary(from: photo, writingTo: rawURL, centerCrop: rawCaptureCrop()) {
                         burstInputMode = .directRaw
                         capturedRawFrames.append(rawFrame)
                         storedFrame = true
@@ -3451,7 +3509,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                     }
                 case .directRaw:
                     let rawURL = dir.appendingPathComponent("frame_\(capturedRawFrames.count).raw16")
-                    guard let rawFrame = rawFrameDictionary(from: photo, writingTo: rawURL) else {
+                    guard let rawFrame = rawFrameDictionary(from: photo, writingTo: rawURL, centerCrop: rawCaptureCrop()) else {
                         try? FileManager.default.removeItem(at: rawURL)
                         abortBurst("RAW pixel buffer unavailable")
                         return
@@ -3483,7 +3541,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
         if error != nil || !photo.isRawPhoto { return }
         let rawURL = zslDir?.appendingPathComponent("zsl_raw_\(UUID().uuidString).raw16")
         if let rawURL,
-           let rawFrame = autoreleasepool(invoking: { rawFrameDictionary(from: photo, writingTo: rawURL) }) {
+           let rawFrame = autoreleasepool(invoking: { rawFrameDictionary(from: photo, writingTo: rawURL, centerCrop: rawCaptureCrop()) }) {
             sessionQueue.async {
                 guard !self.pipelineBusy, !self.zslPausedForPipeline else {
                     if let path = rawFrame["path"] as? String {
