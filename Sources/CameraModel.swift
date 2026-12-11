@@ -630,6 +630,9 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var nightActive = false
     /// The running stream capture is a Night mode shot (set before the capture starts, read by its callbacks).
     private var streamIsNight = false
+    /// Capture crop of the running stream's RAW frames (rawFrameDictionary centerCrop): 2 for a Night mode shot in 2x
+    /// mode (each frame keeps its centre 3 MP), else 1. Set under astroCond by streamCaptureBegin.
+    private var astroFrameCrop = 1
     // Main-thread state of the Night mode progress ring.
     private var nightPlannedUI = 0
     private var nightFrameSecondsUI: Double = 0.3
@@ -2182,8 +2185,10 @@ final class CameraModel: NSObject, ObservableObject {
     /// extra frames of a long / night exposure buy noise, not resolution.
     /// `ois`: optical image stabilization for the frames (when the camera supports it in bracketed captures).
     private func streamCaptureBegin(device d: AVCaptureDevice, dir: URL, exposure e: Double, iso: Float, planned: Int,
-                                    timeLimit: Double?, ois: Bool, tuning: [String: NSNumber], saveMask: Bool) {
+                                    timeLimit: Double?, ois: Bool, tuning: [String: NSNumber], saveMask: Bool,
+                                    frameCrop: Int = 1, mergeScale: Float = 1) {
         astroCond.lock()
+        astroFrameCrop = max(1, frameCrop)
         astroFrames.removeAll()
         astroDelivered = 0
         astroAsked = 0
@@ -2216,9 +2221,11 @@ final class CameraModel: NSObject, ObservableObject {
         captureKind = .astro
         astroRunning = true
 
-        let cropZoom = Float(max(1, activeCropZoom))
-        let scale: Float = 1.0
-        let outURL = dir.appendingPathComponent("handheld_sr_x1.dng")
+        // Frames cropped at capture (Night mode in 2x mode) already carry frameCrop of the zoom; the merge crops the rest.
+        let cropZoom = max(1, Float(max(1, activeCropZoom)) / Float(max(1, frameCrop)))
+        // 1x (native resolution) except a Night mode shot in 2x mode with 48MP selected (captureNight): the 2x grid.
+        let scale: Float = mergeScale > 1.5 ? 2.0 : 1.0
+        let outURL = dir.appendingPathComponent(scale > 1.5 ? "handheld_sr_x2.dng" : "handheld_sr_x1.dng")
 
         // One-shot: the exposure callback and its fallback both land here (sessionQueue).
         var started = false
@@ -2281,8 +2288,14 @@ final class CameraModel: NSObject, ObservableObject {
         let saveMask = tuningParams.robustness_save_mask
         let gyro = nightGyroSpeed()
         let ois = nightOIS
+        // 2x mode (the 2x lens button): the frames are cropped to the centre 3 MP as they arrive, like a 2x burst. With
+        // 48MP selected, and only in 2x mode, the 3 MP burst is merged onto the 2x grid (12 MP picture); otherwise Night
+        // mode merges at 1x.
+        let nightCrop = rawCaptureCrop()
+        let nightScale: Float = (nightCrop == 2 && outputResolutionMode == .super48mp) ? 2.0 : 1.0
         AstroCrashLog.beginSession("Night mode", details: [
             "OIS: " + (ois ? "on" : "off"),
+            nightCrop == 2 ? String(format: "2x mode: 3 MP frames, merged at %.0fx", nightScale) : "1x",
             "Gyro (mean over 0.5 s): " + String(format: "%.4f", gyro) + " rad/s",
         ].joined(separator: "\n"))
 
@@ -2341,7 +2354,8 @@ final class CameraModel: NSObject, ObservableObject {
                 self.nightFrameSecondsUI = max(0.05, e + 0.1)
             }
             self.streamCaptureBegin(device: d, dir: dir, exposure: e, iso: iso, planned: planned,
-                                    timeLimit: nil, ois: ois, tuning: tuning, saveMask: saveMask)
+                                    timeLimit: nil, ois: ois, tuning: tuning, saveMask: saveMask,
+                                    frameCrop: nightCrop, mergeScale: nightScale)
         }
     }
 
@@ -2593,11 +2607,12 @@ final class CameraModel: NSObject, ObservableObject {
         astroCond.lock()
         let idx = astroDelivered
         let ended = astroEnded
+        let crop = astroFrameCrop
         astroCond.unlock()
         if photo.lensStabilizationStatus == .active { sessionQueue.async { self.astroOISActive += 1 } }
         if ended { return }   // a frame after a forced end: the merge has already been told there are no more
         let url = dir.appendingPathComponent("astro_\(idx).raw16")
-        let frame = autoreleasepool { rawFrameDictionary(from: photo, writingTo: url) }
+        let frame = autoreleasepool { rawFrameDictionary(from: photo, writingTo: url, centerCrop: crop) }
         guard let frame else {
             try? FileManager.default.removeItem(at: url)
             sessionQueue.async { self.astroBadFrame("a RAW frame could not be read or saved") }
