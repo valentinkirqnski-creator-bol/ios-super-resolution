@@ -13,6 +13,7 @@
 #include "f71_jpeg.h"
 #include "sky71.h"
 #include "st71_back.h"
+#include "st71_bayer.h"
 #include "st71_lf.h"
 #include "st71_stages.h"
 #include "tab71_args.h"
@@ -261,7 +262,7 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     tab::FrpInput F;
     F.in_w = in.merge_w;
     F.in_h = in.merge_h;
-    F.in_channels = 3;
+    F.in_channels = in.bayer4 ? 4 : 3;
     F.revert_scale = tun.revert_scale;
     F.yuv_param_pairs = tun.yuv_param_pairs;
     F.luma_recs = tun.luma_recs;
@@ -273,8 +274,8 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     F.sat_lo = tun.sat_lo;
     F.sat_hi = tun.sat_hi;
     F.white_level = in.merge_white;
-    F.bayer_pattern = 5;
-    F.mean_signal_level = inf.msl;
+    F.bayer_pattern = in.bayer4 ? in.bayer : 5;
+    F.mean_signal_level = in.bayer4 ? in.bayer_msl : inf.msl;
     // FrameMetadataToRgb on the AWB gains: (R, 0.5 * (Gr + Gb), B, 0)
     F.wb_gains[0] = awb.gains[0];
     F.wb_gains[1] = (awb.gains[1] + awb.gains[2]) * 0.5f;
@@ -283,9 +284,16 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     std::memcpy(F.rgb2rgb, awb.rgb2rgb, sizeof F.rgb2rgb);
     F.awb_aux = awb.method;
     F.has_faces = false;
-    noise_to_rgb(in.bayer, noise8, F.noise);
-    F.black[0] = F.black[1] = F.black[2] = in.merge_black;
-    F.black[3] = -1.0f;
+    if (in.bayer4) {
+        // no FrameMetadataToRgb: 4 AWB gains, merged noise model and black levels in CFA position order
+        for (int c = 0; c < 4; ++c) F.wb_gains[c] = awb.gains[c];
+        std::memcpy(F.noise, in.bayer_noise, sizeof F.noise);
+        std::memcpy(F.black, in.bayer_black, sizeof F.black);
+    } else {
+        noise_to_rgb(in.bayer, noise8, F.noise);
+        F.black[0] = F.black[1] = F.black[2] = in.merge_black;
+        F.black[3] = -1.0f;
+    }
     F.frp_680 = fd.x680;
     F.frp_684 = fd.x684;
     F.frp_688 = af.x688;
@@ -298,10 +306,10 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
         gm3[4 * i + 1] = 0.5f * (g1 + g2);
         gm3[4 * i + 2] = b;
     }
-    F.gain_map = gm3.data();
+    F.gain_map = in.bayer4 ? gm4.data() : gm3.data();   // 4 channels: the map is copied as is
     F.gm_w = 17;
     F.gm_h = 13;
-    F.gm_c = 3;
+    F.gm_c = in.bayer4 ? 4 : 3;
     F.gm_sx = 4;
     F.gm_sy = 4 * 17;
     F.gm_sc = 1;
@@ -309,8 +317,15 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     F.frp_6d8 = af.x6d8;
     F.frp_6dc = af.x6dc;
     F.frp_6e0 = af.x6e0;
-    F.out_w = in.merge_w;
-    F.out_h = in.merge_h;
+    F.out_w = in.bayer4 ? in.out_w : in.merge_w;
+    F.out_h = in.bayer4 ? in.out_h : in.merge_h;
+    if (in.bayer4) {
+        F.crop_x0 = in.crop_x0;
+        F.crop_x1 = in.crop_x1;
+        F.crop_y0 = in.crop_y0;
+        F.crop_y1 = in.crop_y1;
+        F.flare_detection = tun.rfp_bytes.size() > 0x108 - 0x20 && tun.rfp_bytes[0x108 - 0x20] != 0;
+    }
     F.frp_6fc = fd.x6fc;
     F.highlight_compress = fd.x700 != 0;
     F.sky = in.sky;
@@ -333,7 +348,7 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     const int W = in.merge_w, H = in.merge_h;
     std::vector<uint16_t> m3;
     const uint16_t* planar = in.merge;
-    if (!in.merge_planar) {
+    if (!in.merge_planar && !in.bayer4) {
         m3.resize((size_t)3 * W * H);
         for (int c = 0; c < 3; ++c)
             for (size_t p = 0; p < (size_t)W * H; ++p) m3[(size_t)c * W * H + p] = in.merge[3 * p + c];
@@ -341,7 +356,11 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     }
     const int YW = A.yuv_w, YH = A.yuv_h;
     std::vector<int16_t> yuv((size_t)3 * YW * YH);
-    if (rgb_raw_to_yuv(planar, W, H, A.yuv_black, A.yuv_gains, yuv.data(), YW, YH))
+    if (A.bayer4) {
+        if (bayer_raw_to_yuv_1x(in.merge, W, H, A.raw_min_x, A.raw_min_y, A.cfa, A.b2y_black, A.b2y_gains, A.b2y_shot,
+                                A.b2y_read, A.b2y_s0, yuv.data(), YW, YH))
+            return fail(err, "BayerRawToYuv1x rejected the sizes");
+    } else if (rgb_raw_to_yuv(planar, W, H, A.yuv_black, A.yuv_gains, yuv.data(), YW, YH))
         return fail(err, "RgbRawToYuv rejected the sizes");
     m3.clear();
     m3.shrink_to_fit();

@@ -128,6 +128,20 @@ targets:
       - path: core/rcam71
         includes:
           - "finish/*.cpp"
+          # Low Light / Astrophotography with the WHOLE RCam 7.1.015 pipeline (Settings > Low Light > Low Light
+          # Pipeline "RCam 7.1", core/lowlight71_app.h): planner + frame selection + hot pixels (night/), the MFM merge
+          # (mfm/: RCam's GL passes on Metal, bit-identical to the exact CPU emulation that runs when Metal is
+          # unavailable) and the Wiener merge of < 6 frames (wiener/). The Metal kernels (mfm/gpu/) are NOT a target
+          # source: mfm71_metal.mm compiles mfm71_metal_src.h (tools/rcam71_mfm/gen_metal_src71.py) at run time with fast
+          # math off. The GPU-model tables are Resources/rcam84/mfm84_alu.bin (shared with the 8.4 merge).
+          - "night/*.cpp"
+          - "mfm/*.cpp"
+          - "mfm/mfm71_metal.mm"
+          - "mfm/cpu/*.cpp"
+          - "wiener/*.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # Low Light RCam 7.1 pipeline glue (core/lowlight71_app.h): the chain of lowlight71.exe on the app's frames.
+      - path: core/lowlight71_app.cpp
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       - path: core/rcam71_jpeg.cpp
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]

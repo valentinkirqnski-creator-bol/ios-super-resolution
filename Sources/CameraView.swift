@@ -1383,8 +1383,18 @@ struct CameraView: View {
             Toggle("Night Sight", isOn: $cam.lowLightMode)
             Text("The shutter takes a Google Camera 8.4 Night Sight photo: one RAW frame is metered with GCam's Night Sight auto-exposure, Google's shot planner chooses how many frames and their exposure and gain (from the scene brightness, the hand shake the gyro measures, and a tripod schedule when the phone is still), the frames are captured as RAW brackets with optical stabilisation on, then GCam's frame selection, white balance (FFCC), hot-pixel removal, SABRE merge and Night Sight finishing make the photo. Each frame is limited to this camera's longest exposure (1 s on iPhone 15) and highest ISO. Needs the imported Google Camera 8.4 library (JPEG Finishing below). JPG saves the Night Sight JPEG, DNG saves the merge. Zoom crops and the 12MP/48MP choice do not apply: Night Sight is the full 12 MP frame of the current lens.")
                 .font(.footnote).foregroundColor(.secondary)
-            if cam.lowLightMode && !rcam84LibraryOK {
+            if cam.lowLightMode && !rcam84LibraryOK && !(cam.lowLightPipeline == .v71 && rcam71LibraryOK) {
                 Text("Night Sight needs the Google Camera 8.4 library: import it in JPEG Finishing below. Until then the shutter refuses Night Sight shots.")
+                    .font(.footnote).foregroundColor(.orange)
+            }
+            Picker("Night Sight Pipeline", selection: $cam.lowLightPipeline) {
+                ForEach(LowLightPipeline.allCases) { p in Text(p.label).tag(p) }
+            }
+            .pickerStyle(.menu)
+            Text("Which Google Camera's Night Sight takes Night Sight and Astrophotography shots. GCam 7.1: Google Camera 7.1.015's whole Night Sight: its shot planner, frame selection, white balance, hot-pixel removal, SABRE merge (or its Wiener merge for fewer than 6 frames) and Night Sight finishing; on a PC it makes the same JPEG as Google's own code, byte for byte. Its merge runs on the GPU (Metal). Needs the Google Camera 7.1 library below. GCam 8.4: Google Camera 8.4.167's Night Sight, as before (Night Sight Finishing below picks its finishing). Default: GCam 7.1 when its library is imported, else GCam 8.4. If GCam 7.1 cannot run (no library, or it fails on a shot), GCam 8.4 takes the photo and the log says why. Alignment Tile, Merge Sharpness, Hot Pixels and Noise Reduction apply to both (in GCam 7.1, Alignment Tile and Merge Sharpness to its SABRE merge only).")
+                .font(.footnote).foregroundColor(.secondary)
+            if cam.lowLightPipeline == .v71 && !rcam71LibraryOK {
+                Text("The GCam 7.1 pipeline needs the Google Camera 7.1 library: import it below. Until then Night Sight shots use GCam 8.4.")
                     .font(.footnote).foregroundColor(.orange)
             }
             VStack(alignment: .leading) {
@@ -1446,7 +1456,7 @@ struct CameraView: View {
                 ForEach(LowLightFinishing.allCases) { f in Text(f.label).tag(f) }
             }
             .pickerStyle(.menu)
-            Text("Which Google Camera finishing turns the Night Sight and astro merge into the JPEG; the merge itself is GCam 8.4's either way. GCam 7.1 (default): Google Camera 7.1.015's own Night Sight finishing, byte for byte: its white balance, night auto-exposure, denoising, tone mapping, dehaze, sky segmentation and sky darkening (7.1 does its sky processing on every Night Sight shot, not only astro), JPEG quality 95. The Night Sight Noise Reduction slider applies to it as well (at 1 it is Google's own denoising, byte for byte). Needs the Google Camera 7.1 library below; without it GCam 8.4's finishing is used. GCam 8.4: Google Camera 8.4.167's Night Sight finishing, as before.")
+            Text("Which Google Camera finishing turns the Night Sight and astro merge into the JPEG; the merge itself is GCam 8.4's either way. GCam 7.1 (default): Google Camera 7.1.015's own Night Sight finishing, byte for byte: its white balance, night auto-exposure, denoising, tone mapping, dehaze, sky segmentation and sky darkening (7.1 does its sky processing on every Night Sight shot, not only astro), JPEG quality 95. The Night Sight Noise Reduction slider applies to it as well (at 1 it is Google's own denoising, byte for byte). Needs the Google Camera 7.1 library below; without it GCam 8.4's finishing is used. GCam 8.4: Google Camera 8.4.167's Night Sight finishing, as before. Only for the GCam 8.4 Night Sight Pipeline: the GCam 7.1 pipeline always uses GCam 7.1's finishing.")
                 .font(.footnote).foregroundColor(.secondary)
             if cam.lowLightFinishing == .v71 && !rcam71LibraryOK {
                 Text("GCam 7.1 finishing needs the Google Camera 7.1 library: import it below. Until then Night Sight shots use GCam 8.4's finishing.")
@@ -1463,13 +1473,16 @@ struct CameraView: View {
                     DispatchQueue.global(qos: .userInitiated).async {
                         let status = SRBridge.importRcam71Library(fromPath: url.path)
                         if scoped { url.stopAccessingSecurityScopedResource() }
-                        DispatchQueue.main.async { rcam71LibStatus = status }
+                        DispatchQueue.main.async {
+                            rcam71LibStatus = status
+                            cam.refreshLowLightPipeline()   // the default pipeline follows the 7.1 library
+                        }
                     }
                 }
             Text(rcam71LibStatus)
                 .font(.footnote)
                 .foregroundColor(rcam71LibraryOK ? .secondary : .orange)
-            Text("Only for the GCam 7.1 Night Sight finishing. The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 7.1.015 APK, or an APKMirror .apkm bundle once; it is checked (md5 7c27ee64\u{2026}) and kept on this device only.")
+            Text("For the GCam 7.1 Night Sight Pipeline and the GCam 7.1 Night Sight finishing. The library is not part of the app: pick libgcastartup.so (arm64), the Google Camera 7.1.015 APK, or an APKMirror .apkm bundle once; it is checked (md5 7c27ee64\u{2026}) and kept on this device only.")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }

@@ -158,6 +158,20 @@ float estimate_snr(const Lib& lib, float net_gain, float msl, const float noise8
     return msl / std::sqrt(v);
 }
 
+// 4 channels: the noise pairs are put in RGGB order (BGGR [3,2,1,0], GRBG [1,0,3,2], GBRG [2,3,0,1]), then the two
+// green pairs are averaged: S = (S1 + S2) * 0.5, O = (O1 + O2) * 0.5.
+float estimate_snr4(const Lib& lib, float net_gain, float msl, const float noise8[8], int bayer) {
+    int ord[4] = {0, 1, 2, 3};
+    if (bayer == 2) { ord[0] = 3; ord[1] = 2; ord[2] = 1; ord[3] = 0; }
+    else if (bayer == 3) { ord[0] = 1; ord[1] = 0; ord[2] = 3; ord[3] = 2; }
+    else if (bayer == 4) { ord[0] = 2; ord[1] = 3; ord[2] = 0; ord[3] = 1; }
+    const float S = (noise8[2 * ord[1]] + noise8[2 * ord[2]]) * 0.5f;
+    const float O = (noise8[2 * ord[1] + 1] + noise8[2 * ord[2] + 1]) * 0.5f;
+    if (msl < 0.0f) msl = (net_gain > 0.0f) ? lf(lib, A_SNR_MSL_DEFAULT) / net_gain : lf(lib, A_SNR_MSL_DEFAULT);
+    const float v = O + S * msl;
+    return msl / std::sqrt(v);
+}
+
 void scale_noise_pair(float g, float pair[2]) {
     const double d1 = (double)g;
     const float gg = g * g;
@@ -264,20 +278,23 @@ void rate_shift_curves(const float in24[24], float rate, float out24[24]) {
 bool build_process_raw_args(const Lib& lib, const FrpInput& in, StageArgs* o, std::string* err) {
     *o = StageArgs();
     // ---- paths we do not reproduce
-    if (in.in_channels != 3) return fail(err, "only the 3-channel FinishRaw path is reproduced (in_channels != 3)");
-    if (in.bayer_pattern != 5) return fail(err, "3-channel input requires bayer pattern kNone (5): Google CHECK-fails");
+    const bool b4 = in.in_channels == 4;   // 4 channels: method-0 MergeResult (half-resolution Bayer planes)
+    if (in.in_channels != 3 && !b4) return fail(err, "num_channels must be 3 or 4 (FinishRaw CHECK)");
+    if (!b4 && in.bayer_pattern != 5) return fail(err, "3-channel input requires bayer pattern kNone (5): Google CHECK-fails");
+    if (b4 && in.flare_detection) return fail(err, "4 channels with flare detection (FRP+0x108) is not reproduced");
     if (in.has_faces) return fail(err, "face rectangles (local-contrast face mask 0x128ef38) are not reproduced");
     if (in.has_extra_lcf_map) return fail(err, "extra local-contrast map at FRP+0x720 is not reproduced");
     if (in.finish_mode == 1) return fail(err, "FinishRaw mode 1 (ProcessRaw w1 == 1: resampler 0x122b41c) is not reproduced");
     if (in.frp_6d0 == 2) return fail(err, "FRP+0x6d0 == 2 (CCM colour-space conversion) is not reproduced");
     if (!in.default_color_functor) return fail(err, "colour functor other than Google's default lambda");
     if (in.in_w <= 0 || in.in_h <= 0) return fail(err, "bad input size");
-    if (in.gm_c != 3 || in.gm_w < 2 || in.gm_h < 2 || !in.gain_map)
-        return fail(err, "gain map must have 3 channels (and at least 2x2) on the 3-channel path");
+    if (in.gm_c != in.in_channels || in.gm_w < 2 || in.gm_h < 2 || !in.gain_map)
+        return fail(err, "gain map must have num_channels channels (ProcessRaw CHECK) and at least 2x2");
 
     // ---- FinishRaw: crop, output size, rate
     int x0 = in.crop_x0, x1 = in.crop_x1, y0 = in.crop_y0, y1 = in.crop_y1;
-    if (!(x1 > x0 && y1 > y0)) { x0 = 0; x1 = in.in_w; y0 = 0; y1 = in.in_h; }
+    // empty crop -> the whole input (4 channels: in full-resolution pixels, size << 1)
+    if (!(x1 > x0 && y1 > y0)) { x0 = 0; x1 = in.in_w << (b4 ? 1 : 0); y0 = 0; y1 = in.in_h << (b4 ? 1 : 0); }
     if (in.out_w > 0 && in.out_h < 1) return fail(err, "output_width and output_height must be specified together");
     const int ow = in.out_w >= 1 ? in.out_w : x1 - x0;
     const int oh = in.out_h >= 1 ? in.out_h : y1 - y0;
@@ -291,10 +308,12 @@ bool build_process_raw_args(const Lib& lib, const FrpInput& in, StageArgs* o, st
 
     // ---- prep 0x116b130
     bool ok = true;
-    const float snr = estimate_snr(lib, in.frp_6d8, in.mean_signal_level, in.noise, in.bayer_pattern, &ok);
+    const float snr = b4 ? estimate_snr4(lib, in.frp_6d8, in.mean_signal_level, in.noise, in.bayer_pattern)
+                         : estimate_snr(lib, in.frp_6d8, in.mean_signal_level, in.noise, in.bayer_pattern, &ok);
     o->snr = snr;
-    float prp_black[3], prp_gain[3];
-    for (int c = 0; c < 3; ++c) {
+    const int nch = b4 ? 4 : 3;
+    float prp_black[4], prp_gain[4];
+    for (int c = 0; c < nch; ++c) {
         prp_black[c] = in.black[c];
         prp_gain[c] = in.frp_6d8 * in.wb_gains[c];
     }
@@ -304,6 +323,22 @@ bool build_process_raw_args(const Lib& lib, const FrpInput& in, StageArgs* o, st
         scale_noise_pair(white_f - in.black[c], p);
         o->prp_noise[2 * c] = p[0];
         o->prp_noise[2 * c + 1] = p[1];
+    }
+    if (b4) {
+        // 4 channels: black levels and noise pairs from CFA position order to RGGB colour order (the gains are
+        // already in colour order): BGGR [3,2,1,0], GRBG [1,0,3,2], GBRG [2,3,0,1]
+        int ord[4] = {0, 1, 2, 3};
+        if (in.bayer_pattern == 2) { ord[0] = 3; ord[1] = 2; ord[2] = 1; ord[3] = 0; }
+        else if (in.bayer_pattern == 3) { ord[0] = 1; ord[1] = 0; ord[2] = 3; ord[3] = 2; }
+        else if (in.bayer_pattern == 4) { ord[0] = 2; ord[1] = 3; ord[2] = 0; ord[3] = 1; }
+        float bk[4], nz[8];
+        for (int c = 0; c < 4; ++c) {
+            bk[c] = prp_black[ord[c]];
+            nz[2 * c] = o->prp_noise[2 * ord[c]];
+            nz[2 * c + 1] = o->prp_noise[2 * ord[c] + 1];
+        }
+        std::memcpy(prp_black, bk, sizeof bk);
+        std::memcpy(o->prp_noise, nz, sizeof nz);
     }
     // box factor: fcvtps(log2f(4 / frp_6fc)) clamped to [1, 2]; gflag override unset (-1)
     int bl = fcvtps((float)std::log2((double)(4.0f / in.frp_6fc)));
@@ -367,17 +402,36 @@ bool build_process_raw_args(const Lib& lib, const FrpInput& in, StageArgs* o, st
     const float w = (float)in.white_level;
     const float wk = lf(lib, A_WHITE16) / w;
     float maxblack = prp_black[0];
-    for (int c = 1; c < 3; ++c)
+    for (int c = 1; c < nch; ++c)
         if (maxblack < prp_black[c]) maxblack = prp_black[c];
     const float k = wk * (w / (w - maxblack));
+    float gains4[4];
+    for (int c = 0; c < nch; ++c) gains4[c] = k * prp_gain[c];
     for (int c = 0; c < 3; ++c) {
         o->yuv_black[c] = prp_black[c];
-        o->yuv_gains[c] = k * prp_gain[c];
+        o->yuv_gains[c] = gains4[c];
     }
     float clip = prp_gain[0];
-    for (int c = 1; c < 3; ++c)
+    for (int c = 1; c < nch; ++c)
         if (prp_gain[c] < clip) clip = prp_gain[c];
-    const float r9 = rate;   // 3 channels: no halving
+    // 4 channels: rate >= 2 selects BayerRawToYuv2x with the rate halved (not reproduced)
+    if (b4 && rate >= 2.0f) return fail(err, "4 channels with downsample rate >= 2 (BayerRawToYuv2x) is not reproduced");
+    const float r9 = rate;
+    if (b4) {
+        o->bayer4 = true;
+        o->cfa = in.bayer_pattern;
+        // FinishRaw halves the full-resolution crop for 4 channels (0x19b2090: fcvtzs(x * 0.5)); the planes are
+        // handed over with their origin at the crop corner
+        o->raw_min_x = -(int)((float)x0 * 0.5f);
+        o->raw_min_y = -(int)((float)y0 * 0.5f);
+        for (int c = 0; c < 4; ++c) {
+            o->b2y_black[c] = prp_black[c];
+            o->b2y_gains[c] = gains4[c];
+            o->b2y_shot[c] = o->prp_noise[2 * c];
+            o->b2y_read[c] = o->prp_noise[2 * c + 1];
+        }
+        o->b2y_s0 = o->prp_yuv_pair;   // PRP+0x48
+    }
     const long sw = std::lround(r9 * (float)ow), sh = std::lround(r9 * (float)oh);
     if ((ow & 1) || (oh & 1)) return fail(err, "output size must be even (ProcessRaw CHECK)");
     o->yuv_w = (int)((sw + 127) & ~127L);
@@ -389,11 +443,23 @@ bool build_process_raw_args(const Lib& lib, const FrpInput& in, StageArgs* o, st
     o->luma_h = o->resample ? ((oh + 15) & ~15) : o->yuv_h;
     // noise: PRP pairs of channels 0..2 scaled by the RgbRawToYuv gains, propagated to YUV
     float in6[6];
-    for (int c = 0; c < 3; ++c) {
-        float p[2] = {o->prp_noise[2 * c], o->prp_noise[2 * c + 1]};
-        scale_noise_pair(o->yuv_gains[c], p);
-        in6[2 * c] = p[0];
-        in6[2 * c + 1] = p[1];
+    if (b4) {
+        // 4 channels (RawToYuv 0x1176c40): pairs (p0, mean(p1, p2), p3) scaled by (g0, mean(g1, g2), g3)
+        const float* q = o->prp_noise;
+        float pr[3][2] = {{q[0], q[1]}, {(q[2] + q[4]) * 0.5f, (q[3] + q[5]) * 0.5f}, {q[6], q[7]}};
+        const float gg[3] = {gains4[0], (gains4[1] + gains4[2]) * 0.5f, gains4[3]};
+        for (int c = 0; c < 3; ++c) {
+            scale_noise_pair(gg[c], pr[c]);
+            in6[2 * c] = pr[c][0];
+            in6[2 * c + 1] = pr[c][1];
+        }
+    } else {
+        for (int c = 0; c < 3; ++c) {
+            float p[2] = {o->prp_noise[2 * c], o->prp_noise[2 * c + 1]};
+            scale_noise_pair(o->yuv_gains[c], p);
+            in6[2 * c] = p[0];
+            in6[2 * c + 1] = p[1];
+        }
     }
     rgb_noise_to_yuv(lib, 1.0f, in6, o->yuv_noise);
     if (o->resample) chroma_noise_scale(4.0f, o->yuv_noise);   // fmov s0, #4.0 at 0x117e660
@@ -446,9 +512,13 @@ bool build_process_raw_args(const Lib& lib, const FrpInput& in, StageArgs* o, st
     o->gain_map.resize((size_t)3 * in.gm_w * in.gm_h);
     for (int c = 0; c < 3; ++c)
         for (int y = 0; y < in.gm_h; ++y)
-            for (int x = 0; x < in.gm_w; ++x)
-                o->gain_map[((size_t)c * in.gm_h + y) * in.gm_w + x] =
-                    in.gain_map[x * in.gm_sx + y * in.gm_sy + c * in.gm_sc];
+            for (int x = 0; x < in.gm_w; ++x) {
+                const float* g = in.gain_map + x * in.gm_sx + y * in.gm_sy;
+                // 4 channels (0x11840d8): (c0, (c1 + c2) * 0.5, c3)
+                const float v = !b4 ? g[c * in.gm_sc]
+                                    : c == 0 ? g[0] : c == 2 ? g[3 * in.gm_sc] : (g[in.gm_sc] + g[2 * in.gm_sc]) * 0.5f;
+                o->gain_map[((size_t)c * in.gm_h + y) * in.gm_w + x] = v;
+            }
     o->gm_white = lf(lib, A_WHITE16);
     o->gm_rate_x = (float)(in.gm_w - 1) / (float)(o->lr_w - 1);
     o->gm_rate_y = (float)(in.gm_h - 1) / (float)(o->lr_h - 1);

@@ -137,6 +137,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)astroResetDetectors;
 /// eam.m(): RCam's tripod flag now (an Astrophotography shot when YES).
 + (BOOL)astroTripodFlag;
+/// Low Light Pipeline (Settings > Low Light, UserDefaults "lowlight_pipeline": "v71" / "v84", absent =
+/// automatic: RCam 7.1 when its library is imported, else RCam 8.4): with RCam 7.1 the planner, frame selection, hot
+/// pixels, merge (core/rcam71: MFM on the CPU, or the Wiener merge for < 6 frames) and finishing of Low Light and
+/// Astrophotography are Google Camera 7.1.015's (core/lowlight71_app.h); if the 7.1 library is missing or the 7.1
+/// chain fails, RCam 8.4 runs instead and the log says why. With RCam 8.4 everything is as before.
+/// The exposure (s) and ISO the app requests for each planned frame, after the device clamps and the astro options
+/// (RCam 7.1's frame validity check compares every frame with it). Call before the capture; empty arrays = none.
++ (void)setLowLightRequestedExposures:(NSArray<NSNumber *> *)exposures isos:(NSArray<NSNumber *> *)isos;
+/// "v71" / "v84": the pipeline that made the last Low Light / Astrophotography photo (or plan).
++ (NSString *)lowLightLastPipeline;
 /// Summary of the last Low Light shot, or the reason it failed.
 + (NSString *)lowLightLastNote;
 /// Its stage log (selection, AWB, hot pixels, merge, timings).

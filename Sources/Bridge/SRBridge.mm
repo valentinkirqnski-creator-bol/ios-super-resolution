@@ -25,6 +25,8 @@
 #include "core/rcam84/mfm/mfm84_libimport.h"
 #include "core/rcam84/mfm/mfm84_metal.h"
 #include "core/lowlight84_app.h"
+#include "core/lowlight71_app.h"
+#include "core/rcam71/mfm/mfm71_device.h"
 #include "core/rob63s/rob63s.h"
 
 using namespace hhsr;
@@ -1518,6 +1520,48 @@ static void NightCaptureOptions(NSDictionary *frame0, const hhsr::LowLightFrame 
     o.capture_tags.push_back(mfm84::dng_tag_short(50831, {1}));
 }
 
+// Settings > Low Light > Low Light Pipeline (CameraModel.lowLightPipeline, UserDefaults "lowlight_pipeline":
+// "v71" / "v84", absent = automatic: RCam 7.1 when its library is imported, else RCam 8.4). Returns the imported 7.1
+// library's path when the RCam 7.1 pipeline (core/lowlight71_app.h) runs, "" for RCam 8.4. *why: set when RCam 7.1
+// was chosen explicitly but cannot run (then RCam 8.4 runs, and the log says so).
+static std::string LowLightPipeline71Lib(std::string *why) {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"lowlight_pipeline"];
+    NSString *s = [v isKindOfClass:NSString.class] ? (NSString *)v : nil;
+    if ([s isEqualToString:@"v84"]) return std::string();
+    NSString *p = Rcam71LibraryPath(NO);
+    if (!p || ![NSFileManager.defaultManager fileExistsAtPath:p]) {
+        if ([s isEqualToString:@"v71"] && why)
+            *why = "Night Sight Pipeline is GCam 7.1 but the Google Camera 7.1 library is not imported: GCam 8.4 instead";
+        return std::string();
+    }
+    return std::string(p.UTF8String);
+}
+
+// What the app requests for each planned frame (+setLowLightRequestedExposures:isos:, capture order), consumed by the
+// next RCam 7.1 shot (its TET-mismatch frame check); g_ns_mu.
+static std::vector<double> g_ns_req_exposure;
+static std::vector<float> g_ns_req_iso;
+static std::string g_ns_pipeline = "v84";   // +lowLightLastPipeline
+
+// the Low Light settings for the RCam 7.1 pipeline (the same keys as RCam 8.4's)
+static void LowLight71CommonOptions(hhsr::LowLight71Options &o, const std::string &lib71, NSString *alu) {
+    o.lib_path = lib71;
+    o.alu_path = alu.length ? std::string(alu.UTF8String) : std::string();
+    o.nr_luma = o.nr_chroma = LowLightNR();
+    o.align_tile = LowLightAlignTile();           // Settings > Low Light > Alignment Tile (default 64)
+    o.merge_snr_scale = LowLightMergeSNRScale();  // Settings > Low Light > Merge Sharpness (default RCam)
+    o.hot_pixels = LowLightHotPixels();           // Settings > Low Light > Hot Pixels (default RCam)
+    // the MFM merge on Metal (bit-identical to the CPU emulation, which runs if Metal is unavailable)
+    o.make_device = [](std::string *why) { return mfm71::make_metal_device71(why); };
+}
+
+static void NightCaptureOptions71(NSDictionary *frame0, const hhsr::LowLightFrame &nf0, hhsr::LowLight71Options &o) {
+    hhsr::LowLightOptions t;
+    NightCaptureOptions(frame0, nf0, t);
+    o.exif_fields = t.exif_fields;
+    o.capture_tags = t.capture_tags;
+}
+
 static UIImage *UIImageFromRGB8(const std::vector<uint8_t> &rgb, int w, int h) {
     if (w <= 0 || h <= 0 || rgb.size() < (size_t)w * h * 3) return nil;
     Image im(h, w, 3);
@@ -1538,6 +1582,12 @@ struct AstroSession {
     std::unique_ptr<hhsr::LowLightStream> stream;
     hhsr::LowLightResult res;
     NSMutableArray *prefix = nil;   // frame dictionaries waiting for the stream to start
+    // Low Light Pipeline RCam 7.1 (core/lowlight71_app.h LowLight71Stream); opt above stays set when the 8.4
+    // library is there (the fallback if the 7.1 stream cannot start)
+    bool v71 = false;
+    hhsr::LowLight71Options opt71;
+    std::unique_ptr<hhsr::LowLight71Stream> stream71;
+    std::string why71;              // RCam 7.1 chosen but not used: why (logged)
 };
 static AstroSession g_astro;
 
@@ -1557,7 +1607,29 @@ static bool AstroStart() {
     if (!ok) why = "fewer than 2 frames captured";
     for (NSUInteger k = 0; ok && k < A.prefix.count; ++k)
         if (!NightFrameFromDictionary(A.prefix[k], keep, nf[k], why)) { why = "frame " + std::to_string(k) + ": " + why; ok = false; }
-    if (ok) {
+    if (ok && A.v71) {
+        NightCaptureOptions71(A.prefix[0], nf[0], A.opt71);
+        A.stream71.reset(new hhsr::LowLight71Stream());
+        try {
+            ok = A.stream71->begin(nf, std::max(A.planned, (int)nf.size()), A.opt71, A.res);
+        } catch (const std::exception &e) {
+            ok = false;
+            A.res.why = std::string("Astrophotography (GCam 7.1): ") + e.what();
+        }
+        if (!ok) {
+            const std::string r71 = A.res.why.empty() ? std::string("unknown error") : A.res.why;
+            A.stream71.reset();
+            if (!A.opt.lib_path.empty()) {   // the RCam 8.4 library is there: its stream instead
+                A.why71 = "GCam 7.1 Astrophotography could not start (" + r71 + "): GCam 8.4 instead";
+                A.v71 = false;
+                A.res = hhsr::LowLightResult();
+                ok = true;
+            } else {
+                why = r71;
+            }
+        }
+    }
+    if (ok && !A.v71) {
         NightCaptureOptions(A.prefix[0], nf[0], A.opt);
         A.stream.reset(new hhsr::LowLightStream());
         try {
@@ -1751,15 +1823,16 @@ static bool AstroStart() {
                                           focalPx:(double)focalPx
                                             astro:(BOOL)astro {
     std::lock_guard<std::mutex> lk(g_ns_mu);
+    std::string why71;
+    const std::string lib71 = LowLightPipeline71Lib(&why71);   // Settings > Low Light > Low Light Pipeline
     NSString *lib = Rcam84LibraryPath(NO);
-    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib])
+    const bool have84 = lib && [NSFileManager.defaultManager fileExistsAtPath:lib];
+    if (lib71.empty() && !have84)
         return @{@"ok": @NO, @"why": @"Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)"};
     NSMutableArray *keep = [NSMutableArray array];
     hhsr::LowLightFrame nf;
     std::string why;
-    hhsr::RcamBaseFrame base;
-    if (!NightFrameFromDictionary(frame, keep, nf, why) ||
-        !hhsr::rcam_base_from_raw(nf.raw, nf.w, nf.h, nf.stride, nf.md, 1.f, 1.f, "metering frame", base, &why))
+    if (!NightFrameFromDictionary(frame, keep, nf, why))
         return @{@"ok": @NO, @"why": [NSString stringWithFormat:@"metering frame: %s", why.c_str()]};
     hhsr::LowLightPlanRequest req;
     req.gyro_rad_s = (float)gyro;
@@ -1774,6 +1847,34 @@ static bool AstroStart() {
     dev.min_iso = minISO;
     dev.max_iso = maxISO;
     dev.focal_px = (float)focalPx;
+    if (!lib71.empty()) {
+        // RCam 7.1's planner (core/lowlight71_app.h: the 7.1 AE on this RAW frame, the gyro into 7.1's gyro table)
+        hhsr::LowLight71Plan plan71;
+        bool ok71 = false;
+        try {
+            ok71 = hhsr::lowlight71_plan_shot(lib71, nf, req, dev, plan71);
+        } catch (const std::exception &e) {
+            ok71 = false;
+            plan71.why = std::string("planner: ") + e.what();
+        }
+        if (ok71) {
+            g_ns_pipeline = "v71";
+            NSMutableArray *frames = [NSMutableArray array];
+            for (const hhsr::LowLightPlannedFrame &f : plan71.frames)
+                [frames addObject:@{@"exposure": @(f.exposure_s), @"iso": @(f.iso), @"clamped": @(f.clamped)}];
+            return @{@"ok": @YES,
+                     @"note": [NSString stringWithUTF8String:plan71.note.c_str()] ?: @"",
+                     @"tripod": @(plan71.tripod),
+                     @"pipeline": @"v71",
+                     @"frames": frames};
+        }
+        const std::string r71 = plan71.why.empty() ? std::string("the planner failed") : plan71.why;
+        if (!have84) return @{@"ok": @NO, @"why": [NSString stringWithUTF8String:("GCam 7.1 planner: " + r71).c_str()] ?: @""};
+        why71 = "GCam 7.1 planner failed (" + r71 + "): GCam 8.4 instead";
+    }
+    hhsr::RcamBaseFrame base;
+    if (!hhsr::rcam_base_from_raw(nf.raw, nf.w, nf.h, nf.stride, nf.md, 1.f, 1.f, "metering frame", base, &why))
+        return @{@"ok": @NO, @"why": [NSString stringWithFormat:@"metering frame: %s", why.c_str()]};
     hhsr::LowLightPlan plan;
     bool ok = false;
     try {
@@ -1784,12 +1885,15 @@ static bool AstroStart() {
     }
     if (!ok)
         return @{@"ok": @NO, @"why": [NSString stringWithUTF8String:(plan.why.empty() ? "the planner failed" : plan.why.c_str())] ?: @""};
+    g_ns_pipeline = "v84";
     NSMutableArray *frames = [NSMutableArray array];
     for (const hhsr::LowLightPlannedFrame &f : plan.frames)
         [frames addObject:@{@"exposure": @(f.exposure_s), @"iso": @(f.iso), @"clamped": @(f.clamped)}];
+    const std::string note = why71.empty() ? plan.note : plan.note + " (" + why71 + ")";
     return @{@"ok": @YES,
-             @"note": [NSString stringWithUTF8String:plan.note.c_str()] ?: @"",
+             @"note": [NSString stringWithUTF8String:note.c_str()] ?: @"",
              @"tripod": @(plan.tripod),
+             @"pipeline": @"v84",
              @"frames": frames};
 }
 
@@ -1803,14 +1907,89 @@ static bool AstroStart() {
     g_ns_note.clear();
     g_ns_log.clear();
     if (previewOut) *previewOut = nil;
+    std::vector<double> req_exposure;
+    std::vector<float> req_iso;
+    req_exposure.swap(g_ns_req_exposure);   // consumed by this shot
+    req_iso.swap(g_ns_req_iso);
+    std::string why71, log71;
+    const std::string lib71 = LowLightPipeline71Lib(&why71);   // Settings > Low Light > Low Light Pipeline
     NSString *lib = Rcam84LibraryPath(NO);
-    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
+    const bool have84 = lib && [NSFileManager.defaultManager fileExistsAtPath:lib];
+    if (lib71.empty() && !have84) {
         g_ns_note = "Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)";
         return NO;
     }
     NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm84_alu" ofType:@"bin"];
     if (alu.length == 0) {
         g_ns_note = "sabre84_alu.bin is missing from the app bundle";
+        return NO;
+    }
+    if (!lib71.empty()) {
+        // RCam 7.1.015's whole Low Light shot (core/lowlight71_app.h): selection, AWB, hot pixels, MFM merge on the
+        // CPU (Wiener merge for < 6 frames), 7.1 finishing
+        hhsr::LowLight71Options o71;
+        LowLight71CommonOptions(o71, lib71, alu);
+        o71.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
+        o71.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
+        o71.software = "FuzeFrame Night Sight (GCam 7.1.015 Night Sight replica: frame selection, AWB, hot pixels, SABRE merge, finishing)";
+        if (progress) {
+            o71.progress = [progress](const std::string &stage, float f) {
+                @autoreleasepool {
+                    progress([NSString stringWithUTF8String:stage.c_str()] ?: @"", f);
+                }
+            };
+        }
+        hhsr::LowLightResult r71;
+        bool ok71 = false;
+        try {
+            if (frames.count >= 2) {
+                NSMutableArray *keep = [NSMutableArray array];
+                std::vector<hhsr::LowLightFrame> nf(frames.count);
+                std::string why;
+                for (NSUInteger k = 0; k < frames.count; ++k)
+                    if (!NightFrameFromDictionary(frames[k], keep, nf[k], why)) {
+                        g_ns_note = "frame " + std::to_string(k) + ": " + why;
+                        return NO;
+                    }
+                NightCaptureOptions71(frames[0], nf[0], o71);
+                // RCam's frame validity: what was requested for each captured frame (the plan, as captured)
+                if (req_exposure.size() == frames.count && req_iso.size() == frames.count) {
+                    o71.requested_exposure_s = req_exposure;
+                    o71.requested_iso = req_iso;
+                }
+                ok71 = hhsr::lowlight71_run_frames(nf, o71, r71);
+            } else if (dngPaths.count >= 2) {
+                std::vector<std::string> paths;
+                for (NSString *p in dngPaths) paths.emplace_back(p.UTF8String);
+                ok71 = hhsr::lowlight71_run_dngs(paths, o71, r71);
+            } else {
+                g_ns_note = "Night Sight needs at least 2 frames";
+                return NO;
+            }
+        } catch (const std::exception &e) {
+            ok71 = false;
+            r71.why = std::string("GCam 7.1 Night Sight: ") + e.what();
+        }
+        if (ok71) {
+            g_ns_pipeline = "v71";
+            g_ns_log = r71.log;
+            g_ns_note = r71.note;
+            if (previewOut) *previewOut = UIImageFromRGB8(r71.preview, r71.PW, r71.PH);
+            return YES;
+        }
+        const std::string r = r71.why.empty() ? std::string("unknown error") : r71.why;
+        if (!have84) {
+            g_ns_log = r71.log;
+            g_ns_note = "GCam 7.1 Night Sight: " + r;
+            return NO;
+        }
+        why71 = "GCam 7.1 Night Sight failed (" + r + "): GCam 8.4 instead";
+        log71 = r71.log;
+        if (outPath.length) [NSFileManager.defaultManager removeItemAtPath:outPath error:nil];
+        if (jpegPath.length) [NSFileManager.defaultManager removeItemAtPath:jpegPath error:nil];
+    }
+    if (!have84) {
+        g_ns_note = "Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)";
         return NO;
     }
     hhsr::LowLightOptions o;
@@ -1858,12 +2037,13 @@ static bool AstroStart() {
         ok = false;
         r.why = std::string("Night Sight: ") + e.what();
     }
-    g_ns_log = r.log;
+    g_ns_pipeline = "v84";
+    g_ns_log = (why71.empty() ? std::string() : "[pipeline] " + why71 + "\n" + log71) + r.log;
     if (!ok) {
         g_ns_note = r.why.empty() ? std::string("Night Sight failed") : r.why;
         return NO;
     }
-    g_ns_note = r.note;
+    g_ns_note = why71.empty() ? r.note : r.note + " (" + why71 + ")";
     if (previewOut) *previewOut = UIImageFromRGB8(r.preview, r.PW, r.PH);
     return YES;
 }
@@ -1877,8 +2057,15 @@ static bool AstroStart() {
     for (NSDictionary *f in A.prefix) AstroDeleteFile(f);
     A.stream.reset();
     A = AstroSession();
+    std::vector<double> req_exposure;
+    std::vector<float> req_iso;
+    req_exposure.swap(g_ns_req_exposure);   // consumed by this shot
+    req_iso.swap(g_ns_req_iso);
+    std::string why71;
+    const std::string lib71 = LowLightPipeline71Lib(&why71);   // Settings > Low Light > Low Light Pipeline
     NSString *lib = Rcam84LibraryPath(NO);
-    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib])
+    const bool have84 = lib && [NSFileManager.defaultManager fileExistsAtPath:lib];
+    if (lib71.empty() && !have84)
         return @"Astrophotography needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)";
     NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm84_alu" ofType:@"bin"];
     if (alu.length == 0) return @"sabre84_alu.bin is missing from the app bundle";
@@ -1886,6 +2073,21 @@ static bool AstroStart() {
     A.planned = (int)std::max<NSInteger>(2, planned);
     A.prefix_n = (int)std::max<NSInteger>(2, std::min<NSInteger>(prefix, planned));
     A.prefix = [NSMutableArray array];
+    A.why71 = why71;
+    if (!lib71.empty()) {
+        // RCam 7.1.015's Astrophotography (core/lowlight71_app.h LowLight71Stream): the merge on Metal, frame by frame
+        A.v71 = true;
+        LowLight71CommonOptions(A.opt71, lib71, alu);
+        A.opt71.astro = true;
+        A.opt71.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
+        A.opt71.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
+        A.opt71.software = "FuzeFrame Astrophotography (GCam 7.1.015 Night Sight replica, tripod plan, streaming SABRE merge, sky)";
+        if ((NSInteger)req_exposure.size() == A.planned && (NSInteger)req_iso.size() == A.planned) {
+            A.opt71.requested_exposure_s = req_exposure;
+            A.opt71.requested_iso = req_iso;
+        }
+    }
+    if (!have84) return @"";   // RCam 7.1 only (no 8.4 fallback)
     A.opt.lib_path = lib.UTF8String;
     A.opt.alu_path = alu.UTF8String;
     A.opt.sky = true;   // RCam's sky processing (SegmentSky, DarkenSky, sky denoise) in the Low Light finishing
@@ -1919,7 +2121,7 @@ static bool AstroStart() {
         ok = NightFrameFromDictionary(frame, keep, nf, why);
         if (ok) {
             try {
-                ok = A.stream->add(nf, &why);
+                ok = A.v71 ? A.stream71->add(nf, &why) : A.stream->add(nf, &why);
             } catch (const std::exception &e) {
                 ok = false;
                 why = e.what();
@@ -1934,6 +2136,7 @@ static bool AstroStart() {
 
 + (NSInteger)astroFramesMerged {
     std::lock_guard<std::mutex> lk(g_ns_mu);
+    if (g_astro.v71) return g_astro.stream71 ? g_astro.stream71->frames_merged() : 0;
     return g_astro.stream ? g_astro.stream->frames_merged() : 0;
 }
 
@@ -1951,14 +2154,15 @@ static bool AstroStart() {
     bool ok = !A.failed && (A.started || AstroStart());
     if (ok) {
         try {
-            ok = A.stream->finish(A.res);
+            ok = A.v71 ? A.stream71->finish(A.res) : A.stream->finish(A.res);
         } catch (const std::exception &e) {
             ok = false;
             A.res.why = std::string("Astrophotography: ") + e.what();
         }
         if (!ok) A.why = A.res.why;
     }
-    g_ns_log = A.res.log;
+    g_ns_pipeline = A.v71 ? "v71" : "v84";
+    g_ns_log = (A.why71.empty() ? std::string() : "[pipeline] " + A.why71 + "\n") + A.res.log;
     if (!ok) g_ns_note = A.why.empty() ? std::string("Astrophotography failed") : A.why;
     else {
         g_ns_note = A.res.note;
@@ -1966,6 +2170,7 @@ static bool AstroStart() {
     }
     for (NSDictionary *f in A.prefix) AstroDeleteFile(f);
     A.stream.reset();
+    A.stream71.reset();
     A = AstroSession();
     return ok ? YES : NO;
 }
@@ -1974,6 +2179,7 @@ static bool AstroStart() {
     std::lock_guard<std::mutex> lk(g_ns_mu);
     for (NSDictionary *f in g_astro.prefix) AstroDeleteFile(f);
     g_astro.stream.reset();
+    g_astro.stream71.reset();
     g_astro = AstroSession();
 }
 
@@ -2015,6 +2221,22 @@ static bool AstroStart() {
 + (BOOL)astroTripodFlag {
     std::lock_guard<std::mutex> lk(g_aj_mu);
     return g_aj.tripod() ? YES : NO;
+}
+
++ (void)setLowLightRequestedExposures:(NSArray<NSNumber *> *)exposures isos:(NSArray<NSNumber *> *)isos {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    g_ns_req_exposure.clear();
+    g_ns_req_iso.clear();
+    if (exposures.count != isos.count) return;
+    for (NSUInteger k = 0; k < exposures.count; ++k) {
+        g_ns_req_exposure.push_back(exposures[k].doubleValue);
+        g_ns_req_iso.push_back(isos[k].floatValue);
+    }
+}
+
++ (NSString *)lowLightLastPipeline {
+    std::lock_guard<std::mutex> lk(g_ns_mu);
+    return [NSString stringWithUTF8String:g_ns_pipeline.c_str()] ?: @"v84";
 }
 
 + (NSString *)lowLightLastNote {

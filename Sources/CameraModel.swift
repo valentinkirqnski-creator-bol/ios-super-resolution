@@ -64,6 +64,36 @@ enum LowLightFinishing: String, CaseIterable, Identifiable {
     }
 }
 
+/// Settings > Low Light > Low Light Pipeline (key "lowlight_pipeline"): which Google Camera's Low Light runs, for
+/// Low Light and Astrophotography. v71: RCam 7.1.015's whole shot (planner, frame selection, AWB, hot pixels, MFM
+/// merge on Metal / Wiener merge for < 6 frames, finishing; core/lowlight71_app.h), needs the imported 7.1 library.
+/// v84: RCam 8.4's (as before; "Low Light Finishing" picks its finishing). Default (key absent): v71 when the 7.1
+/// library is imported, else v84. If v71 cannot run (no library, or its chain fails) the bridge runs v84 and logs why.
+enum LowLightPipeline: String, CaseIterable, Identifiable {
+    case v71
+    case v84
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .v71: return "GCam 7.1"
+        case .v84: return "GCam 8.4"
+        }
+    }
+
+    /// The default: RCam 7.1 when its library is imported, else RCam 8.4.
+    static var automatic: LowLightPipeline { SRBridge.rcam71LibraryInstalled() ? .v71 : .v84 }
+
+    /// The setting: the stored choice, else the default (only a non-default choice is stored).
+    static var current: LowLightPipeline {
+        if let raw = UserDefaults.standard.string(forKey: "lowlight_pipeline"), let p = LowLightPipeline(rawValue: raw) {
+            return p
+        }
+        return automatic
+    }
+}
+
 /// Back wide (1×), ultra-wide (0.5×), or front selfie camera.
 enum CameraSelection: String, CaseIterable, Identifiable {
     case wide
@@ -1169,6 +1199,22 @@ final class CameraModel: NSObject, ObservableObject {
         return .v71
     }() {
         didSet { UserDefaults.standard.set(lowLightFinishing.rawValue, forKey: "lowlight_finishing") }
+    }
+    /// Low Light Pipeline (Settings > Low Light, key "lowlight_pipeline"; see LowLightPipeline): stored only when it
+    /// differs from the default (RCam 7.1 with its library imported, else RCam 8.4), so the default follows the library.
+    @Published var lowLightPipeline: LowLightPipeline = LowLightPipeline.current {
+        didSet {
+            if lowLightPipeline == LowLightPipeline.automatic {
+                UserDefaults.standard.removeObject(forKey: "lowlight_pipeline")
+            } else {
+                UserDefaults.standard.set(lowLightPipeline.rawValue, forKey: "lowlight_pipeline")
+            }
+        }
+    }
+    /// After the 7.1 library is imported: the default pipeline may have changed.
+    func refreshLowLightPipeline() {
+        let p = LowLightPipeline.current
+        if p != lowLightPipeline { lowLightPipeline = p }
     }
     /// Viewfinder state of the astro decision: "Astro ready" / "Keep steady" / "Too bright for astro" ("" = off).
     @Published var astroStatus = ""
@@ -2612,6 +2658,7 @@ final class CameraModel: NSObject, ObservableObject {
             self.nightActive = false
             self.nightBurstPending = false
             self.nightPlan = []
+            SRBridge.setLowLightRequestedExposures([], isos: [])
             SRBridge.astroFreeze(false)
             if self.astroCapturing || self.nightAstro {
                 self.astroCapturing = false
@@ -3835,9 +3882,12 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
 
 extension CameraModel {
     func captureLowLight(astro: Bool = false) {
-        guard SRBridge.rcam84LibraryInstalled() else {
+        // Low Light Pipeline RCam 7.1 needs only its own library; RCam 8.4 (also the fallback) needs the 8.4 library
+        guard (LowLightPipeline.current == .v71 && SRBridge.rcam71LibraryInstalled()) || SRBridge.rcam84LibraryInstalled() else {
             statusText = (astro ? "Astrophotography" : "Night Sight")
-                + " needs the Google Camera 8.4 library: Settings > JPEG Finishing > Import"
+                + (LowLightPipeline.current == .v71
+                   ? " needs the Google Camera 7.1 library (Settings > Night Sight > Import) or the 8.4 library"
+                   : " needs the Google Camera 8.4 library: Settings > JPEG Finishing > Import")
             return
         }
         // FORCED (user decision 2026-12-09): with Astrophotography on, EVERY shot is an astro shot (tripod plan, streaming
@@ -3879,6 +3929,7 @@ extension CameraModel {
             self.oisActiveFrames = 0
             self.pendingBurstPreview = nil
             self.nightPlan = []
+            SRBridge.setLowLightRequestedExposures([], isos: [])
             self.nightPlanNote = ""
             self.nightBurstPending = false
             self.nightActive = true
@@ -4003,6 +4054,9 @@ extension CameraModel {
             nightPlanNote += String(format: " \u{00B7} total time %d s: %d frames (planned %d)", astroTotal, count, planned)
         }
         nightPlan = frames
+        // what is requested for each frame (RCam 7.1's frame validity check), consumed by the shot's bridge call
+        SRBridge.setLowLightRequestedExposures(frames.map { NSNumber(value: $0.exposure) },
+                                               isos: frames.map { NSNumber(value: $0.iso) })
         CrashLog.breadcrumb(nightPlanNote)
         currentBurstTotal = frames.count
         capturesRequested = 0
@@ -4087,7 +4141,9 @@ extension CameraModel {
         for u in capturedFiles { try? FileManager.default.removeItem(at: u) }
         for p in rawInputPaths { try? FileManager.default.removeItem(atPath: p) }
         if ok {
-            let label = note.contains("< 6 frames")
+            let label = SRBridge.lowLightLastPipeline() == "v71"
+                ? "GCam 7.1 Night Sight"
+                : note.contains("< 6 frames")
                 ? "GCam 8.4 Night Sight (< 6 frames: SABRE, GCam would use its HDR+ merge)"
                 : "GCam 8.4 Night Sight"
             saveToPhotos(url: outURL, robustnessMasks: [], preview: preview, burstDir: burstDir,
@@ -4231,7 +4287,8 @@ extension CameraModel {
         CrashLog.breadcrumb("Astrophotography: " + note + "\n" + SRBridge.lowLightLastLog())
         DispatchQueue.main.async { self.astroActive = false; self.astroCountdown = "" }
         if ok, let out = astroOutURL {
-            let label = "GCam 8.4 Astrophotography (\(merged) of \(planned) frames" + (captured < planned ? ", cancelled)" : ")")
+            let label = (SRBridge.lowLightLastPipeline() == "v71" ? "GCam 7.1" : "GCam 8.4")
+                + " Astrophotography (\(merged) of \(planned) frames" + (captured < planned ? ", cancelled)" : ")")
             saveToPhotos(url: out, robustnessMasks: [], preview: preview, burstDir: burstDir,
                          rcamJPEG: false, nightJPEG: astroJPEGURL, nightNote: label)
         } else {

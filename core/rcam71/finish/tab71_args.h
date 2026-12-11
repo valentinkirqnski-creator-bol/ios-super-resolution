@@ -3,11 +3,15 @@
 // 0x117d7b4 -> ProcessLowFrequency 0x11783ec / RunHdrAndLcaRaw 0x12389bc hands to the image stages, rebuilt from
 // the FinishRawParams struct ("FRP", the struct FinishRaw receives) and Google's library.  Our own C++17.
 //
-// Scope: the 3-channel path Low Light uses (FRP+0x0 image with 3 channels, static bayer pattern kNone = 5).
+// Scope: the 3-channel path Low Light uses (FRP+0x0 image with 3 channels, static bayer pattern kNone = 5), and
+// the 4-channel path of a merge-method-0 (Wiener) MergeResult (FRP+0x0 = half-resolution 4-plane Bayer image,
+// static bayer pattern = the sensor CFA; ProcessRaw runs BayerRawToYuv1x instead of RgbRawToYuv).  The 4-channel
+// differences are marked "4 channels" below and in tab71_prep.cpp.
 // Library constants / tables are read at run time from the .so through f71::Lib (vaddr == file offset).
 //
 // Paths that are NOT reproduced (build_process_raw_args fails with an explanatory error instead of
-// approximating): 4-channel (raw Bayer) input, face rectangles in the FrameMetadata (lcf map face mask
+// approximating): 4-channel input with flare detection on (FRP+0x108) or a downsample rate >= 2 (BayerRawToYuv2x
+// 0x11969b8), face rectangles in the FrameMetadata (lcf map face mask
 // 0x128ef38), the extra local-contrast map at FRP+0x720 (+0x758 data != null), FRP+0x6d0 == 2 (colour space
 // conversion of the CCM), a colour functor other than Google's default lambda, FinishRaw mode 1 (its x4 int*
 // pointing to 1: ProcessRaw resampler 0x122b41c), and non-default values of the command-line gflags RCam reads
@@ -31,7 +35,7 @@ namespace tab {
 // runs/*/frp.bin holds +0x0 .. +0x71f).  Only these influence the stage arguments of the 3-channel path.
 struct FrpInput {
     // image FRP+0x0 points to (the merged frame): size and channel count
-    int in_w = 0, in_h = 0, in_channels = 3;
+    int in_w = 0, in_h = 0, in_channels = 3;  // 4 channels: half-resolution plane size, planes = CFA sites
     float revert_scale = 1.0f;                // +0x10   multiplies the 4 luma revert factors
     // RawFinishParams copy at +0x20 (tuning).  std::vector<float> fields (begin at the offset, end at +8):
     std::vector<float> yuv_param_pairs;       // +0x20  pairs (snr, v) -> PRP+0x48 (not consumed by the 3-ch stages)
@@ -46,15 +50,17 @@ struct FrpInput {
     float sat_lo = 1.0f, sat_hi = 1.0f;       // +0x100, +0x104 (RawFinishParams+0xe0): saturation pair (0x18ad5a8)
     // StaticMetadata copy at +0x150
     int white_level = 0;                      // +0x280 (static+0x130)
-    int bayer_pattern = 5;                    // +0x284 (static+0x134), must be 5 (kNone) for 3 channels
+    int bayer_pattern = 5;                    // +0x284 (static+0x134), must be 5 (kNone) for 3 channels;
+                                              // 4 channels: the sensor CFA (1 RGGB, 2 BGGR, 3 GRBG, 4 GBRG)
     // FrameMetadata copy at +0x2c8
     float mean_signal_level = 0.0f;           // +0x2e4 (frame+0x1c)
-    float wb_gains[4] = {1, 1, 1, 1};         // +0x2f0 (frame+0x28)
+    float wb_gains[4] = {1, 1, 1, 1};         // +0x2f0 (frame+0x28) (4 channels: R, Gr, Gb, B)
     float rgb2rgb[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};   // +0x300 (frame+0x38), row major
     int awb_aux = 0;                          // +0x324 (frame+0x5c), selects the colour functor record set
     bool has_faces = false;                   // +0x348/+0x350 (frame+0x80 vector) non-empty
     float noise[8] = {0};                     // +0x368 (frame+0xa0): 4 x (shot S, read O), channel order R, G, G, B
-    float black[4] = {0, 0, 0, 0};            // +0x388 (frame+0xc0)
+                                              // (4 channels: CFA position order)
+    float black[4] = {0, 0, 0, 0};            // +0x388 (frame+0xc0) (4 channels: CFA position order)
     // FinishRawParams tail
     float frp_680 = 0.0f;                     // +0x680 (float; -999 in every run) colour functor argument (unused)
     int frp_684 = 0;                          // +0x684 -> PRP+0x4c
@@ -74,6 +80,7 @@ struct FrpInput {
     bool sky = false;                         // +0x701 byte (sky path; the global curve is applied either way)
     bool has_extra_lcf_map = false;           // +0x758 (data of the image at +0x720) != null
     bool has_flare_image = false;             // +0x8 non-null with data (+0x38): only used for 4 channels
+    bool flare_detection = false;             // +0x108 byte (tuning): 4 channels run flare detection when set
     // not in FinishRawParams: FinishRaw's x4 (int*; null -> 0), passed to ProcessRaw as w1.  1 selects the
     // alternative resampler 0x122b41c (+ 0x12364bc(0, 2)), which is not reproduced.
     int finish_mode = 0;
@@ -131,6 +138,13 @@ struct StageArgs {
     int guided_factor;
     float guided_curves[24];                           // (2, 3, 4): [x|y][band][knot]
     // diagnostics (intermediate PRP values)
+    // 4 channels: BayerRawToYuv1x (0x118e990) arguments instead of RgbRawToYuv's
+    bool bayer4 = false;
+    int cfa = 0;                                       // w2: PRP+0x44 (static bayer pattern)
+    int raw_min_x = 0, raw_min_y = 0;                  // Halide mins of the raw planes: -(crop / 2)
+    float b2y_black[4], b2y_gains[4];                  // x3, x4: PRP black (RGGB order), 16383-scaled gains
+    float b2y_shot[4], b2y_read[4];                    // x5, x6: PRP noise pairs (S, O), RGGB order
+    float b2y_s0;                                      // s0: PRP+0x48
     float snr;
     float prp_noise[8];                                // PRP+0x20 (S, O) x 4
     float yuv_noise[12];                               // RawToYuv noise output (luma read [0], shot [3])
@@ -147,6 +161,8 @@ bool build_process_raw_args(const Lib& lib, const FrpInput& in, StageArgs* out, 
 // ------------------------------------------------------------------------------------------------ pieces
 // (exposed for the tests that fuzz them against Google's functions in the emulator)
 float estimate_snr(const Lib& lib, float net_gain, float msl, const float noise8[8], int bayer, bool* ok);  // 0x198b4e0
+// 0x198b4e0 with a CFA bayer pattern (4 channels): the two green pairs (CFA order noise8) averaged
+float estimate_snr4(const Lib& lib, float net_gain, float msl, const float noise8[8], int bayer);
 void scale_noise_pair(float g, float pair[2]);                                                 // 0x19856e8
 void rate_shift4(const float in8[8], float rate, float out8[8]);                               // 0x127db88
 void rate_shift_curves(const float in24[24], float rate, float out24[24]);                    // 0x127dd60

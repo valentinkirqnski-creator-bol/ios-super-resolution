@@ -1,4 +1,5 @@
-// RCam 7.1.015 Low Light / Astro finishing, our own C++: the app's merged linear RGB + the base frame's DNG data
+// RCam 7.1.015 Low Light / Astro finishing, our own C++: the app's merged linear RGB (or, bayer4, a method-0
+// 4-channel Bayer merge, BayerRawToYuv1x st71_bayer2yuv.cpp) + the base frame's DNG data
 // -> the JPEG RCam 7.1's code produces from the same inputs (byte-identical to the emulator oracle
 // harness/night71.py, which runs Google's libgcastartup.so 7.1.015 with the CPU processing path).
 //
@@ -40,6 +41,15 @@ struct NightShot71 {
     bool merge_planar = false;
     float merge_black = 2112.0f;
     int merge_white = 16380;
+    // ---- 4-channel input (a method-0 / Wiener MergeResult): merge = planar (4, merge_h, merge_w) half-resolution
+    // Bayer planes in CFA position order; FinishShot hands it to FinishRaw without the 3-channel switch, with the
+    // merged levels / noise model, the reference frame's msl, the full-resolution crop and the output size
+    bool bayer4 = false;
+    float bayer_black[4] = {2112, 2112, 2112, 2112};  // FrameMetadata black (CFA position order)
+    float bayer_noise[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // merged noise model (S, O) per CFA position
+    float bayer_msl = 0;                               // FrameMetadata+0x1c (the reference frame's)
+    int crop_x0 = 0, crop_x1 = 0, crop_y0 = 0, crop_y1 = 0;   // FRP+0x6e4, full-resolution pixels
+    int out_w = 0, out_h = 0;                          // FRP+0x6f4 / +0x6f8
     // ---- options
     bool sky = true;                           // FinishShot: ux_mode 4 && optimize_sky && enable_sky_optimization
     int jpeg_quality = 95;
