@@ -2149,6 +2149,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         prof_add_cpu("mask_nn:consensus-ok", mask_nn_consensus.h > 0 ? 1.0 : 0.0);
     }
     for (int pos = 0; pos < (int)comp_indices.size(); ++pos) {
+#if defined(__APPLE__)
+        // Frees this frame's autoreleased Metal objects (command buffers, and through them the frame's GPU uploads) when
+        // the frame is done, so a long streamed capture stays flat (metal_gpu.h, MetalAutoreleaseScope).
+        MetalAutoreleaseScope frame_pool;
+#endif
         const double t_frame_total = prof_now_ms();
         const int k = comp_indices[(size_t)pos];
         const double t_rep = prof_now_ms();

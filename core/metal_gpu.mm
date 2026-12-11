@@ -5,6 +5,10 @@
 #include <dispatch/dispatch.h>
 
 #include "metal_gpu.h"
+// The runtime calls clang emits for @autoreleasepool (exported by libobjc). Declared for MetalAutoreleaseScope, whose
+// pool spans a C++ scope that @autoreleasepool cannot express.
+extern "C" void* objc_autoreleasePoolPush(void);
+extern "C" void objc_autoreleasePoolPop(void*);
 #include "rob63s/rob63s.h"
 #include "cref.h"
 #include "cref_weights.h"
@@ -6880,6 +6884,11 @@ float* metal_merge_frame_rob(int frame_id, int& h, int& w, int& c) {
         return (float*)[e.b_rob contents];
     }
     return nullptr;
+}
+
+MetalAutoreleaseScope::MetalAutoreleaseScope() : pool_(objc_autoreleasePoolPush()) {}
+MetalAutoreleaseScope::~MetalAutoreleaseScope() {
+    if (pool_) objc_autoreleasePoolPop(pool_);
 }
 
 } // namespace hhsr

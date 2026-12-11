@@ -387,4 +387,19 @@ bool metal_merge_map_online(const float** num, const float** den, size_t* nelem)
 void metal_merge_end_online();
 bool metal_merge_flush_online();
 
+// An Objective-C autorelease pool for one scope of C++ code (the comparison-frame loop body). Metal hands out command
+// buffers and encoders autoreleased, and a command buffer keeps every MTLBuffer it used alive until it is itself freed,
+// so a frame's uploads (~49 MB of normalized Bayer at 12 MP) outlive metal_merge_release_frame until the enclosing pool
+// drains. The bridge wraps a whole merge in one pool, which is harmless for a burst but grew an astrophotography
+// stream by one frame's upload per frame until iOS ended the app (180 x 0.33 s: killed at frame 48, 3 GB).
+class MetalAutoreleaseScope {
+public:
+    MetalAutoreleaseScope();
+    ~MetalAutoreleaseScope();
+    MetalAutoreleaseScope(const MetalAutoreleaseScope&) = delete;
+    MetalAutoreleaseScope& operator=(const MetalAutoreleaseScope&) = delete;
+private:
+    void* pool_ = nullptr;
+};
+
 } // namespace hhsr
