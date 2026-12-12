@@ -51,6 +51,7 @@
 #include "st71_back.h"
 #include "f71_back_common.h"
 #include "f71_lib.h"
+#include "f71_par.h"
 #include <vector>
 
 namespace f71 {
@@ -201,7 +202,8 @@ int guided_upsample_to_8bit(const int16_t* guide, int GW, int GH, const int16_t*
     {
         std::vector<int16_t> gl((size_t)w * h);
         for (size_t n = 0; n < gl.size(); n++) gl[n] = q(dsg[n]);
-        for (int i = I0; i < I1; i++)
+        par_rows(I1 - I0, [&](int r0_, int r1_) {   // grid nodes are independent (app speed; same arithmetic)
+        for (int i = I0 + r0_; i < I0 + r1_; i++)
             for (int j = J0; j < J1; j++) {
                 int g[4][4], y[4][4];
                 int mn = 1 << 30, mx = -(1 << 30);
@@ -240,6 +242,7 @@ int guided_upsample_to_8bit(const int16_t* guide, int GW, int GH, const int16_t*
                 P[4][o] = fmn;
                 P[5][o] = fmx;
             }
+        }, 4);
     }
     // ---- x8 upsample along x for every grid row: x in [-M, OW + M)
     const int FW = OW + 2 * M;
@@ -282,8 +285,9 @@ int guided_upsample_to_8bit(const int16_t* guide, int GW, int GH, const int16_t*
         return w16(a + w16(((int32_t)w16(b - a) * cxf[x]) >> 8));
     };
 
-    // ---- per 128-row tile: luma, pyramid, sharpening, chroma, output
-    for (int ty0 = 0; ty0 < OH; ty0 += 128) {
+    // ---- per 128-row tile: luma, pyramid, sharpening, chroma, output (tiles are independent: run in parallel)
+    par_rows((OH + 127) / 128, [&](int t0_, int t1_) {
+    for (int ty0 = t0_ * 128; ty0 < OH && ty0 < t1_ * 128; ty0 += 128) {
         const int th = std::min(128, OH - ty0);
         const int FH = th + 2 * M;
         std::vector<int16_t> L0((size_t)FW * FH);
@@ -364,6 +368,7 @@ int guided_upsample_to_8bit(const int16_t* guide, int GW, int GH, const int16_t*
             }
         }
     }
+    }, 1);
     return 0;
 }
 

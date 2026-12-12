@@ -36,6 +36,7 @@
 //      across otherwise); at the opposite colour, two diagonal interpolations blended by the activities
 //      |C - X| summed along each diagonal.  Same interpolation primitive as step 3.
 //   5. YUV as RgbRawToYuv (no median): Y, U, V with U = V = 0 where !(Y > 0).
+#include "f71_par.h"
 #include "f71_common.h"
 #include "st71_bayer.h"
 
@@ -160,7 +161,8 @@ int bayer_raw_to_yuv_1x(const uint16_t* raw, int LW, int LH, int min_x, int min_
     auto at = [&](int y, int x) { return (size_t)y * EW + x; };
     auto colour = [](int Y, int X) { return ((Y & 1) << 1) | (X & 1); };
     // 1. linearized mosaic
-    for (int j = 0; j < EH; ++j) {
+    par_rows(EH, [&](int j0, int j1) {     // rows independent in every step (app speed; same arithmetic)
+    for (int j = j0; j < j1; ++j) {
         const int my = j - P + oy;
         const int sy = my & 1, py = std::min(std::max(floordiv2(my) - min_y, 0), LH - 1);
         for (int i = 0; i < EW; ++i) {
@@ -173,18 +175,22 @@ int bayer_raw_to_yuv_1x(const uint16_t* raw, int LW, int LH, int min_x, int min_
             M[at(j, i)] = (int16_t)sat16(((v * p.mant + 0x4000) >> 15) - p.resid);
         }
     }
+    });
     // 2. green noise filter (window shrinks by 1)
     std::vector<int16_t> Gf(M);
-    for (int j = 1; j < EH - 1; ++j)
+    par_rows(EH - 2, [&](int r0, int r1) {
+    for (int j = r0 + 1; j < r1 + 1; ++j)
         for (int i = 1; i < EW - 1; ++i) {
             const int c = colour(j - P, i - P);
             if (c != 1 && c != 2) continue;
             Gf[at(j, i)] = (int16_t)green_filter(M[at(j, i)], M[at(j - 1, i - 1)], M[at(j - 1, i + 1)],
                                                  M[at(j + 1, i - 1)], M[at(j + 1, i + 1)], w, shotf[c], readv[c]);
         }
+    });
     // 3. green at R and B (window shrinks by 3)
     G = Gf;
-    for (int j = 3; j < EH - 3; ++j)
+    par_rows(EH - 6, [&](int r0, int r1) {
+    for (int j = r0 + 3; j < r1 + 3; ++j)
         for (int i = 3; i < EW - 3; ++i) {
             const int c = colour(j - P, i - P);
             if (c == 1 || c == 2) continue;
@@ -206,8 +212,10 @@ int bayer_raw_to_yuv_1x(const uint16_t* raw, int LW, int LH, int min_x, int min_
             const int32_t GV = interp(Lc_v, Ln, Ls, Gv(-1, 0), Gv(1, 0));
             G[at(j, i)] = (int16_t)blend(GH, GV, H, V);
         }
+    });
     // 4. R and B (window shrinks by 4 = the output)
-    for (int j = P; j < EH - P; ++j)
+    par_rows(EH - 2 * P, [&](int r0, int r1) {
+    for (int j = r0 + P; j < r1 + P; ++j)
         for (int i = P; i < EW - P; ++i) {
             const int c = colour(j - P, i - P);
             auto Mv = [&](int dy, int dx) -> int32_t { return M[at(j + dy, i + dx)]; };
@@ -230,9 +238,11 @@ int bayer_raw_to_yuv_1x(const uint16_t* raw, int LW, int LH, int min_x, int min_
             R[at(j, i)] = (int16_t)r;
             B[at(j, i)] = (int16_t)b;
         }
+    });
     // 5. YUV
     const size_t op = (size_t)OW * OH;
-    for (int y = 0; y < OH; ++y)
+    par_rows(OH, [&](int y0, int y1) {
+    for (int y = y0; y < y1; ++y)
         for (int x = 0; x < OW; ++x) {
             const size_t k = at(y + P, x + P), o = (size_t)y * OW + x;
             const int32_t r = R[k], gg = G[k], b = B[k];
@@ -242,6 +252,7 @@ int bayer_raw_to_yuv_1x(const uint16_t* raw, int LW, int LH, int min_x, int min_
             if (!(yy > 0)) { uu = 0; vv = 0; }
             out[o] = yy; out[op + o] = uu; out[2 * op + o] = vv;
         }
+    });
     return 0;
 }
 

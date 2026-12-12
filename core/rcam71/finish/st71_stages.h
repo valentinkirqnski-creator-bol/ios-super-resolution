@@ -21,6 +21,10 @@ int rgb_raw_to_yuv(const uint16_t* raw, int W, int H, const float black[3], cons
 // finest.  out: i16 [OH][OW].  Google requires OW % 128 == 0 and OH % 16 == 0.  The input is edge-clamped.
 int luma_denoise(const int16_t* in, int W, int H, const float strength[4], const float revert_factor[4],
                  float shot_noise, float read_noise, int16_t* out, int OW, int OH);
+// app speed (not a Google entry point): output rows [y0, y1) of luma_denoise only, identical to the whole-image call's
+// rows (y0 % 16 == 0, y1 % 16 == 0 or y1 == OH); other rows of out are left untouched
+int luma_denoise_rows(const int16_t* in, int W, int H, const float strength[4], const float revert_factor[4],
+                      float shot_noise, float read_noise, int16_t* out, int OW, int OH, int y0, int y1);
 
 // BoxDownsample (0x11a2e94).  y: i16 [H][W].  uv: i16 [2][H][W] (Halide channel min 1).  log2_factor is in 0..16.
 // out: i16 [3][OH][OW] (Y, U, V).  Google requires W % 128 == 0 and H % 16 == 0.

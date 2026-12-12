@@ -38,6 +38,7 @@
 // factors and reads whatever is on the stack (its output then depends on earlier calls).  That case cannot be
 // reproduced.  Here a level with !(st_k > 0), NaN included, is passed through.
 #include "f71_common.h"
+#include "f71_par.h"
 #include "st71_stages.h"
 
 namespace f71 {
@@ -97,86 +98,120 @@ inline int32_t thresh(int16_t c, const FiltP& p) {
 // unfiltered: they are garbage, but they lie far outside the receptive field of the output window.
 const int BORDER = 4;
 
+// The patch distance of a neighbour offset is a 3x3 aggregate of per-pixel taps: per row r = urh(urh(t(x-1), t(x+1)),
+// t(x)), then d = (r(y) + urh(r(y-1), r(y+1)) + 1) >> 1.  Each tap and each row value is computed once per row band
+// and reused by the 3x3 neighbourhood (app speed; the same integer operations as evaluating them per pixel, so the
+// result is identical).  Bands of rows run in parallel.
+//   tap(i, off): the tap value at flat index i;  smp(i, off): the neighbour sample;  wgt: its weight (1 or 2)
+template <class Tap, class Smp>
+void nlm_band(const Pl& P, Pl& O, const FiltP& prm, const ptrdiff_t* offs, int noff, Tap tap, Smp smp, int wgt,
+              bool pair_rule) {
+    const int w = P.w, h = P.h;
+    const int16_t* p = P.d.data();
+    const int X0 = BORDER, X1 = w - BORDER, nx = X1 - X0;
+    par_rows(h - 2 * BORDER, [&](int r0, int r1) {
+        const int Y0 = BORDER + r0, Y1 = BORDER + r1;
+        // ring of 3 row-value rows per offset (rows y-1, y, y+1), u16 (taps and row values are <= 65535)
+        std::vector<uint16_t> ring((size_t)noff * 3 * nx), trow((size_t)nx + 2);
+        std::vector<int32_t> sA(nx), sB(nx), nA(nx), nB(nx);
+        auto make_row = [&](int k, int yy) {   // row values of offset k on row yy -> ring slot yy % 3
+            const ptrdiff_t off = offs[k];
+            const size_t base = (size_t)yy * w + (X0 - 1);
+            for (int i = 0; i < nx + 2; ++i) trow[i] = (uint16_t)tap(base + i, off);
+            uint16_t* r = &ring[((size_t)k * 3 + (size_t)(yy % 3)) * nx];
+            for (int i = 0; i < nx; ++i) r[i] = (uint16_t)urh(urh(trow[i], trow[i + 2]), trow[i + 1]);
+        };
+        for (int k = 0; k < noff; ++k) { make_row(k, Y0 - 1); make_row(k, Y0); }
+        for (int y = Y0; y < Y1; ++y) {
+            std::fill(sA.begin(), sA.end(), 0); std::fill(sB.begin(), sB.end(), 0);
+            std::fill(nA.begin(), nA.end(), 0); std::fill(nB.begin(), nB.end(), 0);
+            const int16_t* prow = p + (size_t)y * w + X0;
+            for (int k = 0; k < noff; ++k) {
+                make_row(k, y + 1);
+                const uint16_t* rm = &ring[((size_t)k * 3 + (size_t)((y - 1) % 3)) * nx];
+                const uint16_t* rc = &ring[((size_t)k * 3 + (size_t)(y % 3)) * nx];
+                const uint16_t* rp = &ring[((size_t)k * 3 + (size_t)((y + 1) % 3)) * nx];
+                const ptrdiff_t off = offs[k];
+                const size_t base = (size_t)y * w + X0;
+                for (int i = 0; i < nx; ++i) {
+                    const int32_t d = ((int32_t)rc[i] + urh(rm[i], rp[i]) + 1) >> 1;
+                    const uint32_t D2 = (uint32_t)d * (uint32_t)d;
+                    const int32_t t = thresh(prow[i], prm);
+                    const int32_t sm = smp(base + i, off);
+                    const int32_t a = ((int64_t)t >= (int64_t)(int32_t)D2) ? wgt : 0;
+                    const int32_t b = ((int64_t)t >= (int64_t)(D2 >> 2)) ? wgt : 0;
+                    sA[i] += a * sm; nA[i] += a;
+                    sB[i] += b * sm; nB[i] += b;
+                }
+            }
+            int16_t* orow = O.d.data() + (size_t)y * w + X0;
+            for (int i = 0; i < nx; ++i) {
+                const int16_t c = prow[i];
+                if (!pair_rule) {
+                    const bool use = nA[i] >= 1;
+                    orow[i] = out16((int64_t)(use ? sA[i] : sB[i]) + c, (use ? nA[i] : nB[i]) + 1);
+                } else {
+                    const bool use = nA[i] != 0;
+                    orow[i] = out16((int64_t)(use ? sA[i] : sB[i]) + c, (use ? nA[i] : nB[i]) | 1);
+                }
+            }
+        }
+    }, 32);
+}
+
 // levels 1..3
 Pl nlm8(const Pl& P, const FiltP& prm, int step) {
-    const int w = P.w, h = P.h;
     Pl O = P;
     const int16_t* p = P.d.data();
-    for (int y = BORDER; y < h - BORDER; ++y)
-        for (int x = BORDER; x < w - BORDER; ++x) {
-            const int16_t c = p[(size_t)y * w + x];
-            const int32_t T = thresh(c, prm);
-            int32_t sA = 0, sB = 0, nA = 0, nB = 0;
-            for (int dy = -step; dy <= step; dy += step)
-                for (int dx = -step; dx <= step; dx += step) {
-                    if (dy == 0 && dx == 0) continue;
-                    const ptrdiff_t off = (ptrdiff_t)dy * w + dx;
-                    auto A = [&](int yy, int xx) {
-                        const size_t i = (size_t)yy * w + xx;
-                        return std::abs((int32_t)p[i] - (int32_t)p[i + off]);
-                    };
-                    auto R = [&](int yy) { return urh(urh(A(yy, x - 1), A(yy, x + 1)), A(yy, x)); };
-                    const int32_t d = (R(y) + urh(R(y - 1), R(y + 1)) + 1) >> 1;
-                    const uint32_t D2 = (uint32_t)d * (uint32_t)d;
-                    const int32_t smp = p[(size_t)y * w + x + off];
-                    if ((int64_t)T >= (int64_t)(int32_t)D2) { sA += smp; nA += 1; }
-                    if ((int64_t)T >= (int64_t)(D2 >> 2)) { sB += smp; nB += 1; }
-                }
-            const bool use = nA >= 1;
-            O.d[(size_t)y * w + x] = out16((int64_t)(use ? sA : sB) + c, (use ? nA : nB) + 1);
-        }
+    const int w = P.w;
+    ptrdiff_t offs[8];
+    int n = 0;
+    for (int dy = -step; dy <= step; dy += step)
+        for (int dx = -step; dx <= step; dx += step)
+            if (dy || dx) offs[n++] = (ptrdiff_t)dy * w + dx;
+    nlm_band(P, O, prm, offs, 8,
+             [p](size_t i, ptrdiff_t off) { return std::abs((int32_t)p[i] - (int32_t)p[i + off]); },
+             [p](size_t i, ptrdiff_t off) { return (int32_t)p[i + off]; }, 1, false);
     return O;
 }
 
 // level 0
 Pl nlm_pair(const Pl& P, const FiltP& prm, int step) {
-    const int w = P.w, h = P.h;
     Pl O = P;
     const int16_t* p = P.d.data();
+    const int w = P.w;
     const int pairs[4][2] = {{step, 0}, {step, step}, {step, -step}, {0, step}};
-    for (int y = BORDER; y < h - BORDER; ++y)
-        for (int x = BORDER; x < w - BORDER; ++x) {
-            const int16_t c = p[(size_t)y * w + x];
-            const int32_t T = thresh(c, prm);
-            int32_t sA = 0, sB = 0, nA = 0, nB = 0;
-            for (auto& pr : pairs) {
-                const ptrdiff_t off = (ptrdiff_t)pr[0] * w + pr[1];
-                auto mid = [&](size_t i) { return rhadd(p[i - off], p[i + off]); };
-                auto A = [&](int yy, int xx) {
-                    const size_t i = (size_t)yy * w + xx;
-                    return std::abs((int32_t)p[i] - (int32_t)mid(i));
-                };
-                auto R = [&](int yy) { return urh(urh(A(yy, x - 1), A(yy, x + 1)), A(yy, x)); };
-                const int32_t d = (R(y) + urh(R(y - 1), R(y + 1)) + 1) >> 1;
-                const uint32_t D2 = (uint32_t)d * (uint32_t)d;
-                const int32_t smp = mid((size_t)y * w + x);
-                if ((int64_t)T >= (int64_t)(int32_t)D2) { sA += 2 * smp; nA += 2; }
-                if ((int64_t)T >= (int64_t)(D2 >> 2)) { sB += 2 * smp; nB += 2; }
-            }
-            const bool use = nA != 0;
-            O.d[(size_t)y * w + x] = out16((int64_t)(use ? sA : sB) + c, (use ? nA : nB) | 1);
-        }
+    ptrdiff_t offs[4];
+    for (int k = 0; k < 4; ++k) offs[k] = (ptrdiff_t)pairs[k][0] * w + pairs[k][1];
+    auto mid = [p](size_t i, ptrdiff_t off) { return (int32_t)rhadd(p[i - off], p[i + off]); };
+    nlm_band(P, O, prm, offs, 4,
+             [p, mid](size_t i, ptrdiff_t off) { return std::abs((int32_t)p[i] - mid(i, off)); },
+             mid, 2, true);
     return O;
 }
 
 Pl lerp(const Pl& F, const Pl& I, uint32_t wq) {
     Pl O(F.w, F.h);
-    for (size_t i = 0; i < O.d.size(); ++i) {
+    par_rows(O.h, [&](int r0, int r1) {
+    for (size_t i = (size_t)r0 * O.w; i < (size_t)r1 * O.w; ++i) {
         const uint64_t a = (uint64_t)((int32_t)F.d[i] + 32768), b = (uint64_t)((int32_t)I.d[i] + 32768);
         const uint64_t t = a * (65535u - wq) + b * wq + 0x8000u;
         O.d[i] = (int16_t)(int32_t)((((t + (t >> 16)) >> 16) & 0xffff) - 32768);
     }
+    });
     return O;
 }
 
 Pl down(const Pl& a) {
     Pl o(a.w / 2, a.h / 2);
-    for (int y = 0; y < o.h; ++y)
+    par_rows(o.h, [&](int r0, int r1) {
+    for (int y = r0; y < r1; ++y)
         for (int x = 0; x < o.w; ++x) {
             int32_t s = (int32_t)a.d[(size_t)(2 * y) * a.w + 2 * x] + a.d[(size_t)(2 * y) * a.w + 2 * x + 1] +
                         a.d[(size_t)(2 * y + 1) * a.w + 2 * x] + a.d[(size_t)(2 * y + 1) * a.w + 2 * x + 1];
             o.d[(size_t)y * o.w + x] = (int16_t)((s + 2) >> 2);
         }
+    });
     return o;
 }
 
@@ -191,7 +226,8 @@ Pl up_add(const Pl& fine, const Pl& Oc, const Pl& Lc) {
         return D[(size_t)j * cw + i];
     };
     Pl O(fine.w, fine.h);
-    for (int y = 0; y < fine.h; ++y) {
+    par_rows(fine.h, [&](int r0, int r1) {
+    for (int y = r0; y < r1; ++y) {
         const int j = y >> 1;
         for (int x = 0; x < fine.w; ++x) {
             const int i = x >> 1;
@@ -202,6 +238,7 @@ Pl up_add(const Pl& fine, const Pl& Oc, const Pl& Lc) {
             O.d[(size_t)y * fine.w + x] = sqadd16(fine.d[(size_t)y * fine.w + x], wrap16(u));
         }
     }
+    });
     return O;
 }
 
@@ -209,16 +246,27 @@ Pl up_add(const Pl& fine, const Pl& Oc, const Pl& Lc) {
 
 int luma_denoise(const int16_t* in, int W, int H, const float strength[4], const float revert_factor[4],
                  float shot_noise, float read_noise, int16_t* out, int OW, int OH) {
+    return luma_denoise_rows(in, W, H, strength, revert_factor, shot_noise, read_noise, out, OW, OH, 0, OH);
+}
+
+// Output rows [y0, y1) only (y0, y1 multiples of 16; the other rows of out are not written).  The padded domain is
+// the window's rows +- M on the same absolute grid (y0 % 8 == 0 keeps every level's 2x2 blocks aligned), and M is far
+// wider than the receptive field, so the rows are identical to the whole-image call's.
+int luma_denoise_rows(const int16_t* in, int W, int H, const float strength[4], const float revert_factor[4],
+                      float shot_noise, float read_noise, int16_t* out, int OW, int OH, int y0, int y1) {
     if (W < 1 || H < 1 || OW < 1 || OH < 1) return -1;
     if (OW % 128 != 0 || OH % 16 != 0) return -8;
+    if (y0 < 0 || y1 > OH || y0 > y1 || y0 % 16 != 0 || (y1 % 16 != 0 && y1 != OH)) return -9;
+    if (y0 == y1) return 0;
+    const int WH = y1 - y0;
     // Padded domain [-M, OW + M) x [-M, OH + M).  M is a multiple of 8, so the 2x2 blocks of every level stay
     // aligned to the absolute coordinates, and it is far wider than the pipeline's receptive field (~130 px).
     // The clamped-access garbage that starts at the padded border never reaches the output window.
     const int M = 256;
     Pl L[4];
-    L[0] = Pl(OW + 2 * M, OH + 2 * M);
+    L[0] = Pl(OW + 2 * M, WH + 2 * M);
     for (int y = 0; y < L[0].h; ++y) {
-        const int sy = std::min(std::max(y - M, 0), H - 1);
+        const int sy = std::min(std::max(y0 + y - M, 0), H - 1);
         for (int x = 0; x < L[0].w; ++x) L[0].ref(y, x) = in[(size_t)sy * W + std::min(std::max(x - M, 0), W - 1)];
     }
     for (int k = 0; k < 3; ++k) L[k + 1] = down(L[k]);
@@ -235,8 +283,8 @@ int luma_denoise(const int16_t* in, int W, int H, const float strength[4], const
         Pl F = (k > 0) ? nlm8(G, B, 1) : nlm_pair(G, B, 1);
         O = lerp(F, I, rev_q(revert_factor[k]));
     }
-    for (int y = 0; y < OH; ++y)
-        std::memcpy(out + (size_t)y * OW, &O.d[(size_t)(y + M) * O.w + M], sizeof(int16_t) * OW);
+    for (int y = 0; y < WH; ++y)
+        std::memcpy(out + (size_t)(y0 + y) * OW, &O.d[(size_t)(y + M) * O.w + M], sizeof(int16_t) * OW);
     return 0;
 }
 

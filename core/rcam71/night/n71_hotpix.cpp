@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+
+#include "../finish/f71_par.h"
 
 namespace n71 {
 
@@ -60,30 +63,69 @@ static const int DX[12] = {0, -1, 0, 1, -2, -1, 1, 2, -1, 0, 1, 0};
 static const int DY[12] = {-2, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 2};
 
 std::vector<HotPixel> hp_detect(const uint16_t* raw, int W, int H, int stride, const HotPixelQ& q) {
-    std::vector<HotPixel> out;
+    // App speed (NOT RCam's code shape; same result, list order included): rows in parallel, and when the threshold
+    // cannot wrap (t_hi + vmax * t_lo < 2^24) the k-th-largest selection becomes a count - the threshold is then
+    // monotonic in the neighbour value, so centre > thr(k-th largest) <=> at least 13 - k neighbours have thr < centre.
     const int QW = W / 2, QH = H / 2;
     std::vector<uint16_t> g((size_t)W * H);
-    for (int y = 0; y < H; ++y)
-        for (int x = 0; x < W; ++x) g[(size_t)y * W + x] = hp_gain_px(raw[(size_t)y * stride + x], ((y & 1) << 1) | (x & 1), q);
+    f71::par_rows(H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)
+            for (int x = 0; x < W; ++x)
+                g[(size_t)y * W + x] = hp_gain_px(raw[(size_t)y * stride + x], ((y & 1) << 1) | (x & 1), q);
+    });
     auto gv = [&](int x, int y) -> uint16_t { return (x < 0 || y < 0 || x >= W || y >= H) ? 0 : g[(size_t)y * W + x]; };
     std::vector<uint16_t> v;
     if (q.normalized) {
         v.resize(g.size());
-        for (int y = 0; y < H; ++y)
-            for (int x = 0; x < W; ++x)
-                v[(size_t)y * W + x] = hp_normalized_px(gv(x, y), gv(x - 2, y), gv(x + 2, y), gv(x, y - 2), gv(x, y + 2));
+        f71::par_rows(H, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y)
+                for (int x = 0; x < W; ++x)
+                    v[(size_t)y * W + x] = hp_normalized_px(gv(x, y), gv(x - 2, y), gv(x + 2, y), gv(x, y - 2), gv(x, y + 2));
+        });
     } else {
         v.swap(g);
     }
     auto nv = [&](int x, int y) -> uint16_t { return (x < 0 || y < 0 || x >= W || y >= H) ? 0 : v[(size_t)y * W + x]; };
+    const uint64_t vmax = q.normalized ? 65535u : std::min<uint64_t>(q.white, 65535u);
+    const bool mono = q.kth >= 1 && q.kth <= 12 && (uint64_t)q.t_hi + vmax * q.t_lo < (1ull << 24);
+    const int need = 13 - q.kth;
+    const uint32_t thi = q.t_hi, tlo = q.t_lo;
+    constexpr int G = 16;
+    const int nch = (QH + G - 1) / G;
+    std::vector<std::vector<HotPixel>> part((size_t)4 * nch);
     for (int c = 0; c < 4; ++c)
-        for (int qy = 0; qy < QH; ++qy)
-            for (int qx = 0; qx < QW; ++qx) {
-                const int x = 2 * qx + (c & 1), y = 2 * qy + (c >> 1);
-                uint16_t nb[12];
-                for (int k = 0; k < 12; ++k) nb[k] = nv(x + DX[k], y + DY[k]);
-                if (hp_detect_px(nv(x, y), nb, q)) out.push_back({x, y});
+        f71::par_rows(QH, [&](int r0, int r1) {
+            std::vector<HotPixel>& o = part[(size_t)c * nch + r0 / G];
+            for (int qy = r0; qy < r1; ++qy) {
+                const int y = 2 * qy + (c >> 1);
+                const bool yin = y >= 2 && y + 2 < H;
+                for (int qx = 0; qx < QW; ++qx) {
+                    const int x = 2 * qx + (c & 1);
+                    uint16_t nb[12];
+                    if (yin && x >= 2 && x + 2 < W) {
+                        const uint16_t* p = v.data() + (size_t)y * W + x;
+                        for (int k = 0; k < 12; ++k) nb[k] = p[(ptrdiff_t)DY[k] * W + DX[k]];
+                    } else {
+                        for (int k = 0; k < 12; ++k) nb[k] = nv(x + DX[k], y + DY[k]);
+                    }
+                    const uint16_t ctr = v[(size_t)y * W + x];
+                    bool hot;
+                    if (mono) {
+                        int cnt = 0;
+                        for (int k = 0; k < 12; ++k) cnt += ((thi + (uint32_t)nb[k] * tlo) >> 8) < ctr ? 1 : 0;
+                        hot = cnt >= need;
+                    } else {
+                        hot = hp_detect_px(ctr, nb, q);
+                    }
+                    if (hot) o.push_back({x, y});
+                }
             }
+        }, G);
+    std::vector<HotPixel> out;
+    size_t tot = 0;
+    for (const auto& p : part) tot += p.size();
+    out.reserve(tot);
+    for (const auto& p : part) out.insert(out.end(), p.begin(), p.end());
     return out;
 }
 

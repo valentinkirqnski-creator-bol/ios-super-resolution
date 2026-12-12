@@ -13,6 +13,7 @@
 #include <mutex>
 
 #include "n71_hotpix_lib.h"
+#include "../finish/f71_par.h"
 
 namespace sr71 {
 
@@ -107,14 +108,19 @@ bool run(const std::vector<mfm71::Frame>& frames, const Options& opt, Result& re
 
     // ---- per-frame sharpness (use_tet_clip = 0 as the handler calls it)
     res.sharpness.resize((size_t)n);
-    for (int i = 0; i < n; ++i) {
-        if (!st[i].valid) continue;
-        const auto& f = frames[(size_t)i];
-        st[i].s = sel71::measure_sharpness(f.raw, f.width, f.height, f.stride ? f.stride : f.width, f.white, f.bayer, md[i],
-                                           false, max_tet, T);
-        st[i].measured = true;
-        res.sharpness[i] = st[i].s;
-    }
+    res.max_tet = max_tet;
+    const bool reuse = opt.sharpness_in && opt.sharpness_in->size() == (size_t)n && opt.sharpness_in_max_tet == max_tet;
+    f71::par_rows(n, [&](int i0, int i1) {     // frames independent (app speed; same arithmetic per frame)
+        for (int i = i0; i < i1; ++i) {
+            if (!st[i].valid) continue;
+            const auto& f = frames[(size_t)i];
+            st[i].s = reuse ? (*opt.sharpness_in)[(size_t)i]
+                            : sel71::measure_sharpness(f.raw, f.width, f.height, f.stride ? f.stride : f.width, f.white,
+                                                       f.bayer, md[i], false, max_tet, T);
+            st[i].measured = true;
+            res.sharpness[i] = st[i].s;
+        }
+    }, 1);
 
     // ---- base frame, when the `needed`-th frame arrives (frames 0..needed-1 in the shot's vector)
     const int cand = sel71::base_candidates(opt.tuning_base_candidates, opt.extended_base_frame_selection, false);
@@ -159,15 +165,25 @@ bool run(const std::vector<mfm71::Frame>& frames, const Options& opt, Result& re
             // FuzeFrame "gentle" (NOT RCam): the base frame's list kept in its own order (the suppression is
             // order-dependent), only pixels RCam's single-frame detector also flags in every other valid frame (each
             // with its own black levels); no burst detector
+            std::vector<std::vector<n71::HotPixel>> det((size_t)n);   // per-frame lists in parallel (app speed)
+            auto use = [&](int i) {
+                return i != base && res.valid_in[(size_t)i] && frames[(size_t)i].width == W && frames[(size_t)i].height == H;
+            };
+            if (!res.hot.empty())
+                f71::par_rows(n, [&](int i0, int i1) {
+                    for (int i = i0; i < i1; ++i) {
+                        if (!use(i)) continue;
+                        const auto& f = frames[(size_t)i];
+                        const n71::HotPixelQ qi = n71::hp_params(md[i].black, gr, f.white, L.hp.t_lo, L.hp.t_hi,
+                                                                 L.hp.kth_base + (res.long_exposure ? 1 : 0), false);
+                        det[(size_t)i] = n71::hp_detect(f.raw, W, H, stride_of(f), qi);
+                    }
+                }, 1);
             std::vector<uint8_t> seen((size_t)W * H);
             for (int i = 0; i < n && !res.hot.empty(); ++i) {
-                if (i == base || !res.valid_in[(size_t)i]) continue;
-                const auto& f = frames[(size_t)i];
-                if (f.width != W || f.height != H) continue;
-                const n71::HotPixelQ qi = n71::hp_params(md[i].black, gr, f.white, L.hp.t_lo, L.hp.t_hi,
-                                                         L.hp.kth_base + (res.long_exposure ? 1 : 0), false);
+                if (!use(i)) continue;
                 std::fill(seen.begin(), seen.end(), (uint8_t)0);
-                for (const n71::HotPixel& h : n71::hp_detect(f.raw, W, H, stride_of(f), qi)) seen[(size_t)h.y * W + h.x] = 1;
+                for (const n71::HotPixel& h : det[(size_t)i]) seen[(size_t)h.y * W + h.x] = 1;
                 std::vector<n71::HotPixel> keep;
                 for (const n71::HotPixel& h : res.hot)
                     if (seen[(size_t)h.y * W + h.x]) keep.push_back(h);
@@ -211,13 +227,15 @@ bool run(const std::vector<mfm71::Frame>& frames, const Options& opt, Result& re
     res.valid.assign((size_t)n, false);
     for (int i = 0; i < n; ++i) res.valid[i] = st[i].valid;
     if (opt.keep_suppressed_copies)
-        for (int i = 0; i < n; ++i) {
-            if (!st[i].valid || i == base) continue;
-            res.suppressed[(size_t)i] = copy_raw(i);
-            if (opt.suppress_hot_pixels && n >= 2)
-                n71::hp_suppress(res.suppressed[(size_t)i].data(), frames[(size_t)i].width, frames[(size_t)i].height,
-                                 frames[(size_t)i].width, res.hot);
-        }
+        f71::par_rows(n, [&](int i0, int i1) {     // frames independent (app speed)
+            for (int i = i0; i < i1; ++i) {
+                if (!st[i].valid || i == base) continue;
+                res.suppressed[(size_t)i] = copy_raw(i);
+                if (opt.suppress_hot_pixels && n >= 2)
+                    n71::hp_suppress(res.suppressed[(size_t)i].data(), frames[(size_t)i].width, frames[(size_t)i].height,
+                                     frames[(size_t)i].width, res.hot);
+            }
+        }, 1);
     res.merge_order = sel71::merge_order(st, base);
     return true;
 }

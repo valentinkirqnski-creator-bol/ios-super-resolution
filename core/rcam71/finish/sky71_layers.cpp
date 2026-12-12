@@ -1,5 +1,6 @@
 // SkySegmenter layer kernels (see sky71_layers.h for the arithmetic contract of each policy).
 #include "sky71_layers.h"
+#include "f71_par.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -78,9 +79,10 @@ void conv2d(Arith a, const float* in, Shape4 is, const float* w, int kh, int kw,
             int pad_t, int pad_l, bool relu, float* out, Shape4 os) {
     const int C = is.c, O = os.c, K = kh * kw * C;
     const RuyOrder ord(K);
-    std::vector<float> patch(K);
     const bool fma = have_fma();
-    for (int oy = 0; oy < os.h; ++oy)
+    par_rows(os.h, [&](int r0, int r1) {   // per output pixel independent (app speed; same arithmetic)
+    std::vector<float> patch(K);
+    for (int oy = r0; oy < r1; ++oy)
         for (int ox = 0; ox < os.w; ++ox) {
             const float* xv;
             if (kh == 1 && kw == 1 && stride == 1 && pad_t == 0 && pad_l == 0) {
@@ -100,13 +102,15 @@ void conv2d(Arith a, const float* in, Shape4 is, const float* w, int kh, int kw,
             if (fma) conv_pixel_fma(xv, w, bias, O, K, ord.late.data(), (p & 7) < 4, relu, a, o);
             else conv_pixel_soft(xv, w, bias, O, K, ord.late.data(), (p & 7) < 4, relu, a, o);
         }
+    }, 1);
 }
 
 void depthwise_conv2d(Arith a, const float* in, Shape4 is, const float* w, int kh, int kw, const float* bias,
                       int stride, int pad_t, int pad_l, int dm, bool relu, float* out, Shape4 os) {
     (void)a;   // TFLite's float depthwise accumulates unfused from the bias: identical rule for both policies
     const int O = os.c;
-    for (int oy = 0; oy < os.h; ++oy)
+    par_rows(os.h, [&](int r0, int r1) {
+    for (int oy = r0; oy < r1; ++oy)
         for (int ox = 0; ox < os.w; ++ox)
             for (int o = 0; o < O; ++o) {
                 const int c = o / dm;
@@ -121,6 +125,7 @@ void depthwise_conv2d(Arith a, const float* in, Shape4 is, const float* w, int k
                     }
                 out[((size_t)oy * os.w + ox) * O + o] = relu ? relu0(acc) : acc;
             }
+    }, 1);
 }
 
 static void binop(bool is_add, const float* x, Shape4 xs, const float* b, size_t bn, bool relu, float* out) {

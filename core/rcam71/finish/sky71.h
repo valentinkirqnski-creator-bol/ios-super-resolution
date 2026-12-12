@@ -104,6 +104,8 @@ bool sky_low_frequency(const Lib& lib, const Model& m, const Consts& k, const Pa
 bool sky_denoise_enabled(const Consts& k, const Params& p);
 // Full-resolution part: after LumaDenoise0 (ld0, in place) and LumaDenoise1 (ld1, run with sky_denoise_levels):
 // composite with the segment mask, factor = 1 << PRP+0x120.
+// app speed: rows [y0, y1) where the composite reads ld1 (weight > 0); y0 == y1: none (see sky71.cpp)
+void sky_rows(const Consts& k, const State& st, int W, int H, int factor, int& y0, int& y1);
 void sky_composite(const Consts& k, const State& st, const int16_t* ld1, int ustride, int16_t* ld0, int ostride,
                    int W, int H, int factor);
 

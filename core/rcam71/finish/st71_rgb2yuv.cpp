@@ -24,6 +24,7 @@
 // output come from clamped raw coordinates, not from the output edge.  Google uses a min/max network, and I
 // checked with the 0/1 principle that it is a true median.
 #include "f71_common.h"
+#include "f71_par.h"
 #include "st71_stages.h"
 
 namespace f71 {
@@ -45,9 +46,14 @@ ChanParams chan_params(float black, float g) {
     return p;
 }
 
-inline int16_t median9(int16_t* v) {
-    std::nth_element(v, v + 4, v + 9);
-    return v[4];
+// the median of 9 (same value as nth_element; a fixed compare-exchange network: Paeth / Devillard's opt_med9)
+inline void cx(int16_t& a, int16_t& b) { const int16_t lo = std::min(a, b), hi = std::max(a, b); a = lo; b = hi; }
+inline int16_t median9(int16_t* p) {
+    cx(p[1], p[2]); cx(p[4], p[5]); cx(p[7], p[8]); cx(p[0], p[1]); cx(p[3], p[4]); cx(p[6], p[7]);
+    cx(p[1], p[2]); cx(p[4], p[5]); cx(p[7], p[8]); cx(p[0], p[3]); cx(p[5], p[8]); cx(p[4], p[7]);
+    cx(p[3], p[6]); cx(p[1], p[4]); cx(p[2], p[5]); cx(p[4], p[7]); cx(p[4], p[2]); cx(p[6], p[4]);
+    cx(p[4], p[2]);
+    return p[4];
 }
 }  // namespace
 
@@ -61,7 +67,8 @@ int rgb_raw_to_yuv(const uint16_t* raw, int W, int H, const float black[3], cons
     // Y, U, V on the window [-1, OW] x [-1, OH]
     const int EW = OW + 2, EH = OH + 2;
     std::vector<int16_t> Y((size_t)EW * EH), U((size_t)EW * EH), V((size_t)EW * EH);
-    for (int y = -1; y <= OH; ++y) {
+    par_rows(OH + 2, [&](int r0, int r1) {
+    for (int y = r0 - 1; y < r1 - 1; ++y) {
         const int sy = std::min(std::max(y, 0), H - 1);
         for (int x = -1; x <= OW; ++x) {
             const int sx = std::min(std::max(x, 0), W - 1);
@@ -81,7 +88,9 @@ int rgb_raw_to_yuv(const uint16_t* raw, int W, int H, const float black[3], cons
             Y[o] = yy; U[o] = uu; V[o] = vv;
         }
     }
-    for (int y = 0; y < OH; ++y)
+    });
+    par_rows(OH, [&](int r0, int r1) {
+    for (int y = r0; y < r1; ++y)
         for (int x = 0; x < OW; ++x) {
             const size_t o = (size_t)y * OW + x;
             out[o] = Y[(size_t)(y + 1) * EW + (x + 1)];
@@ -95,6 +104,7 @@ int rgb_raw_to_yuv(const uint16_t* raw, int W, int H, const float black[3], cons
             out[op + o] = median9(nu);
             out[2 * op + o] = median9(nv);
         }
+    });
     return 0;
 }
 

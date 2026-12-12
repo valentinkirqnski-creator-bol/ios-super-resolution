@@ -41,12 +41,17 @@ struct Options {
     // frame's detections that RCam's single-frame detector also flags in EVERY other valid frame (sensor defects are hot
     // in all of them, noise is not); no long-exposure burst detector.  false = RCam 7.1 (exact)
     bool gentle_hot_pixels = false;
+    // app speed (NOT RCam): sharpness of an earlier run() on the same frames (Result.sharpness + Result.max_tet); reused
+    // when the size and the max TET match (measure_sharpness reads only the raw + FrameMd, not the AWB)
+    const std::vector<sel71::Sharpness>* sharpness_in = nullptr;
+    float sharpness_in_max_tet = 0;
 };
 
 struct Result {
     int n = 0;
     std::vector<bool> valid_in;              // after the TET-mismatch invalidation (raw present)
     std::vector<sel71::Sharpness> sharpness;
+    float max_tet = 0;                       // the max TET the sharpness was measured with
     int needed = 0;                          // frame count at which the base is chosen
     std::vector<float> score_at_base;        // scores over the first `needed` frames (NaN = none)
     std::vector<float> score;                // final rescoring at EndPayloadFrames (NaN = none)

@@ -3,7 +3,9 @@
 // (harness/night71.py) runs them; every stage and parameter builder is one of our bit-exact modules.
 #include "f71_finish.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -415,10 +417,18 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     if (in.sky && sst.ok && sky::sky_denoise_enabled(sk, sp)) {
         float s2[4], r2[4];
         sky::sky_denoise_levels(sk, A.luma_strength, A.luma_revert, s2, r2);
-        std::vector<int16_t> ld1((size_t)LW * LH);
-        if (luma_denoise(yuv.data(), YW, YH, s2, r2, A.luma_shot, A.luma_read, ld1.data(), LW, LH))
-            return fail(err, "sky LumaDenoise rejected the sizes");
-        sky::sky_composite(sk, sst, ld1.data(), LW, ld0.data(), LW, LW, LH, 1 << A.box_log2);
+        // app speed: the sky luma denoise only on the rows the composite reads (weight > 0; identical result: the
+        // other rows of ld0 are left exactly as they are by the composite, and luma_denoise_rows == luma_denoise there)
+        int sy0 = 0, sy1 = 0;
+        sky::sky_rows(sk, sst, LW, LH, 1 << A.box_log2, sy0, sy1);
+        if (sy1 > sy0) {
+            sy0 = sy0 / 16 * 16;
+            sy1 = std::min(LH, (sy1 + 15) / 16 * 16);
+            std::vector<int16_t> ld1((size_t)LW * LH, 0);
+            if (luma_denoise_rows(yuv.data(), YW, YH, s2, r2, A.luma_shot, A.luma_read, ld1.data(), LW, LH, sy0, sy1))
+                return fail(err, "sky LumaDenoise rejected the sizes");
+            sky::sky_composite(sk, sst, ld1.data(), LW, ld0.data(), LW, LW, LH, 1 << A.box_log2);
+        }
     }
     yuv.clear();
     yuv.shrink_to_fit();

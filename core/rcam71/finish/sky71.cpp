@@ -343,6 +343,43 @@ void sky_denoise_levels(const Consts& k, const float st[4], const float rv[4], f
     for (int i = 0; i < 4; ++i) { ost[i] = st[i] * k.block[5 + i]; orv[i] = rv[i] * k.block[1 + i]; }
 }
 
+// app speed: the rows [y0, y1) holding every pixel whose composite weight w (below) is > 0; outside them the
+// composite leaves orig unchanged (w = 0: v = 0 * upd + 1 * o = o exactly), so the sky luma denoise is needed only
+// there.  Same float expressions as composite_with_sky_mask.  y0 == y1: no pixel.
+void sky_weight_rows(const float* M, int MW, int MH, int W, int H, int factor, float t, int& y0, int& y1) {
+    const float f = 1.f / (float)factor;
+    const float inv = 1.f / (1.f - t);
+    const int maxx = MW - 1, maxy = MH - 1;
+    y0 = H; y1 = 0;
+    for (int y = 0; y < H; ++y) {
+        int iy = (int)std::floor(f * (float)y);
+        if (iy > maxy) iy = maxy;
+        const int iy1 = iy + 1 >= maxy ? maxy : iy + 1;
+        const float fy = f * (float)(y - iy * factor);
+        const float ufy = 1.f - fy;
+        const float* r0 = M + (size_t)iy * MW;
+        const float* r1 = M + (size_t)iy1 * MW;
+        bool any = false;
+        for (int x = 0; x < W && !any; ++x) {
+            int ix = (int)std::floor(f * (float)x);
+            if (ix > maxx) ix = maxx;
+            const int ix1 = ix + 1 >= maxx ? maxx : ix + 1;
+            const float fx = f * (float)(x - ix * factor);
+            const float ufx = 1.f - fx;
+            const float a = ufx * r0[ix] + fx * r0[ix1];
+            const float b = ufx * r1[ix] + fx * r1[ix1];
+            const float mm = ufy * a + fy * b;
+            float c = mm > 1.f ? 1.f : mm;
+            if (mm < 0.f) c = 0.f;
+            if (c < t) c = t;
+            const float w = inv * (c - t);
+            if (!(w == 0.f)) any = true;   // NaN counts as needed
+        }
+        if (any) { y0 = std::min(y0, y); y1 = y + 1; }
+    }
+    if (y0 >= y1) { y0 = y1 = 0; }
+}
+
 void composite_with_sky_mask(const float* M, int MW, int MH, const int16_t* upd, int ustride, int16_t* orig,
                              int ostride, int W, int H, int factor, float t) {
     const float f = 1.f / (float)factor;
@@ -388,6 +425,10 @@ bool sky_low_frequency(const Lib& lib, const Model& m, const Consts& k, const Pa
 }
 
 bool sky_denoise_enabled(const Consts& k, const Params& p) { return p.denoise && k.block[0] != 1.f; }
+
+void sky_rows(const Consts& k, const State& st, int W, int H, int factor, int& y0, int& y1) {
+    sky_weight_rows(st.seg.mask.data(), st.seg.W, st.seg.H, W, H, factor, k.block[0], y0, y1);
+}
 
 void sky_composite(const Consts& k, const State& st, const int16_t* ld1, int ustride, int16_t* ld0, int ostride,
                    int W, int H, int factor) {
