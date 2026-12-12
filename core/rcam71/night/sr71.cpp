@@ -78,8 +78,8 @@ bool run(const std::vector<mfm71::Frame>& frames, const Options& opt, Result& re
         md[i].analog_gain = (float)f.iso / (float)min_iso;
         md[i].digital_gain = 1.0f;
         for (int c = 0; c < 4; ++c) {
-            md[i].noise[2 * c] = (float)f.noise_s;
-            md[i].noise[2 * c + 1] = (float)f.noise_o;
+            md[i].noise[2 * c] = f.nz4 ? f.nz_s[c] : (float)f.noise_s;   // per CFA site with Settings > Noise Model
+            md[i].noise[2 * c + 1] = f.nz4 ? f.nz_o[c] : (float)f.noise_o;
             md[i].black[c] = f.black[c];
         }
     }

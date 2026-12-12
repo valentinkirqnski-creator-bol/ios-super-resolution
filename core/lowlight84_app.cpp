@@ -122,8 +122,8 @@ bool prefix_stage(std::vector<mfm84::RawFrame>& frames, const std::vector<std::s
             f.raw = frames[i].px.data(); f.width = frames[i].w; f.height = frames[i].h; f.stride = frames[i].w;
             for (int c = 0; c < 4; ++c) {
                 f.black[c] = frames[i].black[c];
-                f.noise_shot[c] = (float)frames[i].noise_s;
-                f.noise_read[c] = (float)frames[i].noise_o;
+                f.noise_shot[c] = mfm84::site_noise_s(frames[i], c);   // per CFA site with Settings > Noise Model
+                f.noise_read[c] = mfm84::site_noise_o(frames[i], c);
             }
             f.exposure_ms = (float)(frames[i].exp_s * 1000.0);
             f.analog_gain = (float)((double)frames[i].iso / (double)min_iso);
@@ -375,6 +375,8 @@ mfm84::RawFrame raw_frame_of(const LowLightFrame& c) {
     for (int i = 0; i < 3; ++i) f.neutral[i] = c.md.as_shot_neutral[i];
     f.noise_s = c.md.noise_profile[0];
     f.noise_o = c.md.noise_profile[1];
+    f.nz4 = c.md.device_noise;
+    for (int k = 0; k < 4; ++k) { f.nz_s[k] = c.md.device_noise_s[k]; f.nz_o[k] = c.md.device_noise_o[k]; }
     for (int i = 0; i < 4; ++i) f.cfa[i / 2][i % 2] = c.md.cfa[i];
     return f;
 }

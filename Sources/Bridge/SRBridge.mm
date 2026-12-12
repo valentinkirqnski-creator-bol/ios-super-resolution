@@ -28,6 +28,9 @@
 #include "core/lowlight71_app.h"
 #include "core/rcam71/mfm/mfm71_device.h"
 #include "core/rob63s/rob63s.h"
+#include "core/devnoise.h"
+#include "core/raw_io.h"
+#include <sys/sysctl.h>
 
 using namespace hhsr;
 
@@ -715,6 +718,17 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam_unblocker_enabled"]) cfg.rcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
     if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
+    // Settings > GCam SABRE Robustness > Robustness Values (defaults = RCam 6.3's constants)
+    if (tuning[@"gcam63_rob_cdm_rgb"]) cfg.rcam63_rob_cdm_rgb = tuning[@"gcam63_rob_cdm_rgb"].floatValue;
+    if (tuning[@"gcam63_rob_cdm_green"]) cfg.rcam63_rob_cdm_green = tuning[@"gcam63_rob_cdm_green"].floatValue;
+    if (tuning[@"gcam63_rob_noise_scale"]) cfg.rcam63_rob_noise_scale = tuning[@"gcam63_rob_noise_scale"].floatValue;
+    if (tuning[@"gcam63_rob_boost"]) cfg.rcam63_rob_boost = tuning[@"gcam63_rob_boost"].floatValue;
+    if (tuning[@"gcam63_rob_boost_var"]) cfg.rcam63_rob_boost_var = tuning[@"gcam63_rob_boost_var"].floatValue;
+    if (tuning[@"gcam63_rob_motion_thresh"]) cfg.rcam63_rob_motion_thresh = tuning[@"gcam63_rob_motion_thresh"].floatValue;
+    if (tuning[@"gcam63_rob_unb_thresh"]) cfg.rcam63_rob_unb_thresh = tuning[@"gcam63_rob_unb_thresh"].floatValue;
+    if (tuning[@"gcam63_rob_unb_scale"]) cfg.rcam63_rob_unb_scale = tuning[@"gcam63_rob_unb_scale"].floatValue;
+    if (tuning[@"gcam63_rob_unb_offset"]) cfg.rcam63_rob_unb_offset = tuning[@"gcam63_rob_unb_offset"].floatValue;
+    if (tuning[@"gcam63_rob_dilate_div"]) cfg.rcam63_rob_dilate_div = tuning[@"gcam63_rob_dilate_div"].floatValue;
     // Debug: RCam Robustness -- the passes on the CPU, and per-burst debug data in Documents/RCamRobustnessDebug/<time>
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
     if (tuning[@"rob63s_debug_dump"].boolValue) {
@@ -866,7 +880,42 @@ static NSDictionary *EXIFMetadata(NSDictionary *metadata) {
     return DictValue(metadata, @"{Exif}");
 }
 
+// Settings > Noise Model (core/devnoise.h): the per-camera noise tables imported from the Project Indigo app (its
+// .ipa), converted to our text table at Application Support/devnoise/ (excluded from backup). Never bundled.
+static NSString *DeviceNoisePath(BOOL create_dir) {
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
+                     .firstObject URLByAppendingPathComponent:@"devnoise" isDirectory:YES];
+    if (!dir) return nil;
+    if (create_dir) [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir URLByAppendingPathComponent:@"device_noise.txt"].path;
+}
+
+// Load the imported table once; the switch follows UserDefaults "device_noise_model" (CameraModel.deviceNoiseModel,
+// default on). Called by every path that reads a frame's noise model.
+static void DeviceNoiseSync() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        NSString *p = DeviceNoisePath(NO);
+        if (p && [NSFileManager.defaultManager fileExistsAtPath:p]) hhsr::devnoise::load(p.UTF8String);
+    });
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:@"device_noise_model"];
+    hhsr::devnoise::set_enabled([v isKindOfClass:NSNumber.class] ? [(NSNumber *)v boolValue] : YES);
+}
+
+// The camera this phone captured with, for devnoise::lookup: its identifier ("iPhone15,4") + the DNG Model.
+static std::string DeviceNoiseCamera(const std::string &model) {
+    std::string id;
+    size_t len = 0;
+    if (sysctlbyname("hw.machine", nullptr, &len, nullptr, 0) == 0 && len > 0) {
+        id.assign(len, '\0');
+        if (sysctlbyname("hw.machine", &id[0], &len, nullptr, 0) != 0) id.clear();
+        while (!id.empty() && id.back() == '\0') id.pop_back();
+    }
+    return model.empty() ? id : id + " " + model;
+}
+
 static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) {
+    DeviceNoiseSync();
     NSDictionary *metadata = DictValue(frame, @"metadata");
     NSDictionary *dng = DNGMetadata(metadata);
     NSDictionary *tiff = TIFFMetadata(metadata);
@@ -1038,6 +1087,9 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
                  cfg.black_levels[0], cfg.black_levels[1], cfg.black_levels[2],
                  cfg.white_level);
     cfg.debug_string_capture = full_log;
+    // Settings > Noise Model: the phone's calibrated model at the capture ISO replaces the NoiseProfile (cfg.cfa set
+    // above); off / no table / unknown camera: unchanged
+    hhsr::apply_device_noise(cfg, DeviceNoiseCamera(cfg.camera_model), cfg.capture_lens_model, cfg.capture_iso);
 
     std::vector<double> color;
     CollectNumbers(FirstValueForKeys(dng, @[@"ColorMatrix1", @"ColorMatrix2"]), color);
@@ -1355,6 +1407,25 @@ static bool Rcam84RawMetaFromFrame(NSDictionary *frame, hhsr::RcamRawMeta &md, s
     NSArray *cfa = frame[@"cfa"];
     if (![cfa isKindOfClass:NSArray.class] || cfa.count < 4) { why = "no CFA pattern"; return false; }
     for (int i = 0; i < 4; ++i) md.cfa[i] = [cfa[(NSUInteger)i] intValue];
+    // Settings > Noise Model: the phone's calibrated model per CFA position (the RCam engines read it per site; the
+    // single pair = its green mean, for the parts that take one)
+    DeviceNoiseSync();
+    hhsr::devnoise::Eval ev;
+    const std::string model = NSStringToStd(FirstValueForKeys(TIFFMetadata(metadata), @[
+        (__bridge NSString *)kCGImagePropertyTIFFModel, @"Model"]));
+    const std::string lens = NSStringToStd(FirstValueForKeys(exif, @[
+        (__bridge NSString *)kCGImagePropertyExifLensModel, @"LensModel"]));
+    if (hhsr::devnoise::lookup(DeviceNoiseCamera(model), lens, (float)md.iso, ev)) {
+        md.device_noise = true;
+        double gs = 0, go = 0;
+        int ng = 0;
+        for (int k = 0; k < 4; ++k) {
+            md.device_noise_s[k] = ev.scale[k];
+            md.device_noise_o[k] = ev.offset[k];
+            if (md.cfa[k] == 1) { gs += ev.scale[k]; go += ev.offset[k]; ++ng; }
+        }
+        if (ng > 0) { md.noise_profile[0] = gs / ng; md.noise_profile[1] = go / ng; }
+    }
     return true;
 }
 
@@ -1719,6 +1790,30 @@ static bool AstroStart() {
     return p && [NSFileManager.defaultManager fileExistsAtPath:p];
 }
 
++ (NSString *)importDeviceNoiseFromPath:(NSString *)path {
+    NSString *dst = DeviceNoisePath(YES);
+    if (!dst || path.length == 0) return @"Noise tables: not installed";
+    std::string status;
+    if (hhsr::devnoise::import_indigo(path.UTF8String, dst.UTF8String, &status)) {
+        NSURL *u = [NSURL fileURLWithPath:dst];
+        [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [NSString stringWithFormat:@"Noise tables: %s", status.c_str()];
+}
+
++ (NSString *)deviceNoiseStatus {
+    NSString *p = DeviceNoisePath(NO);
+    if (!p) return @"Noise tables: not installed";
+    DeviceNoiseSync();
+    std::string s = hhsr::devnoise::status(p.UTF8String);
+    hhsr::devnoise::Eval ev;
+    if (hhsr::devnoise::loaded()) {
+        const bool found = hhsr::devnoise::lookup_table(DeviceNoiseCamera(std::string()), "back camera", 100.f, ev);
+        s += found ? std::string("; this phone: ") + ev.label.substr(0, ev.label.rfind(',')) : std::string("; this phone: not in the tables");
+    }
+    return [NSString stringWithFormat:@"Noise tables: %s", s.c_str()];
+}
+
 + (void)setRcam84JPEGRequested:(BOOL)requested {
     std::lock_guard<std::mutex> lk(g_rcam84_mu);
     g_rcam84_jpeg_requested = requested;
@@ -1929,6 +2024,7 @@ static bool AstroStart() {
                           progress:(void (^)(NSString *, float))progress
                       previewImage:(UIImage * _Nullable * _Nullable)previewOut {
     std::lock_guard<std::mutex> lk(g_ns_mu);
+    DeviceNoiseSync();   // Settings > Noise Model (the DNG reader and the frame metadata look the camera up)
     g_ns_note.clear();
     g_ns_log.clear();
     if (previewOut) *previewOut = nil;
@@ -2300,6 +2396,7 @@ static bool AstroStart() {
         previewImage:(UIImage * _Nullable * _Nullable)previewOut {
     const bool want_rcam84_base = Rcam84TakeRequest();   // also frees the previous burst's base frame
     if (paths.count < 2) return NO;
+    DeviceNoiseSync();   // Settings > Noise Model (core/raw_io.cpp looks the DNG's camera up)
     if (previewOut) *previewOut = nil;
 
     // Grey-FFT + L2 BM + merge accumulate require Metal (no CPU fallback).

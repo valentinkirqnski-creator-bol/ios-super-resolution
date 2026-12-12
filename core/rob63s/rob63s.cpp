@@ -288,13 +288,14 @@ struct Shot {
     rcam63::BasePyramid bp63;                     // the base frame's pyramid (Aligner::init)
     mutable std::mutex mu;
     SbBuf alu, tgx, tgy, unb, lut, baseref, alt, cov, rej, dil, rawk, flow;
+    SbBuf lut_rej;                       // the rejection's noise LUT (= lut x Config::rcam63_rob_noise_scale)
     int uw = 0, uh = 0;
     mutable int flow_cap = 0;            // texels the flow buffer holds
     ~Shot() {
         if (!dev) return;
         std::string w;
         dev->wait(&w);
-        for (SbBuf *b : {&alu, &tgx, &tgy, &unb, &lut, &baseref, &alt, &cov, &rej, &dil, &rawk, &flow})
+        for (SbBuf *b : {&alu, &tgx, &tgy, &unb, &lut, &lut_rej, &baseref, &alt, &cov, &rej, &dil, &rawk, &flow})
             if (*b) dev->release(*b);
     }
 };
@@ -434,6 +435,10 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     // float copy gives the same values)
     s.noise_s = (double)cfg.alpha_dng[0];
     s.noise_o = (double)cfg.beta_dng[0];
+    if (cfg.has_device_noise) {   // Settings > Noise Model: per CFA site below; the green model in the log
+        s.noise_s = (double)cfg.alpha_dng[1];
+        s.noise_o = (double)cfg.beta_dng[1];
+    }
     s.exp_ref = ref.shutter_s;
     s.iso_ref = (int)std::lround(ref.iso);
     s.min_iso = cfg.rcam_rob_min_iso > 0.0 ? (int)std::lround(cfg.rcam_rob_min_iso) : 0;
@@ -471,6 +476,10 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     for (int c = 0; c < 3; ++c) base.neutral[c] = s.neutral[c];
     base.noise_s = s.noise_s;
     base.noise_o = s.noise_o;
+    if (cfg.has_device_noise) {
+        base.nz4 = true;
+        for (int k = 0; k < 4; ++k) { base.nz_s[k] = cfg.device_noise_s[k]; base.nz_o[k] = cfg.device_noise_o[k]; }
+    }
     for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 2; ++j) base.cfa[i][j] = std::max(0, std::min(2, (int)cfg.cfa.p[i][j]));
     mfm63::ShotParams shp{};
@@ -481,7 +490,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         const int rect[4] = {0, s.W, 0, s.H};
         s.msl = mfm63::mean_signal_level(base.px.data(), s.W, s.H, rect, s.bayer, base.black, base.white);
         float ns[4], no[4];
-        for (int c = 0; c < 4; ++c) { ns[c] = (float)base.noise_s; no[c] = (float)base.noise_o; }
+        for (int k = 0; k < 4; ++k) { ns[k] = mfm63::site_noise_s(base, k); no[k] = mfm63::site_noise_o(base, k); }
         s.snr = mfm63::estimate_snr(s.msl, ns, no, s.bayer);
         s.force_rgb = s.snr <= K::kForceRgbSnr;
     }
@@ -495,6 +504,9 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::memcpy(one[0].black, base.black, sizeof base.black);
     std::memcpy(one[0].cfa, base.cfa, sizeof base.cfa);
     one[0].noise_s = base.noise_s; one[0].noise_o = base.noise_o;
+    one[0].nz4 = base.nz4;
+    std::memcpy(one[0].nz_s, base.nz_s, sizeof base.nz_s);
+    std::memcpy(one[0].nz_o, base.nz_o, sizeof base.nz_o);
     one[0].px.swap(base.px);
     // Speed (same values): the base guide + base reference filter are submitted to the GPU first, and the GPU runs them
     // while the CPU computes the unblocker and, at the same time on another thread, the RCam 6.3 aligner's base pyramid.
@@ -526,14 +538,20 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     const std::vector<float> tgx = tc_table(s.GW), tgy = tc_table(s.GH);
     s.tgx = D.alloc(tgx.size() * 4); s.tgy = D.alloc(tgy.size() * 4);
     s.lut = D.alloc(40 * 4);
+    s.lut_rej = D.alloc(40 * 4);
     s.baseref = D.alloc(gpx * 8); s.alt = D.alloc(gpx * 8); s.cov = D.alloc(gpx * 4);
     s.rej = D.alloc(gpx); s.dil = D.alloc(gpx); s.rawk = D.alloc(rpx * 2);
     SbBuf guide0 = D.alloc(gpx * 8);
-    if (!s.tgx || !s.tgy || !s.lut || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !guide0)
+    if (!s.tgx || !s.tgy || !s.lut || !s.lut_rej || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !guide0)
         return fail("out of memory");
     std::memcpy(s.tgx.cpu, tgx.data(), tgx.size() * 4);
     std::memcpy(s.tgy.cpu, tgy.data(), tgy.size() * 4);
     std::memcpy(s.lut.cpu, lut.data(), 160);
+    {   // Settings > Robustness Values: Noise Scale (1 = RCam's LUT, the same buffer contents)
+        const float k = cfg.rcam63_rob_noise_scale > 0.0f ? cfg.rcam63_rob_noise_scale : 1.0f;
+        float *d = (float *)s.lut_rej.cpu;
+        for (int i = 0; i < 40; ++i) d[i] = k == 1.0f ? lut[(size_t)i] : lut[(size_t)i] * k;
+    }
     std::memcpy(s.rawk.cpu, one[0].px.data(), rpx * 2);
     PS.lap("rob63s:shot:alloc+upload");
     // ---- base guide + base reference filter (X_base / X_base: the engine's guide(0)): submitted, not waited for yet
@@ -586,7 +604,9 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         base_fut = std::async(std::launch::async, [rf, prm]() { return rcam63::build_base(rf, prm); });
     }
     // ---- unblocker of the base frame (this thread, while the GPU and the base pyramid run)
-    std::vector<uint8_t> unb = mfm63::unblocker(one, shp, s.uw, s.uh);
+    // Settings > Robustness Values: the unblocker's scale / offset (defaults = RCam's 0.2 / 0.45, the same floats)
+    std::vector<uint8_t> unb = mfm63::unblocker(one, shp, s.uw, s.uh, std::max(0.0f, cfg.rcam63_rob_unb_scale),
+                                                std::max(0.0f, cfg.rcam63_rob_unb_offset));
     // Config::rcam63_unblocker off: an all-zero map (same size), so the rejection pass's min(1 - unblocker, w) = w
     if (!cfg.rcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
     PS.lap("rob63s:shot:unblocker");
@@ -729,24 +749,25 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     if (gtex)
         for (int i = 0; i < 4; ++i) R.fso[i] = flow.rcam_fso[i];
     R.unb_scale[0] = R.unb_scale[1] = 1.0f;
-    R.unb_thresh = s.flowref * K::kUnblockerReduction;
+    // RCam 6.3's constants x Settings > Robustness Values (each 1 / RCam's own value by default: the same floats)
+    R.unb_thresh = s.flowref * (K::kUnblockerReduction * cfg.rcam63_rob_unb_thresh);
     const float lw = 10.0f, lh = 1.0f;
     R.nsb[0] = (lw + -1.0f) / lw; R.nsb[1] = (lh + -1.0f) / lh; R.nsb[2] = 0.5f / lw; R.nsb[3] = 0.5f / lh;
     R.border[0] = 1.5f / fW; R.border[1] = 1.5f / fH; R.border[2] = 1.0f - 1.5f / fW; R.border[3] = 1.0f - 1.5f / fH;
-    R.boost = K::kMotionBoost;
-    R.boost_var_thresh = K::kMotionBoostVar;
-    R.motion_thresh = s.flowref * K::kMotionThresh;
-    R.cdm[0] = K::kColorDiffRgb;
-    R.cdm[1] = K::kColorDiffGreen;
+    R.boost = cfg.rcam63_rob_boost;                                       // RCam: kMotionBoost (6)
+    R.boost_var_thresh = cfg.rcam63_rob_boost_var;                        // RCam: kMotionBoostVar (25)
+    R.motion_thresh = s.flowref * (K::kMotionThresh * cfg.rcam63_rob_motion_thresh);
+    R.cdm[0] = cfg.rcam63_rob_cdm_rgb;                                    // RCam: kColorDiffRgb (0.15)
+    R.cdm[1] = cfg.rcam63_rob_cdm_green;                                  // RCam: kColorDiffGreen (1.5)
     R.GW = s.GW; R.GH = s.GH; R.tw = tw; R.th = th; R.uw = s.uw; R.uh = s.uh;
     SbDilateP DP;
     std::memset(&DP, 0, sizeof DP);
     std::memcpy(DP.ts, R.ts, sizeof DP.ts);
     DP.GW = s.GW; DP.GH = s.GH;
-    DP.inv_div = 1.0f / 3.0f;   // RCam: 25 taps / 3
+    DP.inv_div = 1.0f / (cfg.rcam63_rob_dilate_div > 0.0f ? cfg.rcam63_rob_dilate_div : 3.0f);   // RCam: 25 taps / 3
     // ---- guide of this frame, rejection, dilate
     D.guide(guide_params(s, x0, xk), s.alu, s.rawk, s.lut, s.tgx, s.tgy, s.alt, s.cov);
-    D.reject(R, s.alu, s.baseref, s.alt, s.flow, s.unb, s.lut, s.tgx, s.tgy, s.rej);
+    D.reject(R, s.alu, s.baseref, s.alt, s.flow, s.unb, s.lut_rej, s.tgx, s.tgy, s.rej);
     D.dilate(DP, s.alu, s.rej, s.tgx, s.tgy, s.dil);
     D.commit();
     std::string w;

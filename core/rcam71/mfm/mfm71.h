@@ -25,6 +25,9 @@ struct Frame {
     int iso = 100;                   // ISO (analog gain = iso / min iso of the burst; digital gain 1)
     double as_shot_neutral[3] = {1, 1, 1};
     double noise_s = 0, noise_o = 0; // DNG NoiseProfile (S, O) of the first plane
+    // Settings > Noise Model (core/devnoise.h): the device's model per CFA site (row-major 2x2); false: noise_s/o
+    bool nz4 = false;
+    float nz_s[4] = {0, 0, 0, 0}, nz_o[4] = {0, 0, 0, 0};
     // optional AwbInfo of the frame's FrameMetadata (7.1: RunAwbOnBaseFrame 0xc33aac writes the shot's AwbInfo, RCam's
     // AWB of the base frame, into every frame before the merge; see ../SPEC.md).
     // Off: gains = float(1 / AsShotNeutral) (R, G, G, B), as the reference harness.  Only the reference frame's gains

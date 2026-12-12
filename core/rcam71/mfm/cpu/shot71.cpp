@@ -233,7 +233,9 @@ Shot71 setup_shot71(const std::vector<RawFrame> &fr, int SW, int SH, int cx0, in
     const RawFrame &b = fr[0];
     const int rect[4] = {0, W, 0, H};
     s.msl = mean_signal_level(b.px.data(), W, H, rect, bayer, b.black, b.white);
-    s.snr = estimate_snr(s.msl, (float)b.noise_s, (float)b.noise_o);
+    float gS, gO;
+    green_noise(b, gS, gO);   // the DNG pair, or Settings > Noise Model's green sites
+    s.snr = estimate_snr(s.msl, gS, gO);
     if (snr_scale > 0.0f && snr_scale != 1.0f) s.snr *= snr_scale;   // APP option (see the header); 1 = exact
     // ---- TileLayout (MergeRaw: tile from MergeOptions' merge-tile curve at the base SNR, stride = tile / 2), rects
     if (merge_tile <= 0) {   // MergeOptions' merge-tile curve: a single point -> its tile size at every SNR
@@ -375,7 +377,8 @@ std::vector<float> noise_lut71(const RawFrame &ref, const float wb[4]) {
         float sd[4];
         for (int c = 0; c < 4; ++c) {
             float sc, off;
-            rcam_noise_model((float)ref.noise_s, (float)ref.noise_o, wb[c], sc, off);
+            const int k = channel_site(ref, c);
+            rcam_noise_model(site_noise_s(ref, k), site_noise_o(ref, k), wb[c], sc, off);
             sd[c] = std::sqrt(off + lin * sc);
         }
         std::mt19937 g(0);

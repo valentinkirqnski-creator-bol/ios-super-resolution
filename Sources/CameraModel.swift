@@ -415,6 +415,18 @@ struct TuningParams: Equatable, Codable {
     var rcam_save_reference: Bool = false
     /// RCam 6.3 robustness: RCam's unblocker (on = RCam 6.3 exactly). A new key, so no value saved by an older build applies.
     var rcam63_unblocker: Bool = true
+    /// RCam 6.3 robustness values (Settings > GCam SABRE Robustness > Robustness Values; core Config::rcam63_rob_*). The
+    /// defaults are RCam 6.3.017's own constants, so untouched they keep every mask RCam's to the bit. New keys.
+    var rcam63_rob_cdm_rgb: Float = 0.15
+    var rcam63_rob_cdm_green: Float = 1.5
+    var rcam63_rob_noise_scale: Float = 1.0
+    var rcam63_rob_boost: Float = 6.0
+    var rcam63_rob_boost_var: Float = 25.0
+    var rcam63_rob_motion_thresh: Float = 1.0
+    var rcam63_rob_unb_thresh: Float = 1.0
+    var rcam63_rob_unb_scale: Float = 0.2
+    var rcam63_rob_unb_offset: Float = 0.45
+    var rcam63_rob_dilate_div: Float = 3.0
     /// RCam robustness on the exact GPU model (Google's run bit for bit, slow) instead of the fast native kernels (core key
     /// "rcam63_rob_exact" -> Config::rcam63_rob_exact). Off by default.
     var rcam63_rob_exact: Bool = false
@@ -810,7 +822,7 @@ struct TuningParams: Equatable, Codable {
         case rcam_mfm_green_factor = "gcam_sabre_green_factor", rcam_mfm_clip_point = "gcam_sabre_clip_point", rcam_mfm_k_rgb = "gcam_sabre_k_rgb", rcam_mfm_k_green = "gcam_sabre_k_green", rcam_mfm_rob_noise = "gcam_sabre_rob_noise"
         case rcam_mfm_mult_rgb = "gcam_sabre_mult_rgb", rcam_mfm_mult_green = "gcam_sabre_mult_green", rcam_mfm_boost = "gcam_sabre_boost", rcam_mfm_boost_var_mult = "gcam_sabre_boost_var_mult", rcam_mfm_motion_thresh = "gcam_sabre_motion_thresh"
         case rcam_mfm_gpu_guide = "gcam_sabre_gpu_guide_v2"
-        case rcam_mfm_dilate_deadzone = "gcam_sabre_dilate_deadzone", rcam_mfm_dilate_div = "gcam_sabre_dilate_div", rcam_mfm_gpu = "gcam_sabre_gpu_v2", rcam_mfm_noise_model = "gcam_sabre_noise_model", rcam_mfm_dilate_2x = "gcam_sabre_dilate_2x", rcam_mfm_raw_res = "gcam_sabre_raw_res", rcam_save_reference = "gcam_save_reference", rcam63_unblocker = "gcam63_unblocker", rcam63_rob_exact = "gcam63_rob_exact", rcam63_rob_cpu = "gcam63_rob_cpu", rob63s_debug_dump, rcam63_align = "gcam63_align", rawlens_mfsr, lsq_merge, lsq_merge_iterations, rcam_burst_ois = "gcam_burst_ois", rcam_mfm_bilinear_upscale = "gcam_sabre_bilinear_upscale", rcam_mfm_min5x5 = "gcam_sabre_min5x5", rcam_mfm_merge_res = "gcam_sabre_merge_res", rcam_mfm_min_window = "gcam_sabre_min_window", rcam_mfm_rejection_only = "gcam_sabre_rejection_only", rcam_mfm_flow_bilinear = "gcam_sabre_flow_bilinear", rcam_mfm_kernel = "gcam_sabre_kernel", rcam_cov_scale = "gcam_cov_scale",
+        case rcam_mfm_dilate_deadzone = "gcam_sabre_dilate_deadzone", rcam_mfm_dilate_div = "gcam_sabre_dilate_div", rcam_mfm_gpu = "gcam_sabre_gpu_v2", rcam_mfm_noise_model = "gcam_sabre_noise_model", rcam_mfm_dilate_2x = "gcam_sabre_dilate_2x", rcam_mfm_raw_res = "gcam_sabre_raw_res", rcam_save_reference = "gcam_save_reference", rcam63_unblocker = "gcam63_unblocker", rcam63_rob_cdm_rgb = "gcam63_rob_cdm_rgb", rcam63_rob_cdm_green = "gcam63_rob_cdm_green", rcam63_rob_noise_scale = "gcam63_rob_noise_scale", rcam63_rob_boost = "gcam63_rob_boost", rcam63_rob_boost_var = "gcam63_rob_boost_var", rcam63_rob_motion_thresh = "gcam63_rob_motion_thresh", rcam63_rob_unb_thresh = "gcam63_rob_unb_thresh", rcam63_rob_unb_scale = "gcam63_rob_unb_scale", rcam63_rob_unb_offset = "gcam63_rob_unb_offset", rcam63_rob_dilate_div = "gcam63_rob_dilate_div", rcam63_rob_exact = "gcam63_rob_exact", rcam63_rob_cpu = "gcam63_rob_cpu", rob63s_debug_dump, rcam63_align = "gcam63_align", rawlens_mfsr, lsq_merge, lsq_merge_iterations, rcam_burst_ois = "gcam_burst_ois", rcam_mfm_bilinear_upscale = "gcam_sabre_bilinear_upscale", rcam_mfm_min5x5 = "gcam_sabre_min5x5", rcam_mfm_merge_res = "gcam_sabre_merge_res", rcam_mfm_min_window = "gcam_sabre_min_window", rcam_mfm_rejection_only = "gcam_sabre_rejection_only", rcam_mfm_flow_bilinear = "gcam_sabre_flow_bilinear", rcam_mfm_kernel = "gcam_sabre_kernel", rcam_cov_scale = "gcam_cov_scale",
              rcam_unblocker_enabled = "gcam_unblocker_enabled", rcam_unblocker_scale = "gcam_unblocker_scale", rcam_unblocker_offset = "gcam_unblocker_offset",
              rcam_structure_match = "gcam_structure_match", rcam_structure_tau_strength = "gcam_structure_tau_strength", rcam_structure_tau_angle = "gcam_structure_tau_angle", rcam_structure_noise_k = "gcam_structure_noise_k", rcam_structure_min_window = "gcam_structure_min_window"
         case ref_demosaic_hard, blur_drop_enabled
@@ -986,6 +998,16 @@ struct TuningParams: Equatable, Codable {
         rcam_mfm_raw_res = try c.decodeIfPresent(Bool.self, forKey: .rcam_mfm_raw_res) ?? rcam_mfm_raw_res
         rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
         rcam63_unblocker = try c.decodeIfPresent(Bool.self, forKey: .rcam63_unblocker) ?? rcam63_unblocker
+        rcam63_rob_cdm_rgb = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_cdm_rgb) ?? rcam63_rob_cdm_rgb
+        rcam63_rob_cdm_green = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_cdm_green) ?? rcam63_rob_cdm_green
+        rcam63_rob_noise_scale = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_noise_scale) ?? rcam63_rob_noise_scale
+        rcam63_rob_boost = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_boost) ?? rcam63_rob_boost
+        rcam63_rob_boost_var = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_boost_var) ?? rcam63_rob_boost_var
+        rcam63_rob_motion_thresh = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_motion_thresh) ?? rcam63_rob_motion_thresh
+        rcam63_rob_unb_thresh = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_unb_thresh) ?? rcam63_rob_unb_thresh
+        rcam63_rob_unb_scale = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_unb_scale) ?? rcam63_rob_unb_scale
+        rcam63_rob_unb_offset = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_unb_offset) ?? rcam63_rob_unb_offset
+        rcam63_rob_dilate_div = try c.decodeIfPresent(Float.self, forKey: .rcam63_rob_dilate_div) ?? rcam63_rob_dilate_div
         rcam63_rob_exact = try c.decodeIfPresent(Bool.self, forKey: .rcam63_rob_exact) ?? rcam63_rob_exact
         rcam63_rob_cpu = try c.decodeIfPresent(Bool.self, forKey: .rcam63_rob_cpu) ?? rcam63_rob_cpu
         rob63s_debug_dump = try c.decodeIfPresent(Bool.self, forKey: .rob63s_debug_dump) ?? rob63s_debug_dump
@@ -1223,6 +1245,12 @@ final class CameraModel: NSObject, ObservableObject {
     /// Read by the bridge when a Low Light shot is finished (SRBridge LowLightNR).
     @Published var lowLightNR: Double = (UserDefaults.standard.object(forKey: "nightsight_nr") as? NSNumber)?.doubleValue ?? 0.05 {
         didSet { UserDefaults.standard.set(lowLightNR, forKey: "nightsight_nr") }
+    }
+    /// Settings > Noise Model (key "device_noise_model", default on): with the Project Indigo noise tables imported,
+    /// every merge uses this iPhone's calibrated per-channel noise model at the frame's ISO instead of the DNG
+    /// NoiseProfile. Read by the bridge (SRBridge DeviceNoiseSync) whenever a burst is merged.
+    @Published var deviceNoiseModel: Bool = (UserDefaults.standard.object(forKey: "device_noise_model") as? NSNumber)?.boolValue ?? true {
+        didSet { UserDefaults.standard.set(deviceNoiseModel, forKey: "device_noise_model") }
     }
     /// Low Light / Astrophotography finishing (Settings > Low Light > Finishing, key "lowlight_finishing", default
     /// RCam 7.1): read by the bridge when a Low Light shot is finished; 7.1 needs its own imported library.
@@ -3212,6 +3240,16 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam_sabre_raw_res": NSNumber(value: tuningParams.rcam_mfm_raw_res),
             "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
             "gcam63_unblocker": NSNumber(value: tuningParams.rcam63_unblocker),
+            "gcam63_rob_cdm_rgb": NSNumber(value: tuningParams.rcam63_rob_cdm_rgb),
+            "gcam63_rob_cdm_green": NSNumber(value: tuningParams.rcam63_rob_cdm_green),
+            "gcam63_rob_noise_scale": NSNumber(value: tuningParams.rcam63_rob_noise_scale),
+            "gcam63_rob_boost": NSNumber(value: tuningParams.rcam63_rob_boost),
+            "gcam63_rob_boost_var": NSNumber(value: tuningParams.rcam63_rob_boost_var),
+            "gcam63_rob_motion_thresh": NSNumber(value: tuningParams.rcam63_rob_motion_thresh),
+            "gcam63_rob_unb_thresh": NSNumber(value: tuningParams.rcam63_rob_unb_thresh),
+            "gcam63_rob_unb_scale": NSNumber(value: tuningParams.rcam63_rob_unb_scale),
+            "gcam63_rob_unb_offset": NSNumber(value: tuningParams.rcam63_rob_unb_offset),
+            "gcam63_rob_dilate_div": NSNumber(value: tuningParams.rcam63_rob_dilate_div),
             "gcam63_rob_exact": NSNumber(value: tuningParams.rcam63_rob_exact),
             "gcam63_rob_cpu": NSNumber(value: tuningParams.rcam63_rob_cpu),
             "rob63s_debug_dump": NSNumber(value: tuningParams.rob63s_debug_dump),

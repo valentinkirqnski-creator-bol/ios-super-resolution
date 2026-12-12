@@ -26,6 +26,9 @@ struct CameraView: View {
     /// Settings > Low Light: the user-imported Google Camera 7.1 library (never bundled) for its Low Light finishing.
     @State private var showRcam71LibImporter = false
     @State private var rcam71LibStatus = SRBridge.rcam71LibraryStatus()
+    /// Settings > Noise Model: the user-imported Project Indigo noise tables (never bundled).
+    @State private var showDeviceNoiseImporter = false
+    @State private var deviceNoiseStatus = SRBridge.deviceNoiseStatus()
     /// RCam-style chrome: the chevron in the top pill opens the quick panel (frames,
     /// import, format); PRO shows the ISO / shutter bar over the viewfinder.
     @State private var showQuickPanel = false
@@ -1496,6 +1499,41 @@ struct CameraView: View {
         }
     }
 
+    private var deviceNoiseInstalled: Bool {
+        deviceNoiseStatus.contains("installed,")
+    }
+
+    /// Settings > Noise Model: Adobe Project Indigo's per-camera noise tables for every merge (core/devnoise.h).
+    private var noiseModelSection: some View {
+        Section(header: Text("Noise Model")) {
+            Toggle("Calibrated iPhone Noise Model", isOn: $cam.deviceNoiseModel)
+                .disabled(!deviceNoiseInstalled)
+            Text("Every merge (FuzeFrame, the GCam 6.3 / 7.1 / 8.4 robustness, Night Sight and astro) judges noise with this iPhone's own calibrated noise model, per colour channel and at the shot's ISO, instead of the DNG's NoiseProfile. The tables come from Adobe's Project Indigo camera app, which measured each iPhone camera (iPhone 12 Pro to 17 Pro Max, wide, ultra wide, telephoto and front). On iPhone 15 the NoiseProfile overstates the noise at low ISO (about 1.3x), so motion rejection sees real differences sooner and flat areas are kept more. Cameras not in the tables keep the NoiseProfile. Needs the tables below; on by default once they are imported.")
+                .font(.footnote).foregroundColor(.secondary)
+            Button("Import Project Indigo app\u{2026}") { showDeviceNoiseImporter = true }
+                .fileImporter(isPresented: $showDeviceNoiseImporter,
+                              allowedContentTypes: [.data, .item],
+                              allowsMultipleSelection: false) { result in
+                    guard case .success(let urls) = result, let url = urls.first else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    deviceNoiseStatus = "Noise tables: importing\u{2026}"
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let status = SRBridge.importDeviceNoise(fromPath: url.path)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        DispatchQueue.main.async {
+                            // success: the status with this phone's camera; failure: the import's reason
+                            deviceNoiseStatus = status.contains("installed,") ? SRBridge.deviceNoiseStatus() : status
+                        }
+                    }
+                }
+            Text(deviceNoiseStatus)
+                .font(.footnote)
+                .foregroundColor(deviceNoiseInstalled ? .secondary : .orange)
+            Text("The tables are not part of the app: pick the Project Indigo .ipa (decrypted), its main binary, or its camera JSON once; only the noise tables are kept, on this device.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
     /// Debug: RCam robustness on the CPU / debug data (rob63s), for comparing the phone's masks with Google's.
     private var robustnessDebugSection: some View {
         Section(header: Text("Debug: GCam Robustness")) {
@@ -1540,6 +1578,7 @@ struct CameraView: View {
                     Section(header: Text("Camera")) {
                         Toggle("Shutter Sound", isOn: $cam.shutterSoundEnabled)
                     }
+                    noiseModelSection
                     lowLightSection
                     rcam84JPEGSection
                     crashLogSection
@@ -1666,6 +1705,51 @@ struct CameraView: View {
                         Toggle("Unblocker", isOn: $cam.tuningParams.rcam63_unblocker)
                         Text("GCam 6.3's variance-loss guard: on tiles whose motion is irregular, where most of the reference's detail is fine, repeated texture (which block matching can lock onto at the wrong period), it lowers the comparison frame's weight. On = exactly GCam 6.3 (which always runs it). Off = the rejection mask without it, so fine repeated texture under irregular motion is rejected less.")
                             .font(.footnote).foregroundColor(.secondary)
+                        DisclosureGroup("Robustness Values") {
+                            Text("GCam 6.3's own rejection constants, to tune. The defaults are Google's: left there, every mask is GCam 6.3's to the bit. Moving any value makes it this app's own robustness.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Rejection strength (RGB)", $cam.tuningParams.rcam63_rob_cdm_rgb, 0.0...1.0, "%.3f")
+                            Text("GCam: 0.15. How hard a colour difference beyond the noise counts: the distance is multiplied by this, and the frame's weight is 2^-distance. Higher rejects more (fewer ghosts, more noise); lower keeps more frames.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Rejection strength (green-only)", $cam.tuningParams.rcam63_rob_cdm_green, 0.0...6.0)
+                            Text("GCam: 1.5. The same for the green-only test, which GCam uses on detailed pixels (green varies more than 3\u{00D7} the noise) instead of the RGB one; in low light (SNR 10 or below) every pixel uses the RGB test.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Noise scale", $cam.tuningParams.rcam63_rob_noise_scale, 0.25...4.0)
+                            Text("GCam: 1. Multiplies the noise the rejection allows for (the guide keeps GCam's). Higher tolerates bigger differences as noise (keeps more frames, more ghost risk); lower rejects sooner.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Motion boost", $cam.tuningParams.rcam63_rob_boost, 1.0...20.0, "%.1f")
+                            Text("GCam: 6. Extra rejection where the motion is uneven: the distance is multiplied by this where the reference is textured and the local motion vectors disagree (both thresholds below). 1 = no boost.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Boost texture threshold", $cam.tuningParams.rcam63_rob_boost_var, 1.0...100.0, "%.0f")
+                            Text("GCam: 25. The boost applies only where the reference's local variance is above this many times the noise. Higher = only strongly textured areas.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Boost motion threshold (\u{00D7}1e-4)", $cam.tuningParams.rcam63_rob_motion_thresh, 0.1...10.0)
+                            Text("GCam: 1. The boost applies only where neighbouring tiles' motion vectors differ by more than this (1 = 0.2 pixels of GCam's half-resolution guide, about 0.4 sensor pixels). Higher = only where motion clearly breaks.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Unblocker motion threshold (\u{00D7}1e-4)", $cam.tuningParams.rcam63_rob_unb_thresh, 0.1...10.0)
+                            Text("GCam: 1. The unblocker acts only where neighbouring tiles' motion differs by more than this. Higher = fewer places.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Unblocker scale", $cam.tuningParams.rcam63_rob_unb_scale, 0.0...1.0)
+                            ispRow("Unblocker offset", $cam.tuningParams.rcam63_rob_unb_offset, 0.0...1.0)
+                            Text("GCam: 0.2 and 0.45. The unblocker's weight cut is scale \u{00D7} (detail loss - offset), from 0 to 1. Higher scale = stronger cut; higher offset = only tiles that lose more detail. Needs the Unblocker toggle on.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            ispRow("Dilate divisor", $cam.tuningParams.rcam63_rob_dilate_div, 1.0...8.0, "%.1f")
+                            Text("GCam: 3. The 5\u{00D7}5 spread of rejection: a pixel's weight drops by the rejection summed over its 25 neighbours divided by this. Higher = rejection spreads less (keeps more around moving edges); lower = wider halo.")
+                                .font(.footnote).foregroundColor(.secondary)
+                            Button("Reset to GCam 6.3 values") {
+                                let d = TuningParams.appDefaults
+                                cam.tuningParams.rcam63_rob_cdm_rgb = d.rcam63_rob_cdm_rgb
+                                cam.tuningParams.rcam63_rob_cdm_green = d.rcam63_rob_cdm_green
+                                cam.tuningParams.rcam63_rob_noise_scale = d.rcam63_rob_noise_scale
+                                cam.tuningParams.rcam63_rob_boost = d.rcam63_rob_boost
+                                cam.tuningParams.rcam63_rob_boost_var = d.rcam63_rob_boost_var
+                                cam.tuningParams.rcam63_rob_motion_thresh = d.rcam63_rob_motion_thresh
+                                cam.tuningParams.rcam63_rob_unb_thresh = d.rcam63_rob_unb_thresh
+                                cam.tuningParams.rcam63_rob_unb_scale = d.rcam63_rob_unb_scale
+                                cam.tuningParams.rcam63_rob_unb_offset = d.rcam63_rob_unb_offset
+                                cam.tuningParams.rcam63_rob_dilate_div = d.rcam63_rob_dilate_div
+                            }
+                        }
                         Toggle("Exact GPU Rounding (slow)", isOn: $cam.tuningParams.rcam63_rob_exact)
                         Text("Off (default): the GCam robustness passes run as native GPU kernels -- the same algorithm and operation order as GCam 6.3's shaders, in the iPhone GPU's own math and texture filtering. Fast and power-efficient; the masks differ from Google's run only by rounding (about 1.4% of mask pixels by one step out of 255; about 1 pixel in 17,000 by more). On: every texture fetch, square root, division and exp2 emulates the GPU Google ran on, from measured tables, so the masks equal Google's run bit for bit -- several times slower. For checking against Google only.")
                             .font(.footnote).foregroundColor(.secondary)

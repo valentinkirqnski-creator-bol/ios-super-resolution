@@ -196,8 +196,8 @@ void shot84_frame(Shot84 &s, const RawFrame &b, const RawFrame &fk, int k) {
     NoiseModel84 m;
     for (int q = 0; q < 4; ++q) {
         const float g = wb_site[q];
-        m.read[q] = (g * g) * (float)b.noise_o;
-        m.shot[q] = g * (float)b.noise_s;
+        m.read[q] = (g * g) * site_noise_o(b, q);
+        m.shot[q] = g * site_noise_s(b, q);
     }
     s.nm_ref[k] = m;
     const float r = xr / xk, rr = r * r;
@@ -223,7 +223,9 @@ Shot84 setup_shot84(const std::vector<RawFrame> &fr, int SW, int SH, int cx0, in
     const RawFrame &b = fr[0];
     const int rect[4] = {0, W, 0, H};
     s.msl = mean_signal_level(b.px.data(), W, H, rect, bayer, b.black, b.white);
-    s.snr = estimate_snr(s.msl, (float)b.noise_s, (float)b.noise_o);
+    float gS, gO;
+    green_noise(b, gS, gO);   // the DNG pair, or Settings > Noise Model's green sites
+    s.snr = estimate_snr(s.msl, gS, gO);
     if (snr_scale > 0.0f && snr_scale != 1.0f) s.snr *= snr_scale;   // APP option (see the header); 1 = exact
     s.snr_merged = s.snr * std::sqrt((float)s.N);
     // ---- TileLayout (MergeRaw: tile from MergeOptions' merge-tile curve at the base SNR, stride = tile / 2), rects

@@ -23,13 +23,13 @@ namespace mfm63 {
 std::vector<float> noise_lut(const RawFrame &base, const ShotParams &shot) {
     const int cols = 10, samples = 4096;
     std::vector<float> lut((size_t)cols * 4, 0.f);
-    const float S = (float)base.noise_s, O = (float)base.noise_o;
     for (int i = 0; i < cols; ++i) {
         const float s = (float)i / 9.0f, lin = s * s;
         float sd[4];
         for (int c = 0; c < 4; ++c) {
             float sc, off;
-            rcam_noise_model(S, O, shot.wb[c], sc, off);
+            const int k = channel_site(base, c);
+            rcam_noise_model(site_noise_s(base, k), site_noise_o(base, k), shot.wb[c], sc, off);
             sd[c] = std::sqrt(off + lin * sc);
         }
         float acc[4] = {0, 0, 0, 0};
@@ -65,8 +65,8 @@ std::vector<uint8_t> unblocker(const std::vector<RawFrame> &fr, const ShotParams
     const int gx = p.green_on_even ? 0 : 1;
     const float black = b.black[gx];
     const float range = (float)b.white - black;
-    p.noise_scale = (float)b.noise_s * range;
-    p.noise_offset = ((float)b.noise_o * range) * range;
+    p.noise_scale = site_noise_s(b, gx) * range;             // the green site of row 0 (noise_s without a device model)
+    p.noise_offset = (site_noise_o(b, gx) * range) * range;
     p.black = black;
     std::vector<uint8_t> out;
     unblocker_core(b.px.data(), b.w, b.h, p, out, OW, OH);

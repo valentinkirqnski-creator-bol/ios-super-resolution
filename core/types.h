@@ -503,6 +503,12 @@ struct Config {
     float alpha_dng[3] = {1.80710882e-4f, 1.80710882e-4f, 1.80710882e-4f};
     float beta_dng[3]  = {3.1937599182128e-6f, 3.1937599182128e-6f, 3.1937599182128e-6f};
     bool  has_noise_profile = false;
+    // Settings > Noise Model (core/devnoise.h): the camera's calibrated model at the frame's ISO, per CFA site
+    // (row-major 2x2), when the loader / bridge found one. alpha_dng / beta_dng then hold its per-colour values
+    // (greens averaged); the RCam robustness engines read the per-site values. false: the NoiseProfile, unchanged.
+    bool  has_device_noise = false;
+    float device_noise_s[4] = {0, 0, 0, 0};
+    float device_noise_o[4] = {0, 0, 0, 0};
 
     // The effective noise model, derived rather than stored.
     //
@@ -1924,6 +1930,25 @@ struct Config {
     // with the measured tables of mfm63_alu.bin: Google's run bit for bit, slow) instead of the FAST kernels (the same
     // passes in native GPU math with float filtering, no tables; last-bit differences). Off by default (fast).
     bool  rcam63_rob_exact           = false;
+    // RCam 6.3 robustness values (Settings > GCam SABRE Robustness > Robustness Values). The defaults are RCam 6.3.017's
+    // own constants (core/rcam63/mfm/mfm63_consts.h): with every value at its default each mask is RCam's to the bit.
+    //   cdm_rgb / cdm_green: colour_difference_multiplier (RGB test / green-only test): distance x this; larger = rejects more
+    //   noise_scale: the rejection's noise LUT x this (the guide keeps RCam's); larger = tolerates more difference
+    //   boost / boost_var: extra_motion_robustness_boost (distance x this) where the reference's local variance exceeds
+    //     boost_var x noise and the local flow varies more than motion_thresh (x 1e-4, of a 2016 px wide guide)
+    //   unb_thresh (x 1e-4): no unblocker where the local flow varies less than this; unb_scale / unb_offset: the
+    //     unblocker's clamp(scale x (m - offset), 0, 1)
+    //   dilate_div: 25-tap dilate sum / this (larger = rejection spreads less)
+    float rcam63_rob_cdm_rgb         = 0.15f;
+    float rcam63_rob_cdm_green       = 1.5f;
+    float rcam63_rob_noise_scale     = 1.0f;
+    float rcam63_rob_boost           = 6.0f;
+    float rcam63_rob_boost_var       = 25.0f;
+    float rcam63_rob_motion_thresh   = 1.0f;
+    float rcam63_rob_unb_thresh      = 1.0f;
+    float rcam63_rob_unb_scale       = 0.2f;
+    float rcam63_rob_unb_offset      = 0.45f;
+    float rcam63_rob_dilate_div      = 3.0f;
     // Debug (Settings "Debug: RCam Robustness"): run the 6.3 passes on the CPU instead of Metal (same code; for telling a
     // GPU problem from an input problem on the phone), and write each burst's robustness data (shot parameters, every
     // frame's flow texture, rejection and dilated masks, exposure gains) to this folder ("" = none).

@@ -22,7 +22,26 @@ struct RawFrame {
     double neutral[3] = {1, 1, 1};   // AsShotNeutral
     double noise_s = 0, noise_o = 0; // NoiseProfile (first plane)
     int cfa[2][2] = {{0, 0}, {0, 0}};// 0 R, 1 G, 2 B
+    // Settings > Noise Model (core/devnoise.h): the device's calibrated model per CFA site (row-major 2x2). false:
+    // noise_s / noise_o for every site (RCam's reading of the DNG; every result unchanged).
+    bool nz4 = false;
+    float nz_s[4] = {0, 0, 0, 0}, nz_o[4] = {0, 0, 0, 0};
 };
+
+// the noise model (S, O) of CFA site k (row-major 2x2), as float
+inline float site_noise_s(const RawFrame &f, int k) { return f.nz4 ? f.nz_s[k] : (float)f.noise_s; }
+inline float site_noise_o(const RawFrame &f, int k) { return f.nz4 ? f.nz_o[k] : (float)f.noise_o; }
+// CFA site of channel c in RCam's channel order R, G, G, B (the second G = the later green site in raster order)
+inline int channel_site(const RawFrame &f, int c) {
+    int r = 0, b = 3, g[2] = {1, 2}, ng = 0;
+    for (int k = 0; k < 4; ++k) {
+        const int col = f.cfa[k >> 1][k & 1];
+        if (col == 0) r = k;
+        else if (col == 2) b = k;
+        else if (ng < 2) g[ng++] = k;
+    }
+    return c == 0 ? r : c == 3 ? b : g[c - 1];
+}
 
 struct ShotParams {
     float exp_gain[16];

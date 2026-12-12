@@ -5,6 +5,8 @@
 
 #include <memory>
 
+#include "../../../devnoise.h"   // APP: Settings > Noise Model
+
 #include <libraw/libraw.h>   // APP: angle brackets as core/raw_io.cpp (vendor/LibRaw header search path)
 // Bit-exactness: IEEE float / double, no contraction of a*b+c (PC: -ffp-contract=off; Xcode: these pragmas).
 #if defined(__clang__)
@@ -64,6 +66,13 @@ bool read_raw_frame(const std::string &path, RawFrame &f) {
                 f.black[i * 2 + j] = (float)(C.black + C.cblack[c]);
             }
         f.white = (int)C.maximum;
+        // APP: Settings > Noise Model -- the device's calibrated model per CFA site (off / unknown camera: unchanged)
+        hhsr::devnoise::Eval ev;
+        const std::string cam = std::string(C.UniqueCameraModel) + " " + lr.imgdata.idata.make + " " + lr.imgdata.idata.model;
+        if (hhsr::devnoise::lookup(cam, lr.imgdata.lens.Lens, lr.imgdata.other.iso_speed, ev)) {
+            f.nz4 = true;
+            for (int k = 0; k < 4; ++k) { f.nz_s[k] = ev.scale[k]; f.nz_o[k] = ev.offset[k]; }
+        }
     }
     FILE *fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
@@ -85,6 +94,11 @@ bool read_raw_frame(const std::string &path, RawFrame &f) {
         uint32_t ex = t.u32(e + 8);
         if (size_t q = t.find(ex, 0x829A)) { size_t o = t.u32(q + 8); f.exp_s = (double)t.u32(o) / (double)t.u32(o + 4); }
         if (size_t q = t.find(ex, 0x8827)) f.iso = (int)t.u16(q + 8);
+    }
+    if (f.nz4) {   // APP: Settings > Noise Model -- the single pair = the device model's green mean (as the capture path)
+        float S, O;
+        green_noise(f, S, O);
+        f.noise_s = S; f.noise_o = O;
     }
     return true;
 }

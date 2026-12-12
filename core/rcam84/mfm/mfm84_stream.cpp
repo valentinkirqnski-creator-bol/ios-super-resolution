@@ -315,6 +315,7 @@ bool StreamMerge84::begin(RawFrame &base, const StreamOptions84 &opt, std::strin
             RawFrame &m = meta[(size_t)k];
             m.w = meta[0].w; m.h = meta[0].h; m.white = meta[0].white; m.exp_s = meta[0].exp_s; m.iso = meta[0].iso;
             m.noise_s = meta[0].noise_s; m.noise_o = meta[0].noise_o;
+            copy_device_noise(meta[0], m);
             for (int c = 0; c < 4; ++c) m.black[c] = meta[0].black[c];
             for (int c = 0; c < 3; ++c) m.neutral[c] = meta[0].neutral[c];
             for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) m.cfa[i][j] = meta[0].cfa[i][j];
@@ -364,7 +365,7 @@ bool StreamMerge84::begin(RawFrame &base, const StreamOptions84 &opt, std::strin
     std::vector<uint8_t> unb;
     {
         float S4[4], O4[4];
-        for (int c = 0; c < 4; ++c) { S4[c] = (float)base.noise_s; O4[c] = (float)base.noise_o; }
+        for (int c = 0; c < 4; ++c) { S4[c] = site_noise_s(base, c); O4[c] = site_noise_o(base, c); }
         const Unblocker84Params up = unblocker84_params_from_dng((Cfa84)I.bayer, base.black, base.white, S4, O4, 8,
                                                                  RV.unb_scale, RV.unb_offset);
         unblocker84(base.px.data(), W, H, W, up, unb, I.uw, I.uh);

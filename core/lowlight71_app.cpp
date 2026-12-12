@@ -84,6 +84,8 @@ ns71chain::Frame frame_of(const LowLightFrame& c) {
     for (int i = 0; i < 3; ++i) f.as_shot_neutral[i] = c.md.as_shot_neutral[i];
     f.noise_s = c.md.noise_profile[0];
     f.noise_o = c.md.noise_profile[1];
+    f.nz4 = c.md.device_noise;
+    for (int k = 0; k < 4; ++k) { f.nz_s[k] = c.md.device_noise_s[k]; f.nz_o[k] = c.md.device_noise_o[k]; }
     return f;
 }
 
@@ -102,6 +104,8 @@ ns71chain::Frame frame_of(const mfm84::RawFrame& r) {
     for (int c = 0; c < 3; ++c) f.as_shot_neutral[c] = r.neutral[c];
     f.noise_s = r.noise_s;
     f.noise_o = r.noise_o;
+    f.nz4 = r.nz4;
+    for (int k = 0; k < 4; ++k) { f.nz_s[k] = r.nz_s[k]; f.nz_o[k] = r.nz_o[k]; }
     return f;
 }
 
@@ -680,6 +684,8 @@ bool LowLight71Stream::begin(const std::vector<LowLightFrame>& prefix, int plann
         for (int i = 0; i < 3; ++i) f.neutral[i] = c.md.as_shot_neutral[i];
         f.noise_s = c.md.noise_profile[0];
         f.noise_o = c.md.noise_profile[1];
+        f.nz4 = c.md.device_noise;
+        for (int k = 0; k < 4; ++k) { f.nz_s[k] = c.md.device_noise_s[k]; f.nz_o[k] = c.md.device_noise_o[k]; }
         for (int i = 0; i < 4; ++i) f.cfa[i / 2][i % 2] = c.md.cfa[i];
         frames.push_back(std::move(f));
     }
@@ -730,6 +736,8 @@ bool LowLight71Stream::add(const LowLightFrame& c, std::string* why) {
     for (int i = 0; i < 3; ++i) f.neutral[i] = c.md.as_shot_neutral[i];
     f.noise_s = c.md.noise_profile[0];
     f.noise_o = c.md.noise_profile[1];
+    f.nz4 = c.md.device_noise;
+    for (int k = 0; k < 4; ++k) { f.nz_s[k] = c.md.device_noise_s[k]; f.nz_o[k] = c.md.device_noise_o[k]; }
     for (int i = 0; i < 4; ++i) f.cfa[i / 2][i % 2] = c.md.cfa[i];
     return add_frame(f, why);
 }

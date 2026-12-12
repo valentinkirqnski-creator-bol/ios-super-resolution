@@ -24,6 +24,9 @@ struct Frame {
     int iso = 100;                   // ISO (analog gain = iso / min iso of the burst; digital gain 1)
     double as_shot_neutral[3] = {1, 1, 1};
     double noise_s = 0, noise_o = 0; // DNG NoiseProfile (S, O) of the first plane (used for all four channels)
+    // Settings > Noise Model (core/devnoise.h): the device's model per CFA site (row-major 2x2); false: noise_s/o
+    bool nz4 = false;
+    float nz_s[4] = {0, 0, 0, 0}, nz_o[4] = {0, 0, 0, 0};
 };
 
 struct Options {

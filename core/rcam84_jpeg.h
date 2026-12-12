@@ -61,6 +61,10 @@ struct RcamRawMeta {
     int iso = 0;                     // EXIF ISOSpeedRatings[0]
     double as_shot_neutral[3] = {1, 1, 1};
     double noise_profile[2] = {0, 0};          // NoiseProfile of the first plane (S, O)
+    // Settings > Noise Model (core/devnoise.h): the device's calibrated model per CFA position (row-major 2x2), when
+    // the bridge found one; the RCam engines read it per site (noise_profile then holds its green mean)
+    bool device_noise = false;
+    float device_noise_s[4] = {0, 0, 0, 0}, device_noise_o[4] = {0, 0, 0, 0};
     double color_matrix[9] = {0};              // ColorMatrix2, else ColorMatrix1
     double forward_matrix[9] = {0};            // ForwardMatrix2, else ForwardMatrix1 (unused by the normal finishing)
     float black_level[4] = {0, 0, 0, 0};       // per CFA position, row-major 2x2

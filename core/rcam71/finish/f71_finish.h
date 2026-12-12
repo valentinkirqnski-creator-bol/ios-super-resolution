@@ -35,6 +35,8 @@ struct NightShot71 {
     double exposure_s = 0;                     // EXIF ExposureTime
     double as_shot_neutral[3] = {1, 1, 1};     // AsShotNeutral (only used if AWB is skipped: never in this path)
     double noise_S = 0, noise_O = 0;           // DNG NoiseProfile (S, O)
+    bool nz4 = false;                          // Settings > Noise Model: per CFA site (row-major 2x2) instead
+    float nz_s[4] = {0, 0, 0, 0}, nz_o[4] = {0, 0, 0, 0};
     // ---- the merge: planar (3, H, W) or interleaved (H, W, 3) u16, black / white levels of the merge
     const uint16_t* merge = nullptr;
     int merge_w = 0, merge_h = 0;

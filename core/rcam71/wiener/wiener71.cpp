@@ -279,7 +279,13 @@ bool merge(const std::vector<Frame> &in, const Options &opt, Result &res, std::s
     const Frame &b = in[0];
     const int rect[4] = {0, W, 0, H};
     const float msl = mean_signal_level(view[0], stride, rect, bayer, b.black, white);
-    const float snr = estimate_snr(msl, (float)b.noise_s, (float)b.noise_o);
+    float gS = (float)b.noise_s, gO = (float)b.noise_o;
+    if (b.nz4) {   // Settings > Noise Model: mean of the two green sites
+        const int ga = (bayer == 3 || bayer == 4) ? 0 : 1, gb = (bayer == 3 || bayer == 4) ? 3 : 2;
+        gS = (b.nz_s[ga] + b.nz_s[gb]) * 0.5f;
+        gO = (b.nz_o[ga] + b.nz_o[gb]) * 0.5f;
+    }
+    const float snr = estimate_snr(msl, gS, gO);
     const int align_tile = tile_from_curve(tun.align_tile, snr);
     const int merge_tile = tile_from_curve(tun.merge_tile, snr);
     if (merge_tile != 16) { err = "merge tile " + std::to_string(merge_tile) + " (only 16 reproduced)"; return false; }
@@ -309,7 +315,7 @@ bool merge(const std::vector<Frame> &in, const Options &opt, Result &res, std::s
     std::vector<float> shot((size_t)4 * N), read((size_t)4 * N);
     for (int f = 0; f < N; ++f)
         for (int c = 0; c < 4; ++c) {
-            float S = (float)in[f].noise_s, O = (float)in[f].noise_o;
+            float S = in[f].nz4 ? in[f].nz_s[c] : (float)in[f].noise_s, O = in[f].nz4 ? in[f].nz_o[c] : (float)in[f].noise_o;
             scale_noise(S, O, (float)white - in[f].black[c]);
             shot[(size_t)c * N + f] = S;
             read[(size_t)c * N + f] = O;
@@ -380,7 +386,8 @@ bool merge(const std::vector<Frame> &in, const Options &opt, Result &res, std::s
         for (int c = 0; c < 4; ++c) {
             double sS = 0.0, sO = 0.0, sw = 0.0;
             for (int f = 0; f < N; ++f) {
-                float S = (float)in[f].noise_s, O = (float)in[f].noise_o;
+                float S = in[f].nz4 ? in[f].nz_s[c] : (float)in[f].noise_s;
+                float O = in[f].nz4 ? in[f].nz_o[c] : (float)in[f].noise_o;
                 scale_noise(S, O, bg[f]);
                 const float w = f == 0 ? w0 : m;
                 const double ww = (double)(w * w);

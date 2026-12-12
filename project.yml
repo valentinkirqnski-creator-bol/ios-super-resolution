@@ -70,6 +70,7 @@ targets:
           - "flow_consensus.cpp"
           - "isa_prealign.cpp"
           - "raw_io.cpp"
+          - "devnoise.cpp"
           - "dng_writer.cpp"
           - "ljpeg.cpp"
           - "snr_tuning.cpp"

@@ -22,7 +22,29 @@ struct RawFrame {
     double neutral[3] = {1, 1, 1};   // AsShotNeutral
     double noise_s = 0, noise_o = 0; // NoiseProfile (first plane)
     int cfa[2][2] = {{0, 0}, {0, 0}};// 0 R, 1 G, 2 B
+    // Settings > Noise Model (core/devnoise.h): the device's calibrated model per CFA site (row-major 2x2). false:
+    // noise_s / noise_o for every site (RCam's reading of the DNG; every result unchanged).
+    bool nz4 = false;
+    float nz_s[4] = {0, 0, 0, 0}, nz_o[4] = {0, 0, 0, 0};
 };
+
+// the noise model (S, O) of CFA site k (row-major 2x2), as float
+inline float site_noise_s(const RawFrame &f, int k) { return f.nz4 ? f.nz_s[k] : (float)f.noise_s; }
+inline float site_noise_o(const RawFrame &f, int k) { return f.nz4 ? f.nz_o[k] : (float)f.noise_o; }
+// the green model (mean of the two green sites; noise_s / noise_o without a device model)
+inline void green_noise(const RawFrame &f, float &S, float &O) {
+    if (!f.nz4) { S = (float)f.noise_s; O = (float)f.noise_o; return; }
+    int g[2] = {1, 2}, ng = 0;
+    for (int k = 0; k < 4 && ng < 2; ++k)
+        if (f.cfa[k >> 1][k & 1] == 1) g[ng++] = k;
+    S = (f.nz_s[g[0]] + f.nz_s[g[1]]) * 0.5f;
+    O = (f.nz_o[g[0]] + f.nz_o[g[1]]) * 0.5f;
+}
+// copy the device model (Settings > Noise Model) of one frame to another
+inline void copy_device_noise(const RawFrame &from, RawFrame &to) {
+    to.nz4 = from.nz4;
+    for (int k = 0; k < 4; ++k) { to.nz_s[k] = from.nz_s[k]; to.nz_o[k] = from.nz_o[k]; }
+}
 
 struct ShotParams {
     float exp_gain[16];

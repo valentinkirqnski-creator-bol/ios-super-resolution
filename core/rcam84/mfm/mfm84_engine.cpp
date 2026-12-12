@@ -427,7 +427,7 @@ bool run_mfm84(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         for (size_t i = 0; i < frames_in.size(); ++i) {
             auto &f = sf[i];
             f.raw = frames_in[i].px.data(); f.width = frames_in[i].w; f.height = frames_in[i].h; f.stride = frames_in[i].w;
-            for (int c = 0; c < 4; ++c) { f.black[c] = frames_in[i].black[c]; f.noise_shot[c] = (float)frames_in[i].noise_s; f.noise_read[c] = (float)frames_in[i].noise_o; }
+            for (int c = 0; c < 4; ++c) { f.black[c] = frames_in[i].black[c]; f.noise_shot[c] = site_noise_s(frames_in[i], c); f.noise_read[c] = site_noise_o(frames_in[i], c); }
             f.exposure_ms = (float)(frames_in[i].exp_s * 1000.0);
             f.analog_gain = (float)((double)frames_in[i].iso / (double)min_iso);
             f.digital_gain = 1.0f;
@@ -538,6 +538,7 @@ bool run_mfm84(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         RawFrame &b = frames[0];
         res.base.w = b.w; res.base.h = b.h; res.base.white = b.white; res.base.exp_s = b.exp_s; res.base.iso = b.iso;
         res.base.noise_s = b.noise_s; res.base.noise_o = b.noise_o;
+        copy_device_noise(b, res.base);
         for (int i = 0; i < 4; ++i) res.base.black[i] = b.black[i];
         for (int i = 0; i < 3; ++i) res.base.neutral[i] = b.neutral[i];
         for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) res.base.cfa[i][j] = b.cfa[i][j];
@@ -558,7 +559,7 @@ bool run_mfm84(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     int uw = 0, uh = 0;
     {
         float S4[4], O4[4];
-        for (int c = 0; c < 4; ++c) { S4[c] = (float)frames[0].noise_s; O4[c] = (float)frames[0].noise_o; }
+        for (int c = 0; c < 4; ++c) { S4[c] = site_noise_s(frames[0], c); O4[c] = site_noise_o(frames[0], c); }
         const Unblocker84Params up = unblocker84_params_from_dng((Cfa84)bayer, frames[0].black, frames[0].white, S4, O4, 8,
                                                                  RV.unb_scale, RV.unb_offset);
         unblocker84(frames[0].px.data(), W, H, W, up, unb, uw, uh);
@@ -949,6 +950,7 @@ bool run_mfm84(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         wr84::ShotIn wi;
         wi.W = W; wi.H = H; wi.OW = OW; wi.OH = OH; wi.scale = OS; wi.bayer = bayer; wi.tw = tw; wi.th = th; wi.QW = QW; wi.QH = QH;
         wi.noise_s = (float)res.base.noise_s; wi.noise_o = (float)res.base.noise_o;
+        if (res.base.nz4) green_noise(res.base, wi.noise_s, wi.noise_o);   // Settings > Noise Model
         for (int i = 0; i < 4; ++i) wi.site[i] = s.site[i];
         for (int k = 0; k < NF; ++k) {
             std::array<float, 4> g, bl, f;

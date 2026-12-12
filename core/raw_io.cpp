@@ -1,4 +1,5 @@
 #include "raw_io.h"
+#include "devnoise.h"
 #include "parallel.h"
 #include <random>
 #include <cmath>
@@ -420,6 +421,12 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
                          cfg.white_level);
             cfg.debug_string_capture = buf;
         }
+        // Settings > Noise Model: the camera's calibrated model at this frame's ISO (core/devnoise.h) replaces the
+        // NoiseProfile. Off, or no table / unknown camera: unchanged.
+        apply_device_noise(cfg,
+                           std::string(raw.imgdata.color.UniqueCameraModel) + " " + raw.imgdata.idata.make + " " +
+                               raw.imgdata.idata.model,
+                           raw.imgdata.lens.Lens, raw.imgdata.other.iso_speed);
 
         // Python: black_level_per_channel[R,G,B,(G2)]; index by CFA color.
         float black_ch[4];
@@ -675,6 +682,29 @@ void apply_raw_gain(Image& raw, float g, const float ref_max[4]) {
                 p = (g > 1.f && cap > 0.f && q > cap) ? std::max(p, cap) : q;
             }
     }
+}
+
+bool apply_device_noise(Config& cfg, const std::string& camera, const std::string& lens, float iso) {
+    devnoise::Eval ev;
+    if (!devnoise::lookup(camera, lens, iso, ev)) return false;
+    const int cfa4[4] = {cfg.cfa.p[0][0], cfg.cfa.p[0][1], cfg.cfa.p[1][0], cfg.cfa.p[1][1]};
+    float s[3], o[3];
+    devnoise::to_rgb(ev, cfa4, s, o);
+    for (int c = 0; c < 3; ++c) {
+        cfg.alpha_dng[c] = s[c];
+        cfg.beta_dng[c] = o[c];
+    }
+    for (int k = 0; k < 4; ++k) {
+        cfg.device_noise_s[k] = ev.scale[k];
+        cfg.device_noise_o[k] = ev.offset[k];
+    }
+    cfg.has_device_noise = true;
+    cfg.has_noise_profile = true;
+    char buf[320];
+    std::snprintf(buf, sizeof(buf), "\nNoise model: %s: alpha_dng=[%.6g,%.6g,%.6g] beta_dng=[%.6g,%.6g,%.6g]",
+                  ev.label.c_str(), s[0], s[1], s[2], o[0], o[1], o[2]);
+    cfg.debug_string_capture += buf;
+    return true;
 }
 
 } // namespace hhsr

@@ -91,6 +91,8 @@ void make_view(const Frame &f, int cx0, int cy0, int cw, int ch, int bayer, RawF
     r.white = f.white; r.exp_s = f.exposure_s; r.iso = f.iso;
     for (int c = 0; c < 3; ++c) r.neutral[c] = f.as_shot_neutral[c];
     r.noise_s = f.noise_s; r.noise_o = f.noise_o;
+    r.nz4 = f.nz4;
+    for (int k = 0; k < 4; ++k) { r.nz_s[k] = f.nz_s[k]; r.nz_o[k] = f.nz_o[k]; }
     if (bayer == 2) { r.cfa[0][0] = 2; r.cfa[0][1] = 1; r.cfa[1][0] = 1; r.cfa[1][1] = 0; }
     else { r.cfa[0][0] = 0; r.cfa[0][1] = 1; r.cfa[1][0] = 1; r.cfa[1][1] = 2; }
 }
@@ -149,6 +151,7 @@ struct Core {
     std::vector<uint8_t> accum;     // accumulated mask (GW x GH, unorm8)
     gpu::Tex baseref, unb, lut;
     float ref_noise_s = 0, ref_noise_o = 0;
+    float ref_nz_s[4] = {0, 0, 0, 0}, ref_nz_o[4] = {0, 0, 0, 0};   // per CFA site (= the pair without a device model)
     // app (streaming merge, more frames than RCam merges): see StreamMerge71
     bool fold = false;
     std::vector<float> host_acc;
@@ -250,7 +253,7 @@ struct Core {
     // unblocker + noise LUT of the reference frame
     void reference(const RawFrame &ref) {
         float S4[4], O4[4];
-        for (int c = 0; c < 4; ++c) { S4[c] = (float)ref.noise_s; O4[c] = (float)ref.noise_o; }
+        for (int c = 0; c < 4; ++c) { S4[c] = site_noise_s(ref, c); O4[c] = site_noise_o(ref, c); }   // per CFA site
         Unblocker71Params up = unblocker71_params_from_dng((Cfa71)bayer, ref.black, ref.white, S4, O4, 8,
                                                           s.unb_scale, s.unb_offset);
         up.round_bits = 0xFF;   // 7.1: every halving add rounds up (8.4.167: 0x66)
@@ -273,6 +276,7 @@ struct Core {
         if (!opt->dump_dir.empty()) npy_save(opt->dump_dir + "/lut.npy", "<f4", {1, 10, 4}, lut.v.data(), lut.v.size() * 4);
         ref_noise_s = (float)ref.noise_s;
         ref_noise_o = (float)ref.noise_o;
+        for (int k = 0; k < 4; ++k) { ref_nz_s[k] = site_noise_s(ref, k); ref_nz_o[k] = site_noise_o(ref, k); }
     }
 
     // the GPU passes of merge-order frame k (k = 0: guide + base reference filter + merge; k >= 1: guide, rejection,
@@ -583,8 +587,8 @@ struct Core {
         rs.num_frames = NF;
         for (int c = 0; c < 4; ++c) {
             rs.wb_gains_rggb[c] = s.wb[c];
-            rs.noise_s[c] = ref_noise_s;   // the DNG gives one (S, O) for all CFA positions
-            rs.noise_o[c] = ref_noise_o;
+            rs.noise_s[c] = ref_nz_s[c];   // per readout position; the DNG gives one (S, O) for all of them
+            rs.noise_o[c] = ref_nz_o[c];
         }
         rs.snr = s.snr;
         rs.safe_gain = opt->safe_gain;

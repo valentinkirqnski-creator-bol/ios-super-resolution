@@ -280,6 +280,16 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("blur_drop_enabled")) cfg.blur_drop_enabled = bv("blur_drop_enabled");
     if (has("gcam_unblocker_enabled")) cfg.rcam_unblocker_enabled = bv("gcam_unblocker_enabled");
     if (has("gcam63_unblocker")) cfg.rcam63_unblocker = bv("gcam63_unblocker");
+    if (has("gcam63_rob_cdm_rgb")) cfg.rcam63_rob_cdm_rgb = fv("gcam63_rob_cdm_rgb");
+    if (has("gcam63_rob_cdm_green")) cfg.rcam63_rob_cdm_green = fv("gcam63_rob_cdm_green");
+    if (has("gcam63_rob_noise_scale")) cfg.rcam63_rob_noise_scale = fv("gcam63_rob_noise_scale");
+    if (has("gcam63_rob_boost")) cfg.rcam63_rob_boost = fv("gcam63_rob_boost");
+    if (has("gcam63_rob_boost_var")) cfg.rcam63_rob_boost_var = fv("gcam63_rob_boost_var");
+    if (has("gcam63_rob_motion_thresh")) cfg.rcam63_rob_motion_thresh = fv("gcam63_rob_motion_thresh");
+    if (has("gcam63_rob_unb_thresh")) cfg.rcam63_rob_unb_thresh = fv("gcam63_rob_unb_thresh");
+    if (has("gcam63_rob_unb_scale")) cfg.rcam63_rob_unb_scale = fv("gcam63_rob_unb_scale");
+    if (has("gcam63_rob_unb_offset")) cfg.rcam63_rob_unb_offset = fv("gcam63_rob_unb_offset");
+    if (has("gcam63_rob_dilate_div")) cfg.rcam63_rob_dilate_div = fv("gcam63_rob_dilate_div");
     if (has("gcam63_rob_exact")) cfg.rcam63_rob_exact = bv("gcam63_rob_exact");
     if (has("gcam63_rob_cpu")) cfg.rcam63_rob_cpu = bv("gcam63_rob_cpu");
     if (has("gcam63_align")) cfg.rcam63_align_enabled = bv("gcam63_align");

@@ -61,6 +61,14 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)importRcam71LibraryFromPath:(NSString *)path;
 + (NSString *)rcam71LibraryStatus;
 + (BOOL)rcam71LibraryInstalled;
+/// Settings > Noise Model (core/devnoise.h): the per-camera noise tables of Adobe's Project Indigo app (its .ipa, the
+/// decrypted main binary, or its camera JSON), converted once to Application Support/devnoise/ (excluded from backup,
+/// never bundled). With UserDefaults "device_noise_model" on (default), every merge (FuzeFrame, RCam 6.3 / 7.1 / 8.4
+/// robustness, Low Light, Astrophotography) uses the phone's calibrated per-channel model at the frame's ISO instead
+/// of the DNG NoiseProfile; cameras not in the tables keep the NoiseProfile. Returns the status line.
++ (NSString *)importDeviceNoiseFromPath:(NSString *)path;
+/// "Noise tables: N cameras (M devices); this phone: ..." / "Noise tables: not installed".
++ (NSString *)deviceNoiseStatus;
 /// Before processDNGs / processRawFrames: keep the merge's reference frame (its metadata + raw) for the RCam JPEG.
 /// Consumed by the next process call; the base frame is freed by +releaseRcam84BaseFrame or the next process call.
 + (void)setRcam84JPEGRequested:(BOOL)requested;

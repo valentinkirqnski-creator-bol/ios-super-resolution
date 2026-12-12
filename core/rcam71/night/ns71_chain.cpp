@@ -131,8 +131,8 @@ bool plan(const std::string& lib_path, const Frame* metering, const Options& opt
         in.long_tet = out.ae.long_tet;                    // AeResults+0x0c final_tet[1]
         if (in.num_faces == 0) in.num_faces = out.ae.num_faces;   // AeResults+0x60 (-1: no face detection)
         for (int k = 0; k < 4; ++k) {                     // metering FrameMetadata dng_noise_model_bayer (+0xa0)
-            in.dng_noise[2 * k] = (float)metering->noise_s;
-            in.dng_noise[2 * k + 1] = (float)metering->noise_o;
+            in.dng_noise[2 * k] = metering->nz4 ? metering->nz_s[k] : (float)metering->noise_s;
+            in.dng_noise[2 * k + 1] = metering->nz4 ? metering->nz_o[k] : (float)metering->noise_o;
         }
     }
     ns71plan::PlanTuning t;
@@ -313,6 +313,8 @@ bool run(const std::vector<Frame>& frames_in, const Options& opt, Result& res, s
                 for (int c = 0; c < 3; ++c) w.as_shot_neutral[c] = f.as_shot_neutral[c];
                 w.noise_s = f.noise_s;
                 w.noise_o = f.noise_o;
+                w.nz4 = f.nz4;
+                for (int c = 0; c < 4; ++c) { w.nz_s[c] = f.nz_s[c]; w.nz_o[c] = f.nz_o[c]; }
                 wf.push_back(w);
             }
             wiener71::Options wo;
@@ -404,6 +406,8 @@ bool finish_stage(const f71::Lib& lib, const Frame& base_frame, const Options& o
         for (int i = 0; i < 3; ++i) s.as_shot_neutral[i] = B.as_shot_neutral[i];
         s.noise_S = B.noise_s;
         s.noise_O = B.noise_o;
+        s.nz4 = B.nz4;
+        for (int i = 0; i < 4; ++i) { s.nz_s[i] = B.nz_s[i]; s.nz_o[i] = B.nz_o[i]; }
         if (wiener) {
             // FinishShot, 4-channel MergeResult: no 3-channel switch; merged levels / noise model / msl; FinishRaw
             // crop = the view inside the merged image in full-resolution pixels; output = the frame size

@@ -185,7 +185,9 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     // ---------------------------------------------------------------- FrameMetadata (as the harness builds it)
     const float exp_ms = (float)(in.exposure_s * 1000.0);
     const float nS = (float)in.noise_S, nO = (float)in.noise_O;
-    const float noise8[8] = {nS, nO, nS, nO, nS, nO, nS, nO};
+    float noise8[8] = {nS, nO, nS, nO, nS, nO, nS, nO};
+    if (in.nz4)
+        for (int k = 0; k < 4; ++k) { noise8[2 * k] = in.nz_s[k]; noise8[2 * k + 1] = in.nz_o[k]; }
 
     // MeasureMeanSignalLevelNormalized on the whole base frame -> FrameMetadata+0x1c
     int msl_tab[4];
