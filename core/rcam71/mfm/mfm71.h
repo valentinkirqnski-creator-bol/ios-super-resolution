@@ -62,10 +62,39 @@ struct Options {
     // buffers cannot be allocated the merge falls back to the CPU (Result::gpu_info says why); a GPU error during the
     // passes fails the merge.
     MfmDevice71 *device = nullptr;
+    // RCam 7.1's NON-ANDROID merge shader (NOT what a phone runs: the phone build always prepends kDefAndroid). The merge
+    // pass maps its texture coordinate through mvp_matrix_tex, zoomed = M (tc - 0.5) + 0.5 with M = diag(1 / view_zoom,
+    // 1 / view_zoom, 1, 1) ("View transformation matrix to introduce scaling for SABRE more than 1X"): view_zoom 2 merges
+    // the centre half of the view onto the full W x H grid, 2x denser than the raw pixels. Every other pass (guide,
+    // rejection, masks, the normalise's alpha) keeps the unzoomed coordinate, as in RCam's shaders. Exact vs RCam's own
+    // Run with that matrix (gcam71_repro oracle run71.py --non-android --view-zoom Z). non_android with view_zoom 1 =
+    // the identity matrix RCam's 7.1 driver uploads (only the (tc - 0.5) + 0.5 rounding differs from the phone).
+    bool non_android = false;
+    float view_zoom = 1.0f;      // needs non_android
+    // App (Night Sight at 48 MP; NOT a mode RCam's driver sets up): the WHOLE view on a grid_scale x denser output grid
+    // (S W x S H), built from the same non-Android merge shader. Output tile (qx, qy) of the S x S tiles (each W x H)
+    // is exactly the merge pass RCam's shader computes with mvp_matrix_tex = diag(1/S, 1/S, 1, 1) and the translation
+    // ((qx + 0.5) / S - 0.5, (qy + 0.5) / S - 0.5), i.e. zoomed = (1/S) (tc_tile - 0.5) + t + 0.5 = (x + 0.5) / (S W):
+    // the merge accumulators equal RCam's own Run with those matrices, tile by tile (gcam71_repro oracle run71.py
+    // --non-android --view-zoom 2 --view-offset tx,ty). Guide, kernel covariance, rejection, dilate and accumulated mask
+    // stay at the raw view's (half) resolution, as in RCam's shaders. Two deliberate differences from stitching RCam's
+    // tile runs: the normalise reads the accumulated mask (the alpha / merge-count channel) at the output pixel's own
+    // position on the S W x S H grid (RCam's tile run would read it at the tile-local coordinate, i.e. the wrong place),
+    // and the resolve + merge-count map run once over the whole S W x S H image. 1 = off (RCam's phone merge, exact).
+    // Batch merge only (StreamMerge71 refuses it); not with view_zoom != 1 or zoom != 1.
+    int grid_scale = 1;
+    // App, grid_scale 2 only (NOT RCam; Settings > Night Sight > "48MP: Smooth Edges"): RCam's merge kernels are sized
+    // for the raw grid; on the 2x grid each output pixel then mostly copies the nearest raw sample of its colour, so
+    // edges stair-step and pick up colour fringes (R / B are sampled every 2 raw pixels), which the finishing's
+    // sharpening turns into streaks. These widen the kernel of the taps of each output channel by this factor (the
+    // kernel's inverse covariance x 1 / width^2): green (fine detail) and red / blue (sparser: wider). 1 = RCam's.
+    float grid_kernel_width_g = 1.0f;
+    float grid_kernel_width_rb = 1.0f;
 };
 
 struct Result {
-    // merged image of rect A (the raw view): W x H interleaved camera RGB uint16 at RCam 7.1's resolve output levels
+    // merged image of rect A (the raw view): W x H interleaved camera RGB uint16 (Options::grid_scale S: S x the raw
+    // view in each dimension) at RCam 7.1's resolve output levels
     // (black = 1024, white = 16383 for every channel: immediates of the MfmResolve wrapper, read from the library),
     // no white balance (final gains = 1 / AWB gains undo the merge's white balance). In RCam's Run result this is the
     // rect-A corner (at offset (rect A - rect B origin)) of a rect-B-sized buffer that is 0 elsewhere.

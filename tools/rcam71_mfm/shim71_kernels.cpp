@@ -57,7 +57,7 @@ void accum_row(const void *p0, size_t n, const uint8_t *alu, const uint8_t *dil,
 void merge_row(const void *p0, size_t n, const uint8_t *alu, const uint16_t *raw, const uint32_t *cov, const uint8_t *dil,
                const uint16_t *flow, const float *tcx, const float *tcy, uint16_t *acc, int y) {
     const shimk71::Sb71MergeP p = cvt<shimk71::Sb71MergeP>(p0, n);
-    for (int x = 0; x < p.W; ++x) shimk71::sb71_k_merge(p, alu, raw, cov, dil, flow, tcx, tcy, acc, metal::uint2(x, y));
+    for (int x = 0; x < p.OW; ++x) shimk71::sb71_k_merge(p, alu, raw, cov, dil, flow, tcx, tcy, acc, metal::uint2(x, y));
 }
 void norm_row(const void *p0, size_t n, const uint8_t *alu, const uint8_t *accum, const float *tcx, const float *tcy,
               const uint16_t *acc, uint16_t *out, int y) {

@@ -79,6 +79,10 @@ struct Options {
     int hot_pixels = 0;               // Settings "Hot Pixels": 0 RCam's, 1 off, 2 gentle (sr71::Options::gentle_hot_pixels)
     int align_tile = 0;               // Settings "Alignment Tile" (MFM merge only; mfm71::Options::align_tile)
     float merge_snr_scale = 1.0f;     // Settings "Merge Sharpness" (MFM merge only; mfm71::Options::snr_scale)
+    int merge_grid_scale = 1;         // app Night Sight 48 MP: 2 = the MFM merge on a 2x output grid (mfm71::Options::
+                                      // grid_scale; NOT RCam's phone merge); the Wiener merge (< 6 frames) stays 1x
+    float merge_grid_kw_g = 1.0f;     // 2x grid kernel widths (mfm71::Options::grid_kernel_width_g / _rb; 1 = RCam's)
+    float merge_grid_kw_rb = 1.0f;
     float nr_luma = 1.0f, nr_chroma = 1.0f;   // Settings "Noise Reduction" (f71::NightShot71::nr_luma / nr_chroma)
     // the app's frames: if EVERY frame fails RCam's TET-mismatch check against requested_exposure_ms / requested_gain
     // (the iPhone did not deliver what was requested), the requested values are dropped (the frames' own are used)

@@ -1474,6 +1474,12 @@ static float LowLightMergeSNRScale() {
     return (s == 2.0f || s == 4.0f) ? s : 1.0f;
 }
 
+// Settings > Night Sight > 48MP: Smooth Edges (NOT RCam; GCam 7.1 pipeline at 48MP only): the 2x-grid SABRE merge
+// with wider kernels (green x2, red / blue x3) instead of GCam's 1x kernels, which stair-step edges on the 2x grid
+static bool LowLight48SmoothEdges() {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"lowlight_48mp_smooth_edges"];
+}
+
 // Settings > Night Sight > Hot Pixels (NOT RCam): 0 = GCam, 1 = off, 2 = gentle
 static int LowLightHotPixels() {
     const NSInteger h = [NSUserDefaults.standardUserDefaults integerForKey:@"lowlight_hot_pixels"];
@@ -1901,6 +1907,7 @@ static bool AstroStart() {
                           dngPaths:(NSArray<NSString *> *)dngPaths
                             toPath:(NSString *)outPath
                           jpegPath:(NSString *)jpegPath
+                         gridScale:(NSInteger)gridScale
                           progress:(void (^)(NSString *, float))progress
                       previewImage:(UIImage * _Nullable * _Nullable)previewOut {
     std::lock_guard<std::mutex> lk(g_ns_mu);
@@ -1932,6 +1939,13 @@ static bool AstroStart() {
         o71.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
         o71.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
         o71.software = "FuzeFrame Night Sight (GCam 7.1.015 Night Sight replica: frame selection, AWB, hot pixels, SABRE merge, finishing)";
+        o71.grid_scale = gridScale >= 2 ? 2 : 1;   // the 12MP | 48MP pill: 48MP = the SABRE merge on a 2x grid
+        if (o71.grid_scale > 1 && LowLight48SmoothEdges()) {
+            o71.grid_kernel_width_g = 2.0f;    // Settings > Night Sight > 48MP: Smooth Edges
+            o71.grid_kernel_width_rb = 3.0f;
+        }
+        if (o71.grid_scale > 1)
+            o71.software = "FuzeFrame Night Sight 48MP (GCam 7.1.015 Night Sight replica; SABRE merge on a 2x grid with GCam's non-Android shader)";
         if (progress) {
             o71.progress = [progress](const std::string &stage, float f) {
                 @autoreleasepool {

@@ -131,6 +131,9 @@ ns71chain::Options chain_options(const LowLight71Options& opt, LowLightResult& r
     co.hot_pixels = opt.hot_pixels;
     co.align_tile = opt.align_tile;
     co.merge_snr_scale = opt.merge_snr_scale;
+    co.merge_grid_scale = opt.grid_scale;
+    co.merge_grid_kw_g = opt.grid_kernel_width_g;
+    co.merge_grid_kw_rb = opt.grid_kernel_width_rb;
     co.nr_luma = opt.nr_luma;
     co.nr_chroma = opt.nr_chroma;
     co.requested_fallback = true;
@@ -338,6 +341,10 @@ bool outputs(ns71chain::Result& R, const ns71chain::Frame& base, const std::stri
                   res.frames_merged, res.base, (double)res.awb_gains[0], (double)res.awb_gains[3], res.hot_pixels,
                   R.merge_method == 2 ? "SABRE" : "Wiener (< 6 frames)", kind);
     res.note = b;
+    if (R.merge_method == 2 && R.merge.W > base.width)
+        res.note += "; 2x grid " + std::to_string(R.merge.W) + "x" + std::to_string(R.merge.H) + " (non-Android SABRE shader)";
+    else if (opt.grid_scale > 1)
+        res.note += "; 2x grid not available (Wiener merge, < 6 frames): 1x";
     if (R.merged_with_mfm_forced) res.note += "; GCam would average (method 1): SABRE instead";
     if (!R.note.empty() && R.note.find("TET") != std::string::npos) res.note += "; TET check dropped (frames differ from the request)";
     logf(res, "[time] select %.0f ms, awb %.0f ms, merge %.0f ms, finishing %.0f ms", R.ms_select, R.ms_awb, R.ms_merge,
@@ -462,6 +469,10 @@ bool LowLight71Stream::begin_frames(std::vector<mfm84::RawFrame>& frames, const 
     Impl& I = *d;
     I = Impl();
     I.opt = opt;
+    if (I.opt.grid_scale != 1) {   // the streaming merge is 1x (memory: hundreds of frames, float accumulators)
+        I.opt.grid_scale = 1;
+        logf(res, "[merge] 2x grid: Astrophotography merges at 1x");
+    }
     const int prefix_n = (int)frames.size();
     if (planned_total < prefix_n) planned_total = prefix_n;
     I.planned_total = planned_total;

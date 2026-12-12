@@ -49,6 +49,12 @@ void par_rows(int n, int threads, const std::function<void(int)> &body) {
 
 // app: the library (by path, no built-in locations) and the GPU model tables (Resources/rcam84/mfm84_alu.bin)
 bool prepare(const Options &opt, std::string &err) {
+    if (!(opt.view_zoom >= 1.0f && opt.view_zoom <= 8.0f)) { err = "view_zoom out of range [1, 8]"; return false; }
+    if (opt.view_zoom != 1.0f && !opt.non_android) { err = "view_zoom needs the non-Android merge shader"; return false; }
+    if (opt.grid_scale != 1 && opt.grid_scale != 2) { err = "grid_scale must be 1 or 2"; return false; }
+    if (opt.grid_scale != 1 && (opt.view_zoom != 1.0f || opt.zoom != 1.0)) { err = "grid_scale 2 needs view_zoom 1 and zoom 1"; return false; }
+    if (!(opt.grid_kernel_width_g >= 1.0f && opt.grid_kernel_width_g <= 4.0f && opt.grid_kernel_width_rb >= 1.0f &&
+          opt.grid_kernel_width_rb <= 4.0f)) { err = "grid kernel widths out of range [1, 4]"; return false; }
     if (LIB.bytes.empty()) {
         const std::string lp = opt.lib_path.empty() ? find_library() : opt.lib_path;
         if (lp.empty() || !LIB.load(lp)) { err = "cannot read libgcastartup.so 7.1.015 (" + lp + ")"; return false; }
@@ -134,10 +140,12 @@ struct Core {
     int TH = 0;
     Shot71 s;
     int W = 0, H = 0, GW = 0, GH = 0, bayer = 2;
+    int OW = 0, OH = 0;             // merge output grid (Options::grid_scale x the raw view; = W x H otherwise)
     bool rggb = false;
     float rts[4], gts[4], b25[4], b15[4], nsb[4];
+    float kprec[3] = {1.0f, 1.0f, 1.0f};   // merge kernel inverse covariance x this per output channel (app, 2x grid)
     float fr2016 = 0;
-    std::vector<uint16_t> acc;      // merge accumulators (W x H): rgb + weight r (RGBA16F), weights g b (RG16F), fp16 bits
+    std::vector<uint16_t> acc;      // merge accumulators (OW x OH): rgb + weight r (RGBA16F), weights g b (RG16F), fp16 bits
     std::vector<uint8_t> accum;     // accumulated mask (GW x GH, unorm8)
     gpu::Tex baseref, unb, lut;
     float ref_noise_s = 0, ref_noise_o = 0;
@@ -147,8 +155,10 @@ struct Core {
     // GPU path (Options::device): the same passes as Mfm71Kernels.metal dispatches over device buffers
     MfmDevice71 *dev = nullptr;
     struct Bufs {
-        Buf71 alu, tcx, tcy, tgx, tgy, raw, guide, cov, baseref, rej, dil, accum, acc, flow, lut, unb, norm;
+        Buf71 alu, tcx, tcy, tgx, tgy, raw, guide, cov, baseref, rej, dil, accum, acc, flow, lut, unb, norm, mzx, mzy;
     } g;
+    // merge pass texture coordinates (non-Android: zoomed by mvp_matrix_tex; else = frag_tc), per column / row
+    std::vector<float> mzx, mzy;
     int uw = 0, uh = 0;
     std::string gpu_note;           // why the CPU emulation runs although a device was given
 
@@ -159,20 +169,20 @@ struct Core {
     void gpu_release() {
         if (!dev) return;
         for (Buf71 *b : {&g.alu, &g.tcx, &g.tcy, &g.tgx, &g.tgy, &g.raw, &g.guide, &g.cov, &g.baseref, &g.rej, &g.dil, &g.accum,
-                         &g.acc, &g.flow, &g.lut, &g.unb, &g.norm})
+                         &g.acc, &g.flow, &g.lut, &g.unb, &g.norm, &g.mzx, &g.mzy})
             if (*b) dev->release(*b);
     }
     uint16_t *accp() { return dev ? (uint16_t *)g.acc.cpu : acc.data(); }
     // device buffers of the whole merge; false (CPU emulation, gpu_note says why) when they cannot be allocated
     bool gpu_init(MfmDevice71 &d) {
         dev = &d;
-        const size_t WH = (size_t)W * H, G = (size_t)GW * GH;
+        const size_t WH = (size_t)W * H, OWH = (size_t)OW * OH, G = (size_t)GW * GH;
         auto A = [&](Buf71 &b, size_t n) { b = dev->alloc(n); return (bool)b; };
-        const bool ok = A(g.alu, gpu::ALU.blob.size()) && A(g.tcx, (size_t)W * 4) && A(g.tcy, (size_t)H * 4) &&
+        const bool ok = A(g.alu, gpu::ALU.blob.size()) && A(g.tcx, (size_t)OW * 4) && A(g.tcy, (size_t)OH * 4) &&
                         A(g.tgx, (size_t)GW * 4) && A(g.tgy, (size_t)GH * 4) && A(g.raw, WH * 2) && A(g.guide, G * 8) &&
                         A(g.cov, G * 4) && A(g.baseref, G * 8) && A(g.rej, G) && A(g.dil, G) && A(g.accum, G) &&
-                        A(g.acc, WH * 12) && A(g.flow, std::max<size_t>(16, (size_t)s.layout.tw * s.layout.th) * 8) &&
-                        A(g.lut, 10 * 4 * 4);
+                        A(g.acc, OWH * 12) && A(g.flow, std::max<size_t>(16, (size_t)s.layout.tw * s.layout.th) * 8) &&
+                        A(g.lut, 10 * 4 * 4) && A(g.mzx, (size_t)OW * 4) && A(g.mzy, (size_t)OH * 4);
         if (!ok) {
             gpu_note = std::string("CPU emulation (") + d.name() + ": out of GPU memory)";
             gpu_release();
@@ -181,12 +191,15 @@ struct Core {
         }
         std::memcpy(g.alu.cpu, gpu::ALU.blob.data(), gpu::ALU.blob.size());
         float *t;
-        t = (float *)g.tcx.cpu; for (int x = 0; x < W; ++x) t[x] = gpu::frag_tc(x, W);
-        t = (float *)g.tcy.cpu; for (int y = 0; y < H; ++y) t[y] = gpu::frag_tc(y, H);
+        t = (float *)g.tcx.cpu; for (int x = 0; x < OW; ++x) t[x] = gpu::frag_tc(x, OW);   // normalise (output grid)
+        t = (float *)g.tcy.cpu; for (int y = 0; y < OH; ++y) t[y] = gpu::frag_tc(y, OH);
         t = (float *)g.tgx.cpu; for (int x = 0; x < GW; ++x) t[x] = gpu::frag_tc(x, GW);
         t = (float *)g.tgy.cpu; for (int y = 0; y < GH; ++y) t[y] = gpu::frag_tc(y, GH);
+        std::memcpy(g.mzx.cpu, mzx.data(), (size_t)OW * 4);
+        std::memcpy(g.mzy.cpu, mzy.data(), (size_t)OH * 4);
         std::memset(g.accum.cpu, 0, G);
-        std::memset(g.acc.cpu, 0, WH * 12);
+        std::memset(g.acc.cpu, 0, OWH * 12);
+        (void)WH;
         return true;
     }
 
@@ -194,6 +207,22 @@ struct Core {
         opt = &o;
         TH = o.threads;
         W = s.W; H = s.H; GW = s.GW; GH = s.GH; bayer = s.bayer;
+        const int S = o.grid_scale;
+        OW = S * W; OH = S * H;
+        mzx.resize((size_t)OW); mzy.resize((size_t)OH);
+        if (S > 1) {
+            // output tile q (W x H): RCam's merge shader with M = diag(1/S, 1/S, 1, 1), translation (q + 0.5) / S - 0.5
+            // (S = 2: m = 0.5, t = -0.25 / +0.25, all exact), at the tile's own fragment coordinate
+            const float m = 1.0f / (float)S;
+            for (int x = 0; x < OW; ++x)
+                mzx[x] = s71::zoom_tc(gpu::frag_tc(x % W, W), m, ((float)(x / W) + 0.5f) / (float)S - 0.5f);
+            for (int y = 0; y < OH; ++y)
+                mzy[y] = s71::zoom_tc(gpu::frag_tc(y % H, H), m, ((float)(y / H) + 0.5f) / (float)S - 0.5f);
+        } else {
+            const float vz = o.non_android ? 1.0f / o.view_zoom : 1.0f;
+            for (int x = 0; x < W; ++x) mzx[x] = o.non_android ? s71::zoom_tc(gpu::frag_tc(x, W), vz) : gpu::frag_tc(x, W);
+            for (int y = 0; y < H; ++y) mzy[y] = o.non_android ? s71::zoom_tc(gpu::frag_tc(y, H), vz) : gpu::frag_tc(y, H);
+        }
         const float fW = (float)W, fH = (float)H;
         const float r4[4] = {fW, fH, 1.0f / fW, 1.0f / fH};                                    // raw view
         const float g4[4] = {(float)GW, (float)GH, 1.0f / (float)GW, 1.0f / (float)GH};        // half res
@@ -202,13 +231,18 @@ struct Core {
         const float n4[4] = {9.0f / 10.0f, 0.0f / 1.0f, 0.5f / 10.0f, 0.5f / 1.0f};
         for (int i = 0; i < 4; ++i) { rts[i] = r4[i]; gts[i] = g4[i]; b25[i] = a25[i]; b15[i] = a15[i]; nsb[i] = n4[i]; }
         rggb = bayer == 1;
+        if (S > 1) {   // app: Options::grid_kernel_width_* (1 = RCam's kernels)
+            const float wg = o.grid_kernel_width_g, wrb = o.grid_kernel_width_rb;
+            kprec[1] = 1.0f / (wg * wg);
+            kprec[0] = kprec[2] = 1.0f / (wrb * wrb);
+        }
         dev = nullptr;
         if (o.device) {
             if (!gpu::ALU.ok) gpu_note = "CPU emulation (GPU model tables not loaded)";
             else if (s71::V().guide_rgbvar || s71::V().dilate_div || s71::V().merge_acc) gpu_note = "CPU emulation (SABRE71_VARIANTS)";
             else gpu_init(*o.device);
         }
-        if (!dev) acc.assign((size_t)W * H * 6, 0);
+        if (!dev) acc.assign((size_t)OW * OH * 6, 0);
         accum.assign((size_t)GW * GH, 0);
         fr2016 = LIB.f32(va71::kFlowRef) / (float)GW;
     }
@@ -336,25 +370,26 @@ struct Core {
                 res.dilated[k] = std::move(dl);
             }
         }
-        // merge accumulation (W x H, raw grid)
+        // merge accumulation (OW x OH: the raw grid, or Options::grid_scale x it)
         s71::MergeP mp;
         for (int i = 0; i < 4; ++i) { mp.ts[i] = rts[i]; mp.gains[i] = s.gains[k][i]; mp.blt[i] = s.blt[k][i]; mp.fso[i] = s.fso[k][i]; mp.border[i] = b15[i]; }
         mp.cov_rg[0] = s.p[8]; mp.cov_rg[1] = s.p[9] - s.p[8]; mp.cov_rg[2] = s.p[10]; mp.cov_rg[3] = s.p[11] - s.p[10];
         mp.cov_b[0] = s.p[12]; mp.cov_b[1] = s.p[13] - s.p[12];
         mp.frame_w = k ? 1.0f : 0.0f;
         mp.rggb = rggb;
-        par_rows(H, TH, [&](int y) {
-            const float tcy = gpu::frag_tc(y, H);
-            for (int x = 0; x < W; ++x) {
+        for (int c = 0; c < 3; ++c) mp.kprec[c] = kprec[c];
+        par_rows(OH, TH, [&](int y) {
+            const float tcy = mzy[y];
+            for (int x = 0; x < OW; ++x) {
                 float col[3], wts[3];
-                s71::merge_pixel(rt, cov, k ? &dil : nullptr, flowk, mp, gpu::frag_tc(x, W), tcy, col, wts);
-                uint16_t *A = &acc[((size_t)y * W + x) * 6];
+                s71::merge_pixel(rt, cov, k ? &dil : nullptr, flowk, mp, mzx[x], tcy, col, wts);
+                uint16_t *A = &acc[((size_t)y * OW + x) * 6];
                 const float src[6] = {col[0], col[1], col[2], wts[0], wts[1], wts[2]};
                 for (int i = 0; i < 6; ++i) A[i] = gpu::f2h(s71::blend_add16(gpu::h2f(A[i]), src[i]), true);
             }
         });
         if (!opt->dump_dir.empty() && std::getenv("SABRE71_DUMP_MERGE"))   // accumulators after each frame (diagnosis)
-            npy_save(opt->dump_dir + "/mergeacc_f" + std::to_string(k) + ".npy", "<f2", {(size_t)H, (size_t)W, 6}, acc.data(), acc.size() * 2);
+            npy_save(opt->dump_dir + "/mergeacc_f" + std::to_string(k) + ".npy", "<f2", {(size_t)OH, (size_t)OW, 6}, acc.data(), acc.size() * 2);
         if (opt->verbose) std::printf("frame %d done (%.0f ms)\n", k, now_ms() - tg);
         return true;
     }
@@ -417,8 +452,9 @@ struct Core {
         mp.cov_b[0] = s.p[12]; mp.cov_b[1] = s.p[13] - s.p[12];
         mp.frame_w = k ? 1.0f : 0.0f;
         mp.W = W; mp.H = H; mp.GW = GW; mp.GH = GH; mp.tw = flowk.w; mp.th = flowk.h; mp.rggb = rggb ? 1 : 0;
-        mp.y0 = 0; mp.rows = H;
-        dev->merge(mp, g.alu, g.raw, g.cov, g.dil, g.flow, g.tcx, g.tcy, g.acc);
+        mp.y0 = 0; mp.rows = OH; mp.OW = OW;
+        for (int c = 0; c < 3; ++c) mp.kprec[c] = kprec[c];
+        dev->merge(mp, g.alu, g.raw, g.cov, g.dil, g.flow, g.mzx, g.mzy, g.acc);
         dev->commit();
         std::string why;
         if (!dev->wait(&why)) { err = std::string("GPU (") + dev->name() + "): " + why; return false; }
@@ -447,14 +483,14 @@ struct Core {
             }
         }
         if (!opt->dump_dir.empty() && std::getenv("SABRE71_DUMP_MERGE"))
-            npy_save(opt->dump_dir + "/mergeacc_f" + std::to_string(k) + ".npy", "<f2", {(size_t)H, (size_t)W, 6}, g.acc.cpu, (size_t)W * H * 12);
+            npy_save(opt->dump_dir + "/mergeacc_f" + std::to_string(k) + ".npy", "<f2", {(size_t)OH, (size_t)OW, 6}, g.acc.cpu, (size_t)OW * OH * 12);
         if (opt->verbose) std::printf("frame %d done on the GPU (%.0f ms)\n", k, now_ms() - tg);
         return true;
     }
 
     // app (streaming merge only): the fp16 accumulators added to a float accumulator and restarted (see StreamMerge71)
     void fold_acc() {
-        const size_t n = (size_t)W * H * 6;
+        const size_t n = (size_t)OW * OH * 6;
         uint16_t *a = accp();
         if (host_acc.empty()) host_acc.assign(n, 0.0f);
         for (size_t i = 0; i < n; ++i) host_acc[i] += gpu::h2f(a[i]);
@@ -469,9 +505,9 @@ struct Core {
         }
         if (!opt->dump_dir.empty() && !opt->dump_lite && !fold) {
             const uint16_t *ap = accp();
-            std::vector<float> a32((size_t)W * H * 6);
+            std::vector<float> a32((size_t)OW * OH * 6);
             for (size_t i = 0; i < a32.size(); ++i) a32[i] = gpu::h2f(ap[i]);
-            npy_save(opt->dump_dir + "/merge_acc_f32.npy", "<f4", {(size_t)H, (size_t)W, 6}, a32.data(), a32.size() * 4);
+            npy_save(opt->dump_dir + "/merge_acc_f32.npy", "<f4", {(size_t)OH, (size_t)OW, 6}, a32.data(), a32.size() * 4);
         }
         // ---------------------------------------------------------------- normalise (dehomogenise)
         // alpha copied to an R16F texture (exact), then (1 / max(w, 1e-7), alpha) blended multiplicatively onto the colour
@@ -483,11 +519,11 @@ struct Core {
         std::vector<uint16_t> norm;
         const uint16_t *normp = nullptr;
         if (dev && !fold) {   // normalise on the device (folded: the float sums are on the host, normalised below)
-            g.norm = dev->alloc((size_t)W * H * 8);
+            g.norm = dev->alloc((size_t)OW * OH * 8);
             if (g.norm) {
                 Sb71NormP np;
                 std::memset(&np, 0, sizeof np);
-                np.a_scale = a_scale; np.a_bias = a_bias; np.W = W; np.GW = GW; np.GH = GH; np.y0 = 0; np.rows = H;
+                np.a_scale = a_scale; np.a_bias = a_bias; np.W = OW; np.GW = GW; np.GH = GH; np.y0 = 0; np.rows = OH;
                 dev->norm(np, g.alu, g.accum, g.tcx, g.tcy, g.acc, g.norm);
                 dev->commit();
                 std::string why;
@@ -497,23 +533,23 @@ struct Core {
         }
         const uint16_t *acc16 = accp();
         if (!normp) {
-        norm.resize((size_t)W * H * 4);
-        par_rows(H, TH, [&](int y) {
-            const float tcy = gpu::frag_tc(y, H);
-            for (int x = 0; x < W; ++x) {
-                const float tcx = gpu::frag_tc(x, W);
+        norm.resize((size_t)OW * OH * 4);
+        par_rows(OH, TH, [&](int y) {
+            const float tcy = gpu::frag_tc(y, OH);
+            for (int x = 0; x < OW; ++x) {
+                const float tcx = gpu::frag_tc(x, OW);
                 float A[6];
                 if (!fold) {
-                    const uint16_t *A16 = &acc16[((size_t)y * W + x) * 6];
+                    const uint16_t *A16 = &acc16[((size_t)y * OW + x) * 6];
                     for (int i = 0; i < 6; ++i) A[i] = gpu::h2f(A16[i]);
                 } else {   // app: the float sums of the folded accumulators (NOT RCam; only past StreamMerge71's group)
-                    const float *Af = &host_acc[((size_t)y * W + x) * 6];
+                    const float *Af = &host_acc[((size_t)y * OW + x) * 6];
                     for (int i = 0; i < 6; ++i) A[i] = Af[i];
                 }
                 float al[4];
                 gpu::sample_linear(acctex, tcx, tcy, al);
                 const float alpha = al[0] * a_scale + a_bias;
-                uint16_t *o = &norm[((size_t)y * W + x) * 4];
+                uint16_t *o = &norm[((size_t)y * OW + x) * 4];
                 for (int c = 0; c < 3; ++c) {
                     const float inv = gpu::h2f(gpu::f2h(gpu::g_rcp(std::max(A[3 + c], 0.0000001f)), true));
                     o[c] = gpu::f2h(A[c] * inv, true);
@@ -537,7 +573,7 @@ struct Core {
             res.gpu_info = gpu_note;
         }
         res.t_gpu = now_ms() - tg;
-        if (!opt->dump_dir.empty() && !opt->dump_lite) npy_save(opt->dump_dir + "/norm_f16.npy", "<u2", {(size_t)H, (size_t)W, 4}, normp, (size_t)W * H * 8);
+        if (!opt->dump_dir.empty() && !opt->dump_lite) npy_save(opt->dump_dir + "/norm_f16.npy", "<u2", {(size_t)OH, (size_t)OW, 4}, normp, (size_t)OW * OH * 8);
         // ---------------------------------------------------------------- resolve + merge-count map (CPU Halide in RCam)
         double tr = now_ms();
         rcam71::ResolveTuning71 rt;
@@ -560,20 +596,20 @@ struct Core {
                          rp.safe_gain, rp.shot_noise[0], rp.shot_noise[1], rp.shot_noise[2], rp.shot_noise[3], rp.read_noise[0],
                          rp.read_noise[1], rp.read_noise[2], rp.read_noise[3], rp.final_gains[0], rp.final_gains[1],
                          rp.final_gains[2], rp.black, rp.white);
-        res.rgb.assign((size_t)W * H * 3, 0);
-        rcam71::resolve71(normp, W, H, (ptrdiff_t)W * 4, rp, res.rgb.data(), 3, (ptrdiff_t)W * 3, 1, TH);
-        const int MCW = W / 4, MCH = H / 4;
+        res.rgb.assign((size_t)OW * OH * 3, 0);
+        rcam71::resolve71(normp, OW, OH, (ptrdiff_t)OW * 4, rp, res.rgb.data(), 3, (ptrdiff_t)OW * 3, 1, TH);
+        const int MCW = OW / 4, MCH = OH / 4;
         res.merge_count.assign((size_t)MCW * MCH, 0);
-        rcam71::merge_count71(normp, W, H, res.merge_count.data(), MCW, MCH);
+        rcam71::merge_count71(normp, OW, OH, res.merge_count.data(), MCW, MCH);
         if (dev && g.norm) dev->release(g.norm);
         std::vector<uint16_t>().swap(norm);
         res.t_resolve = now_ms() - tr;
         if (!opt->dump_dir.empty()) {
-            npy_save(opt->dump_dir + "/rgb_u16.npy", "<u2", {(size_t)H, (size_t)W, 3}, res.rgb.data(), res.rgb.size() * 2);
+            npy_save(opt->dump_dir + "/rgb_u16.npy", "<u2", {(size_t)OH, (size_t)OW, 3}, res.rgb.data(), res.rgb.size() * 2);
             npy_save(opt->dump_dir + "/merge_count_u16.npy", "<u2", {(size_t)MCH, (size_t)MCW}, res.merge_count.data(), res.merge_count.size() * 2);
         }
         // ---------------------------------------------------------------- result
-        res.W = W; res.H = H; res.MCW = MCW; res.MCH = MCH; res.GW = GW; res.GH = GH;
+        res.W = OW; res.H = OH; res.MCW = MCW; res.MCH = MCH; res.GW = GW; res.GH = GH;
         res.black = rp.black; res.white = rp.white;
         for (int i = 0; i < 4; ++i) { res.rectA[i] = s.rectA[i]; res.rectB[i] = s.rectB[i]; res.wb[i] = s.wb[i]; }
         res.msl = s.msl; res.snr = s.snr; res.frames = NF; res.force_rgb = s.force_rgb; res.align_tile = s.align_tile; res.merge_tile = s.merge_tile;
@@ -705,6 +741,7 @@ bool StreamMerge71::begin(const Frame &f, int planned_frames, int min_iso, const
     I.opt.dump_dir.clear();
     if (!f.raw) { err = "no base frame"; return false; }
     if (planned_frames < 2) { err = "planned frames < 2"; return false; }
+    if (opt.grid_scale != 1) { err = "grid_scale 2: batch merge only"; return false; }
     if (!prepare(I.opt, err)) return false;
     I.SW = f.width; I.SH = f.height; I.bayer = f.bayer;
     if (I.bayer != 1 && I.bayer != 2) { err = "7.1 SABRE supports only RGGB / BGGR mosaics (bayer " + std::to_string(I.bayer) + ")"; return false; }

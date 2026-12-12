@@ -78,15 +78,15 @@ kernel void sb71_k_accum(constant Sb71AccumP &p [[buffer(0)]], device const ucha
     accum[i] = (uchar)sb71_accum_pixel(alu, p, dil, tcx[gid.x], tcy[gid.y], (uint)accum[i]);
 }
 
-// one frame into the six fp16 accumulators of raw rows [y0, y0 + rows)
+// one frame into the six fp16 accumulators of output rows [y0, y0 + rows) (OW wide: the raw grid or grid_scale x it)
 kernel void sb71_k_merge(constant Sb71MergeP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
                          device const ushort *raw [[buffer(2)]], device const uint *cov [[buffer(3)]],
                          device const uchar *dil [[buffer(4)]], device const ushort *flow [[buffer(5)]],
                          device const float *tcx [[buffer(6)]], device const float *tcy [[buffer(7)]],
                          device ushort *acc [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
-    if ((int)gid.x >= p.W || (int)gid.y >= p.rows) return;
+    if ((int)gid.x >= p.OW || (int)gid.y >= p.rows) return;
     const int y = p.y0 + (int)gid.y;
-    const sb84_i64 i = ((sb84_i64)y * p.W + gid.x) * 6;
+    const sb84_i64 i = ((sb84_i64)y * p.OW + gid.x) * 6;
     uint a6[6];
     for (int c = 0; c < 6; ++c) a6[c] = (uint)acc[i + c];
     sb71_merge_pixel(alu, p, raw, cov, dil, flow, tcx[gid.x], tcy[y], a6);

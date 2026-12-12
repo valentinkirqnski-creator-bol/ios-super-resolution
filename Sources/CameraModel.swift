@@ -1158,6 +1158,12 @@ final class CameraModel: NSObject, ObservableObject {
     }() {
         didSet { UserDefaults.standard.set(lowLightMergeSNRScale, forKey: "lowlight_merge_snr_scale") }
     }
+    /// Night Sight at 48MP with the GCam 7.1 pipeline (Settings > Night Sight > "48MP: Smooth Edges", key
+    /// "lowlight_48mp_smooth_edges", default off = GCam's merge kernels; NOT RCam): the bridge widens the 2x-grid
+    /// merge kernels (green x2, red / blue x3) so edges do not stair-step.
+    @Published var lowLight48SmoothEdges: Bool = UserDefaults.standard.bool(forKey: "lowlight_48mp_smooth_edges") {
+        didSet { UserDefaults.standard.set(lowLight48SmoothEdges, forKey: "lowlight_48mp_smooth_edges") }
+    }
     /// Hot-pixel removal of Night Sight / Astrophotography (Settings > Night Sight > "Hot Pixels", key
     /// "lowlight_hot_pixels", default 0; NOT RCam): 0 = GCam's, 1 = off, 2 = gentle (only pixels flagged in every one
     /// of the first frames).
@@ -4131,8 +4137,10 @@ extension CameraModel {
             DispatchQueue.main.async { self?.progress = 0.15 + frac * 0.85 }
         }
         var preview: UIImage?
+        // 48MP: GCam 7.1's SABRE merge on a 2x output grid (GCam 7.1 pipeline only; 8.4 / < 6 frames / astro: 12MP)
+        let gridScale = outputResolutionMode == .super48mp ? 2 : 1
         let ok = SRBridge.processLowLightRawFrames(rawFrames, dngPaths: dngPaths, toPath: outURL.path,
-                                                     jpegPath: jpgURL.path, progress: progressBlock,
+                                                     jpegPath: jpgURL.path, gridScale: gridScale, progress: progressBlock,
                                                      previewImage: &preview)
         let note = SRBridge.lowLightLastNote()
         CrashLog.breadcrumb("Night Sight: " + note + "\n" + SRBridge.lowLightLastLog())

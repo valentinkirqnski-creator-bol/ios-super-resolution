@@ -171,8 +171,15 @@ inline void fixcoord(float u, int n, int &i0, float &fr) {
     fr = (float)(q & ((1 << S.sub_bits) - 1)) / sc;
 }
 
+// nearest texel of u: the texture unit floors the EXACT product u * size (not its fp32 rounding; found on the 7.1
+// non-Android 2x merge, a flow coordinate 3.7e-6 tile below a boundary whose fp32 product rounds up onto it).
+// fl(u * n) can only round up across an integer, so k - 1 when the exact u * n - k (fma) is negative.
+inline int floor_exact_mul(float u, int n) {
+    const float k = std::floor(u * (float)n);
+    return (int)k - (std::fma(u, (float)n, -k) < 0.0f ? 1 : 0);
+}
 inline void sample_nearest(const Tex &t, float u, float v, float *out) {
-    int x = (int)std::floor(u * (float)t.w), y = (int)std::floor(v * (float)t.h);
+    int x = floor_exact_mul(u, t.w), y = floor_exact_mul(v, t.h);
     const float *p = t.px(x, y);
     for (int k = 0; k < t.c; ++k) out[k] = p[k];
 }

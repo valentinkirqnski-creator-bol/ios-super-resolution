@@ -1308,17 +1308,19 @@ struct Sb71MergeP {
     int W, H, GW, GH, tw, th;
     int rggb;
     int y0, rows;             // band of output rows
+    int OW;                   // output grid width (mfm71 Options::grid_scale x W; = W otherwise)
+    float kprec[3];           // app: kernel inverse covariance x this for output channel R, G, B (1 = RCam, exact)
 };
 struct Sb71NormP {
     float a_scale, a_bias;
-    int W, GW, GH;
+    int W, )SB71",
+R"SB71(GW, GH;
     int y0, rows;
 };
 
 // ------------------------------------------------------------------ texel access
 // the raw view as the R16UI texture: integer texel value (as float), clamp to edge
-inline float sb71)SB71",
-R"SB71(_raw(SB84_DEV const sb84_u16 *raw, int W, int H, int x, int y) {
+inline float sb71_raw(SB84_DEV const sb84_u16 *raw, int W, int H, int x, int y) {
     return (float)raw[(sb84_i64)sb84_clampi(y, 0, H - 1) * W + sb84_clampi(x, 0, W - 1)];
 }
 // textureGather of the raw view: (x0,y1), (x1,y1), (x1,y0), (x0,y0)
@@ -1487,11 +1489,19 @@ inline void sb71_baseref_pixel(sb84_alu_t alu, Sb71BaseRefP P, SB84_DEV const sb
 }
 
 // ------------------------------------------------------------------ rejection (passes71.h rejection_pixel) -> R8 code
+
+// nearest texel of u for the flow texture (gpu71.h floor_exact_mul): floor of the EXACT product u * n, clamped
+inline int sb71_nearest_index(float u, int n) {
+    const float k = sb84_floor(u * (float)n);
+    const int i = (int)k - (sb84_fma(u, (float)n, -k) < 0.0f ? 1 : 0);
+    return sb84_clampi(i, 0, n - 1);
+}
+
 inline sb84_u32 sb71_reject_pixel(sb84_alu_t alu, Sb71RejectP P, SB84_DEV const sb84_u16 *baseref, SB84_DEV const sb84_u16 *alt,
                                   SB84_DEV const sb84_u16 *flow, SB84_DEV const sb84_u8 *unb, SB84_DEV const float *lut,
                                   float tcx, float tcy) {
-    const int fxi = sb84_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fyi = sb84_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
+    const int fxi = sb71_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
+    const int fyi = sb71_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
     const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
     const float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]), fl2 = sb84_h2f(flow[fo + 2]);
     float wu = tcx + fl0, wv = tcy + fl1;
@@ -1531,15 +1541,15 @@ inline sb84_u32 sb71_reject_pixel(sb84_alu_t alu, Sb71RejectP P, SB84_DEV const 
     return sb84_to_unorm8(1.0f - weight);
 }
 
-// ------------------------------------------------------------------ dilate (passes71.h dilate_pixel) -> R8 code
+// ------------------------------------------------------------------ dilate (passes71.h dil)SB71",
+R"SB71(ate_pixel) -> R8 code
 inline sb84_u32 sb71_dilate_pixel(sb84_alu_t alu, Sb71DilateP P, SB84_DEV const sb84_u8 *rej, float tcx, float tcy) {
     float r = 0.0f, g[4];
     sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(-1.5f, P.ts[2], tcx), sb84_mad(-1.5f, P.ts[3], tcy), g);
     r = r + (((g[0] + g[1]) + g[2]) + g[3]);
     sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(0.5f, P.ts[2], tcx), sb84_mad(-1.5f, P.ts[3], tcy), g);
     r = r + (((g[0] + g[1]) + g[2]) + g[3]);
-    sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(1.5f, P.ts[2])SB71",
-R"SB71(, tcx), sb84_mad(-1.5f, P.ts[3], tcy), g);
+    sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(1.5f, P.ts[2], tcx), sb84_mad(-1.5f, P.ts[3], tcy), g);
     r = r + g[2]; r = r + g[1];
     sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(-1.5f, P.ts[2], tcx), sb84_mad(0.5f, P.ts[3], tcy), g);
     r = r + (((g[0] + g[1]) + g[2]) + g[3]);
@@ -1575,8 +1585,8 @@ inline float sb71_kernel_weight(sb84_alu_t alu, float ox, float oy, float cx, fl
 inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u16 *raw, SB84_DEV const sb84_u32 *cov,
                              SB84_DEV const sb84_u8 *dil, SB84_DEV const sb84_u16 *flow, float tcx, float tcy,
                              SB84_THREAD sb84_u32 *acc6) {
-    const int fxi = sb84_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fyi = sb84_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
+    const int fxi = sb71_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
+    const int fyi = sb71_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
     const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
     const float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]);
     float fw = 1.0f;
@@ -1604,7 +1614,8 @@ inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u
         else if (ind == 2) { ch = 1; gi = 2; }
         else { ch = P.rggb != 0 ? 2 : 0; gi = P.rggb != 0 ? 3 : 0; }
         const float f = sb84_mad(val, P.gains[gi], P.blt[gi]);
-        const float w = sb71_kernel_weight(alu, subx + (float)x, suby + (float)y, cx, cy, cz, y);
+        const float kp = P.kprec[ch];
+        const float w = sb71_kernel_weight(alu, subx + (float)x, suby + (float)y, cx * kp, cy * kp, cz * kp, y);
         const float fwp = f * w;
         ai[ch] = ai[ch] + fwp;
         aw[ch] = aw[ch] + w;
@@ -1687,15 +1698,15 @@ kernel void sb71_k_accum(constant Sb71AccumP &p [[buffer(0)]], device const ucha
     accum[i] = (uchar)sb71_accum_pixel(alu, p, dil, tcx[gid.x], tcy[gid.y], (uint)accum[i]);
 }
 
-// one frame into the six fp16 accumulators of raw rows [y0, y0 + rows)
+// one frame into the six fp16 accumulators of output rows [y0, y0 + rows) (OW wide: the raw grid or grid_scale x it)
 kernel void sb71_k_merge(constant Sb71MergeP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
                          device const ushort *raw [[buffer(2)]], device const uint *cov [[buffer(3)]],
                          device const uchar *dil [[buffer(4)]], device const ushort *flow [[buffer(5)]],
                          device const float *tcx [[buffer(6)]], device const float *tcy [[buffer(7)]],
                          device ushort *acc [[buffer(8)]], uint2 gid [[thread_position_in_grid]]) {
-    if ((int)gid.x >= p.W || (int)gid.y >= p.rows) return;
+    if ((int)gid.x >= p.OW || (int)gid.y >= p.rows) return;
     const int y = p.y0 + (int)gid.y;
-    const sb84_i64 i = ((sb84_i64)y * p.W + gid.x) * 6;
+    const sb84_i64 i = ((sb84_i64)y * p.OW + gid.x) * 6;
     uint a6[6];
     for (int c = 0; c < 6; ++c) a6[c] = (uint)acc[i + c];
     sb71_merge_pixel(alu, p, raw, cov, dil, flow, tcx[gid.x], tcy[y], a6);

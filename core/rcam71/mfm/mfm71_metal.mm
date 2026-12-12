@@ -165,7 +165,7 @@ public:
     void merge(const Sb71MergeP &p, Buf71 alu, Buf71 raw, Buf71 cov, Buf71 dil, Buf71 flow, Buf71 tcx, Buf71 tcy, Buf71 acc) override {
         id<MTLComputeCommandEncoder> e = enc(k_merge_, &p, sizeof p);
         bind(e, {alu, raw, cov, dil, flow, tcx, tcy, acc});
-        dispatch(e, k_merge_, p.W, p.rows);
+        dispatch(e, k_merge_, p.OW, p.rows);
     }
     void norm(const Sb71NormP &p, Buf71 alu, Buf71 accum, Buf71 tcx, Buf71 tcy, Buf71 acc, Buf71 out) override {
         id<MTLComputeCommandEncoder> e = enc(k_norm_, &p, sizeof p);

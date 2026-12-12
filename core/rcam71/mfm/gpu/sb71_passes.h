@@ -67,6 +67,8 @@ struct Sb71MergeP {
     int W, H, GW, GH, tw, th;
     int rggb;
     int y0, rows;             // band of output rows
+    int OW;                   // output grid width (mfm71 Options::grid_scale x W; = W otherwise)
+    float kprec[3];           // app: kernel inverse covariance x this for output channel R, G, B (1 = RCam, exact)
 };
 struct Sb71NormP {
     float a_scale, a_bias;
@@ -245,11 +247,19 @@ inline void sb71_baseref_pixel(sb84_alu_t alu, Sb71BaseRefP P, SB84_DEV const sb
 }
 
 // ------------------------------------------------------------------ rejection (passes71.h rejection_pixel) -> R8 code
+
+// nearest texel of u for the flow texture (gpu71.h floor_exact_mul): floor of the EXACT product u * n, clamped
+inline int sb71_nearest_index(float u, int n) {
+    const float k = sb84_floor(u * (float)n);
+    const int i = (int)k - (sb84_fma(u, (float)n, -k) < 0.0f ? 1 : 0);
+    return sb84_clampi(i, 0, n - 1);
+}
+
 inline sb84_u32 sb71_reject_pixel(sb84_alu_t alu, Sb71RejectP P, SB84_DEV const sb84_u16 *baseref, SB84_DEV const sb84_u16 *alt,
                                   SB84_DEV const sb84_u16 *flow, SB84_DEV const sb84_u8 *unb, SB84_DEV const float *lut,
                                   float tcx, float tcy) {
-    const int fxi = sb84_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fyi = sb84_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
+    const int fxi = sb71_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
+    const int fyi = sb71_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
     const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
     const float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]), fl2 = sb84_h2f(flow[fo + 2]);
     float wu = tcx + fl0, wv = tcy + fl1;
@@ -332,8 +342,8 @@ inline float sb71_kernel_weight(sb84_alu_t alu, float ox, float oy, float cx, fl
 inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u16 *raw, SB84_DEV const sb84_u32 *cov,
                              SB84_DEV const sb84_u8 *dil, SB84_DEV const sb84_u16 *flow, float tcx, float tcy,
                              SB84_THREAD sb84_u32 *acc6) {
-    const int fxi = sb84_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fyi = sb84_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
+    const int fxi = sb71_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
+    const int fyi = sb71_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
     const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
     const float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]);
     float fw = 1.0f;
@@ -361,7 +371,8 @@ inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u
         else if (ind == 2) { ch = 1; gi = 2; }
         else { ch = P.rggb != 0 ? 2 : 0; gi = P.rggb != 0 ? 3 : 0; }
         const float f = sb84_mad(val, P.gains[gi], P.blt[gi]);
-        const float w = sb71_kernel_weight(alu, subx + (float)x, suby + (float)y, cx, cy, cz, y);
+        const float kp = P.kprec[ch];
+        const float w = sb71_kernel_weight(alu, subx + (float)x, suby + (float)y, cx * kp, cy * kp, cz * kp, y);
         const float fwp = f * w;
         ai[ch] = ai[ch] + fwp;
         aw[ch] = aw[ch] + w;

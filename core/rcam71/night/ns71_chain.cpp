@@ -196,6 +196,8 @@ bool run(const std::vector<Frame>& frames_in, const Options& opt, Result& res, s
     if (opt.hot_pixels == 1) so.suppress_hot_pixels = false;        // app: Hot Pixels off (NOT RCam)
     else if (opt.hot_pixels == 2) so.gentle_hot_pixels = true;      // app: Hot Pixels gentle (NOT RCam)
     int base = -1;
+    std::vector<sel71::Sharpness> sharp0;      // app speed: the second pass reuses the first pass's sharpness
+    float sharp0_tet = 0;
     {
         sr71::Options s0 = so;                 // base choice does not depend on the AWB: a light first pass
         s0.suppress_hot_pixels = false;
@@ -222,6 +224,8 @@ bool run(const std::vector<Frame>& frames_in, const Options& opt, Result& res, s
         }
         if (!ok) { err = "selection: " + err; return false; }
         base = r0.base;
+        sharp0.swap(r0.sharpness);
+        sharp0_tet = r0.max_tet;
     }
     res.ms_select = now_ms() - t;
 
@@ -244,6 +248,8 @@ bool run(const std::vector<Frame>& frames_in, const Options& opt, Result& res, s
     // ---------------------------------------------------------------- hot pixels + EndPayloadFrames (full selection)
     t = now_ms();
     so.keep_suppressed_copies = true;
+    so.sharpness_in = &sharp0;
+    so.sharpness_in_max_tet = sharp0_tet;
     if (!sr71::run(frames, so, res.select, err)) { err = "selection: " + err; return false; }
     if (res.select.base != base) { err = "internal: base frame differs between the selection passes"; return false; }
     res.ms_select += now_ms() - t;
@@ -323,6 +329,7 @@ bool run(const std::vector<Frame>& frames_in, const Options& opt, Result& res, s
                       "SNR %.4f, msl %.6g (%.0f ms)", res.wiener.frames, res.wiener.LW, res.wiener.LH, res.wiener.ox,
                       res.wiener.oy, res.wiener.snr, res.wiener.msl, res.ms_merge);
         log(b);
+        if (opt.merge_grid_scale > 1) log("[merge] 2x grid: not available with the Wiener merge (< 6 frames): 1x");
         if (!opt.finish) return true;
     } else {
         // ------------------------------------------------------------ MergeRaw -> MfmProcessor::Run
@@ -337,6 +344,11 @@ bool run(const std::vector<Frame>& frames_in, const Options& opt, Result& res, s
             mo.dump_lite = !opt.mfm_dump_dir.empty();
             mo.align_tile = opt.align_tile;          // app options (0 / 1 = RCam's)
             mo.snr_scale = opt.merge_snr_scale;
+            mo.grid_scale = opt.merge_grid_scale;   // app (1 = RCam's)
+            if (opt.merge_grid_scale > 1) {
+                mo.grid_kernel_width_g = opt.merge_grid_kw_g;
+                mo.grid_kernel_width_rb = opt.merge_grid_kw_rb;
+            }
             mo.keep_masks = opt.keep_suppressed;     // tests keep everything; the app needs no per-frame masks
             std::unique_ptr<mfm71::MfmDevice71> dev;
             if (opt.make_device) {
@@ -359,9 +371,9 @@ bool run(const std::vector<Frame>& frames_in, const Options& opt, Result& res, s
         res.merge_md5 = md5_hex(res.merge.rgb.data(), res.merge.rgb.size() * 2);
         if (!opt.keep_suppressed) { res.select.suppressed.clear(); res.select.suppressed.shrink_to_fit(); }
         res.ms_merge = now_ms() - t;
-        std::snprintf(b, sizeof b, "[merge] SABRE: %d frames, %dx%d, SNR %.4f%s, mean frames merged %.3f (%.0f ms)",
-                      res.merge.frames, res.merge.W, res.merge.H, res.merge.snr, res.merge.force_rgb ? " (force RGB)" : "",
-                      res.merge.mean_frames_merged, res.ms_merge);
+        std::snprintf(b, sizeof b, "[merge] SABRE: %d frames, %dx%d%s, SNR %.4f%s, mean frames merged %.3f (%.0f ms)",
+                      res.merge.frames, res.merge.W, res.merge.H, opt.merge_grid_scale > 1 ? " (2x grid)" : "",
+                      res.merge.snr, res.merge.force_rgb ? " (force RGB)" : "", res.merge.mean_frames_merged, res.ms_merge);
         log(b);
         if (!res.merge.gpu_info.empty()) log("[merge] " + std::string(res.merge.gpu ? "GPU: " : "") + res.merge.gpu_info);
         if (!opt.finish) return true;

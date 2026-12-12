@@ -97,10 +97,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// The Low Light shot: frame selection (ux_mode 4), RCam AWB, hot pixels, RCam 8.4 MFM merge (Metal), Night
 /// Sight finishing. Captured frames (rawFrameDictionary) or, when fewer than 2 are given, DNG paths. Writes the merge
 /// to `outPath` (linear DNG) and the Low Light JPEG to `jpegPath`. NO on failure; +lowLightLastNote says why.
+/// gridScale: the camera's 12MP | 48MP pill (1 / 2). 2 = with the GCam 7.1 pipeline, the SABRE merge on a 2x output
+/// grid over the whole frame (48 MP from 12 MP frames; core/lowlight71_app.h LowLight71Options::grid_scale) and the
+/// finishing at that size; the GCam 8.4 pipeline, the Wiener merge (< 6 frames) and Astrophotography stay 1x.
 + (BOOL)processLowLightRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
                           dngPaths:(NSArray<NSString *> *)dngPaths
                             toPath:(NSString *)outPath
                           jpegPath:(NSString *)jpegPath
+                         gridScale:(NSInteger)gridScale
                           progress:(nullable void (^)(NSString *stage, float fraction))progress
                       previewImage:(UIImage * _Nullable * _Nullable)previewOut;
 /// Astrophotography (core/lowlight84_app.h LowLightStream): the frames are merged as they arrive. Begin with the

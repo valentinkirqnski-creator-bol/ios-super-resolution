@@ -58,7 +58,20 @@ struct MergeP {
     float ts[4], fso[4], gains[4], blt[4], border[4], cov_rg[4], cov_b[2];
     float frame_w;
     bool rggb = false;           // BAYER_RGGB (else BGGR; 7.1 MFM supports only these two)
+    // app (mfm71::Options::grid_kernel_width_*, NOT RCam): the kernel's inverse covariance x this for the taps of output
+    // channel R, G, B (1 / width^2; x 1 is exact: RCam's arithmetic unchanged)
+    float kprec[3] = {1.0f, 1.0f, 1.0f};
 };
+
+// non-Android merge (mfm71::Options::non_android): zoomed_tc = M (tc - 0.5) + 0.5, M = diag(m, m, 1, 1) with translation
+// t (column 3; 0 unless Options::grid_scale), the zero terms of the matrix product exact, homog.w = 1; separate
+// statements (no contraction). With t = 0, b + t == b (the view_zoom path unchanged).
+inline float zoom_tc(float tc, float m, float t = 0.0f) {
+    const float a = tc - 0.5f;
+    const float b = m * a;
+    const float c = (b + t) / 1.0f;
+    return c + 0.5f;
+}
 
 // raw view as the R16UI texture: integer texel values (as float), clamp to edge
 struct RawTex {
@@ -345,6 +358,8 @@ inline void merge_pixel(const RawTex &raw, const Tex &cov, const Tex *dil, const
     float cvs[4];
     gpu::sample_linear(cov, su, sv, cvs);
     const float cv[3] = {mad(cvs[0], P.cov_rg[1], P.cov_rg[0]), mad(cvs[1], P.cov_rg[3], P.cov_rg[2]), mad(cvs[2], P.cov_b[1], P.cov_b[0])};
+    float cvc[3][3];   // per output channel (app: grid_kernel_width_*; P.kprec = 1: = cv)
+    for (int c = 0; c < 3; ++c) for (int i = 0; i < 3; ++i) cvc[c][i] = cv[i] * P.kprec[c];
     const float csx = V().merge_cs ? std::fmaf(su, P.ts[0], -0.5f) : su * P.ts[0] - 0.5f;
     const float csy = V().merge_cs ? std::fmaf(sv, P.ts[1], -0.5f) : sv * P.ts[1] - 0.5f;
     const float rx = std::nearbyint(csx), ry = std::nearbyint(csy);
@@ -362,7 +377,7 @@ inline void merge_pixel(const RawTex &raw, const Tex &cov, const Tex *dil, const
             else if (ind == 2) { ch = 1; gi = 2; }
             else { ch = P.rggb ? 2 : 0; gi = P.rggb ? 3 : 0; }
             const float f = V().merge_fetch ? std::fmaf(val, P.gains[gi], P.blt[gi]) : mad(val, P.gains[gi], P.blt[gi]);
-            const float w = kernel_weight(subx + (float)x, suby + (float)y, cv, y);
+            const float w = kernel_weight(subx + (float)x, suby + (float)y, cvc[ch], y);
             if (V().merge_acc != 1) { ai[ch] = ai[ch] + f * w; aw[ch] = aw[ch] + w; }
             else { ai[ch] = std::fmaf(f, w, ai[ch]); aw[ch] = aw[ch] + w; }
         }

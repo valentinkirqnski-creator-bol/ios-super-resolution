@@ -72,6 +72,14 @@ struct LowLight71Options {
     int align_tile = 0;             // Settings "Alignment Tile": 0 = RCam's curve, else 16 / 32 / 64 (MFM merge only)
     float merge_snr_scale = 1.0f;   // Settings "Merge Sharpness": base SNR x this (MFM merge only)
     int hot_pixels = 0;             // Settings "Hot Pixels": 0 RCam's, 1 off, 2 gentle
+    // Night Sight at 48 MP (the camera's 12MP | 48MP pill): 2 = the MFM merge on a 2x output grid over the whole frame
+    // (mfm71::Options::grid_scale: RCam 7.1's non-Android merge shader, tile by tile; NOT what a Pixel does), then the
+    // 7.1 finishing and the DNG at that size. 1 = RCam (12 MP). The Wiener merge (< 6 frames) and Astrophotography
+    // (LowLight71Stream) stay 1x (logged).
+    int grid_scale = 1;
+    // grid_scale 2: merge kernel widths of green / red + blue taps (mfm71::Options::grid_kernel_width_*; Settings > Night
+    // Sight > "48MP: Smooth Edges"; 1 = RCam's kernels, NOT RCam otherwise)
+    float grid_kernel_width_g = 1.0f, grid_kernel_width_rb = 1.0f;
     int threads = 0;                // merge worker threads (0 = hardware concurrency)
     // GPU device of the MFM merge (the app: mfm71::make_metal_device71); empty / nullptr = the CPU emulation
     // (bit-identical, slower). Called once per shot; why = the reason no device was made (logged)
