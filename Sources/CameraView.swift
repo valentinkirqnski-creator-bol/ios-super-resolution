@@ -1084,6 +1084,21 @@ struct CameraView: View {
     /// Label, live value and slider as ONE view. Twelve parameters at two
     /// children each would blow SwiftUI's 10-child ViewBuilder limit whatever
     /// way the sections were split.
+    /// How the demosaiced reference is upscaled to the output grid where the reference rules apply (Config::
+    /// ref_demosaic_steered / ref_demosaic_steer_h). Shown under both reference toggles.
+    @ViewBuilder private var refUpscaleControls: some View {
+        Picker("Reference Upscale", selection: $cam.tuningParams.ref_demosaic_steered) {
+            Text("Steered").tag(true)
+            Text("Bicubic").tag(false)
+        }
+        .pickerStyle(.segmented)
+        if cam.tuningParams.ref_demosaic_steered {
+            ispRow("Steered upscale size", $cam.tuningParams.ref_demosaic_steer_h, 0.5...2.0, "%.2f")
+        }
+        Text("How the demosaiced reference is enlarged where it replaces the merge (mostly at 2x / 48MP). Steered: a fit that follows each edge's direction, taken from the merge's own kernels -- it averages along an edge (up to 1.5 px) but barely across it (0.4 px), so a slanted edge comes out as one sharp, smooth line, with the same weights for red, green and blue (no colour fringes), clamped to the nearest pixels (no halos), on exactly the merge's pixel grid (no seam or double edge where merged and reference areas meet). Size: smaller = crisper and noisier, larger = smoother; default 0.75. Bicubic: the previous upscale, single-edged but soft.")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+
     private func ispRow(_ title: String, _ value: Binding<Float>,
                         _ range: ClosedRange<Float>, _ fmt: String = "%.2f") -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -1662,6 +1677,7 @@ struct CameraView: View {
                             ispRow("Blend Full", $cam.tuningParams.ref_demosaic_share_hi, 0.2...1.0, "%.2f")
                             Text("The reference's share of a pixel's merge weight (1 = every other frame rejected; about 1/N when all N frames merge). Below Blend Start the merge is untouched; at Blend Full the pixel is the demosaiced reference. Defaults 0.50 / 0.90.")
                                 .font(.footnote).foregroundColor(.secondary)
+                            refUpscaleControls
                         }
                         ispRow("Threshold t", $cam.tuningParams.r_t, 0.0...0.5, "%.3f")
                         ispRow("s1 (irregular flow)", $cam.tuningParams.r_s1, 0.0...4.0, "%.2f")
@@ -1689,15 +1705,18 @@ struct CameraView: View {
                          """)
                         .font(.footnote).foregroundColor(.secondary)
                     if cam.tuningParams.robustness_rcam_enabled {
-                        Toggle("Demosaic + Bicubic Reference Where Only It Merged", isOn: $cam.tuningParams.ref_demosaic_hard)
-                        Text("A hard rule: wherever no other frame contributed to a pixel, the output there is the reference frame fully demosaiced (edge-directed, colour-difference) and resampled to the output grid with a clamped bicubic, instead of the merge rebuilding each colour from that colour's own sparse Bayer samples, which leaves doubled, colour-fringed edges, zipper and blotchy flat areas. Every pixel that any other frame contributed to keeps the merge unchanged.")
+                        Toggle("Demosaic + Upscale Reference Where Only It Merged", isOn: $cam.tuningParams.ref_demosaic_hard)
+                        Text("A hard rule: wherever no other frame contributed to a pixel, the output there is the reference frame fully demosaiced (edge-directed, colour-difference) and upscaled to the output grid (Reference Upscale below), instead of the merge rebuilding each colour from that colour's own sparse Bayer samples, which leaves doubled, colour-fringed edges, zipper and blotchy flat areas. Every pixel that any other frame contributed to keeps the merge unchanged.")
                             .font(.footnote).foregroundColor(.secondary)
-                        Toggle("Demosaic + Bicubic Reference Where It Dominates", isOn: $cam.tuningParams.ref_demosaic_fallback)
-                        Text("The soft version of the rule above: blends toward the demosaiced (bicubic-resampled) reference by how much of the pixel's merge weight the reference supplies alone -- none below the first share, fully at the second. Catches pixels where only one or two frames survived, whose red and blue are still mostly the reference's own sparse samples (doubled, colour-fringed edges). With both toggles on, a pixel takes the stronger of the two.")
+                        Toggle("Demosaic + Upscale Reference Where It Dominates", isOn: $cam.tuningParams.ref_demosaic_fallback)
+                        Text("The soft version of the rule above: blends toward the demosaiced, upscaled reference by how much of the pixel's merge weight the reference supplies alone -- none below the first share, fully at the second. Catches pixels where only one or two frames survived, whose red and blue are still mostly the reference's own sparse samples (doubled, colour-fringed edges). With both toggles on, a pixel takes the stronger of the two.")
                             .font(.footnote).foregroundColor(.secondary)
                         if cam.tuningParams.ref_demosaic_fallback {
                             ispRow("Reference share: start blending", $cam.tuningParams.ref_demosaic_share_lo, 0.0...1.0)
                             ispRow("Reference share: fully demosaiced", $cam.tuningParams.ref_demosaic_share_hi, 0.0...1.0)
+                        }
+                        if cam.tuningParams.ref_demosaic_hard || cam.tuningParams.ref_demosaic_fallback {
+                            refUpscaleControls
                         }
                         Toggle("Drop Blurry Frames", isOn: $cam.tuningParams.blur_drop_enabled)
                         Text("Like GCam's frame selection, measures each frame's finest detail (green pixel-to-pixel differences in the middle of the frame, minus what noise alone would give, independent of brightness) and drops frames clearly blurrier than the reference: below 80% of its detail. Such frames, from camera shake or a missed focus, would only soften the merge. A frame with 2 px of motion blur measures about 55-65%; sharp frames 95-105%. Dropped frames are not aligned or merged.")
@@ -1705,13 +1724,24 @@ struct CameraView: View {
                         Toggle("Unblocker", isOn: $cam.tuningParams.rcam63_unblocker)
                         Text("GCam 6.3's variance-loss guard: on tiles whose motion is irregular, where most of the reference's detail is fine, repeated texture (which block matching can lock onto at the wrong period), it lowers the comparison frame's weight. On = exactly GCam 6.3 (which always runs it). Off = the rejection mask without it, so fine repeated texture under irregular motion is rejected less.")
                             .font(.footnote).foregroundColor(.secondary)
+                        ispRow("Kernel size (k_detail)", $cam.tuningParams.k_detail, 0.05...1.0, "%.2f")
+                        Text("The merge kernel's base size (how far each sample spreads into the output). Smaller = sharper, finer detail and more noise; larger = smoother. App default 0.17; GCam 7.1 uses 0.33 at low SNR down to 0.25 in good light.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        ispRow("Flat-area smoothing (k_denoise)", $cam.tuningParams.k_denoise, 0.0...10.0, "%.1f")
+                        Text("How much wider the kernel gets in flat, noisy areas (where there is no edge to follow): the kernel there is k_detail \u{00D7} this. Higher = cleaner flat areas and smoother fine texture; lower = more grain kept. App default 1; GCam 7.1 uses about 4.2 at low SNR down to 3 in good light.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        if cam.tuningParams.snr_auto_tune {
+                            Text("SNR Auto Tune is on (from an earlier preset): it replaces these two values with its own per-shot choice.")
+                                .font(.footnote).foregroundColor(.orange)
+                            Button("Use these values (turn off SNR Auto Tune)") { cam.tuningParams.snr_auto_tune = false }
+                        }
                         DisclosureGroup("Robustness Values") {
                             Text("GCam 6.3's own rejection constants, to tune. The defaults are Google's: left there, every mask is GCam 6.3's to the bit. Moving any value makes it this app's own robustness.")
                                 .font(.footnote).foregroundColor(.secondary)
                             ispRow("Rejection strength (RGB)", $cam.tuningParams.rcam63_rob_cdm_rgb, 0.0...1.0, "%.3f")
                             Text("GCam: 0.15. How hard a colour difference beyond the noise counts: the distance is multiplied by this, and the frame's weight is 2^-distance. Higher rejects more (fewer ghosts, more noise); lower keeps more frames.")
                                 .font(.footnote).foregroundColor(.secondary)
-                            ispRow("Rejection strength (green-only)", $cam.tuningParams.rcam63_rob_cdm_green, 0.0...6.0)
+                            ispRow("Rejection strength (green-only)", $cam.tuningParams.rcam63_rob_cdm_green, 0.0...12.0)
                             Text("GCam: 1.5. The same for the green-only test, which GCam uses on detailed pixels (green varies more than 3\u{00D7} the noise) instead of the RGB one; in low light (SNR 10 or below) every pixel uses the RGB test.")
                                 .font(.footnote).foregroundColor(.secondary)
                             ispRow("Noise scale", $cam.tuningParams.rcam63_rob_noise_scale, 0.25...4.0)

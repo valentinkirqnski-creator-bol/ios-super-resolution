@@ -2191,6 +2191,18 @@ struct Config {
     // each channel clamped to its 2x2 neighbours (sharp, no overshoot halos). Off: weighted by the merge's own 3x3
     // kernels, which at 2x are so narrow that each output pixel is nearly a copy of the nearest raw pixel (blocky).
     bool  ref_demosaic_bicubic = true;
+    // Steered upscale (Settings "Reference Upscale: Steered", tuning key "ref_demosaic_steered"; takes precedence over
+    // ref_demosaic_bicubic): second-order steering-kernel regression of the demosaiced reference at the output pixel's
+    // sample point (core/ref_demosaic.h steer_shape; merge.cpp demo_steered, Metal twin in HHSRKernels.metal). The
+    // kernel takes its orientation and elongation from the merge's own kernel at that point, stretched to at most
+    // 4:1 (1.5 px along an edge, 0.375 px across at the default h 0.75), so a slanted edge comes out as one sharp,
+    // smooth line instead of bicubic's soft one or the merge's stair-stepped, doubled red/blue. Same weights for R, G
+    // and B (no colour fringes), each channel clamped to its 2x2 nearest pixels (no halos), the merge's own pixel-
+    // centre convention (no half-pixel seam against merged areas).
+    bool  ref_demosaic_steered = true;
+    // Steered upscale size h (raw pixels, the geometric mean of the along / across sigmas; "ref_demosaic_steer_h"):
+    // smaller = sharper and noisier, larger = smoother. 0.5 .. 2.
+    float ref_demosaic_steer_h = 0.75f;
     // The demosaic is built and used when either rule is on: the soft share rule (ref_demosaic_fallback) or the hard
     // no-comparison-weight rule (ref_demosaic_hard). A pixel's blend toward it is the larger of the two rules' weights.
     bool ref_demosaic_active() const { return (ref_demosaic_fallback || ref_demosaic_hard) && bayer_mode; }

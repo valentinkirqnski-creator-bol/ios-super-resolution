@@ -5037,8 +5037,8 @@ struct MergeRefParamsCPU {
     uint32_t ref_fallback = 0;    // demosaiced-reference fallback (was _pad2)
     float fb_lo = 0.5f, fb_hi = 0.9f;
     uint32_t center_sample = 0;   // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad4
-    uint32_t fb_hard = 0;         // bits: 1 hard rule, 2 soft share rule, 4 Catmull-Rom resampling (was _pad5)
-    uint32_t _pad6 = 0;
+    uint32_t fb_hard = 0;         // bits: 1 hard rule, 2 soft share rule, 4 Catmull-Rom resampling, 8 steered (was _pad5)
+    float fb_steer_h = 0.75f;     // steered upscale size (Config::ref_demosaic_steer_h). was _pad6
 };
 static_assert(sizeof(MergeRefParamsCPU) == 128, "MergeRefParamsCPU layout");
 
@@ -5079,7 +5079,8 @@ static id<MTLBuffer> ref_fallback_bind(MergeRefParamsCPU& p, const Config& cfg,
     p.fb_lo = cfg.ref_demosaic_share_lo;
     p.fb_hi = cfg.ref_demosaic_share_hi;
     p.fb_hard = (cfg.ref_demosaic_hard ? 1u : 0u) | (cfg.ref_demosaic_fallback ? 2u : 0u) |
-                (cfg.ref_demosaic_bicubic ? 4u : 0u);
+                (cfg.ref_demosaic_bicubic ? 4u : 0u) | (cfg.ref_demosaic_steered ? 8u : 0u);
+    p.fb_steer_h = cfg.ref_demosaic_steer_h;
     return on ? g_ref_demo : placeholder;
 }
 

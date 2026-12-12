@@ -404,6 +404,86 @@ static inline void catmull_rom_w(f32 t, f32 w[4]) {
     w[3] = (t - 1.f) * t * t * 0.5f;
 }
 
+// Steered upscale (Config::ref_demosaic_steered): the demosaiced reference (H x W x 3, raw pixel j at j + off) at
+// (y, x) by second-order steering-kernel regression over the 7x7 raw pixels around the point. Weights
+// exp(-0.5 d'Qd) with Q from steer_shape (core/ref_demosaic.h); the fit 1, dx, dy, dx^2, dx dy, dy^2 is solved once
+// (Cholesky, ridge kSteerRidge on the non-constant terms) and applied to R, G and B alike; its constant term is the
+// value. Each channel is clamped to its 2x2 nearest pixels (no overshoot halos). A singular fit (too few samples, e.g.
+// a corner) falls back to the weighted mean. Metal twin: demo_steered in HHSRKernels.metal.
+static inline void demo_steered(const Image& d, f32 y, f32 x, f32 off, bool have_p, f32 ixx, f32 ixy, f32 iyy,
+                                f32 h, f32 out[3]) {
+    f32 qxx, qxy, qyy;
+    steer_shape(have_p, ixx, ixy, iyy, h, qxx, qxy, qyy);
+    const int ci = (int)std::floor(y - off + 0.5f), cj = (int)std::floor(x - off + 0.5f);
+    f32 M[6][6] = {};
+    f32 R[6][3] = {};
+    for (int di = -kSteerRadius; di <= kSteerRadius; ++di) {
+        const int i = ci + di;
+        if (i < 0 || i >= d.h) continue;
+        for (int dj = -kSteerRadius; dj <= kSteerRadius; ++dj) {
+            const int j = cj + dj;
+            if (j < 0 || j >= d.w) continue;
+            const f32 dx = ((f32)j + off) - x, dy = ((f32)i + off) - y;
+            const f32 w = std::exp(-0.5f * (qxx * dx * dx + 2.f * qxy * dx * dy + qyy * dy * dy));
+            if (!(w > 1e-6f)) continue;
+            const f32 b[6] = {1.f, dx, dy, dx * dx, dx * dy, dy * dy};
+            for (int r = 0; r < 6; ++r) {
+                const f32 wb = w * b[r];
+                for (int c = r; c < 6; ++c) M[r][c] += wb * b[c];
+                for (int k = 0; k < 3; ++k) R[r][k] += wb * d.at(i, j, k);
+            }
+        }
+    }
+    const int y0 = std::min(d.h - 1, std::max(0, (int)std::floor(y - off)));
+    const int x0 = std::min(d.w - 1, std::max(0, (int)std::floor(x - off)));
+    const int y1 = std::min(d.h - 1, y0 + 1), x1 = std::min(d.w - 1, x0 + 1);
+    const f32 S0 = M[0][0];
+    f32 v[3];
+    bool ok = S0 > 0.f;
+    if (ok) {
+        for (int r = 1; r < 6; ++r) M[r][r] += kSteerRidge * S0;
+        // Cholesky M = L L' in place (lower triangle), then forward / back substitution for the three channels.
+        f32 L[6][6] = {};
+        for (int r = 0; r < 6 && ok; ++r) {
+            for (int c = 0; c <= r; ++c) {
+                f32 sum = M[c][r];   // upper triangle holds M
+                for (int k = 0; k < c; ++k) sum -= L[r][k] * L[c][k];
+                if (r == c) {
+                    if (!(sum > 1e-7f * S0)) { ok = false; break; }
+                    L[r][r] = std::sqrt(sum);
+                } else {
+                    L[r][c] = sum / L[c][c];
+                }
+            }
+        }
+        if (ok) {
+            for (int k = 0; k < 3; ++k) {
+                f32 z[6], a[6];
+                for (int r = 0; r < 6; ++r) {
+                    f32 sum = R[r][k];
+                    for (int c = 0; c < r; ++c) sum -= L[r][c] * z[c];
+                    z[r] = sum / L[r][r];
+                }
+                for (int r = 5; r >= 0; --r) {
+                    f32 sum = z[r];
+                    for (int c = r + 1; c < 6; ++c) sum -= L[c][r] * a[c];
+                    a[r] = sum / L[r][r];
+                }
+                v[k] = a[0];
+            }
+        }
+    }
+    if (!ok) {
+        if (S0 > 0.f) for (int k = 0; k < 3; ++k) v[k] = R[0][k] / S0;
+        else for (int k = 0; k < 3; ++k) v[k] = d.at(y0, x0, k);
+    }
+    for (int k = 0; k < 3; ++k) {
+        const f32 a = d.at(y0, x0, k), b = d.at(y0, x1, k), c = d.at(y1, x0, k), e = d.at(y1, x1, k);
+        out[k] = std::min(std::max(v[k], std::min(std::min(a, b), std::min(c, e))),
+                          std::max(std::max(a, b), std::max(c, e)));
+    }
+}
+
 // The demosaiced reference (H x W x 3, pixel j at j) at (y, x) in raw pixel-centre coordinates: Catmull-Rom
 // (bicubic), each channel clamped to the min / max of its 2x2 nearest pixels so sharp edges keep no overshoot.
 // Border taps are clamped to the frame. Metal twin: demo_bicubic_clamped in HHSRKernels.metal.
@@ -530,7 +610,10 @@ static void accumulate_ref(const Image& img, const CovField& covs, const Image* 
                     t = std::max(t, ref_fallback_t(share, cfg.ref_demosaic_share_lo, cfg.ref_demosaic_share_hi));
                 if (t > 0.f) {
                     f32 rgb[3];
-                    if (cfg.ref_demosaic_bicubic) demo_bicubic_clamped(*demo, coarse_y, coarse_x, rgb);
+                    if (cfg.ref_demosaic_steered)
+                        demo_steered(*demo, coarse_y, coarse_x, ctr, !iso, ixx, ixy, iyy, cfg.ref_demosaic_steer_h,
+                                     rgb);
+                    else if (cfg.ref_demosaic_bicubic) demo_bicubic_clamped(*demo, coarse_y, coarse_x, rgb);
                     else for (int k = 0; k < 3; ++k) rgb[k] = dsum[k] / wsum;
                     const f32 A = sacc / 3.f;
                     for (int k = 0; k < 3; ++k) {

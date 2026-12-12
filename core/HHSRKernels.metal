@@ -975,8 +975,9 @@ struct MergeRefParams {
     float fb_hi;
     uint center_sample; // 1 = pixel-centre sample point (Config::merge_center_sample). was _pad4
     uint fb_hard;       // bits: 1 = hard rule (Config::ref_demosaic_hard), 2 = soft share rule (ref_demosaic_fallback),
-                        // 4 = clamped Catmull-Rom resampling (ref_demosaic_bicubic). was _pad5
-    uint _pad6;         // 128 bytes, a multiple of 16 for setBytes
+                        // 4 = clamped Catmull-Rom resampling (ref_demosaic_bicubic), 8 = steered upscale
+                        // (ref_demosaic_steered; wins over 4). was _pad5
+    float fb_steer_h;   // steered upscale size h (Config::ref_demosaic_steer_h). was _pad6; 128 bytes for setBytes
 };
 
 // Catmull-Rom weights + the clamped bicubic read of the half-RGB demosaic -- twins of catmull_rom_w /
@@ -1014,6 +1015,111 @@ inline float3 demo_bicubic_clamped(device const half* demo, uint h, uint w, floa
     float3 c = float3(float(demo[oc]), float(demo[oc + 1u]), float(demo[oc + 2u]));
     float3 e = float3(float(demo[oe]), float(demo[oe + 1u]), float(demo[oe + 2u]));
     return clamp(s, min(min(a, b), min(c, e)), max(max(a, b), max(c, e)));
+}
+
+// Steered upscale (fb_hard bit 8) -- twins of steer_shape (core/ref_demosaic.h) and demo_steered (merge.cpp):
+// second-order steering-kernel regression of the half-RGB demosaic over the 7x7 raw pixels around (y, x), the kernel
+// oriented and elongated from the merge kernel's precision, one solve for R, G and B, clamped to the 2x2 nearest.
+constant float kSteerGamma = 2.5f;
+constant float kSteerMaxRatio = 16.f;
+constant int   kSteerRadius = 3;
+constant float kSteerRidge = 1e-3f;
+inline float3 steer_shape(bool have_p, float ixx, float ixy, float iyy, float h) {
+    float rho = 1.f, c = 1.f, s = 0.f;
+    if (have_p) {
+        float tr = ixx + iyy, det = ixx * iyy - ixy * ixy;
+        if (tr > 0.f && det > 0.f && isfinite(tr) && isfinite(det)) {
+            float hd = 0.5f * (ixx - iyy);
+            float disc = sqrt(hd * hd + ixy * ixy);
+            float mu1 = 0.5f * tr + disc, mu2 = 0.5f * tr - disc;
+            if (mu2 > 0.f) {
+                rho = mu1 / mu2;
+                float th = 0.5f * atan2(2.f * ixy, ixx - iyy);
+                c = cos(th);
+                s = sin(th);
+            }
+        }
+    }
+    float rp = min(pow(max(rho, 1.f), kSteerGamma), kSteerMaxRatio);
+    float q = sqrt(sqrt(rp));
+    float hh = max(h, 0.05f);
+    float sc = hh / q, sa = hh * q;
+    float pc = 1.f / (sc * sc), pa = 1.f / (sa * sa);
+    return float3(pc * c * c + pa * s * s, (pc - pa) * c * s, pc * s * s + pa * c * c);   // qxx, qxy, qyy
+}
+inline float3 demo_rgb(device const half* demo, uint w, int i, int j) {
+    uint o = (uint(i) * w + uint(j)) * 3u;
+    return float3(float(demo[o]), float(demo[o + 1u]), float(demo[o + 2u]));
+}
+inline float3 demo_steered(device const half* demo, uint h, uint w, float y, float x, float off, bool have_p,
+                           float ixx, float ixy, float iyy, float sh) {
+    float3 q = steer_shape(have_p, ixx, ixy, iyy, sh);
+    int ci = int(floor(y - off + 0.5f)), cj = int(floor(x - off + 0.5f));
+    float M[6][6];
+    float3 R[6];
+    for (int r = 0; r < 6; ++r) {
+        R[r] = float3(0.f);
+        for (int c = 0; c < 6; ++c) M[r][c] = 0.f;
+    }
+    for (int di = -kSteerRadius; di <= kSteerRadius; ++di) {
+        int i = ci + di;
+        if (i < 0 || i >= int(h)) continue;
+        for (int dj = -kSteerRadius; dj <= kSteerRadius; ++dj) {
+            int j = cj + dj;
+            if (j < 0 || j >= int(w)) continue;
+            float dx = (float(j) + off) - x, dy = (float(i) + off) - y;
+            float wt = exp(-0.5f * (q.x * dx * dx + 2.f * q.y * dx * dy + q.z * dy * dy));
+            if (!(wt > 1e-6f)) continue;
+            float b[6] = {1.f, dx, dy, dx * dx, dx * dy, dy * dy};
+            float3 v = demo_rgb(demo, w, i, j);
+            for (int r = 0; r < 6; ++r) {
+                float wb = wt * b[r];
+                for (int c = r; c < 6; ++c) M[r][c] += wb * b[c];
+                R[r] += wb * v;
+            }
+        }
+    }
+    int y0 = min(int(h) - 1, max(0, int(floor(y - off))));
+    int x0 = min(int(w) - 1, max(0, int(floor(x - off))));
+    int y1 = min(int(h) - 1, y0 + 1), x1 = min(int(w) - 1, x0 + 1);
+    float S0 = M[0][0];
+    float3 v = float3(0.f);
+    bool ok = S0 > 0.f;
+    if (ok) {
+        for (int r = 1; r < 6; ++r) M[r][r] += kSteerRidge * S0;
+        float L[6][6];
+        for (int r = 0; r < 6; ++r) for (int c = 0; c < 6; ++c) L[r][c] = 0.f;
+        for (int r = 0; r < 6 && ok; ++r) {
+            for (int c = 0; c <= r; ++c) {
+                float sum = M[c][r];
+                for (int k = 0; k < c; ++k) sum -= L[r][k] * L[c][k];
+                if (r == c) {
+                    if (!(sum > 1e-7f * S0)) { ok = false; break; }
+                    L[r][r] = sqrt(sum);
+                } else {
+                    L[r][c] = sum / L[c][c];
+                }
+            }
+        }
+        if (ok) {
+            float3 z[6], a[6];
+            for (int r = 0; r < 6; ++r) {
+                float3 sum = R[r];
+                for (int c = 0; c < r; ++c) sum -= L[r][c] * z[c];
+                z[r] = sum / L[r][r];
+            }
+            for (int r = 5; r >= 0; --r) {
+                float3 sum = z[r];
+                for (int c = r + 1; c < 6; ++c) sum -= L[c][r] * a[c];
+                a[r] = sum / L[r][r];
+            }
+            v = a[0];
+        }
+    }
+    if (!ok) v = (S0 > 0.f) ? R[0] / S0 : demo_rgb(demo, w, y0, x0);
+    float3 A = demo_rgb(demo, w, y0, x0), B = demo_rgb(demo, w, y0, x1);
+    float3 C = demo_rgb(demo, w, y1, x0), E = demo_rgb(demo, w, y1, x1);
+    return clamp(v, min(min(A, B), min(C, E)), max(max(A, B), max(C, E)));
 }
 
 // smoothstep(lo, hi, share) -- twin of ref_fallback_t in core/ref_demosaic.h.
@@ -1684,7 +1790,10 @@ static inline void merge_ref_contrib(device const float* img,
         float t = ((p.fb_hard & 1u) != 0u && (dc0 + dc1 + dc2) <= 0.f) ? 1.f : 0.f;
         if ((p.fb_hard & 2u) != 0u) t = max(t, ref_fallback_t(share, p.fb_lo, p.fb_hi));
         if (t > 0.f) {
-            float3 rgb = ((p.fb_hard & 4u) != 0u)
+            float3 rgb = ((p.fb_hard & 8u) != 0u)
+                ? demo_steered(demo, p.lr_h, p.lr_w, coarse_y, coarse_x, ctr, p.iso == 0u, ixx, ixy, iyy,
+                               p.fb_steer_h)
+                : ((p.fb_hard & 4u) != 0u)
                 ? demo_bicubic_clamped(demo, p.lr_h, p.lr_w, coarse_y, coarse_x)
                 : float3(ds0 / wsum, ds1 / wsum, ds2 / wsum);
             float A = sacc / 3.f;

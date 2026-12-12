@@ -224,6 +224,10 @@ struct TuningParams: Equatable, Codable {
     /// Reference share of a pixel's merge weight where the blend starts / is complete.
     var ref_demosaic_share_lo: Float = 0.5
     var ref_demosaic_share_hi: Float = 0.9
+    /// How the demosaiced reference is upscaled where those rules apply: steered (steering-kernel regression along the
+    /// merge's edge directions; "ref_demosaic_steered") or the clamped bicubic. Size h of the steered kernel in raw px.
+    var ref_demosaic_steered: Bool = true
+    var ref_demosaic_steer_h: Float = 0.75
     /// Codec for the output DNG image strip. Every option is lossless -- the
     /// decoded 16-bit samples are identical to the bit -- so this trades file
     /// size against write cost, never quality.
@@ -801,6 +805,7 @@ struct TuningParams: Equatable, Codable {
         case global_prealignment_max_shift
         case robustness_enabled, robustness_save_mask, structure_map_save, cref_enabled
         case ref_demosaic_fallback, ref_demosaic_share_lo, ref_demosaic_share_hi
+        case ref_demosaic_steered, ref_demosaic_steer_h
         case hfnn_enabled, hfnn_gate, hfnn_strictness
         case mann_enabled, mann_gate, mann_strictness
         case fb_conf_enabled, fb_conf_full, fb_conf_tau_px, fb_conf_subdiv
@@ -918,6 +923,8 @@ struct TuningParams: Equatable, Codable {
         fb_conf_along_edges = try c.decodeIfPresent(Bool.self, forKey: .fb_conf_along_edges) ?? fb_conf_along_edges
         ref_demosaic_share_lo = try c.decodeIfPresent(Float.self, forKey: .ref_demosaic_share_lo) ?? ref_demosaic_share_lo
         ref_demosaic_share_hi = try c.decodeIfPresent(Float.self, forKey: .ref_demosaic_share_hi) ?? ref_demosaic_share_hi
+        ref_demosaic_steered = try c.decodeIfPresent(Bool.self, forKey: .ref_demosaic_steered) ?? ref_demosaic_steered
+        ref_demosaic_steer_h = try c.decodeIfPresent(Float.self, forKey: .ref_demosaic_steer_h) ?? ref_demosaic_steer_h
         // Older presets carry the boolean. Only an explicit `true` is honoured,
         // and it maps to the codec that actually earns the name "lossless".
         //
@@ -3175,6 +3182,8 @@ final class CameraModel: NSObject, ObservableObject {
             "fb_conf_along_edges": NSNumber(value: tuningParams.fb_conf_along_edges),
             "ref_demosaic_share_lo": NSNumber(value: tuningParams.ref_demosaic_share_lo),
             "ref_demosaic_share_hi": NSNumber(value: tuningParams.ref_demosaic_share_hi),
+            "ref_demosaic_steered": NSNumber(value: tuningParams.ref_demosaic_steered),
+            "ref_demosaic_steer_h": NSNumber(value: tuningParams.ref_demosaic_steer_h),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),
             "dng_store_unwhitened": NSNumber(value: tuningParams.dng_store_unwhitened),
             "merge_arch": NSNumber(value: tuningParams.merge_arch),

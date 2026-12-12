@@ -277,6 +277,8 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("gcam_sabre_flow_bilinear")) cfg.rcam_mfm_flow_bilinear = bv("gcam_sabre_flow_bilinear");
     if (has("gcam_structure_match")) cfg.rcam_structure_match = bv("gcam_structure_match");
     if (has("ref_demosaic_hard")) cfg.ref_demosaic_hard = bv("ref_demosaic_hard");
+    if (has("ref_demosaic_steered")) cfg.ref_demosaic_steered = bv("ref_demosaic_steered");
+    if (has("ref_demosaic_steer_h")) cfg.ref_demosaic_steer_h = std::min(2.f, std::max(0.5f, fv("ref_demosaic_steer_h")));
     if (has("blur_drop_enabled")) cfg.blur_drop_enabled = bv("blur_drop_enabled");
     if (has("gcam_unblocker_enabled")) cfg.rcam_unblocker_enabled = bv("gcam_unblocker_enabled");
     if (has("gcam63_unblocker")) cfg.rcam63_unblocker = bv("gcam63_unblocker");
