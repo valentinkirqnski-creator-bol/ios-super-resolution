@@ -388,15 +388,20 @@ struct CameraView: View {
                 Spacer()
             }
 
-            HStack(spacing: 14) {
-                frameCountControl
-                resolutionControl
-                hdrControl
-                formatControl
-                timerControl
-                Spacer()
-                // ISO/shutter now live in the exposure bar below the top strip,
-                // so they are not duplicated here.
+            // The chips keep their natural size (every label is fixedSize, so
+            // none can be squeezed into "1..." / "48..." as happened at 14 pt
+            // spacing on an iPhone 15). If the row is still wider than the
+            // screen -- iPhone SE / mini, Zoom display mode, split view -- the
+            // whole row is scaled down uniformly to fit, never truncated.
+            // ISO/shutter live in the exposure bar below the top strip.
+            FitRowToWidth {
+                HStack(spacing: 8) {
+                    frameCountControl
+                    resolutionControl
+                    hdrControl
+                    formatControl
+                    timerControl
+                }
             }
         }
         .padding(.horizontal, 20)
@@ -407,17 +412,21 @@ struct CameraView: View {
             miniStepper("minus", enabled: cam.frameCount > CameraModel.minFrameCount && !cam.isBusy) {
                 cam.frameCount -= 1
             }
+            // No "frames" caption: it did not fit beside the other chips (it was
+            // already being squeezed out of the row) and "- 8 +" reads on its own.
             Text("\(cam.frameCount)")
                 .font(.system(size: 14, weight: .semibold, design: .rounded))
                 .foregroundColor(.white)
+                .lineLimit(1)
+                .fixedSize()
                 .frame(minWidth: 18)
-            Text("frames")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(.white.opacity(0.45))
             miniStepper("plus", enabled: cam.frameCount < cam.effectiveMaxFrameCount && !cam.isBusy) {
                 cam.frameCount += 1
             }
         }
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Frames: \(cam.frameCount)")
     }
 
     /// Output upscale factor: 1× (12MP) or 2× (48MP super-resolution). Sits next
@@ -433,6 +442,8 @@ struct CameraView: View {
                     Text(mode.label)   // "12MP" / "48MP"
                         .font(.system(size: 11, weight: selected ? .bold : .medium, design: .rounded))
                         .foregroundColor(selected ? .black : .white.opacity(0.8))
+                        .lineLimit(1)
+                        .fixedSize()
                         .padding(.horizontal, 9)
                         .frame(height: 26)
                         .background(selected ? Color.white.opacity(0.92) : Color.clear)
@@ -442,6 +453,8 @@ struct CameraView: View {
         }
         .background(Capsule().fill(Color.white.opacity(0.12)))
         .clipShape(Capsule())
+        .fixedSize()
+        .layoutPriority(1)
         .opacity(locked ? 0.5 : 1)
     }
 
@@ -451,6 +464,8 @@ struct CameraView: View {
         Button(action: { if !cam.isBusy { cam.hdrMode.toggle() } }) {
             Text("HDR")
                 .font(.system(size: 11, weight: .bold, design: .rounded))
+                .lineLimit(1)
+                .fixedSize()
                 .foregroundColor(cam.hdrMode ? .black : .white.opacity(0.8))
                 .padding(.horizontal, 10)
                 .frame(height: 26)
@@ -475,6 +490,8 @@ struct CameraView: View {
         }) {
             Text(cam.exportFormat.label)   // "DNG" / "JPG"
                 .font(.system(size: 11, weight: .bold, design: .rounded))
+                .lineLimit(1)
+                .fixedSize()
                 .foregroundColor(.black)
                 .padding(.horizontal, 10)
                 .frame(height: 26)
@@ -504,6 +521,8 @@ struct CameraView: View {
                 if on {
                     Text("\(secs)s")
                         .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
             .foregroundColor(on ? .black : .white.opacity(0.8))
@@ -1427,5 +1446,42 @@ private struct FocusIndicator: View {
                 scale = 1.0
             }
         }
+    }
+}
+
+/// Lays a row out at its natural (ideal) width and, only when that is wider
+/// than the space offered, scales the whole row down uniformly so it fits.
+/// Text is never truncated and the chips keep their proportions; hit testing
+/// follows the scale. Leading-aligned; iOS 15 compatible (no ViewThatFits).
+private struct FitRowToWidth<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @State private var natural: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { geo in
+            let scale = natural.width > 0 ? min(1, geo.size.width / natural.width) : 1
+            content()
+                .fixedSize()
+                .background(GeometryReader { g in
+                    Color.clear.preference(key: FitRowNaturalSize.self, value: g.size)
+                })
+                .scaleEffect(scale, anchor: .leading)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+        }
+        .frame(height: heightForCurrentScale)
+        .onPreferenceChange(FitRowNaturalSize.self) { natural = $0 }
+    }
+
+    // Height before the first measurement: the chips are 26 pt tall.
+    private var heightForCurrentScale: CGFloat {
+        natural.height > 0 ? natural.height : 26
+    }
+}
+
+private struct FitRowNaturalSize: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let n = nextValue()
+        if n != .zero { value = n }
     }
 }
