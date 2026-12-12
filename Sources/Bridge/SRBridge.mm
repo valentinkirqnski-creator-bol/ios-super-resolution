@@ -543,6 +543,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         cfg.robustness_enabled = tuning[@"robustness_enabled"].boolValue;
     if (tuning[@"robustness_save_mask"])
         cfg.robustness_save_mask = tuning[@"robustness_save_mask"].boolValue;
+    if (tuning[@"resolve71_enabled"])
+        cfg.resolve71_enabled = tuning[@"resolve71_enabled"].boolValue;
     if (tuning[@"structure_map_save"])
         cfg.structure_map_save = tuning[@"structure_map_save"].boolValue;
     if (tuning[@"cref_enabled"])

@@ -162,6 +162,7 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     // --- robustness / output ---
     if (has("robustness_enabled"))   cfg.robustness_enabled = bv("robustness_enabled");
     if (has("robustness_save_mask")) cfg.robustness_save_mask = bv("robustness_save_mask");
+    if (has("resolve71_enabled")) cfg.resolve71_enabled = bv("resolve71_enabled");
     if (has("structure_map_save")) cfg.structure_map_save = bv("structure_map_save");
     if (has("cref_enabled")) cfg.cref_enabled = bv("cref_enabled");
     if (has("ref_demosaic_fallback")) cfg.ref_demosaic_fallback = bv("ref_demosaic_fallback");

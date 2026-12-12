@@ -1297,6 +1297,15 @@ struct CameraView: View {
                 }
 
 
+                Section(header: Text("Merge")) {
+                    Toggle("Resolve Low-Frame Areas", isOn: $cam.tuningParams.resolve71_enabled)
+                    Text("Off by default. A final resolve step after the merge: where fewer than 4 frames were merged into a pixel (motion, rejected frames, short bursts), the merge is blended toward a clean demosaic of itself instead of keeping the sparse merge there; fully at 3 frames or fewer. Areas where 4+ frames merged are unchanged.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Save Reference Frame", isOn: $cam.tuningParams.rcam_save_reference)
+                    Text("Off by default. Saves a second image to Photos with the output: the reference frame on its own, run through the same merge at the same output size (48 MP at 2x) and saved the same way (DNG or JPG). Comparing it with the output shows exactly what the other frames added. Runs as a second pass after the output is written, so the burst takes longer. Not in Night mode, Astrophotography or HDR mode.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
                 Section(header: Text("Robustness Mask")) {
                     Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
                     Text("Off by default. When on, each burst also saves its robustness mask (white = the other frames were merged, black = rejected, so only the reference frame was used) to Photos as a separate JPEG next to the photo.")

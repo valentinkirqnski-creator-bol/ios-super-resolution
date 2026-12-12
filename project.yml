@@ -113,6 +113,12 @@ targets:
         includes:
           - "night_plan.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # Resolve Low-Frame Areas (Config::resolve71_enabled): RCam 7.1's merge resolve (our code, RCam 7.1.015's
+      # constants written down in resolve71.h).
+      - path: core/rcam71
+        includes:
+          - "resolve71.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

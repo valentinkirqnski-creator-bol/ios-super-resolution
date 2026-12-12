@@ -1121,6 +1121,11 @@ struct Config {
     // Robustness (Eq. 5: R = s·exp(-d²/σ²) - t). Match configs/default.yaml.
     bool  robustness_enabled = true;
     bool  robustness_save_mask = true;
+    // Resolve Low-Frame Areas (core/rcam71/resolve71.h): RCam 7.1's merge resolve as the last step of the merge.
+    // Where fewer than 4 frames were merged into an output pixel (reference + sum of the robustness masks) the
+    // merged colour is blended toward an integer demosaic of the merge re-sampled to a Bayer mosaic (fully at 3 or
+    // fewer). Linear RGB DNG only (not with bake_srgb / grey mode). Off = the merge exactly as before.
+    bool  resolve71_enabled = false;
     // Structure map (core/structure_map.h): per frame, reference included, write a
     // colour structure-tensor map beside the DNG (<stem>_structure_fNN[_ref].ppm; the
     // app saves them to Photos). Hue = edge orientation, saturation = coherence,

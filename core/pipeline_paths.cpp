@@ -24,6 +24,7 @@
 #include "burst_consensus.h"
 #include "cref.h"
 #include "rob63s/rob63s.h"
+#include "rcam71/resolve71.h"
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
 #include "rawlens_pipeline.h"
 #endif
@@ -1568,7 +1569,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // rewrote a 3MP plane for every comparison frame to produce a value nothing
     // looked at -- and it is the one stage that still needs the mask on the
     // host, so gating it is what lets the mask stay GPU-resident.
-    const bool want_acc_rob = cfg.robustness_save_mask || debug_dumps_enabled();
+    // The resolve (Config::resolve71_enabled) reads the summed robustness as its effective frame count.
+    const bool want_acc_rob = cfg.robustness_save_mask || cfg.resolve71_enabled || debug_dumps_enabled();
     // Same sum, partitioned by which motion prior scored each pixel. Debug only,
     // and only meaningful alongside the combined mask, so it follows the same
     // save flag. Accumulated in the loop for the same reason acc_rob is.
@@ -3171,6 +3173,61 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const int pw = std::max(1, (int)(Ws * pscale));
     Image preview(ph, pw, 3);
 
+    // Resolve Low-Frame Areas (Config::resolve71_enabled): RCam 7.1's merge resolve as a row filter in front of
+    // the writer. Every output row below goes through write_out; with the resolve off that is the writer itself.
+    // Effective frames of an output pixel = 1 (the reference) + the summed robustness of the comparison frames,
+    // read bilinearly from the mask grid. The preview keeps the merge as it was.
+    std::unique_ptr<rcam71::RowResolver> resolver;
+    if (work.resolve71_enabled) {
+        if (nch < 3 || work.bake_srgb) {
+            std::fprintf(stderr, "[resolve71] skipped: needs the linear RGB DNG (grey mode or baked sRGB)\n");
+        } else if (comp_loaded > 0 && !(have_acc_rob && acc_rob.h > 0 && acc_rob.w > 0 &&
+                                        acc_rob.data.size() >= (size_t)acc_rob.h * (size_t)acc_rob.w)) {
+            std::fprintf(stderr, "[resolve71] skipped: no summed robustness for this merge\n");
+        } else {
+            const float gS = work.alpha_dng[1], gO = work.beta_dng[1];
+            float snr = rcam71::kResolveGreenCurveX[1];
+            if (ref.h > 0 && ref.w > 0 && ref.data.size() >= (size_t)ref.h * (size_t)ref.w) {
+                const int gcol = work.cfa.p[0][0] == 1 ? 0 : 1;   // green column on even rows
+                const float msl = rcam71::resolve_mean_signal_level(ref.data.data(), ref.w, ref.h, gcol);
+                snr = rcam71::resolve_snr(msl, gS, gO);
+            }
+            const rcam71::ResolveParams rp = rcam71::resolve_params(snr, gS, gO);
+            float rg[3];
+            dng_unwhiten_gains(work, nch, rg);
+            const Image* ar = comp_loaded > 0 ? &acc_rob : nullptr;
+            const float sy = ar ? (float)ar->h / (float)Hs : 0.f, sx = ar ? (float)ar->w / (float)Ws : 0.f;
+            auto neff = [ar, sy, sx, Ws](int y, float* o) {
+                if (!ar) {
+                    for (int x = 0; x < Ws; ++x) o[x] = 1.f;
+                    return;
+                }
+                const float gy = std::min(std::max((y + 0.5f) * sy - 0.5f, 0.f), (float)(ar->h - 1));
+                const int y0 = (int)gy, y1 = std::min(y0 + 1, ar->h - 1);
+                const float fy = gy - (float)y0;
+                const f32* r0 = ar->data.data() + (size_t)y0 * (size_t)ar->w;
+                const f32* r1 = ar->data.data() + (size_t)y1 * (size_t)ar->w;
+                for (int x = 0; x < Ws; ++x) {
+                    const float gx = std::min(std::max((x + 0.5f) * sx - 0.5f, 0.f), (float)(ar->w - 1));
+                    const int x0 = (int)gx, x1 = std::min(x0 + 1, ar->w - 1);
+                    const float fx = gx - (float)x0;
+                    const float v0 = r0[x0] + (r0[x1] - r0[x0]) * fx;
+                    const float v1 = r1[x0] + (r1[x1] - r1[x0]) * fx;
+                    o[x] = 1.f + v0 + (v1 - v0) * fy;
+                }
+            };
+            resolver.reset(new rcam71::RowResolver(
+                Ws, Hs, rp, rg, neff,
+                [&writer](const uint16_t* rows, int n) { return writer.write_rows(rows, n); },
+                work.num_threads));
+            std::fprintf(stderr, "[resolve71] on: %d comparison frames, SNR %.3g, green imbalance %.3g\n",
+                         comp_loaded, (double)snr, (double)rp.green_imbalance);
+        }
+    }
+    auto write_out = [&](const uint16_t* rows, int n) -> bool {
+        return resolver ? resolver->push(rows, n) : writer.write_rows(rows, n);
+    };
+
     // Band size: both 1× and 2× double-buffer GPU+host.
     //
     // Accumulator RAM is (band_budget x slot_count), so a half-size band with
@@ -3333,14 +3390,14 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                                      denp + (size_t)y0 * stride,
                                      y0, bh, work, nch, preview, pscale, ph, pw, Ws,
                                      row16, /*dng_rows_done*/true);
-                writer.write_rows(gpu_rows, bh);
+                write_out(gpu_rows, bh);
             } else {
                 if (row16.size() < (size_t)bh * (size_t)Ws * 3u)
                     row16.resize((size_t)bh * (size_t)Ws * 3u);
                 encode_band_rows_ptr(nump + (size_t)y0 * stride,
                                      denp + (size_t)y0 * stride,
                                      y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16);
-                writer.write_rows(row16.data(), bh);
+                write_out(row16.data(), bh);
             }
             report("Merging output", 0.48f + 0.50f * (float)(y0 + bh) / Hs);
         }
@@ -3387,9 +3444,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             // Wait for the write two bands back before handing out a new one: the
             // buffer this band used is the one that write was reading.
             join_write();
-            write_thr = std::thread([&writer, rows, bh]() {
+            write_thr = std::thread([&write_out, rows, bh]() {
                 worker_qos();
-                writer.write_rows(rows, bh);
+                write_out(rows, bh);
             });
             report("Merging output", 0.48f + 0.50f * (float)(y0 + bh) / Hs);
         }
@@ -3530,7 +3587,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 worker_qos();
                 encode_band_rows(num_bands[er], den_bands[er], ey0, ebh, work, nch,
                                  preview, pscale, ph, pw, Ws, out16);
-                writer.write_rows(out16.data(), ebh);
+                write_out(out16.data(), ebh);
             });
             report("Merging output", 0.48f + 0.50f * (float)(ey0 + ebh) / Hs);
         }
@@ -3554,7 +3611,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         if (row16.size() < (size_t)ready_bh * (size_t)Ws * 3u)
             row16.resize((size_t)ready_bh * (size_t)Ws * 3u);
         encode_band_rows(rn, rd, ready_y0, ready_bh, work, nch, preview, pscale, ph, pw, Ws, row16);
-        writer.write_rows(row16.data(), ready_bh);
+        write_out(row16.data(), ready_bh);
         report("Merging output", 0.48f + 0.50f * (float)(ready_y0 + ready_bh) / Hs);
     }
     metal_merge_set_single_acc_slot(false);
@@ -3609,11 +3666,18 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         }
 
         encode_band_rows(num_band, den_band, y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16);
-        writer.write_rows(row16.data(), bh);
+        write_out(row16.data(), bh);
         report("Merging output", 0.48f + 0.50f * (float)(y0 + bh) / Hs);
     }
 #endif
 
+    if (resolver) {
+        // The last rows the resolve still held as context; then how much of the image it changed.
+        resolver->finish();
+        prof_add_cpu("out:resolve71", resolver->ms());
+        std::fprintf(stderr, "[resolve71] %.2f%% of pixels resolved, %.0f ms\n",
+                     100.0 * resolver->resolved_fraction(), resolver->ms());
+    }
     const double t_close = prof_now_ms();
     writer.close();
     prof_add_cpu("out:dng-close(flush)", prof_now_ms() - t_close);

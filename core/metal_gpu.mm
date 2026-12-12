@@ -3742,7 +3742,8 @@ static Image compute_robustness_metal_impl(const Image& comp_raw, const RefStats
     // the save-mask PGM export, the debug dumps, or the s1/s2 split. The merge
     // reads the slice.
     const bool want_host = !rob_resident || want_s_select ||
-                           cfg.robustness_save_mask || debug_dumps_enabled();
+                           cfg.robustness_save_mask || cfg.resolve71_enabled ||
+                           debug_dumps_enabled();
     if (!want_host) {
         Image dims;
         dims.h = gh;
