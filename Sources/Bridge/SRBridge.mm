@@ -1561,6 +1561,24 @@ static void LowLight71CommonOptions(hhsr::LowLight71Options &o, const std::strin
     o.make_device = [](std::string *why) { return mfm71::make_metal_device71(why); };
 }
 
+// Settings > Night Sight > "Save Robustness Mask" / "Save Raw Before Resolve" (keys lowlight_save_mask /
+// lowlight_save_unresolved; NOT RCam): files next to the merge DNG, picked up by CameraModel.lowLightDebugOutputs
+static void LowLight71DebugOutputs(hhsr::LowLight71Options &o, NSString *outPath) {
+    if (outPath.length == 0) return;
+    NSString *stem = outPath.stringByDeletingPathExtension;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if ([d boolForKey:@"lowlight_save_mask"])
+        o.mask_path = std::string([stem stringByAppendingString:@"_robustness.pgm"].UTF8String);
+    if ([d boolForKey:@"lowlight_save_unresolved"])
+        o.unresolved_dng_path = std::string([stem stringByAppendingString:@"_unresolved.dng"].UTF8String);
+}
+
+// the debug files of a failed 7.1 shot (GCam 8.4 then takes the photo; it writes neither)
+static void RemoveLowLight71DebugOutputs(const hhsr::LowLight71Options &o) {
+    for (const std::string &p : {o.mask_path, o.unresolved_dng_path})
+        if (!p.empty()) [NSFileManager.defaultManager removeItemAtPath:[NSString stringWithUTF8String:p.c_str()] error:nil];
+}
+
 static void NightCaptureOptions71(NSDictionary *frame0, const hhsr::LowLightFrame &nf0, hhsr::LowLight71Options &o) {
     hhsr::LowLightOptions t;
     NightCaptureOptions(frame0, nf0, t);
@@ -1938,6 +1956,7 @@ static bool AstroStart() {
         LowLight71CommonOptions(o71, lib71, alu);
         o71.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
         o71.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
+        LowLight71DebugOutputs(o71, outPath);   // Save Robustness Mask / Save Raw Before Resolve
         o71.software = "FuzeFrame Night Sight (GCam 7.1.015 Night Sight replica: frame selection, AWB, hot pixels, SABRE merge, finishing)";
         o71.grid_scale = gridScale >= 2 ? 2 : 1;   // the 12MP | 48MP pill: 48MP = the SABRE merge on a 2x grid
         if (o71.grid_scale > 1 && LowLight48SmoothEdges()) {
@@ -2001,6 +2020,7 @@ static bool AstroStart() {
         log71 = r71.log;
         if (outPath.length) [NSFileManager.defaultManager removeItemAtPath:outPath error:nil];
         if (jpegPath.length) [NSFileManager.defaultManager removeItemAtPath:jpegPath error:nil];
+        RemoveLowLight71DebugOutputs(o71);
     }
     if (!have84) {
         g_ns_note = "Night Sight needs the Google Camera 8.4 library (Settings > JPEG Finishing > Import)";
@@ -2095,6 +2115,7 @@ static bool AstroStart() {
         A.opt71.astro = true;
         A.opt71.dng_path = outPath.length ? std::string(outPath.UTF8String) : std::string();
         A.opt71.jpeg_path = jpegPath.length ? std::string(jpegPath.UTF8String) : std::string();
+        LowLight71DebugOutputs(A.opt71, outPath);   // Save Robustness Mask / Save Raw Before Resolve
         A.opt71.software = "FuzeFrame Astrophotography (GCam 7.1.015 Night Sight replica, tripod plan, streaming SABRE merge, sky)";
         if ((NSInteger)req_exposure.size() == A.planned && (NSInteger)req_iso.size() == A.planned) {
             A.opt71.requested_exposure_s = req_exposure;

@@ -83,6 +83,8 @@ struct Options {
                                       // grid_scale; NOT RCam's phone merge); the Wiener merge (< 6 frames) stays 1x
     float merge_grid_kw_g = 1.0f;     // 2x grid kernel widths (mfm71::Options::grid_kernel_width_g / _rb; 1 = RCam's)
     float merge_grid_kw_rb = 1.0f;
+    // app: the MFM merge before its resolve step (mfm71::Options::on_unresolved; Settings "Save Raw Before Resolve")
+    std::function<void(const uint16_t*, int, int, int, int, const float*)> merge_on_unresolved;
     float nr_luma = 1.0f, nr_chroma = 1.0f;   // Settings "Noise Reduction" (f71::NightShot71::nr_luma / nr_chroma)
     // the app's frames: if EVERY frame fails RCam's TET-mismatch check against requested_exposure_ms / requested_gain
     // (the iPhone did not deliver what was requested), the requested values are dropped (the frames' own are used)

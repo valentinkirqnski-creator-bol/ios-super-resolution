@@ -90,6 +90,11 @@ struct Options {
     // kernel's inverse covariance x 1 / width^2): green (fine detail) and red / blue (sparser: wider). 1 = RCam's.
     float grid_kernel_width_g = 1.0f;
     float grid_kernel_width_rb = 1.0f;
+    // App (NOT RCam; Settings > Night Sight > "Save Raw Before Resolve"): called once, just before the resolve, with the
+    // merge as Result::rgb would be with the resolve blend off (rcam71::unresolved71: same size, pixel offset, levels
+    // and final gains, so the two images differ only where the resolve changed the merge). The buffer is freed when
+    // the call returns, before the resolve's output is allocated (no extra peak memory). Batch and streaming merge.
+    std::function<void(const uint16_t *rgb, int W, int H, int black, int white, const float wb[4])> on_unresolved;
 };
 
 struct Result {

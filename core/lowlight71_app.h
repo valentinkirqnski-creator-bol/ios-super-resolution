@@ -61,6 +61,14 @@ struct LowLight71Options {
     // outputs
     std::string dng_path;           // the merge as an Adobe-layout linear DNG ("" = none); see lowlight71_app.cpp
     std::string jpeg_path;          // the JPEG ("" = none: LowLightResult::jpeg only)
+    // FuzeFrame debug outputs (NOT RCam; SABRE merge only -- the Wiener merge (< 6 frames) has neither, logged):
+    //   mask_path (Settings > Night Sight > "Save Robustness Mask"): 8-bit PGM at the merge's mask grid (half the raw
+    //     view), each pixel = the mean over the comparison frames of their dilated merge weight (white = kept, black =
+    //     rejected), from RCam's accumulated mask (mfm71::Result::accumulated x weight_scale / (frames - 1));
+    //   unresolved_dng_path (Settings > Night Sight > "Save Raw Before Resolve"): the merge before its resolve step
+    //     (mfm71::Options::on_unresolved) as a DNG like dng_path (same size, levels, tags), written during the merge.
+    std::string mask_path;
+    std::string unresolved_dng_path;
     std::vector<mfm84::DngTag> capture_tags;   // IFD0 tags for captured frames (DNG input: the base DNG's own)
     std::string software;
     bool exif = true;

@@ -350,6 +350,7 @@ bool run(const std::vector<Frame>& frames_in, const Options& opt, Result& res, s
                 mo.grid_kernel_width_rb = opt.merge_grid_kw_rb;
             }
             mo.keep_masks = opt.keep_suppressed;     // tests keep everything; the app needs no per-frame masks
+            mo.on_unresolved = opt.merge_on_unresolved;   // app (Save Raw Before Resolve); empty = none
             std::unique_ptr<mfm71::MfmDevice71> dev;
             if (opt.make_device) {
                 std::string why;

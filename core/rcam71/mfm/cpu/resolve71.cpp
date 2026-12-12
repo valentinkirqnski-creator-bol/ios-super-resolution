@@ -398,6 +398,30 @@ void resolve71(const uint16_t* tex, int W, int H, ptrdiff_t rs, const ResolvePar
     });
 }
 
+void unresolved71(const uint16_t* tex, int W, int H, ptrdiff_t rs, const ResolveParams71& p, uint16_t* out, ptrdiff_t ops,
+                  ptrdiff_t ors, ptrdiff_t ocs, int threads) {
+    if (W <= 0 || H <= 0) return;
+    int oy = 0, ox = 0;
+    cfa_offset(p.bayer, oy, ox);
+    const float black = (float)(int16_t)(uint16_t)(uint32_t)p.black;
+    const float range = (float)(int16_t)(uint16_t)(uint32_t)(p.white - p.black);
+    run_strips(H, threads, [&](int ys, int ye) {
+        for (int y = ys; y < ye; ++y) {
+            const int yi = std::min(std::max(y + oy, 0), H - 1);
+            for (int x = 0; x < W; ++x) {
+                const int xi = std::min(std::max(x + ox, 0), W - 1);
+                const uint16_t* px = tex + yi * rs + xi * 4;
+                for (int c = 0; c < 3; ++c) {   // resolve71 with b = 0: fma(0, t, m) == m
+                    float v = half_to_float(px[c]);
+                    v = v * p.final_gains[c];
+                    v = std::fmaf(v, range, black);
+                    out[y * ors + x * ops + c * ocs] = to_u16(v);
+                }
+            }
+        }
+    });
+}
+
 // ARM FRECPE (single precision, FPCR defaults): 8-bit reciprocal estimate, as the 7.1 decimate uses it
 static float frecpe_arm(float x) {
     uint32_t b;

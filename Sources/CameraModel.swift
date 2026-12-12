@@ -1164,6 +1164,35 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var lowLight48SmoothEdges: Bool = UserDefaults.standard.bool(forKey: "lowlight_48mp_smooth_edges") {
         didSet { UserDefaults.standard.set(lowLight48SmoothEdges, forKey: "lowlight_48mp_smooth_edges") }
     }
+    /// Night Sight / Astrophotography with the GCam 7.1 pipeline, SABRE merge (Settings > Night Sight > "Save Robustness
+    /// Mask", key "lowlight_save_mask", default off; NOT RCam): the merge's robustness mask (mean kept weight of the
+    /// comparison frames, white = kept) is saved to Photos with the shot (<stem>_robustness.pgm -> JPEG).
+    @Published var lowLightSaveMask: Bool = UserDefaults.standard.bool(forKey: "lowlight_save_mask") {
+        didSet { UserDefaults.standard.set(lowLightSaveMask, forKey: "lowlight_save_mask") }
+    }
+    /// Same pipeline (Settings > Night Sight > "Save Raw Before Resolve", key "lowlight_save_unresolved", default off;
+    /// NOT RCam): the merge before GCam's resolve step is saved as a second DNG (<stem>_unresolved.dng; JPG export:
+    /// rendered to JPEG), its own Photos asset.
+    @Published var lowLightSaveUnresolved: Bool = UserDefaults.standard.bool(forKey: "lowlight_save_unresolved") {
+        didSet { UserDefaults.standard.set(lowLightSaveUnresolved, forKey: "lowlight_save_unresolved") }
+    }
+
+    /// The Night Sight debug files the bridge wrote next to `out` (GCam 7.1 SABRE merge only; missing files are
+    /// skipped): the robustness mask (Save Robustness Mask) and the merge before its resolve (Save Raw Before Resolve).
+    private func lowLightDebugOutputs(_ out: URL) -> (masks: [URL], dngs: [URL]) {
+        let stem = out.deletingPathExtension().path
+        var masks: [URL] = []
+        var dngs: [URL] = []
+        if lowLightSaveMask {
+            let u = URL(fileURLWithPath: stem + "_robustness.pgm")
+            if FileManager.default.fileExists(atPath: u.path) { masks.append(u) }
+        }
+        if lowLightSaveUnresolved {
+            let u = URL(fileURLWithPath: stem + "_unresolved.dng")
+            if FileManager.default.fileExists(atPath: u.path) { dngs.append(u) }
+        }
+        return (masks, dngs)
+    }
     /// Hot-pixel removal of Night Sight / Astrophotography (Settings > Night Sight > "Hot Pixels", key
     /// "lowlight_hot_pixels", default 0; NOT RCam): 0 = GCam's, 1 = off, 2 = gentle (only pixels flagged in every one
     /// of the first frames).
@@ -4124,6 +4153,10 @@ extension CameraModel {
         let dir = burstDir ?? FileManager.default.temporaryDirectory
         let outURL = dir.appendingPathComponent("nightsight.dng")
         let jpgURL = dir.appendingPathComponent("nightsight_\(UUID().uuidString).jpg")
+        // imports without a capture folder reuse this name in tmp: no debug file of an earlier shot may be picked up
+        for suffix in ["_robustness.pgm", "_unresolved.dng"] {
+            try? FileManager.default.removeItem(atPath: outURL.deletingPathExtension().path + suffix)
+        }
         CrashLog.breadcrumb("processNightSight: " + (usingImports ? "import" : "capture")
                             + ", frames \(max(rawFrames.count, dngPaths.count)), format \(exportFormat)")
         DispatchQueue.main.async {
@@ -4154,8 +4187,9 @@ extension CameraModel {
                 : note.contains("< 6 frames")
                 ? "GCam 8.4 Night Sight (< 6 frames: SABRE, GCam would use its HDR+ merge)"
                 : "GCam 8.4 Night Sight"
-            saveToPhotos(url: outURL, robustnessMasks: [], preview: preview, burstDir: burstDir,
-                         rcamJPEG: false, nightJPEG: jpgURL, nightNote: label)
+            let extra = lowLightDebugOutputs(outURL)   // Save Robustness Mask / Save Raw Before Resolve
+            saveToPhotos(url: outURL, robustnessMasks: extra.masks, extraDNGs: extra.dngs, preview: preview,
+                         burstDir: burstDir, rcamJPEG: false, nightJPEG: jpgURL, nightNote: label)
         } else {
             removeBurstDir(burstDir)
             self.burstDir = nil
@@ -4297,8 +4331,9 @@ extension CameraModel {
         if ok, let out = astroOutURL {
             let label = (SRBridge.lowLightLastPipeline() == "v71" ? "GCam 7.1" : "GCam 8.4")
                 + " Astrophotography (\(merged) of \(planned) frames" + (captured < planned ? ", cancelled)" : ")")
-            saveToPhotos(url: out, robustnessMasks: [], preview: preview, burstDir: burstDir,
-                         rcamJPEG: false, nightJPEG: astroJPEGURL, nightNote: label)
+            let extra = lowLightDebugOutputs(out)   // Save Robustness Mask / Save Raw Before Resolve
+            saveToPhotos(url: out, robustnessMasks: extra.masks, extraDNGs: extra.dngs, preview: preview,
+                         burstDir: burstDir, rcamJPEG: false, nightJPEG: astroJPEGURL, nightNote: label)
         } else {
             removeBurstDir(burstDir)
             self.burstDir = nil

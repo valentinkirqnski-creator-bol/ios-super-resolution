@@ -596,6 +596,11 @@ struct Core {
                          rp.safe_gain, rp.shot_noise[0], rp.shot_noise[1], rp.shot_noise[2], rp.shot_noise[3], rp.read_noise[0],
                          rp.read_noise[1], rp.read_noise[2], rp.read_noise[3], rp.final_gains[0], rp.final_gains[1],
                          rp.final_gains[2], rp.black, rp.white);
+        if (opt->on_unresolved) {   // app: the merge before the resolve (freed before Result::rgb is allocated)
+            std::vector<uint16_t> un((size_t)OW * OH * 3, 0);
+            rcam71::unresolved71(normp, OW, OH, (ptrdiff_t)OW * 4, rp, un.data(), 3, (ptrdiff_t)OW * 3, 1, TH);
+            opt->on_unresolved(un.data(), OW, OH, rp.black, rp.white, s.wb);
+        }
         res.rgb.assign((size_t)OW * OH * 3, 0);
         rcam71::resolve71(normp, OW, OH, (ptrdiff_t)OW * 4, rp, res.rgb.data(), 3, (ptrdiff_t)OW * 3, 1, TH);
         const int MCW = OW / 4, MCH = OH / 4;

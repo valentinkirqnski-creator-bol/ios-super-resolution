@@ -59,6 +59,11 @@ float resolve71_safe_gain(bool ae_valid, float ae_f8, float exp_ms, float again,
 // tex: RGBA half bits, pixel (x, y) at tex[y * tex_row_stride + x * 4]; out: out[y*ors + x*ops + c*ocs]
 void resolve71(const uint16_t *tex, int W, int H, ptrdiff_t tex_row_stride, const ResolveParams71 &p, uint16_t *out,
                ptrdiff_t ops, ptrdiff_t ors, ptrdiff_t ocs, int threads = 0);
+// App (NOT RCam; Settings > Night Sight > "Save Raw Before Resolve"): the merge as resolve71 writes it with the resolve
+// blend switched off (b = 0 everywhere): the normalised merge at the same pixel offset, final gains and output levels,
+// so it equals resolve71's output wherever the resolve left the merge alone. No demosaic runs.
+void unresolved71(const uint16_t *tex, int W, int H, ptrdiff_t tex_row_stride, const ResolveParams71 &p, uint16_t *out,
+                  ptrdiff_t ops, ptrdiff_t ors, ptrdiff_t ocs, int threads = 0);
 // int16 demosaic only (R G B interleaved), for tests
 void resolve71_demosaic(const uint16_t *tex, int W, int H, ptrdiff_t tex_row_stride, const ResolveParams71 &p,
                         int16_t *dem, int threads = 0);

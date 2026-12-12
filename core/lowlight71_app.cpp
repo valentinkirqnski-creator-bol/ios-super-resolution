@@ -197,6 +197,10 @@ void preview_of(const std::vector<uint8_t>& rgb, int W, int H, int max_side, Low
 //   balanced; Wiener (method 0): RCam's 4-channel MergeResult has no RGB image -- the DNG holds its half-resolution
 //   Bayer planes as linear RGB (R, mean of the greens, B; black subtracted per plane), a FuzeFrame convenience.
 // The IFD0 preview is rendered from the DNG's own tags (mfm84::dng_render_preview), as the 8.4 engine does.
+bool write_rgb_dng(const uint16_t* rgb, int W, int H, int black, int white, const float wb[3],
+                   const std::vector<mfm84::DngTag>& tags, const std::string& path, const std::string& software,
+                   std::string& why);
+
 bool write_merge_dng(const ns71chain::Result& R, const ns71chain::Frame& base, const std::vector<mfm84::DngTag>& tags,
                      const std::string& path, const std::string& software, std::string& why) {
     std::vector<uint16_t> tmp;
@@ -250,6 +254,12 @@ bool write_merge_dng(const ns71chain::Result& R, const ns71chain::Frame& base, c
         std::memcpy(g, R.awb.r.gains, sizeof g);
         wb[0] = g[0]; wb[1] = g[1]; wb[2] = g[3];
     }
+    return write_rgb_dng(rgb, W, H, black, white, wb, tags, path, software, why);
+}
+
+bool write_rgb_dng(const uint16_t* rgb, int W, int H, int black, int white, const float wb[3],
+                   const std::vector<mfm84::DngTag>& tags, const std::string& path, const std::string& software,
+                   std::string& why) {
     int PW, PH;
     mfm84::dng_preview_size(W, H, 1024, PW, PH);
     std::vector<float> plin((size_t)PW * PH * 3, 0.0f);
@@ -275,6 +285,60 @@ bool write_merge_dng(const ns71chain::Result& R, const ns71chain::Frame& base, c
     if (!dng.write_rows(rgb, H)) { dng.abort(); why = "cannot write " + path; return false; }
     if (!dng.close(prev.data())) { why = "cannot finish " + path; return false; }
     return true;
+}
+
+// Settings > Night Sight > "Save Raw Before Resolve": the merge's on_unresolved callback, writing
+// opt.unresolved_dng_path with the same tags / layout as the merge DNG. tags_of: the IFD0 tags at that time (the base
+// frame is known by then). *status: the log line ("" until the merge reaches its resolve).
+std::function<void(const uint16_t*, int, int, int, int, const float*)> unresolved_writer(
+    const LowLight71Options& opt, std::function<std::vector<mfm84::DngTag>()> tags_of, std::string* status) {
+    if (opt.unresolved_dng_path.empty()) return nullptr;
+    const std::string path = opt.unresolved_dng_path;
+    const std::string sw = (!opt.software.empty() ? opt.software : std::string("FuzeFrame Night Sight")) +
+                           " (raw before the resolve step)";
+    return [path, sw, tags_of, status](const uint16_t* rgb, int W, int H, int black, int white, const float* wb4) {
+        const double t = now_ms();
+        const float wb[3] = {wb4[0], wb4[1], wb4[3]};
+        std::string why;
+        char b[256];
+        if (write_rgb_dng(rgb, W, H, black, white, wb, tags_of(), path, sw, why))
+            std::snprintf(b, sizeof b, "[save] raw before resolve: %dx%d DNG (%.0f ms)", W, H, now_ms() - t);
+        else
+            std::snprintf(b, sizeof b, "[save] raw before resolve: FAILED (%s)", why.c_str());
+        *status = b;
+    };
+}
+
+// Settings > Night Sight > "Save Robustness Mask": RCam's accumulated mask (sum of each comparison frame's dilated merge
+// weight / weight_scale, unorm8) as the mean kept weight per pixel, 8-bit PGM (white = kept)
+void write_mask_pgm(const ns71chain::Result& R, const std::string& path, LowLightResult& res) {
+    if (R.merge_method != 2) {
+        logf(res, "[save] robustness mask: none (Wiener merge, < 6 frames, has no robustness mask)");
+        return;
+    }
+    const auto& M = R.merge;
+    const int n = M.frames - 1;
+    if (n < 1 || M.GW <= 0 || M.GH <= 0 || M.accumulated.size() < (size_t)M.GW * M.GH) {
+        logf(res, "[save] robustness mask: none (no comparison frame)");
+        return;
+    }
+    std::vector<uint8_t> px((size_t)M.GW * M.GH);
+    double sum = 0;
+    const float k = M.weight_scale / ((float)n * 255.0f);
+    for (size_t i = 0; i < px.size(); ++i) {
+        const float keep = std::min(1.0f, std::max(0.0f, (float)M.accumulated[i] * k));
+        px[i] = (uint8_t)std::lround(keep * 255.0f);
+        sum += keep;
+    }
+    char hdr[64];
+    const int hl = std::snprintf(hdr, sizeof hdr, "P5\n%d %d\n255\n", M.GW, M.GH);
+    std::vector<uint8_t> bytes(hdr, hdr + hl);
+    bytes.insert(bytes.end(), px.begin(), px.end());
+    if (write_bytes(path, bytes))
+        logf(res, "[save] robustness mask: %dx%d, %d comparison frames, mean kept %.1f%%", M.GW, M.GH, n,
+             100.0 * sum / (double)px.size());
+    else
+        logf(res, "[save] robustness mask: FAILED (cannot write %s)", path.c_str());
 }
 
 // The chain's result -> LowLightResult fields (selection, AWB, hot pixels, merge)
@@ -325,6 +389,9 @@ bool outputs(ns71chain::Result& R, const ns71chain::Frame& base, const std::stri
         std::string why;
         if (!write_merge_dng(R, base, tags, opt.dng_path, sw, why)) return fail(res, "DNG: " + why);
     }
+    if (!opt.mask_path.empty()) write_mask_pgm(R, opt.mask_path, res);   // Settings: Save Robustness Mask
+    if (!opt.unresolved_dng_path.empty() && R.merge_method != 2)
+        logf(res, "[save] raw before resolve: none (Wiener merge, < 6 frames, has no resolve step)");
     if (opt.keep_merge && R.merge_method == 2) res.merge = R.merge.rgb;
     if (opt.exif) {
         RcamJpegExif e = opt.exif_fields;
@@ -368,6 +435,13 @@ bool run_batch(const std::vector<ns71chain::Frame>& frames, const std::vector<st
     // the base frame's unsuppressed raw is read by the finishing: every other input may be released after the selection
     co.release_original = release;
     ns71chain::Result R;
+    std::string unres_status;   // Settings: Save Raw Before Resolve (written during the merge, base frame known)
+    co.merge_on_unresolved = unresolved_writer(opt, [&]() {
+        std::vector<mfm84::DngTag> tags = opt.capture_tags;
+        const int b = R.select.base;
+        if (tags.empty() && b >= 0 && (size_t)b < files.size()) tags = mfm84::dng_tags_from_source(files[(size_t)b]);
+        return tags;
+    }, &unres_status);
     std::string err;
     if (opt.progress) opt.progress("Night Sight (GCam 7.1): merge (CPU)", 0.10f);
     if (!ns71chain::run(frames, co, R, err)) return fail(res, "GCam 7.1: " + err);
@@ -381,6 +455,7 @@ bool run_batch(const std::vector<ns71chain::Frame>& frames, const std::vector<st
     }
     if (!R.finished) return fail(res, "GCam 7.1: the chain stopped (" + R.note + ")");
     if (opt.progress) opt.progress("Night Sight (GCam 7.1): saving", 0.95f);
+    if (!unres_status.empty()) logf(res, "%s", unres_status.c_str());
     const int b = R.select.base;
     return outputs(R, frames[(size_t)b], (size_t)b < files.size() ? files[(size_t)b] : std::string(), opt, res, "");
 }
@@ -454,6 +529,7 @@ struct LowLight71Stream::Impl {
     // merged at finish(), after every later frame, so the stream adds frames in the batch merge's order.
     std::vector<ns71chain::Frame> deferred;
     std::vector<std::vector<uint16_t>> deferred_px;
+    std::string unres_status;            // Settings: Save Raw Before Resolve (written at finish(), in the merge)
 };
 
 LowLight71Stream::LowLight71Stream() : d(new Impl) {}
@@ -537,6 +613,14 @@ bool LowLight71Stream::begin_frames(std::vector<mfm84::RawFrame>& frames, const 
     mo.align_tile = opt.align_tile;
     mo.snr_scale = opt.merge_snr_scale;
     mo.keep_masks = false;
+    {
+        Impl* ip = &I;   // the stream's Impl outlives its StreamMerge71 (and this callback)
+        mo.on_unresolved = unresolved_writer(opt, [ip]() {
+            std::vector<mfm84::DngTag> tags = ip->opt.capture_tags;
+            if (tags.empty() && !ip->base_file.empty()) tags = mfm84::dng_tags_from_source(ip->base_file);
+            return tags;
+        }, &I.unres_status);
+    }
     if (opt.make_device) {
         std::string why;
         I.dev = opt.make_device(&why);
@@ -682,6 +766,7 @@ bool LowLight71Stream::finish(LowLightResult& res) {
     I.R.merge_method = 2;
     I.R.ms_merge = now_ms() - I.t_merge0;
     if (I.dropped) logf(res, "[stream] %d later frames failed GCam's TET check (not merged)", I.dropped);
+    if (!I.unres_status.empty()) logf(res, "%s", I.unres_status.c_str());
     logf(res, "[merge] SABRE (streaming): %d frames, %dx%d, SNR %.4f%s, mean frames merged %.3f", I.R.merge.frames,
          I.R.merge.W, I.R.merge.H, I.R.merge.snr, I.R.merge.force_rgb ? " (force RGB)" : "", I.R.merge.mean_frames_merged);
     if (!I.R.merge.gpu_info.empty()) logf(res, "[merge] %s%s", I.R.merge.gpu ? "GPU: " : "", I.R.merge.gpu_info.c_str());
