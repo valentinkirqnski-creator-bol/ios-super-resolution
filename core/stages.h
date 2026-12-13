@@ -205,6 +205,14 @@ Image robustness_local_min_on_guide(const Image& R);
 // can build the exact same guide image the classical path scores against.
 Image compute_guide(const Image& raw, const Config& cfg);
 
+// High-frequency artifact map of the REFERENCE for the RCam robustness (Config::rcam_hf_reject_enabled): the paper's
+// "High Frequency Artifacts Removal" test 1 on this file's guide (compute_guide, guide resolution GW x GH = raw / 2).
+// map[y * GW + x] = 1 where the noise-corrected variance loss of a 5x5 low-pass, 1 - var_lowpass / var, exceeds
+// loss_threshold (0..1; 1 = never), counted only where the signal variance exceeds texture_snr x the noise variance
+// (the noise model); else 0. Once per burst. Empty on failure.
+std::vector<uint8_t> hf_artifact_map(const Image& ref_raw, const Config& cfg, float loss_threshold, float texture_snr,
+                                     int* gw, int* gh);
+
 // RCam MFM (§3): Monte-Carlo noise LUT, 2 rows (ref/comp) x 10 luma columns x 4
 // channels (R,G,B,unused), flat row-major v[(row*10+col)*4+ch]. The green column
 // stores the averaged-two-green variance (half the individual); read it x2 for the

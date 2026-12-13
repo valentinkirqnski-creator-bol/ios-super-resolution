@@ -1323,8 +1323,31 @@ struct CameraView: View {
                 }
 
                 Section(header: Text("Robustness")) {
+                    Toggle("Bit-Exact Robustness", isOn: $cam.tuningParams.rcam_rob_exact)
+                    Text("On by default. The robustness runs the exact GPU model, so its masks and the values the merge reads are bit-identical to the PC reference build. Off = faster native kernels whose masks differ slightly (about 1.4% of pixels, almost all by a few codes). Astrophotography always uses the fast kernels.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Save Debug Data", isOn: $cam.tuningParams.save_debug_data)
+                    Text("Off by default. Each burst also writes its alignment, robustness masks and a fingerprint of what the merge read to Files > On My iPhone > this app > debug, one folder per burst (a few hundred MB), for comparing the phone with the PC on the same DNGs.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Newer Robustness (8.4)", isOn: $cam.tuningParams.rcam84_robustness)
                     Text("On by default. Decides which frames and areas are merged with the 8.4 robustness: noise from both frames, a coarser 4x4-pixel mask with a dead zone, so small differences are kept and real motion is rejected in blocks. Off = the 6.3 robustness used before. Same alignment either way. Astrophotography always uses 6.3.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Reject High-Frequency Artifacts", isOn: $cam.tuningParams.rcam_hf_reject)
+                    if cam.tuningParams.rcam_hf_reject {
+                        HStack {
+                            Text("Detail Loss Threshold")
+                            Spacer()
+                            Text(String(format: "%.2f", cam.tuningParams.rcam_hf_loss_threshold))
+                        }
+                        Slider(value: $cam.tuningParams.rcam_hf_loss_threshold, in: 0.0...1.0)
+                        HStack {
+                            Text("Noise Threshold (texture SNR)")
+                            Spacer()
+                            Text(String(format: "%.1f", cam.tuningParams.rcam_hf_texture_snr))
+                        }
+                        Slider(value: $cam.tuningParams.rcam_hf_texture_snr, in: 0.0...20.0)
+                    }
+                    Text("Off by default. Fully rejects a comparison frame where the reference is almost all fine repeating detail (fences, roofs, fabric, charts) AND the alignment is irregular there, so a wrong lock on the pattern cannot merge. Detail Loss Threshold: how much of the local detail a small blur must remove (0..1; lower rejects more, 1 never). Noise Threshold: how far the detail must stand above the sensor noise before it is tested (higher ignores more noise). Not in Astrophotography.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 

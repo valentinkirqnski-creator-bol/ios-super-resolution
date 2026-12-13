@@ -1950,6 +1950,13 @@ struct Config {
     // The 6.3 aligner's tile size (tuning key "rcam63_align_tile"; NOT RCam): 0 = RCam 6.3's SNR rule
     // (mfm_align_tile_size), else forced 16 / 32 / 64. The app sets 64 for Night mode and Astrophotography.
     int   rcam63_align_tile          = 0;
+    // "RCam 8.4 Alignment (exact)" (tuning key "rcam84_align"; inside rcam63_align_enabled, default on): RCam 8.4.167's
+    // aligner (core/rcam84/align, the 8.4 replica's, bit-exact) replaces RCam 6.3's: int16 gray with the [1 2 1] tent
+    // and the black FMA, the exposure gain X_base / X_k, LK steps clamped to 1 px, the global-motion candidate between
+    // levels, the final regrid on the frame's offset grid (8.4's tables) with its 3x3 median, then ConvertAlignment's
+    // second median; 8.4's merge tile layout and flow_scale_offset. Same tile choice (rcam63_align_tile / SNR rule). Off =
+    // RCam 6.3's aligner + 8.4's grid jitter as before. CPU, as RCam (Halide).
+    bool  rcam84_align_enabled       = true;
     // Resources/rcam63/mfm63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
     std::string rcam_rob63_alu_path;
     // "Newer Robustness (8.4)" (tuning key "rcam84_robustness"; only with the RCam robustness): the per-frame weight
@@ -1958,6 +1965,14 @@ struct Config {
     bool  rob84s_enabled             = false;
     // Resources/rcam84/mfm84_alu.bin in the app bundle (8.4 GPU-model tables; empty: environment variable ROB84_ALU, PC).
     std::string rcam_rob84_alu_path;
+    // "Reject High-Frequency Artifacts" (tuning key "rcam_hf_reject"; the RCam robustness, 6.3 and 8.4): the paper's
+    // High Frequency Artifacts Removal on top of the RCam rejection. A guide pixel whose REFERENCE patch is almost all
+    // high frequency (hf_artifact_map: noise-corrected 5x5 low-pass variance loss > rcam_hf_loss_threshold, where the
+    // texture SNR > rcam_hf_texture_snr) AND whose flow is irregular (the flow texture's local flow variation above the
+    // RCam motion-prior threshold, the test that drives the motion boost) is fully rejected before the dilate.
+    bool  rcam_hf_reject_enabled     = false;
+    float rcam_hf_loss_threshold     = 0.75f;   // 0..1 (1 = never)
+    float rcam_hf_texture_snr        = 4.0f;    // signal variance / noise variance needed before a patch is tested
     // The burst's lowest ISO (RCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's
     // lower ISO. Set by the burst entry points (DNG paths, captured frames).
     double rcam_rob_min_iso          = 0.0;

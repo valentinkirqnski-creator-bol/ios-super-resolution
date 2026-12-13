@@ -16,6 +16,7 @@
 // per-pixel functions). Exact GPU model only (no fast variant yet).
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,9 +31,12 @@ struct Shot;
 std::shared_ptr<Shot> init_shot(const hhsr::Image &ref_raw, const hhsr::Config &cfg, std::string *why = nullptr);
 
 // Per comparison frame: the dilated weight, QH x QW (= raw / 4), values code / 255. tex = the flow texture the rejection
-// reads (tw x th RGBA16F bits), fso = its flow_scale_offset. Empty image (+ why) on failure.
+// reads (tw x th RGBA16F bits), fso = its flow_scale_offset. Empty image (+ why) on failure. pre_dilate (optional):
+// called on the finished rejection (R8 codes of 1 - weight, GW x GH) before the dilate reads it
+// (Config::rcam_hf_reject_enabled).
 hhsr::Image frame_weight(const hhsr::Image &comp_raw, const Shot &shot, const uint16_t *tex, int tw, int th,
-                         const float fso[4], const hhsr::Config &cfg, std::string *why = nullptr);
+                         const float fso[4], const hhsr::Config &cfg, std::string *why = nullptr,
+                         const std::function<void(uint8_t *, int, int)> *pre_dilate = nullptr);
 
 // the quarter-resolution mask size
 int mask_w(const Shot &shot);
@@ -46,5 +50,7 @@ void prewarm(bool fast);
 
 // the run's values, for the log
 std::string describe(const Shot &shot);
+// the variant that actually runs (fast kernels or the exact GPU model)
+bool is_fast(const Shot &shot);
 
 }  // namespace rob84s

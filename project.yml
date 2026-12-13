@@ -121,6 +121,12 @@ targets:
         includes:
           - "rcam63_align.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # RCam 8.4 Alignment (exact) (Config::rcam84_align_enabled, default on): RCam 8.4.167's aligner in place of 6.3's
+      # (the 8.4 replica's, bit-exact: flow textures 0 differing texels). Same strict FP as above; CPU, as RCam.
+      - path: core/rcam84/align
+        includes:
+          - "rcam84_align.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # Night mode's shot planner (Google Camera's Low Light planner algorithm, our code and written-down tuning).
       # Strict FP so it rounds like the reference it was checked against.
       - path: core/night

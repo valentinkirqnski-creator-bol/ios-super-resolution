@@ -730,6 +730,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     }
     if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
+    // Bit-Exact Robustness (Settings; not in MfmProfile: the user's setting)
+    if (tuning[@"rcam_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"rcam_rob_exact"].boolValue;
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
     // Newer Robustness (8.4) (core/rob84s = RCam 8.4.167 MFM's robustness passes on the 6.3 path's flow): its GPU-model
     // tables + the toggle (not in MfmProfile: the user's setting)
@@ -738,8 +740,14 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         if (alu84) cfg.rcam_rob84_alu_path = alu84.UTF8String;
     }
     if (tuning[@"rcam84_robustness"]) cfg.rob84s_enabled = tuning[@"rcam84_robustness"].boolValue;
+    // Reject High-Frequency Artifacts (both robustness versions; not in MfmProfile: the user's setting)
+    if (tuning[@"rcam_hf_reject"]) cfg.rcam_hf_reject_enabled = tuning[@"rcam_hf_reject"].boolValue;
+    if (tuning[@"rcam_hf_loss_threshold"]) cfg.rcam_hf_loss_threshold = tuning[@"rcam_hf_loss_threshold"].floatValue;
+    if (tuning[@"rcam_hf_texture_snr"]) cfg.rcam_hf_texture_snr = tuning[@"rcam_hf_texture_snr"].floatValue;
     // RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner (core/rcam63/align) feeds the RCam robustness + merge
     if (tuning[@"gcam63_align"]) cfg.rcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
+    // ... with RCam 8.4's aligner in place of 6.3's (core/rcam84/align; Config default on, not in Settings)
+    if (tuning[@"rcam84_align"]) cfg.rcam84_align_enabled = tuning[@"rcam84_align"].boolValue;
     if (tuning[@"gcam63_align_tile"]) {
         const int t = tuning[@"gcam63_align_tile"].intValue;
         cfg.rcam63_align_tile = (t == 16 || t == 32 || t == 64) ? t : 0;
@@ -908,7 +916,6 @@ static NSDictionary<NSString *, NSNumber *> *MfmProfile() {
         @"gcam_unblocker_scale": @(8.0f),
         @"gcam63_align": @YES,   // fixed setting
         @"gcam63_rob_cpu": @NO,
-        @"gcam63_rob_exact": @NO,   // fixed setting
         @"gcam63_unblocker": @YES,   // fixed setting
         @"global_homography_enabled": @NO,
         @"global_prealignment_choose_reference": @NO,
@@ -979,6 +986,24 @@ static NSDictionary<NSString *, NSNumber *> *MfmProfile() {
     return d;
 }
 static void ApplyMfmProfile(Config& cfg) { ApplyTuningParams(MfmProfile(), cfg); }
+
+// "Save Debug Data" (Settings): this burst's debug folder Documents/debug/<yyyyMMdd-HHmmss>/ (Files app) as
+// Config::rob63s_dump_dir: the flow textures + masks (rob63s frameKK.bin / rob84s r84_frameKK.bin), shot.txt and the
+// Metal merge's fetch hashes (fetchhash_fK.bin), for the PC comparison (scratch phonecmp.py)
+static void ApplyDebugData(NSDictionary<NSString *, NSNumber *> *tuning, Config& cfg) {
+    cfg.rob63s_dump_dir.clear();
+    if (![tuning[@"save_debug_data"] boolValue]) return;
+    NSURL *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    if (!docs) return;
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    df.dateFormat = @"yyyyMMdd-HHmmss";
+    NSURL *dir = [[docs URLByAppendingPathComponent:@"debug" isDirectory:YES]
+        URLByAppendingPathComponent:[df stringFromDate:[NSDate date]] isDirectory:YES];
+    if (![[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil])
+        return;
+    cfg.rob63s_dump_dir = dir.path.UTF8String;
+}
 
 static std::string NSStringToStd(id value) {
     if (![value isKindOfClass:NSString.class]) return std::string();
@@ -1919,6 +1944,7 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
 
     ApplyTuningParams(tuning, cfg);
     ApplyMfmProfile(cfg);   // the 81860f1 algorithm with the fixed settings (MfmProfile)
+    ApplyDebugData(tuning, cfg);   // "Save Debug Data"
 
     // HDR mode: stack the imported DNGs with the HDR+ pipeline instead of the
     // super-resolution path, matching what the shutter does in HDR mode. Native
@@ -1986,6 +2012,7 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.stream_comp_raw_from_loader = true;
     ApplyTuningParams(tuning, cfg);
     ApplyMfmProfile(cfg);   // the 81860f1 algorithm with the fixed settings (MfmProfile)
+    ApplyDebugData(tuning, cfg);   // "Save Debug Data"
     // RCam robustness (core/rob63s): RCam's exposure normalisation divides every frame's ISO by the burst's lowest
     if (cfg.robustness_enabled && cfg.robustness_rcam_enabled) {
         double mn = 0.0;
@@ -2130,6 +2157,10 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.rcam_save_reference = false;
     // the online merge is verified with the 6.3 robustness only: astro keeps it
     cfg.rob84s_enabled = false;
+    // nor the high-frequency rejection: stars are all high frequency, and the dark sky's flow is irregular
+    cfg.rcam_hf_reject_enabled = false;
+    // and the fast robustness kernels (hundreds of frames; the exact model is for verification)
+    cfg.rcam63_rob_exact = false;
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
     NSDictionary *first = provider(0);
     if (![first isKindOfClass:NSDictionary.class]) return NO;

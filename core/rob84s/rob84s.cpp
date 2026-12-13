@@ -313,6 +313,7 @@ struct Shot {
     std::vector<float> unorm8;           // the merge's filtered-unorm8 table
     mfm84::MfmDevice84 *dev = nullptr;
     mutable std::mutex mu;
+    mutable int dump_idx = 0;            // debug dumps written (r84_frameKK.bin, K = 1 ..)
     SbBuf84 alu, tgx, tgy, tqx, tqy, unb, baseref, alt, cov, rej, dil, rawk, lutk, flow;
     int uw = 0, uh = 0;
     mutable int flow_cap = 0;
@@ -568,7 +569,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
 }
 
 Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int tw, int th, const float fso[4],
-                   const Config &cfg, std::string *why) {
+                   const Config &cfg, std::string *why, const std::function<void(uint8_t *, int, int)> *pre_dilate) {
     Shot &s = const_cast<Shot &>(cs);   // device buffers are reused frame by frame (under s.mu)
     auto fail = [&](const std::string &w) {
         if (why) *why = "8.4 robustness: " + w;
@@ -615,14 +616,21 @@ Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int t
     DP.bias = kDilateBias; DP.inv_div = 0.5f; DP.GW = s.GW; DP.GH = s.GH; DP.QW = s.QW; DP.QH = s.QH;
     D.guide(guide_params(s, gains, blt, clip), s.alu, s.rawk, s.lutk, s.tgx, s.tgy, s.alt, s.cov);
     D.reject(R, s.alu, s.baseref, s.alt, s.flow, s.unb, s.lutk, s.tgx, s.tgy, s.rej);
+    std::string w;
+    if (pre_dilate && *pre_dilate) {   // the rejection is finished first, then the caller's test on it (HF rejection)
+        D.commit();
+        if (!D.wait(&w)) return fail("GPU: " + w);
+        (*pre_dilate)((uint8_t *)s.rej.cpu, s.GW, s.GH);
+    }
     D.dilate(DP, s.alu, s.rej, s.tqx, s.tqy, s.dil);
     D.commit();
-    std::string w;
     if (!D.wait(&w)) return fail("GPU: " + w);
-    if (const char *dd = std::getenv("ROB84S_DUMP_DIR")) {   // PC verification: rejection (GH x GW), dilated (QH x QW), flow texture
-        static int fidx = 0;
+    // Debug: rejection (GH x GW), dilated (QH x QW), flow texture -- the app's "Save Debug Data" folder
+    // (Config::rob63s_dump_dir), PC: ROB84S_DUMP_DIR
+    const char *dd = !cfg.rob63s_dump_dir.empty() ? cfg.rob63s_dump_dir.c_str() : std::getenv("ROB84S_DUMP_DIR");
+    if (dd && *dd) {
         char fn[1024];
-        std::snprintf(fn, sizeof fn, "%s/r84_frame%02d.bin", dd, ++fidx);
+        std::snprintf(fn, sizeof fn, "%s/r84_frame%02d.bin", dd, ++s.dump_idx);
         if (FILE *f = std::fopen(fn, "wb")) {
             const int hdr[6] = {s.GW, s.GH, s.QW, s.QH, tw, th};
             std::fwrite(hdr, 4, 6, f);
@@ -647,6 +655,8 @@ int fixq(float u, int n) {
     const Sb84Fix f = sb84_fixcoord(u, n);
     return f.i0 * 256 + f.k;
 }
+
+bool is_fast(const Shot &s) { return s.fast; }
 
 std::string describe(const Shot &s) {
     char b[768];

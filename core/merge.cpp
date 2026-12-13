@@ -574,15 +574,59 @@ bool merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovFiel
                               num_band, den_band, y0, cfg, frame_id))
         return true;
 #endif
+    // PC check of the phone's "Save Debug Data" fetch probe (environment variable ROB63S_PROBE_EMU = a directory): the
+    // Metal kernel's row function (rob63s_probe_row) on a buffer built as acquire_frame_gpu uploads it (mask + the
+    // frame's texel_tail), once per frame, into <dir>/fetchhash_f<frame_id>.bin
+    if (const char* pe = cfg.rob63s_mask_uv ? std::getenv("ROB63S_PROBE_EMU") : nullptr) {
+        static std::vector<int> done;
+        std::vector<float> tt;
+        if (std::find(done.begin(), done.end(), frame_id) == done.end() && robustness.c == 1 &&
+            robustness.data.size() == (size_t)robustness.h * robustness.w && !flow.flow.empty() &&
+            rob63s::texel_tail(flow, robustness.w, robustness.h, tt)) {
+            done.push_back(frame_id);
+            std::vector<float> rb(robustness.data);
+            rb.insert(rb.end(), tt.begin(), tt.end());
+            const int OH = (int)tt[1];
+            std::vector<rob63s_u64> hs((size_t)OH * 3);
+            parallel_rows(OH, cfg.num_threads, [&](int y) {
+                rob63s_probe_row(flow.flow.data(), rb.data(), robustness.w, robustness.h, flow.nx, y, &hs[(size_t)y * 3]);
+            });
+            if (FILE* f = std::fopen((std::string(pe) + "/fetchhash_f" + std::to_string(frame_id) + ".bin").c_str(), "wb")) {
+                std::fwrite(hs.data(), sizeof(rob63s_u64), hs.size(), f);
+                std::fclose(f);
+            }
+        }
+    }
     // PC verification (environment variable ROB63S_FETCH_DUMP = a directory): the RCam 6.3 frame weight the merge read
     // at every output pixel of this band, as float32, into <dir>/fetch_f<frame_id>.f32 at the band's row offset
     std::vector<f32> fetch;
     const char* fd = cfg.rob63s_mask_uv ? std::getenv("ROB63S_FETCH_DUMP") : nullptr;
     // (ROB63S_FETCH_FRAME = one frame id: only that frame -- a 48 MP dump is 580 MB per frame)
     if (fd && std::getenv("ROB63S_FETCH_FRAME") && std::atoi(std::getenv("ROB63S_FETCH_FRAME")) != frame_id) fd = nullptr;
-    if (fd) fetch.assign((size_t)num_band.h * num_band.w * 3, std::nanf(""));
+    // (ROB63S_FETCH_HASH = a directory: per output row, the three hashes rob63s_fnv of the weight, dx, dy into
+    // <dir>/fetchhash_f<frame_id>.bin, 3 x uint64 per row -- the phone's "Save Debug Data" writes the same from Metal)
+    const char* fh = cfg.rob63s_mask_uv ? std::getenv("ROB63S_FETCH_HASH") : nullptr;
+    if (fd || fh) fetch.assign((size_t)num_band.h * num_band.w * 3, std::nanf(""));
     accumulate_comp(comp_raw, flow, covs, robustness, tile_size, num_band, den_band, y0, cfg, rob8,
-                    fd ? fetch.data() : nullptr);
+                    (fd || fh) ? fetch.data() : nullptr);
+    if (fh) {
+        std::vector<rob63s_u64> hs((size_t)num_band.h * 3);
+        for (int r = 0; r < num_band.h; ++r) {
+            rob63s_u64 h[3] = {ROB63S_FNV_INIT, ROB63S_FNV_INIT, ROB63S_FNV_INIT};
+            const f32* row = fetch.data() + (size_t)r * num_band.w * 3;
+            for (int x = 0; x < num_band.w; ++x)
+                for (int c = 0; c < 3; ++c) h[c] = rob63s_fnv(h[c], row[(size_t)x * 3 + c]);
+            for (int c = 0; c < 3; ++c) hs[(size_t)r * 3 + c] = h[c];
+        }
+        const std::string fn = std::string(fh) + "/fetchhash_f" + std::to_string(frame_id) + ".bin";
+        FILE* f = std::fopen(fn.c_str(), "r+b");
+        if (!f) f = std::fopen(fn.c_str(), "w+b");
+        if (f) {
+            std::fseek(f, (long)((size_t)y0 * 3 * sizeof(rob63s_u64)), SEEK_SET);
+            std::fwrite(hs.data(), sizeof(rob63s_u64), hs.size(), f);
+            std::fclose(f);
+        }
+    }
     if (fd) {
         const std::string fn = std::string(fd) + "/fetch_f" + std::to_string(frame_id) + ".f32";
         FILE* f = std::fopen(fn.c_str(), "r+b");

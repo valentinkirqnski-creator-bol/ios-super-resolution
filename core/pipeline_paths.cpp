@@ -1402,6 +1402,10 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     if (work.rob63s_mask_uv && std::getenv("ROB63S_INJECT_DIR")) work.rcam63_align_enabled = true;
 #endif
     if (!work.rob63s_mask_uv || !work.bayer_mode) work.rcam63_align_enabled = false;
+#if defined(__APPLE__)
+    // "Save Debug Data" (Config::rob63s_dump_dir): the Metal merge hashes its RCam fetch per frame into the same folder
+    metal_set_fetch_probe_dir(work.rob63s_mask_uv ? work.rob63s_dump_dir : std::string());
+#endif
     if (work.rcam63_align_enabled) {
         work.align_grid_offset_enabled = false;
         work.affine_flow_enabled = false;
@@ -2455,14 +2459,14 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 pre63_cur.reset();
             }
             if (!a_ok) {
-                report("Error: RCam 6.3 Alignment failed on frame " + std::to_string(k + 1) + ": " +
+                report(std::string("Error: RCam ") + (work.rcam84_align_enabled ? "8.4" : "6.3") + " Alignment failed on frame " + std::to_string(k + 1) + ": " +
                            (awhy.empty() ? std::string("unknown reason") : awhy), 1.f);
                 if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
                 return Image();
             }
             prof_add_cpu("comp:align63", a_ms);
-            std::fprintf(stderr, "[rob63s] frame %d: RCam 6.3 alignment %.1f ms (flow texture %dx%d, fso.zw %.9g %.9g)\n",
-                         k + 1, a_ms, flow.rcam_tw, flow.rcam_th, (double)flow.rcam_fso[2], (double)flow.rcam_fso[3]);
+            std::fprintf(stderr, "[rob63s] frame %d: RCam %s alignment %.1f ms (flow texture %dx%d, fso.zw %.9g %.9g)\n",
+                         k + 1, work.rcam84_align_enabled ? "8.4" : "6.3", a_ms, flow.rcam_tw, flow.rcam_th, (double)flow.rcam_fso[2], (double)flow.rcam_fso[3]);
         } else if (ao_x != 0 || ao_y != 0) {
             auto shifted = [&](const Image& in) {
                 Image o(in.h, in.w, 1);

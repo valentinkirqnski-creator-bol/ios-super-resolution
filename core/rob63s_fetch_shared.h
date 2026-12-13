@@ -71,3 +71,49 @@ ROB63S_INLINE int rob63s_texel_y(ROB63S_DEV float *t, int y) {
     y = y < 0 ? 0 : (y > OH - 1 ? OH - 1 : y);
     return (int)t[2 + ROB63S_UNORM8_N + 2 * OW + OH + y];
 }
+
+// Debug ("Save Debug Data", Config::rob63s_dump_dir; PC: ROB63S_FETCH_HASH): the merge's fetch per output row as three
+// FNV-1a 64-bit hashes over the float bits of the frame weight, dx and dy (raw px) at x = 0 .. OW - 1, so the phone's
+// Metal merge and the PC's CPU merge can be compared without writing 0.5 GB per frame. h = (h ^ bits) * prime.
+#if defined(__METAL_VERSION__)
+typedef ulong rob63s_u64;
+ROB63S_INLINE rob63s_u64 rob63s_fnv(rob63s_u64 h, float v) {
+    return (h ^ (rob63s_u64)as_type<uint>(v)) * ((((rob63s_u64)0x100u) << 32) | (rob63s_u64)0x1b3u);
+}
+#else
+typedef unsigned long long rob63s_u64;
+ROB63S_INLINE rob63s_u64 rob63s_fnv(rob63s_u64 h, float v) {
+    unsigned int u;
+    __builtin_memcpy(&u, &v, 4);
+    return (h ^ (rob63s_u64)u) * ((((rob63s_u64)0x100u) << 32) | (rob63s_u64)0x1b3u);
+}
+#endif
+#define ROB63S_FNV_INIT ((((rob63s_u64)0xcbf29ce4u) << 32) | (rob63s_u64)0x84222325u)
+
+// One output row of the debug fetch probe: what merge_comp_contrib reads at output row hr_i with rob_output_res == 2 and
+// rcam_texel -- r = the mask (rob_h x rob_w) + its tail + the frame's texel tables (as acquire_frame_gpu uploads it),
+// flow = the FlowField's dx, dy per texel (raw px) -- hashed into h[0..2] (weight, dx, dy). Metal: merge_fetch_probe;
+// PC: merge.cpp ROB63S_PROBE_EMU, on a buffer built the same way.
+#if defined(__METAL_VERSION__)
+#define ROB63S_THREAD thread
+#else
+#define ROB63S_THREAD
+#endif
+ROB63S_INLINE void rob63s_probe_row(ROB63S_DEV float *flow, ROB63S_DEV float *r, int rob_w, int rob_h, int flow_nx,
+                                    int hr_i, ROB63S_THREAD rob63s_u64 *h) {
+    ROB63S_DEV float *t63 = r + rob_w * rob_h;
+    const int OW = (int)t63[0];
+    const int py = rob63s_texel_y(t63, hr_i);
+    h[0] = ROB63S_FNV_INIT;
+    h[1] = ROB63S_FNV_INIT;
+    h[2] = ROB63S_FNV_INIT;
+    for (int hr_j = 0; hr_j < OW; ++hr_j) {
+        const int px = rob63s_texel_x(t63, hr_j);
+        const float flowx = flow[(py * flow_nx + px) * 2 + 0];
+        const float flowy = flow[(py * flow_nx + px) * 2 + 1];
+        const float w = rob63s_fetch(r, rob_w, rob_h, hr_j, hr_i);
+        h[0] = rob63s_fnv(h[0], w);
+        h[1] = rob63s_fnv(h[1], flowx);
+        h[2] = rob63s_fnv(h[2], flowy);
+    }
+}

@@ -116,6 +116,18 @@ struct TuningParams: Equatable, Codable {
     /// Newer Robustness (8.4): the per-frame weight is the 8.4 robustness (Config::rob84s_enabled, core/rob84s) on the
     /// same alignment; off = the 6.3 robustness as before. Default on. Not in Astrophotography (always 6.3).
     var rcam84_robustness: Bool = true
+    /// Reject High-Frequency Artifacts (Config::rcam_hf_reject_enabled, both robustness versions): a pixel whose
+    /// reference patch is almost all fine repeating detail (5x5 low-pass variance loss above the threshold, texture
+    /// above the noise threshold) AND whose alignment is irregular there is rejected. Off by default.
+    var rcam_hf_reject: Bool = false
+    var rcam_hf_loss_threshold: Float = 0.75
+    var rcam_hf_texture_snr: Float = 4.0
+    /// Bit-Exact Robustness (Config::rcam63_rob_exact, 6.3 and 8.4): the robustness runs the exact GPU model (the
+    /// replica's ALU tables, bit-identical to the PC and the 8.4 replica) instead of the fast native kernels. Default on.
+    var rcam_rob_exact: Bool = true
+    /// Save Debug Data (Config::rob63s_dump_dir): each burst writes its flow textures, robustness masks and the merge's
+    /// fetch hashes to Documents/debug/<time>/ (Files app) for the PC comparison. Off by default.
+    var save_debug_data: Bool = false
     /// Codec for the output DNG image strip. Every option is lossless -- the
     /// decoded 16-bit samples are identical to the bit -- so this trades file
     /// size against write cost, never quality.
@@ -335,6 +347,8 @@ struct TuningParams: Equatable, Codable {
         case robustness_enabled, robustness_save_mask
         case rcam_save_reference = "gcam_save_reference"
         case rcam84_robustness
+        case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
+        case rcam_rob_exact, save_debug_data
         case dng_codec, dng_store_unwhitened
         case merge_arch
         case align_match_14
@@ -394,6 +408,11 @@ struct TuningParams: Equatable, Codable {
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
         rcam84_robustness = try c.decodeIfPresent(Bool.self, forKey: .rcam84_robustness) ?? rcam84_robustness
+        rcam_hf_reject = try c.decodeIfPresent(Bool.self, forKey: .rcam_hf_reject) ?? rcam_hf_reject
+        rcam_hf_loss_threshold = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_loss_threshold) ?? rcam_hf_loss_threshold
+        rcam_hf_texture_snr = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_texture_snr) ?? rcam_hf_texture_snr
+        rcam_rob_exact = try c.decodeIfPresent(Bool.self, forKey: .rcam_rob_exact) ?? rcam_rob_exact
+        save_debug_data = try c.decodeIfPresent(Bool.self, forKey: .save_debug_data) ?? save_debug_data
         // Older presets carry the boolean. Only an explicit `true` is honoured,
         // and it maps to the codec that actually earns the name "lossless".
         //
@@ -3087,6 +3106,11 @@ final class CameraModel: NSObject, ObservableObject {
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
             "rcam84_robustness": NSNumber(value: tuningParams.rcam84_robustness),
+            "rcam_hf_reject": NSNumber(value: tuningParams.rcam_hf_reject),
+            "rcam_hf_loss_threshold": NSNumber(value: tuningParams.rcam_hf_loss_threshold),
+            "rcam_hf_texture_snr": NSNumber(value: tuningParams.rcam_hf_texture_snr),
+            "rcam_rob_exact": NSNumber(value: tuningParams.rcam_rob_exact),
+            "save_debug_data": NSNumber(value: tuningParams.save_debug_data),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),
             "dng_store_unwhitened": NSNumber(value: tuningParams.dng_store_unwhitened),
             "merge_arch": NSNumber(value: tuningParams.merge_arch),

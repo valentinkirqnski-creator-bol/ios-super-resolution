@@ -4895,4 +4895,71 @@ void rob_mask_nn_refine(Image& R, const Image& ref_grey,
     });
 }
 
+// Config::rcam_hf_reject_enabled (the RCam robustness paths, core/rob63s): the reference's high-frequency artifact map,
+// test 1 of high_frequency_loss_map_adaptive (same guide, 3x3 statistics, 5x5 [1 4 6 4 1] low-pass, noise correction and
+// texture-SNR gate), row-parallel, thresholded to 0 / 1 at guide resolution.
+std::vector<uint8_t> hf_artifact_map(const Image& ref_raw, const Config& cfg, float loss_threshold, float texture_snr,
+                                     int* gw, int* gh) {
+    const Image guide = compute_guide(ref_raw, cfg);
+    if (gw) *gw = guide.w;
+    if (gh) *gh = guide.h;
+    if (guide.h <= 0 || guide.w <= 0 || guide.c <= 0) return {};
+    const int H = guide.h, W = guide.w, C = guide.c;
+    const int nt = cfg.num_threads;
+    auto cl = [](int v, int n) { return v < 0 ? 0 : (v >= n ? n - 1 : v); };
+    // 5x5 Gaussian low-pass (local_lowpass_gaussian5x5), separable: rows then columns, clamped borders
+    static constexpr f32 k5[5] = {1.f, 4.f, 6.f, 4.f, 1.f};
+    Image tmp(H, W, C), lp(H, W, C);
+    parallel_rows(H, nt, [&](int y) {
+        for (int x = 0; x < W; ++x)
+            for (int ch = 0; ch < C; ++ch) {
+                f32 s = 0.f;
+                for (int j = -2; j <= 2; ++j) s += k5[j + 2] * guide.at(y, cl(x + j, W), ch);
+                tmp.at(y, x, ch) = s;
+            }
+    });
+    parallel_rows(H, nt, [&](int y) {
+        for (int x = 0; x < W; ++x)
+            for (int ch = 0; ch < C; ++ch) {
+                f32 s = 0.f;
+                for (int i = -2; i <= 2; ++i) s += k5[i + 2] * tmp.at(cl(y + i, H), x, ch);
+                lp.at(y, x, ch) = s / 256.f;
+            }
+    });
+    std::vector<uint8_t> map((size_t)W * H, 0);
+    constexpr f32 kLocalVarianceNoiseScale = 8.f / 9.f;
+    constexpr f32 kGaussian5x5NoiseEnergy = 4900.f / 65536.f;
+    const f32 snr = std::max(texture_snr, 0.f);
+    const f32 thr = loss_threshold;
+    parallel_rows(H, nt, [&](int y) {
+        for (int x = 0; x < W; ++x) {
+            f32 var = 0.f, lp_var = 0.f, noise_var = 0.f, lp_noise_var = 0.f;
+            for (int ch = 0; ch < C; ++ch) {
+                f32 s = 0.f, s2 = 0.f, l = 0.f, l2 = 0.f;
+                for (int i = -1; i <= 1; ++i) {
+                    const int yy = cl(y + i, H);
+                    for (int j = -1; j <= 1; ++j) {
+                        const int xx = cl(x + j, W);
+                        const f32 v = guide.at(yy, xx, ch), u = lp.at(yy, xx, ch);
+                        s += v; s2 += v * v;
+                        l += u; l2 += u * u;
+                    }
+                }
+                const f32 m = s / 9.f, lm = l / 9.f;
+                var += std::max(s2 / 9.f - m * m, 0.f);
+                lp_var += std::max(l2 / 9.f - lm * lm, 0.f);
+                const f32 n = guide_noise_var(cfg, C, ch, m);
+                noise_var += kLocalVarianceNoiseScale * n;
+                lp_noise_var += kLocalVarianceNoiseScale * kGaussian5x5NoiseEnergy * n;
+            }
+            const f32 signal_var = std::max(var - noise_var, 0.f);
+            const f32 signal_lp_var = std::max(lp_var - lp_noise_var, 0.f);
+            const f32 min_signal_var = snr * std::max(noise_var, 1.0e-20f);
+            const f32 loss = (signal_var > min_signal_var) ? std::max((signal_var - signal_lp_var) / signal_var, 0.f) : 0.f;
+            map[(size_t)y * W + x] = loss > thr ? 1 : 0;
+        }
+    });
+    return map;
+}
+
 } // namespace hhsr

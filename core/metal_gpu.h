@@ -216,6 +216,8 @@ void metal_clear_ref_demosaic();
 // kernel does in-place). The resident slot is guide-res / rob_nch -- the rcam mask
 // matches it. Returns false on a shape mismatch (frame then stays "not ready").
 bool metal_frame_put_rob(int slot, const Image& mask);
+// Debug ("Save Debug Data"): per-row hashes of the merge's RCam fetch per comparison frame into dir ("" = off)
+void metal_set_fetch_probe_dir(const std::string& dir);
 // s_select_out, when non-null, also receives a per-pixel record of which motion
 // prior was applied: 1 where the strict s1 was used, 0 where s2 was.
 //

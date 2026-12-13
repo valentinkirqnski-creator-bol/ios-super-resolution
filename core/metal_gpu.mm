@@ -32,6 +32,7 @@ extern "C" void objc_autoreleasePoolPop(void*);
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <unordered_map>
@@ -6188,6 +6189,60 @@ bool metal_merge_prefetch_frame(const Image& comp_raw, const FlowField& flow,
                              b_img, b_flow, b_cov, b_rob, b_affine, b_dense);
 }
 
+// Debug ("Save Debug Data", Config::rob63s_dump_dir; metal_set_fetch_probe_dir): once per comparison frame, the
+// fetch the merge makes with the RCam robustness + RCam's flow texture (rob_output_res == 2, rcam_texel), hashed per
+// output row by the merge_fetch_probe kernel from the SAME buffers merge_comp_contrib reads (b_flow, b_rob = mask + tail
+// + texel tables), written to <dir>/fetchhash_f<frame_id>.bin (3 x uint64 per output row). PC twin: merge.cpp
+// ROB63S_FETCH_HASH; scratch compare: phonecmp.py.
+static std::string g_fetch_probe_dir;
+static std::set<int> g_fetch_probed;
+static std::mutex g_fetch_probe_mu;
+void metal_set_fetch_probe_dir(const std::string& dir) {
+    std::lock_guard<std::mutex> lk(g_fetch_probe_mu);
+    g_fetch_probe_dir = dir;
+    g_fetch_probed.clear();
+}
+struct FetchProbeParamsCPU {
+    uint32_t rob_w, rob_h, flow_nx, out_h;
+};
+static void fetch_probe(id<MTLBuffer> b_flow, id<MTLBuffer> b_rob, const MergeCompParamsCPU& p, int frame_id) {
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lk(g_fetch_probe_mu);
+        if (g_fetch_probe_dir.empty() || g_fetch_probed.count(frame_id)) return;
+        g_fetch_probed.insert(frame_id);
+        dir = g_fetch_probe_dir;
+    }
+    if (p.rob_output_res != 2u || p.rcam_texel == 0u || !b_flow || !b_rob) return;
+    // (the probe reads the flow at the nearest texel, as merge_comp_contrib does when no other flow sampling is on)
+    if (p.dense_flow != 0u || p.affine_flow != 0u || p.flow_bilinear != 0u) return;
+    const std::vector<float>* t = rob63s::tail_for_mask((int)p.rob_w, (int)p.rob_h);
+    if (!t || t->size() < 2u) return;
+    const uint32_t OH = (uint32_t)(*t)[1];
+    auto& c = ctx();
+    id<MTLComputePipelineState> pipe = c.pipe("merge_fetch_probe");
+    id<MTLBuffer> out = [c.device newBufferWithLength:(NSUInteger)OH * 3u * sizeof(uint64_t)
+                                              options:MTLResourceStorageModeShared];
+    if (!pipe || !out) return;
+    FetchProbeParamsCPU fp{p.rob_w, p.rob_h, p.flow_nx, OH};
+    id<MTLCommandBuffer> cmd = [c.queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    [enc setBuffer:b_flow offset:0 atIndex:0];
+    [enc setBuffer:b_rob offset:0 atIndex:1];
+    [enc setBuffer:out offset:0 atIndex:2];
+    [enc setBytes:&fp length:sizeof(fp) atIndex:3];
+    dispatch1(enc, pipe, OH);
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return;
+    const std::string fn = dir + "/fetchhash_f" + std::to_string(frame_id) + ".bin";
+    if (FILE* f = std::fopen(fn.c_str(), "wb")) {
+        std::fwrite([out contents], sizeof(uint64_t), (size_t)OH * 3u, f);
+        std::fclose(f);
+    }
+}
+
 bool merge_comp_band_metal(const Image& comp_raw, const FlowField& flow,
                            const CovField& covs, const Image& robustness,
                            int tile_size, Image& num_band, Image& den_band,
@@ -6340,6 +6395,7 @@ bool merge_comp_band_metal(const Image& comp_raw, const FlowField& flow,
         if (p.dense_w == 0u || p.dense_h == 0u) p.dense_flow = 0u;  // no dims -> fall back
     }
 
+    fetch_probe(b_flow, b_rob, p, frame_id);   // "Save Debug Data" only (no-op otherwise)
     MergeAccSlot& slot = g_merge_acc[g_merge_write_slot];
     if (!merge_enc_ensure()) {
         merge_band_cmd_reset();

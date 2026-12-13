@@ -5679,3 +5679,25 @@ kernel void cref_head(device const float* act [[buffer(0)]],
     const float z = log(r0 / (1.f - r0)) + d;
     Rout[gid.y * p.w + gid.x] = 1.f / (1.f + exp(-z));
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Debug ("Save Debug Data", Config::rob63s_dump_dir): the fetch merge_comp_contrib makes for one comparison frame with the
+// RCam robustness (rob_output_res == 2) and RCam's flow texture (rcam_texel): at every output pixel the flow texel from
+// the frame's texel tables, the flow vector there (raw px) and the frame weight (rob63s_fetch) -- the same lines, buffers
+// and functions as merge_comp_contrib -- hashed per output row with rob63s_fnv (weight, dx, dy separately; CPU twin:
+// merge.cpp ROB63S_FETCH_HASH). One thread per output row; host: metal_gpu.mm fetch_probe.
+struct FetchProbeParams {
+    uint rob_w, rob_h, flow_nx, out_h;
+};
+kernel void merge_fetch_probe(device const float* flow [[buffer(0)]],
+                              device const float* robustness [[buffer(1)]],
+                              device ulong* out [[buffer(2)]],
+                              constant FetchProbeParams& p [[buffer(3)]],
+                              uint y [[thread_position_in_grid]]) {
+    if (y >= p.out_h) return;
+    rob63s_u64 h[3];
+    rob63s_probe_row(flow, robustness, int(p.rob_w), int(p.rob_h), int(p.flow_nx), int(y), h);
+    out[y * 3u + 0u] = h[0];
+    out[y * 3u + 1u] = h[1];
+    out[y * 3u + 2u] = h[2];
+}

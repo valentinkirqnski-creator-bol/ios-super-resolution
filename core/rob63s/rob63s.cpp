@@ -13,6 +13,7 @@
 #pragma STDC FP_CONTRACT OFF
 #endif
 #include "rob63s.h"
+#include "../stages.h"   // hf_artifact_map (Config::rcam_hf_reject_enabled)
 #include "../prof.h"
 #if defined(ROB63S_FAST_CPU)
 #include "rob63s_fastcpu.h"   // PC: the CPU twin of the fast Metal kernels
@@ -26,10 +27,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <future>
 #include <mutex>
 
 #include "../rcam63/align/rcam63_align.h"
+#include "../rcam84/align/rcam84_align.h"
 #include "../rcam63/mfm/cpu/noise_unb.h"
 #include "../rcam63/mfm/cpu/preproc.h"
 #include "../rcam63/mfm/mfm63_alu.h"
@@ -70,6 +73,32 @@ float frag_tc(int x, int n) {
 std::vector<float> tc_table(int n) {
     std::vector<float> t((size_t)std::max(n, 0));
     for (int x = 0; x < n; ++x) t[(size_t)x] = frag_tc(x, n);
+    return t;
+}
+// Config::rcam_hf_reject_enabled, between the rejection and the dilate (the paper applies it before its 5x5 min): a
+// guide pixel of the reference's high-frequency map (hf = 1) whose flow-texture texel -- the one the rejection pass
+// read, same texture coordinate and flow_scale_offset -- has a local flow variation (z) above the motion-prior
+// threshold is fully rejected (R8 code 255 = 1 - weight 0). Returns the number of pixels rejected here.
+size_t apply_hf_reject(uint8_t *rej, int GW, int GH, const std::vector<uint8_t> &hf, const std::vector<float> &tcx,
+                       const std::vector<float> &tcy, const uint16_t *tex, int tw, int th, const float fso[4],
+                       float motion_thresh) {
+    if (hf.size() != (size_t)GW * GH || tcx.size() != (size_t)GW || tcy.size() != (size_t)GH || !tex) return 0;
+    std::vector<size_t> n((size_t)GH, 0);
+    hhsr::parallel_rows(GH, 0, [&](int y) {
+        const int fyi = sb_nearest_index(sb_mad(tcy[(size_t)y], fso[1], fso[3]), th);
+        const uint8_t *h = &hf[(size_t)y * GW];
+        uint8_t *r = &rej[(size_t)y * GW];
+        size_t c = 0;
+        for (int x = 0; x < GW; ++x) {
+            if (!h[x] || r[x] == 255) continue;
+            const int fxi = sb_nearest_index(sb_mad(tcx[(size_t)x], fso[0], fso[2]), tw);
+            const float z = sb_h2f(tex[((size_t)fyi * tw + fxi) * 4 + 2]);
+            if (z > motion_thresh) { r[x] = 255; ++c; }
+        }
+        n[(size_t)y] = c;
+    });
+    size_t t = 0;
+    for (size_t c : n) t += c;
     return t;
 }
 // mfm63_engine.cpp lut_exact: the LUT lookup is exact in 64 bits (sb_f32_bilerp) when neighbouring texels are
@@ -288,6 +317,11 @@ struct Shot {
     float fso63[4] = {0, 0, 0, 0};                // the shot's flow_scale_offset (rejection + merge draws)
     rcam63::AlignParams prm63;
     rcam63::BasePyramid bp63;                     // the base frame's pyramid (Aligner::init)
+    // Config::rcam84_align_enabled: RCam 8.4's aligner in place of 6.3's (rcam84a; its own layout = the flow texture
+    // tw x th, origin -layout offset; fso63 then holds the 8.4 base flow_scale_offset). One frame at a time (al84_mu).
+    std::shared_ptr<hhsr::rcam84a::Aligner> al84;
+    hhsr::rcam84a::Layout L84;
+    mutable std::mutex al84_mu;
     mutable std::mutex mu;
     SbBuf alu, tgx, tgy, unb, lut, baseref, alt, cov, rej, dil, rawk, flow;
     int uw = 0, uh = 0;
@@ -295,6 +329,11 @@ struct Shot {
     // Config::rob84s_enabled: the 8.4 robustness grades the frames (on the flow texture built here); this shot
     // keeps the 6.3 aligner and the merge's fetch / texel tables
     std::shared_ptr<rob84s::Shot> s84;
+    // Config::rcam_hf_reject_enabled: the reference's high-frequency artifact map (hhsr::hf_artifact_map, GW x GH, 0 / 1;
+    // empty = off) and the guide pixels' texture coordinates the rejection pass uses (tc_table), for apply_hf_reject
+    std::vector<uint8_t> hf;
+    std::vector<float> hf_tcx, hf_tcy;
+    float hf_motion = 0.0f;              // the motion-prior threshold on the flow texture's local flow variation (UV)
     ~Shot() {
         if (!dev) return;
         std::string w;
@@ -600,7 +639,33 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     // CFA-site black levels, white, base gain X_base / X_base). The pyramid is built on its own thread while this
     // thread computes the unblocker.
     std::future<rcam63::BasePyramid> base_fut;
-    if (cfg.rcam63_align_enabled) {
+    std::future<std::shared_ptr<hhsr::rcam84a::Aligner>> al84_fut;
+    std::string al84_err;
+    if (cfg.rcam63_align_enabled && cfg.rcam84_align_enabled) {
+        // RCam 8.4 Alignment (exact) (sabre84.cpp AlignBurst setup): the 8.4 MergeRaw tile layout of the gray view,
+        // align origin -2 x its offset, the frames' sensor values, the CFA-site black levels, white, the same tile
+        // choice as below; flow_scale_offset (GW / (8 tw), GH / (8 th), jitter / GW, GH) -- 8.4's, no layout term
+        s.a63 = true;
+        s.L84 = hhsr::rcam84a::tile_layout(s.GW, s.GH);
+        s.a63_tile = mfm63::mfm_align_tile_size(s.snr);
+        if (cfg.rcam63_align_tile == 16 || cfg.rcam63_align_tile == 32 || cfg.rcam63_align_tile == 64)
+            s.a63_tile = cfg.rcam63_align_tile;   // forced (normal photos 16; Night mode / Astrophotography: 64)
+        s.L63 = mfm63::TileLayout{s.L84.tw, s.L84.th, 16, 8, s.L84.ox, s.L84.oy};   // the texture grid (inject_flow, log)
+        s.a63_x0 = -2 * s.L84.ox;
+        s.a63_y0 = -2 * s.L84.oy;
+        s.fso63[0] = (float)s.GW / (8.0f * (float)s.L84.tw);
+        s.fso63[1] = (float)s.GH / (8.0f * (float)s.L84.th);
+        s.fso63[2] = 0.0f;
+        s.fso63[3] = 0.0f;
+        hhsr::rcam84a::Sensor rs;
+        rs.px = one[0].px.data(); rs.w = s.W; rs.h = s.H;
+        const int white = s.white, tile = s.a63_tile, nt = cfg.num_threads;
+        float blk[4];
+        for (int c = 0; c < 4; ++c) blk[c] = s.black_site[c];
+        al84_fut = std::async(std::launch::async, [rs, white, blk, tile, nt, &al84_err]() {
+            return std::shared_ptr<hhsr::rcam84a::Aligner>(hhsr::rcam84a::Aligner::create(rs, white, blk, tile, nt, &al84_err));
+        });
+    } else if (cfg.rcam63_align_enabled) {
         s.a63 = true;
         s.L63 = mfm63::make_tile_layout(s.GW, s.GH, 16, 8);
         const mfm63::TileLayout &L = s.L63;
@@ -637,6 +702,25 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         if (!cfg.rcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
     }
     PS.lap("rob63s:shot:unblocker");
+    // ---- Config::rcam_hf_reject_enabled: the reference's high-frequency artifact map (guide resolution, once per burst)
+    if (cfg.rcam_hf_reject_enabled && cfg.rcam_hf_loss_threshold < 1.0f) {
+        int hw = 0, hh = 0;
+        s.hf = hhsr::hf_artifact_map(ref, cfg, cfg.rcam_hf_loss_threshold, cfg.rcam_hf_texture_snr, &hw, &hh);
+        if (hw != s.GW || hh != s.GH || s.hf.size() != (size_t)s.GW * s.GH) {
+            std::fprintf(stderr, "[rob63s] high-frequency rejection off: map %dx%d, guide %dx%d\n", hw, hh, s.GW, s.GH);
+            s.hf.clear();
+        } else {
+            s.hf_tcx = tc_table(s.GW);
+            s.hf_tcy = tc_table(s.GH);
+            s.hf_motion = s.flowref * K::kMotionThresh;
+            size_t n = 0;
+            for (uint8_t v : s.hf) n += v;
+            std::fprintf(stderr, "[rob63s] high-frequency rejection: %zu of %zu guide px high-frequency (loss > %.3g, "
+                                 "texture SNR > %.3g)\n", n, s.hf.size(), (double)cfg.rcam_hf_loss_threshold,
+                         (double)cfg.rcam_hf_texture_snr);
+        }
+    }
+    PS.lap("rob63s:shot:hf-map");
     if (base_fut.valid()) {
         std::string base_err;
         try {
@@ -651,6 +735,13 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         if (s.bp63.ent.empty() || !s.bp63.ent[0].active) {
             gpu_done(nullptr);
             return fail("RCam 6.3 alignment: the frame is too small to align");
+        }
+    }
+    if (al84_fut.valid()) {
+        s.al84 = al84_fut.get();
+        if (!s.al84) {
+            gpu_done(nullptr);
+            return fail("RCam 8.4 alignment (base frame): " + (al84_err.empty() ? std::string("unknown reason") : al84_err));
         }
     }
     PS.lap("rob63s:shot:align63-base(wait)");
@@ -690,6 +781,14 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
             std::fprintf(f, "exp_ref %.17g iso_ref %d min_iso %d msl %.9g snr %.9g force_rgb %d unb %dx%d sensor %s\n",
                          s.exp_ref, s.iso_ref, s.min_iso, (double)s.msl, (double)s.snr, (int)s.force_rgb, s.uw, s.uh,
                          s.dn_loader ? "loader" : "recovered");
+            // the settings a PC run needs to reproduce this burst (exact = the variant that ran, not the setting)
+            std::fprintf(f, "config scale %.9g rob84s %d align84 %d align_tile %d exact %d unblocker %d hf %d %.9g %.9g "
+                            "min_iso %.9g\n",
+                         (double)cfg.scale, (int)cfg.rob84s_enabled, (int)cfg.rcam84_align_enabled, cfg.rcam63_align_tile,
+                         (int)!(s.s84 ? rob84s::is_fast(*s.s84) : s.fast), (int)cfg.rcam63_unblocker, (int)cfg.rcam_hf_reject_enabled,
+                         (double)cfg.rcam_hf_loss_threshold, (double)cfg.rcam_hf_texture_snr, cfg.rcam_rob_min_iso);
+            std::fprintf(f, "%s\n", describe(s).c_str());
+            if (s.s84) std::fprintf(f, "%s\n", rob84s::describe(*s.s84).c_str());
             std::fclose(f);
         }
     }
@@ -788,7 +887,15 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
         if (gtex)
             for (int i = 0; i < 4; ++i) fso84[i] = flow.rcam_fso[i];
         std::string w84;
-        Image q = rob84s::frame_weight(comp, *s.s84, (const uint16_t *)s.flow.cpu, tw, th, fso84, cfg, &w84);
+        std::function<void(uint8_t *, int, int)> hf84;   // Config::rcam_hf_reject_enabled: the same HF test, 8.4 rejection
+        if (!s.hf.empty())
+            hf84 = [&](uint8_t *rej, int gw, int gh) {
+                if (gw == s.GW && gh == s.GH)
+                    apply_hf_reject(rej, gw, gh, s.hf, s.hf_tcx, s.hf_tcy, (const uint16_t *)s.flow.cpu, tw, th, fso84,
+                                    s.hf_motion);
+            };
+        Image q = rob84s::frame_weight(comp, *s.s84, (const uint16_t *)s.flow.cpu, tw, th, fso84, cfg, &w84,
+                                       hf84 ? &hf84 : nullptr);
         if (q.h <= 0) return fail(w84);
         set_error("");
         PS.lap("rob63s:frame:rob84s");
@@ -827,9 +934,15 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     // ---- guide of this frame, rejection, dilate
     D.guide(guide_params(s, x0, xk), s.alu, s.rawk, s.lut, s.tgx, s.tgy, s.alt, s.cov);
     D.reject(R, s.alu, s.baseref, s.alt, s.flow, s.unb, s.lut, s.tgx, s.tgy, s.rej);
+    std::string w;
+    if (!s.hf.empty()) {   // Config::rcam_hf_reject_enabled: the rejection is finished first, then the HF test on it
+        D.commit();
+        if (!D.wait(&w)) return fail("GPU: " + w);
+        apply_hf_reject((uint8_t *)s.rej.cpu, s.GW, s.GH, s.hf, s.hf_tcx, s.hf_tcy, (const uint16_t *)s.flow.cpu, tw, th,
+                        R.fso, s.hf_motion);
+    }
     D.dilate(DP, s.alu, s.rej, s.tgx, s.tgy, s.dil);
     D.commit();
-    std::string w;
     if (!D.wait(&w)) return fail("GPU: " + w);
     PS.lap("rob63s:frame:guide+reject+dilate(gpu)");
     if (!s.dump_dir.empty()) {   // verification: this frame's flow texture, masks
@@ -928,7 +1041,7 @@ void grid_jitter(int i, int stride, int &jx, int &jy) {
 bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField &out, std::string *why, double *ms,
                  int jitter_index) {
     auto fail = [&](const std::string &w) {
-        const std::string m = "RCam 6.3 alignment: " + w;
+        const std::string m = (s.al84 ? "RCam 8.4 alignment: " : "RCam 6.3 alignment: ") + w;
         if (why) *why = m;
         set_error(m);
         std::fprintf(stderr, "[rob63s] %s\n", m.c_str());
@@ -948,6 +1061,28 @@ bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField 
     }
     float x0 = 1.0f, xk = 1.0f;
     exposure_pair(s, comp, x0, xk);
+    if (s.al84) {
+        // RCam 8.4 Alignment (exact) (sabre84.cpp AlignBurst): gain X_base / X_k (8.4: no 4x rule), the frame's grid
+        // offset from 8.4's tables on its 8 gray px flow grid, then ConvertAlignment; flow_scale_offset.zw = offset / GW, GH
+        int jx = 0, jy = 0;
+        hhsr::rcam84a::grid_offset(jitter_index, 8, jx, jy);
+        const float fso[4] = {s.fso63[0], s.fso63[1], (float)jx * (1.0f / (float)s.GW), (float)jy * (1.0f / (float)s.GH)};
+        hhsr::rcam84a::Sensor cs;
+        cs.px = px; cs.w = s.W; cs.h = s.H;
+        std::vector<uint16_t> tex;
+        std::string aw;
+        bool ok;
+        {
+            std::lock_guard<std::mutex> lk(s.al84_mu);   // the aligner reuses its frame planes
+            ok = s.al84->align(cs, x0 / xk, jx, jy, tex, &aw);
+        }
+        if (!ok) return fail(aw);
+        const int tw = s.L84.tw, th = s.L84.th;
+        if (tex.size() != (size_t)tw * th * 4) return fail("flow texture size");
+        flow_from_texture(std::make_shared<const std::vector<uint16_t>>(std::move(tex)), tw, th, fso, s.W, s.H, out);
+        if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
     rcam63::RawFrame rf;   // cpu/noise_unb.cpp Aligner::wrap
     rf.format = rcam63::RawFormat::RAW16;
     rf.data = px; rf.width = s.W; rf.height = s.H;
@@ -1049,7 +1184,14 @@ std::string describe(const Shot &s) {
                   s.wb[1], s.wb[3], s.noise_s, s.noise_o, (double)s.msl, (double)s.snr, (int)s.force_rgb, s.uw, s.uh, s.exp_ref,
                   s.iso_ref, s.min_iso);
     std::string d = b;
-    if (s.a63) {
+    if (s.al84) {
+        std::snprintf(b, sizeof b,
+                      " | RCam 8.4 alignment (%s): tile %d gray px, flow texture %dx%d, layout offset (%d, %d), "
+                      "flow_scale_offset %.9g %.9g + per-frame grid offset",
+                      s.al84->backend_name(), s.a63_tile, s.L84.tw, s.L84.th, s.L84.ox, s.L84.oy, (double)s.fso63[0],
+                      (double)s.fso63[1]);
+        d += b;
+    } else if (s.a63) {
         std::snprintf(b, sizeof b,
                       " | RCam 6.3 alignment: tile %d gray px, flow texture %dx%d, layout offset (%d, %d), "
                       "flow_scale_offset %.9g %.9g %.9g %.9g, %zu pyramid entries",
