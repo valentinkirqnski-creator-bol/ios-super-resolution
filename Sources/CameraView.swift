@@ -1322,6 +1322,12 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
+                Section(header: Text("Robustness")) {
+                    Toggle("Newer Robustness (8.4)", isOn: $cam.tuningParams.rcam84_robustness)
+                    Text("On by default. Decides which frames and areas are merged with the 8.4 robustness: noise from both frames, a coarser 4x4-pixel mask with a dead zone, so small differences are kept and real motion is rejected in blocks. Off = the 6.3 robustness used before. Same alignment either way. Astrophotography always uses 6.3.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
                 Section(header: Text("Robustness Mask")) {
                     Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
                     Text("Off by default. When on, each burst also saves its robustness mask (white = the other frames were merged, black = rejected, so only the reference frame was used) to Photos as a separate JPEG next to the photo.")

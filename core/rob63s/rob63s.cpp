@@ -41,6 +41,7 @@
 #endif
 #include "../parallel.h"
 #include "../rob63s_fetch_shared.h"
+#include "../rob84s/rob84s.h"
 
 namespace rob63s {
 
@@ -218,6 +219,7 @@ void set_error(const std::string &e) {
 std::mutex g_tail_mu;
 std::vector<float> g_unorm8;   // the filtered-unorm8 table (ALU blob, SB_ALU_UNORM8)
 int g_gw = 0, g_gh = 0;
+bool g_v84 = false;   // the mask is the 8.4 robustness's (Config::rob84s_enabled): quarter res, 8.4 fixcoord
 std::vector<float> g_tail;
 int g_tail_ow = -1, g_tail_oh = -1, g_tail_gw = -1, g_tail_gh = -1;
 
@@ -290,6 +292,9 @@ struct Shot {
     SbBuf alu, tgx, tgy, unb, lut, baseref, alt, cov, rej, dil, rawk, flow;
     int uw = 0, uh = 0;
     mutable int flow_cap = 0;            // texels the flow buffer holds
+    // Config::rob84s_enabled: the 8.4 robustness grades the frames (on the flow texture built here); this shot
+    // keeps the 6.3 aligner and the merge's fetch / texel tables
+    std::shared_ptr<rob84s::Shot> s84;
     ~Shot() {
         if (!dev) return;
         std::string w;
@@ -462,6 +467,10 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     s.min_iso = cfg.rcam_rob_min_iso > 0.0 ? (int)std::lround(cfg.rcam_rob_min_iso) : 0;
     s.x_fallback = ref.exposure;
     s.flowref = K::kFlowScaleRef / (float)s.GW;
+    // Config::rob84s_enabled: the 8.4 robustness (rob84s) grades the frames, so the 6.3 robustness's own setup (ALU
+    // tables, noise LUT, unblocker, base guide + reference filter, their buffers) is skipped; the 6.3 aligner's base
+    // pyramid (and the SNR that picks its tile size) and the flow texture stay
+    const bool v84 = cfg.rob84s_enabled;
     // ---- ALU tables
     ProfStage PS;
     s.fast = !cfg.rcam63_rob_exact;
@@ -473,7 +482,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     if (s.fast && !std::strstr(s.dev->name(), "fast")) s.fast = false;
     mfm63::AluBlob63z blob;
     std::string w;
-    const bool load_alu = !s.fast || std::getenv("ROB63S_FORCE_ALU") != nullptr;   // PC experiments: partial fast builds
+    const bool load_alu = !v84 && (!s.fast || std::getenv("ROB63S_FORCE_ALU") != nullptr);   // PC: partial fast builds
     if (load_alu) {   // the exact GPU model's tables (the fast kernels read none)
         std::string alu_path = cfg.rcam_rob63_alu_path;
         if (alu_path.empty())
@@ -510,8 +519,11 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     }
     PS.lap("rob63s:shot:msl+snr");
     // ---- noise LUT (one per shot), unblocker of the base frame
-    const std::vector<float> lut = mfm63::noise_lut(base, shp);
-    if (!lut_exact(lut)) return fail("noise LUT outside the exact texture-filter model");
+    std::vector<float> lut;
+    if (!v84) {
+        lut = mfm63::noise_lut(base, shp);
+        if (!lut_exact(lut)) return fail("noise LUT outside the exact texture-filter model");
+    }
     PS.lap("rob63s:shot:noise-lut");
     std::vector<mfm63::RawFrame> one(1);
     one[0].w = base.w; one[0].h = base.h; one[0].white = base.white;
@@ -534,7 +546,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     if (load_alu && !blob.inflate_into(s.alu.cpu, s.alu.bytes, &w)) return fail(w);
     PS.lap("rob63s:shot:device+alu-inflate");
     const sb_u8 *alu_c = (const sb_u8 *)s.alu.cpu;
-    {   // the merge's filtered-unorm8 table
+    if (!v84) {   // the merge's filtered-unorm8 table (8.4: rob84s's, below)
         std::lock_guard<std::mutex> lk(g_tail_mu);
         g_unorm8.resize(ROB63S_UNORM8_N);
         if (!load_alu)
@@ -543,34 +555,41 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
             for (int q = 0; q < ROB63S_UNORM8_N; ++q) g_unorm8[(size_t)q] = sb_alu_f32(alu_c, SB_ALU_UNORM8, (sb_u32)q);
         g_gw = s.GW;
         g_gh = s.GH;
+        g_v84 = false;
         g_tail_ow = -1;
     }
     PS.lap("rob63s:shot:unorm8-table");
-    const std::vector<float> tgx = tc_table(s.GW), tgy = tc_table(s.GH);
-    s.tgx = D.alloc(tgx.size() * 4); s.tgy = D.alloc(tgy.size() * 4);
-    s.lut = D.alloc(40 * 4);
-    s.baseref = D.alloc(gpx * 8); s.alt = D.alloc(gpx * 8); s.cov = D.alloc(gpx * 4);
-    s.rej = D.alloc(gpx); s.dil = D.alloc(gpx); s.rawk = D.alloc(rpx * 2);
-    SbBuf guide0 = D.alloc(gpx * 8);
-    if (!s.tgx || !s.tgy || !s.lut || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !guide0)
-        return fail("out of memory");
-    std::memcpy(s.tgx.cpu, tgx.data(), tgx.size() * 4);
-    std::memcpy(s.tgy.cpu, tgy.data(), tgy.size() * 4);
-    std::memcpy(s.lut.cpu, lut.data(), 160);
-    std::memcpy(s.rawk.cpu, one[0].px.data(), rpx * 2);
-    PS.lap("rob63s:shot:alloc+upload");
-    // ---- base guide + base reference filter (X_base / X_base: the engine's guide(0)): submitted, not waited for yet
-    float x0 = 1.0f, xk = 1.0f;
-    exposure_pair(s, ref, x0, xk);
-    SbBaseRefP BP;
-    std::memset(&BP, 0, sizeof BP);
-    BP.ts[0] = (float)s.GW; BP.ts[1] = (float)s.GH; BP.ts[2] = 1.0f / (float)s.GW; BP.ts[3] = 1.0f / (float)s.GH;
-    BP.GW = s.GW; BP.GH = s.GH;
-    D.guide(guide_params(s, x0, x0), s.alu, s.rawk, s.lut, s.tgx, s.tgy, guide0, s.cov);
-    D.baseref(BP, s.alu, guide0, s.tgx, s.tgy, s.baseref);
-    D.commit();
-    // every return below first waits for the submitted GPU work, then frees guide0
+    SbBuf guide0;
+    if (!v84) {
+        const std::vector<float> tgx = tc_table(s.GW), tgy = tc_table(s.GH);
+        s.tgx = D.alloc(tgx.size() * 4); s.tgy = D.alloc(tgy.size() * 4);
+        s.lut = D.alloc(40 * 4);
+        s.baseref = D.alloc(gpx * 8); s.alt = D.alloc(gpx * 8); s.cov = D.alloc(gpx * 4);
+        s.rej = D.alloc(gpx); s.dil = D.alloc(gpx); s.rawk = D.alloc(rpx * 2);
+        guide0 = D.alloc(gpx * 8);
+        if (!s.tgx || !s.tgy || !s.lut || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !guide0) {
+            if (guide0) D.release(guide0);
+            return fail("out of memory");
+        }
+        std::memcpy(s.tgx.cpu, tgx.data(), tgx.size() * 4);
+        std::memcpy(s.tgy.cpu, tgy.data(), tgy.size() * 4);
+        std::memcpy(s.lut.cpu, lut.data(), 160);
+        std::memcpy(s.rawk.cpu, one[0].px.data(), rpx * 2);
+        PS.lap("rob63s:shot:alloc+upload");
+        // ---- base guide + base reference filter (X_base / X_base: the engine's guide(0)): submitted, not waited for yet
+        float x0 = 1.0f, xk = 1.0f;
+        exposure_pair(s, ref, x0, xk);
+        SbBaseRefP BP;
+        std::memset(&BP, 0, sizeof BP);
+        BP.ts[0] = (float)s.GW; BP.ts[1] = (float)s.GH; BP.ts[2] = 1.0f / (float)s.GW; BP.ts[3] = 1.0f / (float)s.GH;
+        BP.GW = s.GW; BP.GH = s.GH;
+        D.guide(guide_params(s, x0, x0), s.alu, s.rawk, s.lut, s.tgx, s.tgy, guide0, s.cov);
+        D.baseref(BP, s.alu, guide0, s.tgx, s.tgy, s.baseref);
+        D.commit();
+    }
+    // every return below first waits for the submitted GPU work, then frees guide0 (8.4: nothing was submitted)
     auto gpu_done = [&](std::string *werr) {
+        if (v84) return true;
         const bool ok = D.wait(werr);
         D.release(guide0);
         return ok;
@@ -611,9 +630,12 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         base_fut = std::async(std::launch::async, [rf, prm]() { return rcam63::build_base(rf, prm); });
     }
     // ---- unblocker of the base frame (this thread, while the GPU and the base pyramid run)
-    std::vector<uint8_t> unb = mfm63::unblocker(one, shp, s.uw, s.uh);
-    // Config::rcam63_unblocker off: an all-zero map (same size), so the rejection pass's min(1 - unblocker, w) = w
-    if (!cfg.rcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
+    std::vector<uint8_t> unb;
+    if (!v84) {
+        unb = mfm63::unblocker(one, shp, s.uw, s.uh);
+        // Config::rcam63_unblocker off: an all-zero map (same size), so the rejection pass's min(1 - unblocker, w) = w
+        if (!cfg.rcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
+    }
     PS.lap("rob63s:shot:unblocker");
     if (base_fut.valid()) {
         std::string base_err;
@@ -632,14 +654,29 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         }
     }
     PS.lap("rob63s:shot:align63-base(wait)");
-    s.unb = D.alloc((size_t)std::max(1, s.uw * s.uh));
-    if (!s.unb) {
-        gpu_done(nullptr);
-        return fail("out of memory");
+    if (!v84) {
+        s.unb = D.alloc((size_t)std::max(1, s.uw * s.uh));
+        if (!s.unb) {
+            gpu_done(nullptr);
+            return fail("out of memory");
+        }
+        if (s.uw * s.uh > 0) std::memcpy(s.unb.cpu, unb.data(), (size_t)s.uw * s.uh);
     }
-    if (s.uw * s.uh > 0) std::memcpy(s.unb.cpu, unb.data(), (size_t)s.uw * s.uh);
     if (!gpu_done(&w)) return fail("GPU: " + w);
     PS.lap("rob63s:shot:base-guide(gpu, wait)");
+    // ---- Config::rob84s_enabled: RCam 8.4's robustness grades the frames (rob84s); the merge reads its quarter-res
+    // weight through the same fetch rule with the 8.4 GPU model's unorm8 table and fixed-point coordinate
+    if (v84) {
+        std::string w84;
+        s.s84 = rob84s::init_shot(ref, cfg, &w84);
+        if (!s.s84) return fail(w84.empty() ? std::string("8.4 robustness unavailable") : w84);
+        std::lock_guard<std::mutex> lk(g_tail_mu);
+        g_unorm8 = rob84s::unorm8_table(*s.s84);
+        g_gw = rob84s::mask_w(*s.s84);
+        g_gh = rob84s::mask_h(*s.s84);
+        g_v84 = true;
+        g_tail_ow = -1;
+    }
     merge_tail((int)std::lround((double)s.W * (double)cfg.scale), (int)std::lround((double)s.H * (double)cfg.scale));
     PS.lap("rob63s:shot:merge-tail");
     std::fprintf(stderr, "[rob63s] %s\n", describe(s).c_str());
@@ -674,10 +711,12 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     const size_t rpx = (size_t)s.W * s.H;
     // ---- sensor values + guide uniforms of this frame
     ProfStage PS;
-    std::vector<uint16_t> dn;
-    if (!sensor_values(comp, cfg, dn)) return fail("no sensor values for the frame");
-    std::memcpy(s.rawk.cpu, dn.data(), rpx * 2);
-    std::vector<uint16_t>().swap(dn);
+    if (!s.s84) {   // (8.4: rob84s reads the frame itself; the 6.3 buffers do not exist)
+        std::vector<uint16_t> dn;
+        if (!sensor_values(comp, cfg, dn)) return fail("no sensor values for the frame");
+        std::memcpy(s.rawk.cpu, dn.data(), rpx * 2);
+        std::vector<uint16_t>().swap(dn);
+    }
     PS.lap("rob63s:frame:sensor-values+upload");
     float x0 = 1.0f, xk = 1.0f;
     exposure_pair(s, comp, x0, xk);
@@ -739,6 +778,22 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
             }
     }
     PS.lap("rob63s:frame:flow-texture");
+    if (s.s84) {   // Config::rob84s_enabled: RCam 8.4's robustness on this flow texture + flow_scale_offset
+        float fso84[4];
+        const float fS84 = (float)S;
+        fso84[0] = (float)s.GW / (fS84 * (float)tw);
+        fso84[1] = (float)s.GH / (fS84 * (float)th);
+        fso84[2] = (float)(flow.tile_off_x / 2) / (fS84 * (float)tw);
+        fso84[3] = (float)(flow.tile_off_y / 2) / (fS84 * (float)th);
+        if (gtex)
+            for (int i = 0; i < 4; ++i) fso84[i] = flow.rcam_fso[i];
+        std::string w84;
+        Image q = rob84s::frame_weight(comp, *s.s84, (const uint16_t *)s.flow.cpu, tw, th, fso84, cfg, &w84);
+        if (q.h <= 0) return fail(w84);
+        set_error("");
+        PS.lap("rob63s:frame:rob84s");
+        return q;
+    }
     // ---- uniforms (cpu/shot.cpp rejection draw + mfm63_engine.cpp)
     SbRejectP R;
     std::memset(&R, 0, sizeof R);
@@ -820,10 +875,12 @@ const std::vector<float> &merge_tail(int OW, int OH) {
     std::memcpy(&g_tail[2], g_unorm8.data(), (size_t)ROB63S_UNORM8_N * 4);
     float *xq = &g_tail[(size_t)2 + ROB63S_UNORM8_N], *yq = xq + OW;
     for (int x = 0; x < OW; ++x) {
+        if (g_v84) { xq[x] = (float)rob84s::fixq(frag_tc(x, OW), g_gw); continue; }
         const SbFix f = sb_fixcoord(frag_tc(x, OW), g_gw);
         xq[x] = (float)(f.i0 * 256 + f.k);
     }
     for (int y = 0; y < OH; ++y) {
+        if (g_v84) { yq[y] = (float)rob84s::fixq(frag_tc(y, OH), g_gh); continue; }
         const SbFix f = sb_fixcoord(frag_tc(y, OH), g_gh);
         yq[y] = (float)(f.i0 * 256 + f.k);
     }

@@ -24,6 +24,7 @@
 #include "core/rcam84/fz84_finish.h"
 #include "core/rcam84/mfm/mfm84_libimport.h"
 #include "core/rob63s/rob63s.h"
+#include "core/rob84s/rob84s.h"
 #include "core/night/night_plan.h"
 
 using namespace hhsr;
@@ -730,6 +731,13 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
+    // Newer Robustness (8.4) (core/rob84s = RCam 8.4.167 MFM's robustness passes on the 6.3 path's flow): its GPU-model
+    // tables + the toggle (not in MfmProfile: the user's setting)
+    {
+        NSString *alu84 = [[NSBundle mainBundle] pathForResource:@"mfm84_alu" ofType:@"bin"];
+        if (alu84) cfg.rcam_rob84_alu_path = alu84.UTF8String;
+    }
+    if (tuning[@"rcam84_robustness"]) cfg.rob84s_enabled = tuning[@"rcam84_robustness"].boolValue;
     // RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner (core/rcam63/align) feeds the RCam robustness + merge
     if (tuning[@"gcam63_align"]) cfg.rcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
     if (tuning[@"gcam63_align_tile"]) {
@@ -2120,6 +2128,8 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     // and reloads every frame per band).
     cfg.merge_arch = 2;
     cfg.rcam_save_reference = false;
+    // the online merge is verified with the 6.3 robustness only: astro keeps it
+    cfg.rob84s_enabled = false;
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
     NSDictionary *first = provider(0);
     if (![first isKindOfClass:NSDictionary.class]) return NO;
@@ -2171,6 +2181,8 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     (void)hhsr::metal_gpu_init();
     // RCam robustness: the fast 6.3 kernels' run-time Metal compile (once per process), off the shutter path
     rob63s::prewarm(true);
+    // and the fast 8.4 robustness kernels' (Newer Robustness (8.4), on by default)
+    rob84s::prewarm(true);
 }
 
 // Properties for CGImageDestinationAddImage: the compression quality, plus --

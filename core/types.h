@@ -1952,6 +1952,12 @@ struct Config {
     int   rcam63_align_tile          = 0;
     // Resources/rcam63/mfm63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
     std::string rcam_rob63_alu_path;
+    // "Newer Robustness (8.4)" (tuning key "rcam84_robustness"; only with the RCam robustness): the per-frame weight
+    // is RCam 8.4.167 MFM's (core/rob84s, the 8.4 replica's passes) on the SAME flow texture the 6.3 path grades, at
+    // quarter resolution, read by the merge with the 8.4 merge shader's rule. Off = RCam 6.3's (rob63s) as before.
+    bool  rob84s_enabled             = false;
+    // Resources/rcam84/mfm84_alu.bin in the app bundle (8.4 GPU-model tables; empty: environment variable ROB84_ALU, PC).
+    std::string rcam_rob84_alu_path;
     // The burst's lowest ISO (RCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's
     // lower ISO. Set by the burst entry points (DNG paths, captured frames).
     double rcam_rob_min_iso          = 0.0;

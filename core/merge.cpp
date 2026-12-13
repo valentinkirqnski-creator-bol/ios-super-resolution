@@ -578,6 +578,8 @@ bool merge_comp_band(const Image& comp_raw, const FlowField& flow, const CovFiel
     // at every output pixel of this band, as float32, into <dir>/fetch_f<frame_id>.f32 at the band's row offset
     std::vector<f32> fetch;
     const char* fd = cfg.rob63s_mask_uv ? std::getenv("ROB63S_FETCH_DUMP") : nullptr;
+    // (ROB63S_FETCH_FRAME = one frame id: only that frame -- a 48 MP dump is 580 MB per frame)
+    if (fd && std::getenv("ROB63S_FETCH_FRAME") && std::atoi(std::getenv("ROB63S_FETCH_FRAME")) != frame_id) fd = nullptr;
     if (fd) fetch.assign((size_t)num_band.h * num_band.w * 3, std::nanf(""));
     accumulate_comp(comp_raw, flow, covs, robustness, tile_size, num_band, den_band, y0, cfg, rob8,
                     fd ? fetch.data() : nullptr);

@@ -256,7 +256,8 @@ static bool robustness_band_can_contribute(const std::vector<uint8_t>& rows,
     const int rh = (int)rows.size();
     // RCam 6.3 robustness (Config::rob63s_mask_uv): the merge reads guide rows i0 and i0 + 1 (clamped) of the output
     // row's fixed-point coordinate (rob63s_fetch_shared.h); the band contributes if either is active
-    if (rob63s_fetch && bayer_mode && rh == raw_h / 2) {
+    // (the 8.4 robustness, Config::rob84s_enabled: the same fetch on its quarter-resolution mask)
+    if (rob63s_fetch && bayer_mode && (rh == raw_h / 2 || rh == raw_h / 4)) {
         const int out_h = round_away_to_int((f32)raw_h * scale);
         for (int local_y = 0; local_y < bh; ++local_y) {
             const int i0 = rob63s::fetch_row(y0 + local_y, out_h);

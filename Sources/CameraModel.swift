@@ -113,6 +113,9 @@ struct TuningParams: Equatable, Codable {
     /// Save Reference Frame: also save the reference frame alone through the same merge (<stem>_reference.dng,
     /// Config::rcam_save_reference) to Photos as its own asset. Not in Night mode / Astrophotography / HDR mode.
     var rcam_save_reference: Bool = false
+    /// Newer Robustness (8.4): the per-frame weight is the 8.4 robustness (Config::rob84s_enabled, core/rob84s) on the
+    /// same alignment; off = the 6.3 robustness as before. Default on. Not in Astrophotography (always 6.3).
+    var rcam84_robustness: Bool = true
     /// Codec for the output DNG image strip. Every option is lossless -- the
     /// decoded 16-bit samples are identical to the bit -- so this trades file
     /// size against write cost, never quality.
@@ -331,6 +334,7 @@ struct TuningParams: Equatable, Codable {
         case global_prealignment_max_shift
         case robustness_enabled, robustness_save_mask
         case rcam_save_reference = "gcam_save_reference"
+        case rcam84_robustness
         case dng_codec, dng_store_unwhitened
         case merge_arch
         case align_match_14
@@ -389,6 +393,7 @@ struct TuningParams: Equatable, Codable {
         robustness_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_enabled) ?? robustness_enabled
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
+        rcam84_robustness = try c.decodeIfPresent(Bool.self, forKey: .rcam84_robustness) ?? rcam84_robustness
         // Older presets carry the boolean. Only an explicit `true` is honoured,
         // and it maps to the codec that actually earns the name "lossless".
         //
@@ -3081,6 +3086,7 @@ final class CameraModel: NSObject, ObservableObject {
             "robustness_enabled": NSNumber(value: tuningParams.robustness_enabled),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
+            "rcam84_robustness": NSNumber(value: tuningParams.rcam84_robustness),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),
             "dng_store_unwhitened": NSNumber(value: tuningParams.dng_store_unwhitened),
             "merge_arch": NSNumber(value: tuningParams.merge_arch),
