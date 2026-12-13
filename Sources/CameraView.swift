@@ -1280,7 +1280,7 @@ struct CameraView: View {
                         Text("64").tag(64)
                     }
                     .pickerStyle(.segmented)
-                    Text("Alignment tile size for Night mode and Astrophotography shots. Default 64: larger tiles align noisy night frames more robustly.")
+                    Text("Alignment tile size for Night mode and Astrophotography shots. Default 64: larger tiles align noisy night frames more robustly. Normal photos always use 16.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
@@ -1315,6 +1315,12 @@ struct CameraView: View {
                     .pickerStyle(.segmented)
                 }
 
+
+                Section(header: Text("Reference Frame")) {
+                    Toggle("Save Reference Frame", isOn: $cam.tuningParams.rcam_save_reference)
+                    Text("Off by default. Saves a second image to Photos with the output: the reference frame on its own, run through the same merge at the same output size (48 MP at 2x) and saved the same way (DNG or JPG). Comparing it with the output shows exactly what the other frames added. Runs as a second pass after the output is written, so the burst takes longer. Not in Night mode, Astrophotography or HDR mode.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
 
                 Section(header: Text("Robustness Mask")) {
                     Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)

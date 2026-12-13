@@ -110,6 +110,9 @@ struct TuningParams: Equatable, Codable {
     /// what the alignment actually produced, with no mask hiding the errors.
     var robustness_enabled: Bool = true
     var robustness_save_mask: Bool = false
+    /// Save Reference Frame: also save the reference frame alone through the same merge (<stem>_reference.dng,
+    /// Config::rcam_save_reference) to Photos as its own asset. Not in Night mode / Astrophotography / HDR mode.
+    var rcam_save_reference: Bool = false
     /// Codec for the output DNG image strip. Every option is lossless -- the
     /// decoded 16-bit samples are identical to the bit -- so this trades file
     /// size against write cost, never quality.
@@ -327,6 +330,7 @@ struct TuningParams: Equatable, Codable {
         case global_prealignment_rotation_range_deg, global_prealignment_rotation_step_deg
         case global_prealignment_max_shift
         case robustness_enabled, robustness_save_mask
+        case rcam_save_reference = "gcam_save_reference"
         case dng_codec, dng_store_unwhitened
         case merge_arch
         case align_match_14
@@ -384,6 +388,7 @@ struct TuningParams: Equatable, Codable {
         global_prealignment_max_shift = try c.decodeIfPresent(Int.self, forKey: .global_prealignment_max_shift) ?? global_prealignment_max_shift
         robustness_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_enabled) ?? robustness_enabled
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
+        rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
         // Older presets carry the boolean. Only an explicit `true` is honoured,
         // and it maps to the codec that actually earns the name "lossless".
         //
@@ -3075,6 +3080,7 @@ final class CameraModel: NSObject, ObservableObject {
             "global_prealignment_max_shift": NSNumber(value: tuningParams.global_prealignment_max_shift),
             "robustness_enabled": NSNumber(value: tuningParams.robustness_enabled),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
+            "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),
             "dng_store_unwhitened": NSNumber(value: tuningParams.dng_store_unwhitened),
             "merge_arch": NSNumber(value: tuningParams.merge_arch),
@@ -3179,7 +3185,10 @@ final class CameraModel: NSObject, ObservableObject {
             self.progress = 0.15
         }
 
-        let tuningDict = makeTuningDict()
+        // Normal photos (Night mode and Astrophotography off; they use nightTuningDict()): the 6.3 aligner's tile is
+        // fixed at 16 gray px (32 raw px) instead of its SNR rule, which switches to 64 / 32 in very dark scenes.
+        var tuningDict = makeTuningDict()
+        tuningDict["gcam63_align_tile"] = NSNumber(value: 16)
 
         var preview: UIImage?
         let inputURLs = capturedDNGs
@@ -3239,7 +3248,15 @@ final class CameraModel: NSObject, ObservableObject {
             let robURLs = maskSuffixes
                 .map { URL(fileURLWithPath: base + $0) }
                 .filter { FileManager.default.fileExists(atPath: $0.path) }
-            saveToPhotos(url: outURL, robustnessMasks: robURLs, preview: preview, burstDir: burstDir)
+            // Save Reference Frame: the reference alone through the same merge (<stem>_reference.dng, written by
+            // process_burst_loader_to_dng), its own Photos asset.
+            var extraDNGs: [URL] = []
+            if tuningParams.rcam_save_reference && !hdrMode {
+                let refURL = URL(fileURLWithPath: base + "_reference.dng")
+                if FileManager.default.fileExists(atPath: refURL.path) { extraDNGs.append(refURL) }
+            }
+            saveToPhotos(url: outURL, robustnessMasks: robURLs, extraDNGs: extraDNGs, preview: preview,
+                         burstDir: burstDir)
         } else {
             removeBurstDir(burstDir)
             self.burstDir = nil
@@ -3339,7 +3356,8 @@ final class CameraModel: NSObject, ObservableObject {
         return UIImage(cgImage: cg)
     }
 
-    private func saveToPhotos(url: URL, robustnessMasks: [URL], preview: UIImage?, burstDir: URL?) {
+    private func saveToPhotos(url: URL, robustnessMasks: [URL], extraDNGs: [URL] = [], preview: UIImage?,
+                              burstDir: URL?) {
         let format = exportFormat
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -3398,6 +3416,17 @@ final class CameraModel: NSObject, ObservableObject {
                 try? jpeg.write(to: tmp, options: .atomic)
                 maskJPEGs.append(tmp)
             }
+            // Extra DNGs (the reference frame through the merge) get the output's own export: an embedded preview
+            // so Photos can show the DNG, or the same JPEG render when exporting JPG.
+            var extraFiles: [(url: URL, isDNG: Bool)] = []
+            for dng in extraDNGs where FileManager.default.fileExists(atPath: dng.path) {
+                if format == .dng {
+                    _ = SRBridge.embedJPEGPreview(inDNG: dng.path, maxSide: 4096)
+                    extraFiles.append((dng, true))
+                } else if format == .jpg, let jpg = Self.renderExportJPEG(fromDNG: dng) {
+                    extraFiles.append((jpg, false))
+                }
+            }
             PHPhotoLibrary.shared().performChanges({
                 let req = PHAssetCreationRequest.forAsset()
                 let opts = PHAssetResourceCreationOptions()
@@ -3426,8 +3455,17 @@ final class CameraModel: NSObject, ObservableObject {
                     let mreq = PHAssetCreationRequest.forAsset()
                     mreq.addResource(with: .photo, fileURL: maskJPEG, options: mopts)
                 }
+                for extra in extraFiles {
+                    // Its own asset and options, as for the masks; a DNG keeps the RAW type identifier.
+                    let eopts = PHAssetResourceCreationOptions()
+                    eopts.shouldMoveFile = true
+                    if extra.isDNG { eopts.uniformTypeIdentifier = "com.adobe.raw-image" }
+                    let ereq = PHAssetCreationRequest.forAsset()
+                    ereq.addResource(with: .photo, fileURL: extra.url, options: eopts)
+                }
             }, completionHandler: { success, _ in
                 for maskJPEG in maskJPEGs { try? FileManager.default.removeItem(at: maskJPEG) }
+                for extra in extraFiles where !extra.isDNG { try? FileManager.default.removeItem(at: extra.url) }
                 if let tempJPEG { try? FileManager.default.removeItem(at: tempJPEG) }
                 DispatchQueue.main.async {
                     self.lastThumbnail = ispThumb
