@@ -2659,7 +2659,7 @@ static void rcam_hf_reject_apply(Image* R, Mask8* m8, const RefStats& rs, const 
 RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
     if (!cfg.robustness_enabled) return RefStats();
     // RCam robustness toggle: RCam 6.3.017 MFM's exact robustness (core/rob63s) instead of every other mask path.
-    // If it cannot run (non-BGGR sensor, missing ALU tables, ...) the pipeline fails the burst with the reason.
+    // If it cannot run (not a Bayer frame, missing ALU tables, ...) the pipeline fails the burst with the reason.
     if (cfg.robustness_rcam_enabled) {
         RefStats st;
         const Image* src = &ref_raw;

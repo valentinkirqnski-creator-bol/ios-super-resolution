@@ -257,8 +257,8 @@ mfm63::MfmDevice *shared_device(bool fast, bool force_cpu = false) {
 // ---------------------------------------------------------------- per burst state
 struct Shot {
     int W = 0, H = 0, GW = 0, GH = 0;
-    int bayer = 2;                       // RCam enum (2 = BGGR, the only shader variant)
-    int site[4] = {3, 2, 1, 0};          // CFA site (row-major 2x2) of R, Gr, Gb, B (BGGR)
+    int bayer = 2;                       // RCam enum (1 RGGB, 2 BGGR = RCam's shader variant, 3 GRBG, 4 GBRG)
+    int site[4] = {3, 2, 1, 0};          // CFA site (row-major 2x2) of R, Gr, Gb, B (BGGR; set from the shot's CFA)
     int white = 0;
     float black_site[4] = {0, 0, 0, 0};  // per CFA site (row-major 2x2), as the engine's RawFrame::black
     double neutral[3] = {1, 1, 1};       // base AsShotNeutral
@@ -392,6 +392,14 @@ SbGuideP guide_params(const Shot &s, float x0, float xk) {
     P.green_ratio = 3.0f;   // RCam shader constant (gvar > 3 * gvn)
     P.W = s.W; P.H = s.H; P.GW = s.GW; P.GH = s.GH;
     P.skip_cov = 1;   // the merge-kernel covariance is not read here (same guide / rejection / dilate values)
+    // the guide's gather texel of each channel: a gather at a quad's centre returns sites (row-major 2x2) 2, 3, 1, 0 as
+    // texels 0..3. RCam's BAYER_BGGR shader reads R, Gb, Gr, B = texels 1, 2, 0, 3; the same rule for any CFA (the
+    // iPhone ultra wide / telephoto sensors are not BGGR)
+    static const int kTexOfSite[4] = {3, 2, 0, 1};
+    P.perm[0] = kTexOfSite[s.site[0]];
+    P.perm[1] = kTexOfSite[s.site[2]];
+    P.perm[2] = kTexOfSite[s.site[1]];
+    P.perm[3] = kTexOfSite[s.site[3]];
     return P;
 }
 
@@ -407,9 +415,24 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     if (ref.c != 1 || ref.h < 64 || ref.w < 64 || !cfg.bayer_mode) return fail("not a Bayer frame");
     // (the 6.3 engine took whole frames, multiples of 4; every pass here is defined for any even size, e.g. a zoom crop)
     if ((ref.w & 1) || (ref.h & 1)) return fail("odd frame size");
-    if (bayer_of(cfg) != 2) return fail("only BGGR sensors (RCam 6.3's BAYER_BGGR shader variant)");
     auto sp = std::make_shared<Shot>();
     Shot &s = *sp;
+    // any Bayer CFA: RCam 6.3 shipped the BGGR shader variant only (the iPhone main cameras); the guide reads each
+    // channel from its own CFA site (guide_params perm), every other pass is CFA-independent or takes the enum
+    {
+        int r = -1, b = -1;
+        for (int i = 0; i < 4; ++i) {
+            const int c = (int)cfg.cfa.p[i >> 1][i & 1];
+            if (c == 0) r = i;
+            else if (c == 2) b = i;
+        }
+        if (r < 0 || b < 0 || (r >> 1) == (b >> 1) || (r & 1) == (b & 1)) return fail("not an RGB Bayer CFA");
+        s.bayer = bayer_of(cfg);
+        s.site[0] = r;
+        s.site[1] = (r & 2) | ((r & 1) ^ 1);   // Gr: the other site of red's row
+        s.site[2] = (b & 2) | ((b & 1) ^ 1);   // Gb: the other site of blue's row
+        s.site[3] = b;
+    }
     s.W = ref.w; s.H = ref.h;
     s.GW = s.W / 2; s.GH = s.H / 2;
     s.white = (int)std::lround(cfg.white_level > 0.f ? cfg.white_level : 65535.f);

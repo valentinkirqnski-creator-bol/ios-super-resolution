@@ -91,8 +91,10 @@ void unblocker_core(const uint16_t *raw, int W, int H, const UnblockerParams &p,
                 for (int x = 0; x < T; ++x) {
                     const int qx = tx * T + x;
                     const int X = mxq[(size_t)(qx - qx0)];
-                    // window A reads the sites (1,0) and (0,1) of each quad whatever green_on_even says (RCam behaviour)
-                    const long long a = r0[X + 1], b = r1[X], c = BL(qx, qy);
+                    // window A reads the quad's two green sites. RCam reads (1,0) and (0,1) whatever green_on_even says:
+                    // the greens of its BGGR shader variant (and RGGB), but red and blue on a GRBG / GBRG sensor, whose
+                    // "green" variance then fires the unblocker almost everywhere. Same values for BGGR / RGGB.
+                    const long long a = r0[X + ga_x], b = r1[X + gb_x], c = BL(qx, qy);
                     SA += a + b; SA2 += a * a + b * b;
                     SB += c; SB2 += c * c;
                 }

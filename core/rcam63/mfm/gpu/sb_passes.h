@@ -30,6 +30,7 @@ struct SbGuideP {
     float green_ratio;        // green-only trigger: gvar > green_ratio * gvn (RCam shader constant 3.0; tunable)
     int W, H, GW, GH;
     int skip_cov;             // 1: no merge-kernel covariance (cov_code = 0): the robustness alone does not read it
+    int perm[4];              // gather texel of R, G, G, B (BGGR, RCam's shader variant: 1, 2, 0, 3; any CFA)
 };
 struct SbBaseRefP {
     float ts[4];   // guide W, H, 1/W, 1/H
@@ -236,7 +237,7 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
             const float sv = v + (2.0f * (float)y) * P.ts[3];
             float g[4];
             sb_gather_raw(raw, P.W, P.H, su, sv, g);
-            const float r[4] = {g[1], g[2], g[0], g[3]};
+            const float r[4] = {g[P.perm[0]], g[P.perm[1]], g[P.perm[2]], g[P.perm[3]]};
             for (int k = 0; k < 4; ++k) vals[q][k] = sb_mad(r[k], P.gains[k], P.blt[k]);
         }
         for (int x = -1; x <= 1; ++x) {

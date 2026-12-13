@@ -15,7 +15,7 @@
 //                           6.3's merge shader does: bilinear with the GPU's 8-bit fixed-point coordinate and its
 //                           filtered-unorm8 rule (rob63s_fetch_shared.h).
 // Device: Metal on Apple (the 6.3 kernels, compiled at run time with fast math off), else the CPU (the same per-pixel
-// functions). RCam's 6.3 shaders are the BGGR variant only (as the engine): other CFAs return nullptr from init_shot.
+// functions). RCam's 6.3 shaders are the BGGR variant; the guide reads each colour from the shot's own CFA site, so any Bayer CFA runs.
 //
 // "RCam 6.3 Alignment (exact)" (Config::rcam63_align_enabled, only with the RCam robustness): the comparison frames are
 // aligned by RCam 6.3.017 MFM's own aligner (core/rcam63/align, vendored from the 6.3 engine, git f2b29a7) instead of
