@@ -37,6 +37,10 @@
 
 #include "../types.h"
 
+namespace rob84s {
+struct Shot;
+}
+
 namespace rob63s {
 
 struct Shot;
@@ -99,5 +103,12 @@ void prewarm(bool fast);
 
 // the run's values (sizes, SNR, force_rgb, unblocker grid, device), for the log
 std::string describe(const Shot &shot);
+
+// RCam 8.4 merge (Config::rcam84_merge_enabled, with the 8.4 robustness; rob84s.h): whether this shot runs it, why
+// not ("" when not requested)
+bool merge84_active(const Shot &shot);
+std::string merge84_why_not(const Shot &shot);
+// the 8.4 merge's state (rob84s::merged_rows reads it), kept alive past this shot by the merge stage
+std::shared_ptr<rob84s::Shot> merge84_shot(const Shot &shot);
 
 }  // namespace rob63s

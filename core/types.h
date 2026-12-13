@@ -486,6 +486,31 @@ struct CFA {
 };
 
 // Full pipeline configuration, mirroring configs/default.yaml.
+// The rejection constants of the 6.3 / 8.4 robustness (Settings > Robustness > Robustness Values; tuning keys
+// "rcam63_rob_*" / "rcam84_rob_*"). The defaults are RCam's own (masks bit-identical). motion_thresh / unb_thresh are
+// multipliers of RCam's 1e-4 thresholds; noise_scale scales the noise LUT of the rejection only (the guide keeps the
+// real one); dilate_div divides the dilated sum (6.3: 25 taps / 3, 8.4: (sum - 0.2) / 2).
+struct RobValues {
+    float cdm_rgb, cdm_green, noise_scale, boost, boost_var, motion_thresh, unb_thresh, unb_scale, unb_offset, dilate_div;
+    static constexpr RobValues defaults63() { return {0.15f, 1.5f, 1.0f, 6.0f, 25.0f, 1.0f, 1.0f, 0.2f, 0.45f, 3.0f}; }
+    static constexpr RobValues defaults84() { return {0.07f, 0.35f, 1.0f, 6.0f, 25.0f, 1.0f, 1.0f, 0.2f, 0.45f, 2.0f}; }
+    // the tuning keys: prefix ("rcam63_rob_" / "rcam84_rob_") + name(i), i = 0 .. kCount - 1 in field order
+    static constexpr int kCount = 10;
+    static const char *name(int i) {
+        static const char *const n[kCount] = {"cdm_rgb", "cdm_green", "noise_scale", "boost", "boost_var",
+                                              "motion_thresh", "unb_thresh", "unb_scale", "unb_offset", "dilate_div"};
+        return n[i];
+    }
+    float &at(int i) {
+        switch (i) {
+            case 0: return cdm_rgb;       case 1: return cdm_green;     case 2: return noise_scale;
+            case 3: return boost;         case 4: return boost_var;     case 5: return motion_thresh;
+            case 6: return unb_thresh;    case 7: return unb_scale;     case 8: return unb_offset;
+            default: return dilate_div;
+        }
+    }
+};
+
 struct Config {
     float scale = 1.0f;
     // HDR mode: route the burst through the vendored HDR+ pipeline
@@ -1957,6 +1982,15 @@ struct Config {
     // second median; 8.4's merge tile layout and flow_scale_offset. Same tile choice (rcam63_align_tile / SNR rule). Off =
     // RCam 6.3's aligner + 8.4's grid jitter as before. CPU, as RCam (Halide).
     bool  rcam84_align_enabled       = true;
+    // RCam 8.4 merge (tuning "rcam84_merge", default on; needs rob84s_enabled): RCam 8.4.167 MFM's own guide-pass
+    // structure tensor + kernel covariance, merge pass, accumulated mask and normalise (rob84s.h) replace this app's
+    // kernels and merge; bit-identical to the 8.4 replica on the same frames and flow. Off = the app's merge.
+    bool  rcam84_merge_enabled       = true;
+    // set by the pipeline when the shot runs the 8.4 merge: this app's merge passes are skipped (not a setting)
+    bool  rcam84_merge_active        = false;
+    // Robustness Values (RobValues above): the 6.3 and 8.4 rejection constants; astro always uses the defaults
+    RobValues rcam63_rob = RobValues::defaults63();
+    RobValues rcam84_rob = RobValues::defaults84();
     // Resources/rcam63/mfm63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
     std::string rcam_rob63_alu_path;
     // "Newer Robustness (8.4)" (tuning key "rcam84_robustness"; only with the RCam robustness): the per-frame weight

@@ -24,6 +24,7 @@
 #include "burst_consensus.h"
 #include "cref.h"
 #include "rob63s/rob63s.h"
+#include "rob84s/rob84s.h"
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
 #include "rawlens_pipeline.h"
 #endif
@@ -1037,6 +1038,24 @@ static void encode_band_rows_ptr(const f32* nump, const f32* denp, int y0, int b
     });
 }
 
+// RCam 8.4 merge (Config::rcam84_merge_active): rows [y0, y0 + bh) of RCam 8.4's normalised merge (rob84s, via the
+// shot) through the same encoder as the app's num / den bands (den = 1).
+static bool encode_merge84_band(const rob84s::Shot& shot, int y0, int bh, const Config& work, int nch,
+                                Image& preview, float pscale, int ph, int pw, int Ws,
+                                std::vector<uint16_t>& row16, std::string* why) {
+    const int mw = rob84s::out_w(shot), mh = rob84s::out_h(shot);
+    if (nch != 3 || mw != Ws || y0 + bh > mh) {
+        if (why) *why = "8.4 merge grid " + std::to_string(mw) + "x" + std::to_string(mh) + " differs from the output";
+        return false;
+    }
+    std::vector<f32> num((size_t)bh * (size_t)Ws * 3u);
+    if (!rob84s::merged_rows(shot, y0, bh, num.data(), nullptr, why)) return false;
+    const std::vector<f32> den(num.size(), 1.f);
+    if (row16.size() < num.size()) row16.resize(num.size());
+    encode_band_rows_ptr(num.data(), den.data(), y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16);
+    return true;
+}
+
 // Banded callers hold a band-shaped image; the online caller holds the whole
 // accumulator and offsets a row into it.
 static void encode_band_rows(const Image& num_band, const Image& den_band, int y0, int bh,
@@ -1430,6 +1449,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     const bool ref_pass_demosaic = work.internal_reference_pass && work.bayer_mode &&
                                    (work.ref_demosaic_hard || work.ref_demosaic_fallback);
     if (ref_pass_demosaic) work.ref_demosaic_hard = true;
+    // The Save Reference pass demosaics the reference alone with this app's merge (no RCam 8.4 merge).
+    if (ref_pass_demosaic) work.rcam84_merge_enabled = false;
+    work.rcam84_merge_active = false;
     // The HF-artifact NN replaces the HF rejection rule (exclusive) on every mask path.
     if (work.hfnn_enabled) work.hf_artifact_removal_enabled = false;
     // The misalignment NN replaces all three (HF rule, HF NN, MFM Unblocker).
@@ -1820,6 +1842,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // Same math; sequential on Apple Metal (rob + kernels both GPU — overlap
     // doubles peak and races shared scratch). Light crops may still overlap.
     RefStats ref_stats;
+    // RCam 8.4 merge's state (rob84s), kept when ref_stats is released before the merge stage
+    std::shared_ptr<rob84s::Shot> merge84;
     CovField ref_covs;
     const double t_ref_analyze = prof_now_ms();
 #if defined(__APPLE__)
@@ -1880,6 +1904,23 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         report("Error: RCam MFM Robustness (RCam 6.3) cannot run: " + (why.empty() ? std::string("unknown reason") : why), 1.f);
         return Image();
     }
+    // RCam 8.4 merge: the shot merged the reference already and merges each comparison frame with its robustness
+    // (rob84s); this app's merge passes are skipped and the output rows are RCam 8.4's normalised merge.
+    if (work.rob63s_mask_uv && ref_stats.rob63s && rob63s::merge84_active(*ref_stats.rob63s)) {
+        merge84 = rob63s::merge84_shot(*ref_stats.rob63s);
+        const int mw = rob84s::out_w(*merge84), mh = rob84s::out_h(*merge84);
+        if (mw == out_w && mh == out_h && out_nch == 3) {
+            work.rcam84_merge_active = true;
+        } else {
+            std::fprintf(stderr, "[merge84] grid %dx%d != output %dx%d x%d: this app's merge runs\n", mw, mh, out_w, out_h,
+                         out_nch);
+            merge84.reset();
+        }
+    } else if (work.rob63s_mask_uv && ref_stats.rob63s && work.rcam84_merge_enabled && work.rob84s_enabled) {
+        std::fprintf(stderr, "[merge84] not run (%s): this app's merge runs\n",
+                     rob63s::merge84_why_not(*ref_stats.rob63s).c_str());
+    }
+    if (work.rcam84_merge_active) std::fprintf(stderr, "[merge84] RCam 8.4 merge active (%dx%d)\n", out_w, out_h);
     prof_add_cpu("ref:robustness+kernels", prof_now_ms() - t_ref_analyze);
     prof_mark_memory("ref:analyzed");
     if (debug) append_cov_summary(debug_summary, "cov_ref", ref_covs);
@@ -1938,6 +1979,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // Burst consensus scales each frame's mask AFTER every frame is aligned; online would
     // already have merged them. An explicit merge_arch == 2 keeps online (check skipped).
     if (work.fb_consensus_enabled && work.merge_arch != 2) use_online = false;
+    if (work.rcam84_merge_active) use_online = false;   // RCam 8.4 merge: no app accumulator at all
     // Residency could not get its slices, so do not escalate to the accumulator
     // that wants five times as much.
     //
@@ -2877,7 +2919,20 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             append_cov_summary(debug_summary, cov_name.c_str(), covs);
         }
         const double t_stash = prof_now_ms();
-        if (use_online) {
+        if (work.rcam84_merge_active) {
+            // RCam 8.4 merge: rob84s merged this frame already (in burst order) -- nothing is kept for a merge here
+            if (want_acc_rob) {
+                if (!rob8.empty()) absorb_robustness_sum_u8(acc_rob, rob8, have_acc_rob);
+                else               absorb_robustness_sum(acc_rob, rob, have_acc_rob);
+            }
+            comp = Image();
+            rob = Image();
+            covs = CovField();
+            flow = FlowField();
+            rob_rows_nonzero.clear();
+            rob_rows_nonzero.shrink_to_fit();
+            if (rob_has_nonzero) n_comp_ok++;
+        } else if (use_online) {
 #if defined(__APPLE__)
             // Same frames in the same order the banded path walks, so the
             // robustness sum is float-for-float what it produces.
@@ -3267,6 +3322,22 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
 
     AccumDiag diag;
     MergeDebugStats merge_debug;
+    if (work.rcam84_merge_active) {
+        // RCam 8.4 merge: every frame is merged already; encode RCam 8.4's normalised rows band by band
+        report("Merging output", 0.48f);
+        for (int y0 = 0; y0 < Hs; y0 += band_rows) {
+            const int bh = std::min(band_rows, Hs - y0);
+            std::string why;
+            if (!encode_merge84_band(*merge84, y0, bh, work, nch, preview, pscale, ph, pw, Ws, row16, &why)) {
+                report("Error: RCam 8.4 merge: " + why, 1.f);
+                writer.close();
+                if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
+                return Image();
+            }
+            writer.write_rows(row16.data(), bh);
+            report("Merging output", 0.48f + 0.50f * (float)(y0 + bh) / Hs);
+        }
+    } else {
 #if defined(__APPLE__)
     // Dual host bands + async Deflate for both 1× and 2×. 1× still uses a
     // single GPU acc slot (ensure_acc waits/readbacks before reuse).
@@ -3618,6 +3689,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         report("Merging output", 0.48f + 0.50f * (float)(y0 + bh) / Hs);
     }
 #endif
+    }   // else (this app's merge)
 
     const double t_close = prof_now_ms();
     writer.close();

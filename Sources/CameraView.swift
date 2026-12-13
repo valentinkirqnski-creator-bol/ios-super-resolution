@@ -971,6 +971,60 @@ struct CameraView: View {
     /// Label, live value and slider as ONE view. Twelve parameters at two
     /// children each would blow SwiftUI's 10-child ViewBuilder limit whatever
     /// way the sections were split.
+    /// Settings > Robustness > Robustness Values: the rejection constants of the robustness in use (8.4 with Newer
+    /// Robustness, else 6.3; TuningParams.rcam84_rob / rcam63_rob in robValueNames order) and a reset of both sets.
+    @ViewBuilder private func robustnessValueRows() -> some View {
+        let v84 = cam.tuningParams.rcam84_robustness
+        let ver = v84 ? "8.4" : "6.3"
+        let def = v84 ? TuningParams.rob84Defaults : TuningParams.rob63Defaults
+        let vals: Binding<[Float]> = v84 ? $cam.tuningParams.rcam84_rob : $cam.tuningParams.rcam63_rob
+        let dv = { (i: Int) -> String in String(format: "%g", def[i]) }
+        Text("The \(ver) robustness's own rejection constants (Newer Robustness switches between the 8.4 and 6.3 sets; each keeps its own values). At the defaults every mask is bit-identical to the PC reference build; moving any value makes it this app's own robustness. Astrophotography always uses the defaults.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Rejection strength (RGB)", robValue(vals, 0), 0.0...1.0, "%.3f")
+        Text("Default \(dv(0)). How hard a colour difference beyond the noise counts: the distance is multiplied by this, and the frame's weight falls off with the distance. Higher rejects more (fewer ghosts, more noise); lower keeps more frames.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Rejection strength (green-only)", robValue(vals, 1), 0.0...16.0)
+        Text("Default \(dv(1)). The same for the green-only test, used on detailed pixels (green varies more than 3\u{00D7} the noise) instead of the RGB one; in low light (SNR 10 or below) every pixel uses the RGB test.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Noise scale", robValue(vals, 2), 0.25...4.0)
+        Text("Default \(dv(2)). Multiplies the noise the rejection allows for (the structure and kernels keep the real noise). Higher tolerates bigger differences as noise (keeps more frames, more ghost risk); lower rejects sooner.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Motion boost", robValue(vals, 3), 1.0...20.0, "%.1f")
+        Text("Default \(dv(3)). Extra rejection where the motion is uneven: the distance is multiplied by this where the reference is textured and the local motion vectors disagree (both thresholds below). 1 = no boost.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Boost texture threshold", robValue(vals, 4), 1.0...100.0, "%.0f")
+        Text("Default \(dv(4)). The boost applies only where the reference's local variance is above this many times the noise. Higher = only strongly textured areas.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Boost motion threshold (\u{00D7})", robValue(vals, 5), 0.1...10.0)
+        Text("Default \(dv(5)). Multiplies the motion threshold of the boost: it applies only where neighbouring tiles' motion vectors differ by more than this (1 = about 0.4 sensor pixels). Higher = only where motion clearly breaks.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Unblocker motion threshold (\u{00D7})", robValue(vals, 6), 0.1...10.0)
+        Text("Default \(dv(6)). Multiplies the unblocker's motion threshold: it acts only where neighbouring tiles' motion differs by more than this. Higher = fewer places.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Unblocker scale", robValue(vals, 7), 0.0...1.0)
+        ispRow("Unblocker offset", robValue(vals, 8), 0.0...1.0)
+        Text("Defaults \(dv(7)) and \(dv(8)). The unblocker caps a frame's weight in tiles that would lose detail, by scale \u{00D7} (detail loss - offset), from 0 to 1. Higher scale = stronger cut; higher offset = only tiles that lose more detail.")
+            .font(.footnote).foregroundColor(.secondary)
+        ispRow("Dilate divisor", robValue(vals, 9), 1.0...8.0, "%.1f")
+        Text("Default \(dv(9)). How far rejection spreads to neighbouring pixels: the rejection summed around a pixel is divided by this before it lowers the weight. Higher = rejection spreads less (keeps more around moving edges); lower = a wider halo.")
+            .font(.footnote).foregroundColor(.secondary)
+        Button("Reset to Defaults") {
+            cam.tuningParams.rcam63_rob = TuningParams.rob63Defaults
+            cam.tuningParams.rcam84_rob = TuningParams.rob84Defaults
+        }
+        .disabled(cam.tuningParams.rcam63_rob == TuningParams.rob63Defaults &&
+                  cam.tuningParams.rcam84_rob == TuningParams.rob84Defaults)
+        Text("Resets every Robustness Value, of both the 8.4 and the 6.3 robustness, to the defaults.")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+
+    /// One value of a Robustness Values set (out-of-range index: 0, ignored on write)
+    private func robValue(_ a: Binding<[Float]>, _ i: Int) -> Binding<Float> {
+        Binding(get: { i < a.wrappedValue.count ? a.wrappedValue[i] : 0 },
+                set: { v in if i < a.wrappedValue.count { a.wrappedValue[i] = v } })
+    }
+
     private func ispRow(_ title: String, _ value: Binding<Float>,
                         _ range: ClosedRange<Float>, _ fmt: String = "%.2f") -> some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -1327,10 +1381,14 @@ struct CameraView: View {
                     Text("On by default. The robustness runs the exact GPU model, so its masks and the values the merge reads are bit-identical to the PC reference build. Off = faster native kernels whose masks differ slightly (about 1.4% of pixels, almost all by a few codes). Astrophotography always uses the fast kernels.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Save Debug Data", isOn: $cam.tuningParams.save_debug_data)
-                    Text("Off by default. Each burst also writes its alignment, robustness masks and a fingerprint of what the merge read to Files > On My iPhone > this app > debug, one folder per burst (a few hundred MB), for comparing the phone with the PC on the same DNGs.")
+                    Text("Off by default. Each burst also writes its alignment, robustness masks and a fingerprint of the merge to Files > On My iPhone > this app > debug, one folder per burst (a few hundred MB), for comparing the phone with the PC on the same DNGs.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Newer Robustness (8.4)", isOn: $cam.tuningParams.rcam84_robustness)
                     Text("On by default. Decides which frames and areas are merged with the 8.4 robustness: noise from both frames, a coarser 4x4-pixel mask with a dead zone, so small differences are kept and real motion is rejected in blocks. Off = the 6.3 robustness used before. Same alignment either way. Astrophotography always uses 6.3.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("8.4 Merge", isOn: $cam.tuningParams.rcam84_merge)
+                        .disabled(!cam.tuningParams.rcam84_robustness)
+                    Text("On by default (needs Newer Robustness). The merge itself is 8.4's: the edge direction and strength come from a structure tensor of 16 green gradients per pixel quad, the kernel shape from 8.4's noise-aware rules, and each frame is gathered from the 3x3 raw pixels around its aligned position and accumulated in half precision, bit-identical to the PC reference build. Off = this app's own merge kernels. Outputs above about 55 MP, the Save Reference Frame image and Astrophotography use this app's merge.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Reject High-Frequency Artifacts", isOn: $cam.tuningParams.rcam_hf_reject)
                     if cam.tuningParams.rcam_hf_reject {
@@ -1349,6 +1407,9 @@ struct CameraView: View {
                     }
                     Text("Off by default. Fully rejects a comparison frame where the reference is almost all fine repeating detail (fences, roofs, fabric, charts) AND the alignment is irregular there, so a wrong lock on the pattern cannot merge. Detail Loss Threshold: how much of the local detail a small blur must remove (0..1; lower rejects more, 1 never). Noise Threshold: how far the detail must stand above the sensor noise before it is tested (higher ignores more noise). Not in Astrophotography.")
                         .font(.footnote).foregroundColor(.secondary)
+                    DisclosureGroup("Robustness Values") {
+                        robustnessValueRows()
+                    }
                 }
 
                 Section(header: Text("Robustness Mask")) {

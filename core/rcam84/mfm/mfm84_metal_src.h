@@ -773,7 +773,11 @@ inline sb84_u32 sb84_unorm_q(int na, int nb, int nc, int nd, int kx, int ky, int
 // ACC_TIE table (computed by make_alu_blob84 with the reference expression; every (a, h) pair is checked there).
 // Negative h (impossible: weight_scale > 0) clamps to 0.
 inline sb84_u32 sb84_accum_rule(sb84_alu_t alu, sb84_u32 a, sb84_u32 h) {
+#ifndef SB84_FAST   // (the fast variant binds no tables; h = 0.5 needs an accumulation scale below 2 = a 1-frame burst)
     if (h == 0x3800u) return (sb84_u32)alu[(sb84_u32)sb84_alu_i32(alu, SB84_H_ACCTIE) + a];
+#else
+    (void)alu;
+#endif
     const sb84_u32 he = (h >> 10) & 0x1fu, hm = h & 0x3ffu;
     if (he == 31u) return (hm == 0u && (h & 0x8000u)) ? 0u : 255u;   // +inf / NaN: 255 (std::min(255, NaN) = 255)
     const sb84_i64 mant = he == 0u ? (sb84_i64)hm : (sb84_i64)(hm | 0x400u);

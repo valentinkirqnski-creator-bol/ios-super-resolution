@@ -284,6 +284,13 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("gcam63_rob_cpu")) cfg.rcam63_rob_cpu = bv("gcam63_rob_cpu");
     if (has("gcam63_align")) cfg.rcam63_align_enabled = bv("gcam63_align");
     if (has("rcam84_align")) cfg.rcam84_align_enabled = bv("rcam84_align");
+    if (has("rcam84_merge")) cfg.rcam84_merge_enabled = bv("rcam84_merge");
+    for (int i = 0; i < RobValues::kCount; ++i) {   // Robustness Values: "rcam63_rob_<name>" / "rcam84_rob_<name>"
+        const std::string k63 = std::string("rcam63_rob_") + RobValues::name(i);
+        const std::string k84 = std::string("rcam84_rob_") + RobValues::name(i);
+        if (has(k63.c_str())) cfg.rcam63_rob.at(i) = fv(k63.c_str());
+        if (has(k84.c_str())) cfg.rcam84_rob.at(i) = fv(k84.c_str());
+    }
     if (has("rawlens_mfsr")) cfg.rawlens_mfsr_enabled = bv("rawlens_mfsr");
     if (has("gcam_unblocker_scale")) cfg.rcam_unblocker_scale = fv("gcam_unblocker_scale");
     if (has("gcam_unblocker_offset")) cfg.rcam_unblocker_offset = fv("gcam_unblocker_offset");

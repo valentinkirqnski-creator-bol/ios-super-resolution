@@ -53,4 +53,23 @@ std::string describe(const Shot &shot);
 // the variant that actually runs (fast kernels or the exact GPU model)
 bool is_fast(const Shot &shot);
 
+// ---- 8.4 merge (Config::rcam84_merge_enabled): RCam 8.4.167 MFM's own kernel path in place of this app's merge -- the
+// guide pass's structure tensor (16 green gradients, sqrt domain) and kernel covariance (8.4's merge-kernel parameters:
+// SNR curves over sqrt(N / 12) x SNR, packed RGB10_A2), the merge pass (3x3 window around the warped point, covariance
+// read bilinearly there, exp2 kernel + 5e-5, per-tap gains / black, fp16 accumulation toward zero), the accumulated mask
+// and the normalise pass: sb84_passes.h, the 8.4 replica's code. init_shot merges the reference, frame_weight each
+// comparison frame (in call order = burst order, as the replica), merged_rows reads the result.
+// true when this shot runs the 8.4 merge (enabled and set up; else the app's merge runs and why_not says why)
+bool merge_active(const Shot &shot);
+const std::string &merge_why_not(const Shot &shot);
+// output grid (W x H x the integer scale)
+int out_w(const Shot &shot);
+int out_h(const Shot &shot);
+// rows [y0, y0 + rows) of the normalised merge (the replica's normalise pass, RGBA16F) as this app's linear values:
+// out = rows x out_w x 3 floats (R, G, B in the units of the app's merged rows: the reference frame's normalised,
+// white-balance-relative-to-green values). norm16 (optional): the RGBA16F bits, rows x out_w x 4.
+bool merged_rows(const Shot &shot, int y0, int rows, float *out, uint16_t *norm16 = nullptr, std::string *why = nullptr);
+// frames merged so far (reference included)
+int merged_frames(const Shot &shot);
+
 }  // namespace rob84s

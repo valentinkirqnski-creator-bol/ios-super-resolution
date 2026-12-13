@@ -116,12 +116,25 @@ struct TuningParams: Equatable, Codable {
     /// Newer Robustness (8.4): the per-frame weight is the 8.4 robustness (Config::rob84s_enabled, core/rob84s) on the
     /// same alignment; off = the 6.3 robustness as before. Default on. Not in Astrophotography (always 6.3).
     var rcam84_robustness: Bool = true
+    /// 8.4 Merge (Config::rcam84_merge_enabled, with Newer Robustness): the merge itself is 8.4's (its structure tensor,
+    /// kernel covariance, merge kernel and normalise; core/rob84s), bit-identical to the PC reference build; off = this
+    /// app's merge kernels. Default on.
+    var rcam84_merge: Bool = true
     /// Reject High-Frequency Artifacts (Config::rcam_hf_reject_enabled, both robustness versions): a pixel whose
     /// reference patch is almost all fine repeating detail (5x5 low-pass variance loss above the threshold, texture
     /// above the noise threshold) AND whose alignment is irregular there is rejected. Off by default.
     var rcam_hf_reject: Bool = false
     var rcam_hf_loss_threshold: Float = 0.75
     var rcam_hf_texture_snr: Float = 4.0
+    /// Robustness Values (Config::rcam63_rob / rcam84_rob = hhsr::RobValues): the 6.3 and 8.4 rejection constants,
+    /// in robValueNames order (tuning keys "rcam63_rob_<name>" / "rcam84_rob_<name>"). The defaults are RCam's own, so
+    /// left there every mask stays bit-identical. Astrophotography always uses the defaults.
+    static let robValueNames = ["cdm_rgb", "cdm_green", "noise_scale", "boost", "boost_var",
+                                "motion_thresh", "unb_thresh", "unb_scale", "unb_offset", "dilate_div"]
+    static let rob63Defaults: [Float] = [0.15, 1.5, 1.0, 6.0, 25.0, 1.0, 1.0, 0.2, 0.45, 3.0]
+    static let rob84Defaults: [Float] = [0.07, 0.35, 1.0, 6.0, 25.0, 1.0, 1.0, 0.2, 0.45, 2.0]
+    var rcam63_rob: [Float] = TuningParams.rob63Defaults
+    var rcam84_rob: [Float] = TuningParams.rob84Defaults
     /// Bit-Exact Robustness (Config::rcam63_rob_exact, 6.3 and 8.4): the robustness runs the exact GPU model (the
     /// replica's ALU tables, bit-identical to the PC and the 8.4 replica) instead of the fast native kernels. Default on.
     var rcam_rob_exact: Bool = true
@@ -346,8 +359,9 @@ struct TuningParams: Equatable, Codable {
         case global_prealignment_max_shift
         case robustness_enabled, robustness_save_mask
         case rcam_save_reference = "gcam_save_reference"
-        case rcam84_robustness
+        case rcam84_robustness, rcam84_merge
         case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
+        case rcam63_rob, rcam84_rob
         case rcam_rob_exact, save_debug_data
         case dng_codec, dng_store_unwhitened
         case merge_arch
@@ -408,9 +422,16 @@ struct TuningParams: Equatable, Codable {
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
         rcam84_robustness = try c.decodeIfPresent(Bool.self, forKey: .rcam84_robustness) ?? rcam84_robustness
+        rcam84_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam84_merge) ?? rcam84_merge
         rcam_hf_reject = try c.decodeIfPresent(Bool.self, forKey: .rcam_hf_reject) ?? rcam_hf_reject
         rcam_hf_loss_threshold = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_loss_threshold) ?? rcam_hf_loss_threshold
         rcam_hf_texture_snr = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_texture_snr) ?? rcam_hf_texture_snr
+        if let v = try c.decodeIfPresent([Float].self, forKey: .rcam63_rob), v.count == TuningParams.robValueNames.count {
+            rcam63_rob = v
+        }
+        if let v = try c.decodeIfPresent([Float].self, forKey: .rcam84_rob), v.count == TuningParams.robValueNames.count {
+            rcam84_rob = v
+        }
         rcam_rob_exact = try c.decodeIfPresent(Bool.self, forKey: .rcam_rob_exact) ?? rcam_rob_exact
         save_debug_data = try c.decodeIfPresent(Bool.self, forKey: .save_debug_data) ?? save_debug_data
         // Older presets carry the boolean. Only an explicit `true` is honoured,
@@ -3082,7 +3103,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     /// The tuning dictionary every merge sends to the bridge (bursts and astrophotography).
     private func makeTuningDict() -> [String: NSNumber] {
-        return [
+        var d: [String: NSNumber] = [
             "r_t": NSNumber(value: tuningParams.r_t),
             "r_s1": NSNumber(value: tuningParams.r_s1),
             "r_s2": NSNumber(value: tuningParams.r_s2),
@@ -3106,6 +3127,7 @@ final class CameraModel: NSObject, ObservableObject {
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
             "rcam84_robustness": NSNumber(value: tuningParams.rcam84_robustness),
+            "rcam84_merge": NSNumber(value: tuningParams.rcam84_merge),
             "rcam_hf_reject": NSNumber(value: tuningParams.rcam_hf_reject),
             "rcam_hf_loss_threshold": NSNumber(value: tuningParams.rcam_hf_loss_threshold),
             "rcam_hf_texture_snr": NSNumber(value: tuningParams.rcam_hf_texture_snr),
@@ -3158,6 +3180,12 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam84_finish_jpeg": NSNumber(value: false),   // RCam 8.4 finishing removed from Settings: JPG uses the app's finish
             "gcam84_nightsight": NSNumber(value: tuningParams.rcam84_lowlight),
         ]
+        // Robustness Values: one key per value (hhsr::RobValues order)
+        for (i, n) in TuningParams.robValueNames.enumerated() {
+            if i < tuningParams.rcam63_rob.count { d["rcam63_rob_" + n] = NSNumber(value: tuningParams.rcam63_rob[i]) }
+            if i < tuningParams.rcam84_rob.count { d["rcam84_rob_" + n] = NSNumber(value: tuningParams.rcam84_rob[i]) }
+        }
+        return d
     }
 
     private func processBurst() {

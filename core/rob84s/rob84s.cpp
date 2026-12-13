@@ -53,7 +53,35 @@ constexpr float kFvsGreen = 0.211665f;   // kFilterVarianceScale, green-only
 constexpr float kFvsRgb = 0.0898866f;    // kFilterVarianceScale, RGB
 constexpr float kGreenRatio = 3.0f;      // guide green-only trigger
 constexpr float kDilateBias = 0.2f;      // dilate: 1 - (sum - 0.2) / 2
+// Config::rcam84_rob (Robustness Values) defaults = the constants above, so the default masks stay RCam's to the bit
+static_assert(hhsr::RobValues::defaults84().cdm_rgb == kMultRgb && hhsr::RobValues::defaults84().cdm_green == kMultGreen &&
+                  hhsr::RobValues::defaults84().boost == kBoost && hhsr::RobValues::defaults84().boost_var == kBoostVar &&
+                  hhsr::RobValues::defaults84().unb_scale == kUnbScale && hhsr::RobValues::defaults84().unb_offset == kUnbOffset &&
+                  hhsr::RobValues::defaults84().motion_thresh == 1.0f && hhsr::RobValues::defaults84().unb_thresh == 1.0f &&
+                  hhsr::RobValues::defaults84().noise_scale == 1.0f && hhsr::RobValues::defaults84().dilate_div == 2.0f,
+              "RobValues::defaults84 must equal RCam 8.4's rejection constants");
 constexpr float kForceRgbSnr = 10.0f;    // force_reference_color_rgb when the base frame's SNR <= 10
+
+// ---------------------------------------------------------------- RCam 8.4.167 merge-kernel parameters (8.4 merge)
+// The MFM params block p0..p13 (setup_shot84): seven default pairs, then p0..p5 replaced by piecewise-linear curves over
+// x = sqrt(N / 12) x SNR (clamped at the ends). p0 k_detail, p1 k_denoise, p2 detail threshold, p3 blur ramp,
+// p4 k_stretch, p5 k_shrink; p8..p13 the covariance ranges of the RGB10_A2 pack. Exact float bits.
+constexpr uint32_t kKernDefault[14] = {0x3e800000u, 0x40800000u, 0x3a83126fu, 0x3be56042u, 0x40400000u, 0x3fc00000u,
+                                       0x40400000u, 0x40800000u, 0x3ebc0011u, 0x41c684f4u, 0x3ebc0011u, 0x41d069d6u,
+                                       0xc0df37e0u, 0x40e0d944u};
+struct KernKnot { uint32_t x, y; };
+constexpr KernKnot kKernCurve0[2] = {{0x40e66666u, 0x3ea8f5c3u}, {0x41666666u, 0x3e800000u}};
+constexpr KernKnot kKernCurve1[3] = {{0x40accccdu, 0x40866666u}, {0x41300000u, 0x40800000u}, {0x41d80000u, 0x40400000u}};
+constexpr KernKnot kKernCurve2[5] = {{0x3f666666u, 0x3c23d70au}, {0x3f800000u, 0x3a9d4952u}, {0x40666666u, 0x3a9d4952u},
+                                     {0x4149999au, 0x3a83126fu}, {0x41d80000u, 0x3a83126fu}};
+constexpr KernKnot kKernCurve3[4] = {{0x3f666666u, 0x3ce56042u}, {0x402ccccdu, 0x3ccccccdu}, {0x412ccccdu, 0x3c75c28fu},
+                                     {0x41d80000u, 0x3c1374bcu}};
+constexpr KernKnot kKernCurve4[1] = {{0x41800000u, 0x40400000u}};
+constexpr KernKnot kKernCurve5[1] = {{0x41800000u, 0x3fc00000u}};
+// largest 8.4 merge accumulator (6 x fp16 per output pixel) this app allocates; larger shots use the app's merge
+constexpr size_t kMergeAccMax = (size_t)640 << 20;
+// accumulator buffers are split into bands of at most this many bytes (Metal's maxBufferLength on older phones)
+constexpr size_t kMergeBandBytes = (size_t)192 << 20;
 
 // ---------------------------------------------------------------- gpu::rtz_f / gpu::frag_tc
 float rtz_f(double v) {
@@ -252,9 +280,47 @@ public:
                     (uint8_t)sb84_dilate_pixel(A, p, (const sb84_u8 *)rej.cpu, tx[x], ty[y]);
         });
     }
-    // not used by the robustness (the merge is this app's)
-    void accum(const Sb84AccumP &, SbBuf84, SbBuf84, SbBuf84, SbBuf84, SbBuf84) override {}
-    void merge(const Sb84MergeP &, SbBuf84, SbBuf84, SbBuf84, SbBuf84, SbBuf84, SbBuf84, SbBuf84, SbBuf84) override {}
+    // the 8.4 merge (Config::rcam84_merge_enabled): the same per-pixel functions as the Metal kernels sb84_k_accum /
+    // sb84_k_merge (the fast ones on the PC with ROB84S_FAST_CPU)
+    void accum(const Sb84AccumP &p, SbBuf84 alu, SbBuf84 dil, SbBuf84 tqx, SbBuf84 tqy, SbBuf84 acc) override {
+        const sb84_u8 *A = (const sb84_u8 *)alu.cpu;
+        const float *tx = (const float *)tqx.cpu, *ty = (const float *)tqy.cpu;
+#if defined(ROB84S_FAST_CPU)
+        if (fast_) {
+            rob84s_fast::accum(&p, A, (const uint8_t *)dil.cpu, tx, ty, (uint8_t *)acc.cpu);
+            return;
+        }
+#endif
+        hhsr::parallel_rows(p.QH, 0, [&](int y) {
+            for (int x = 0; x < p.QW; ++x) {
+                uint8_t &a = ((uint8_t *)acc.cpu)[(size_t)y * p.QW + x];
+                a = (uint8_t)sb84_accum_pixel(A, p, (const sb84_u8 *)dil.cpu, tx[x], ty[y], (sb84_u32)a);
+            }
+        });
+    }
+    void merge(const Sb84MergeP &p, SbBuf84 alu, SbBuf84 raw, SbBuf84 cov, SbBuf84 dil, SbBuf84 flow, SbBuf84 tox,
+               SbBuf84 toy, SbBuf84 acc) override {
+        const sb84_u8 *A = (const sb84_u8 *)alu.cpu;
+        const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
+#if defined(ROB84S_FAST_CPU)
+        if (fast_) {
+            rob84s_fast::merge(&p, A, (const uint16_t *)raw.cpu, (const uint32_t *)cov.cpu, (const uint8_t *)dil.cpu,
+                               (const uint16_t *)flow.cpu, tx, ty, (uint16_t *)acc.cpu);
+            return;
+        }
+#endif
+        hhsr::parallel_rows(p.rows, 0, [&](int y) {
+            uint16_t *row = (uint16_t *)acc.cpu + (size_t)y * p.OW * 6;
+            for (int x = 0; x < p.OW; ++x) {
+                sb84_u32 a6[6];
+                for (int c = 0; c < 6; ++c) a6[c] = row[(size_t)x * 6 + c];
+                sb84_merge_pixel(A, p, (const sb84_u16 *)raw.cpu, (const sb84_u32 *)cov.cpu, (const sb84_u8 *)dil.cpu,
+                                 (const sb84_u16 *)flow.cpu, tx[x], ty[p.y0 + y], a6);
+                for (int c = 0; c < 6; ++c) row[(size_t)x * 6 + c] = (uint16_t)a6[c];
+            }
+        });
+    }
+    // (the normalise runs on the host from the accumulators: merged_rows)
     void norm(const Sb84NormP &, SbBuf84, SbBuf84, SbBuf84, SbBuf84, SbBuf84, SbBuf84) override {}
     void commit() override {}
     bool wait(std::string *) override { return true; }
@@ -314,15 +380,32 @@ struct Shot {
     mfm84::MfmDevice84 *dev = nullptr;
     mutable std::mutex mu;
     mutable int dump_idx = 0;            // debug dumps written (r84_frameKK.bin, K = 1 ..)
-    SbBuf84 alu, tgx, tgy, tqx, tqy, unb, baseref, alt, cov, rej, dil, rawk, lutk, flow;
+    SbBuf84 alu, tgx, tgy, tqx, tqy, unb, baseref, alt, cov, rej, dil, rawk, lutk, lut_rej, flow;
+    hhsr::RobValues rv = hhsr::RobValues::defaults84();   // Config::rcam84_rob
     int uw = 0, uh = 0;
     mutable int flow_cap = 0;
+    // ---- 8.4 merge (Config::rcam84_merge_enabled)
+    float p[14] = {};                    // merge-kernel parameters p0..p13 of this shot (kernel_params)
+    int N = 0;                           // frames in the burst (the merge-parameter curves, accumulated weight scale)
+    bool merge = false;                  // this shot runs the 8.4 merge
+    std::string merge_why_not;           // why it does not (enabled but not set up)
+    int S = 1, OW = 0, OH = 0;           // output scale, grid
+    int band_rows = 0;                   // rows per accumulator buffer
+    float weight_scale = 1.0f;           // accumulated_weight_scale(N)
+    float to_app[3] = {1, 1, 1};         // normalised merge -> this app's linear units, R G B
+    mutable int merged = 0;              // frames merged (reference included)
+    SbBuf84 tox, toy, accum;
+    std::vector<SbBuf84> acc;            // fp16 x 6 per output pixel, band b = rows [b * band_rows, ...)
+    std::string dump_dir, full_dir;      // debug: hashes ("Save Debug Data") / PC full dumps (ROB84S_FULL_DUMP)
     ~Shot() {
         if (!dev) return;
         std::string w;
         dev->wait(&w);
-        for (SbBuf84 *b : {&alu, &tgx, &tgy, &tqx, &tqy, &unb, &baseref, &alt, &cov, &rej, &dil, &rawk, &lutk, &flow})
+        for (SbBuf84 *b : {&alu, &tgx, &tgy, &tqx, &tqy, &unb, &baseref, &alt, &cov, &rej, &dil, &rawk, &lutk, &lut_rej, &flow, &tox,
+                           &toy, &accum})
             if (*b) dev->release(*b);
+        for (SbBuf84 &b : acc)
+            if (b) dev->release(b);
     }
 };
 
@@ -421,12 +504,15 @@ Sb84GuideP guide_params(const Shot &s, const float gains[4], const float blt[4],
     for (int i = 0; i < 4; ++i) {
         P.ts[i] = gts[i]; P.gains[i] = gains[i]; P.blt[i] = blt[i]; P.border[i] = b25[i]; P.nsb[i] = nsb[i];
     }
-    // the kernel covariance the guide pass also writes is not used here (this app's merge has its own kernels);
-    // finite placeholders keep it well defined. The guide values do not depend on them.
-    P.cov1[0] = 1.0f; P.cov1[1] = 1.0f; P.cov1[2] = 0.0f; P.cov1[3] = 1.0f;
-    P.cov2[0] = 1.0f; P.cov2[1] = 1.0f;
-    P.cov_rg_f[0] = 0.0f; P.cov_rg_f[1] = 1.0f; P.cov_rg_f[2] = 0.0f; P.cov_rg_f[3] = 1.0f;
-    P.cov_b_f[0] = 0.0f; P.cov_b_f[1] = 1.0f;
+    // the merge-kernel covariance the guide pass also writes (the 8.4 merge reads it; the guide values do not depend
+    // on it): covariance_parameters1 / 2 and the RGB10_A2 pack ranges from this shot's p0..p13, as setup_shot84
+    const float *p = s.p;
+    P.cov1[0] = 1.0f / (p[0] / p[5]); P.cov1[1] = 1.0f / (p[0] * p[4]); P.cov1[2] = p[2]; P.cov1[3] = 1.0f / p[0];
+    P.cov2[0] = 1.0f / (p[0] * p[1]); P.cov2[1] = 1.0f / p[3]; P.cov2[2] = 0.0f; P.cov2[3] = 0.0f;
+    const float a = 1.0f / (p[9] - p[8]), bb = 1.0f / (p[13] - p[12]);
+    P.cov_rg_f[0] = a * -p[8]; P.cov_rg_f[1] = a;
+    P.cov_rg_f[2] = (1.0f / (p[11] - p[10])) * -p[10]; P.cov_rg_f[3] = 1.0f / (p[11] - p[10]);
+    P.cov_b_f[0] = bb * -p[12]; P.cov_b_f[1] = bb;
     P.clip = clip;
     P.force_rgb = s.force_rgb ? 1.0f : 0.0f;
     P.green_ratio = kGreenRatio;
@@ -434,6 +520,98 @@ Sb84GuideP guide_params(const Shot &s, const float gains[4], const float blt[4],
     P.swz = s.bayer == 2 ? 1 : (s.bayer == 3 ? 2 : (s.bayer == 4 ? 3 : 0));
     P.g01swap = (s.bayer == 2 || s.bayer == 4) ? 1 : 0;
     return P;
+}
+
+// ---------------------------------------------------------------- 8.4 merge
+float bits_f(uint32_t u) {
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+// shot84.cpp curve_lookup (upper_bound, clamped ends, t = (x - x0) / (x1 - x0), y1 t + y0 (1 - t))
+float curve_lookup(const KernKnot *c, int n, float x) {
+    int ub = 0;
+    while (ub < n && !(bits_f(c[ub].x) > x)) ++ub;
+    if (ub == n) return bits_f(c[n - 1].y);
+    if (ub == 0) return bits_f(c[0].y);
+    const float x0 = bits_f(c[ub - 1].x), y0 = bits_f(c[ub - 1].y), x1 = bits_f(c[ub].x), y1 = bits_f(c[ub].y);
+    const float t = (x - x0) / (x1 - x0);
+    return y1 * t + y0 * (1.0f - t);
+}
+// setup_shot84: p0..p13 = the defaults, then p0..p5 from the curves at x = sqrt(N / 12) x SNR
+void kernel_params(float snr, int n, float p[14]) {
+    for (int k = 0; k < 14; ++k) p[k] = bits_f(kKernDefault[k]);
+    const float x = std::sqrt((float)n / 12.0f) * snr;
+    p[0] = curve_lookup(kKernCurve0, 2, x);
+    p[1] = curve_lookup(kKernCurve1, 3, x);
+    p[2] = curve_lookup(kKernCurve2, 5, x);
+    p[3] = curve_lookup(kKernCurve3, 4, x);
+    p[4] = curve_lookup(kKernCurve4, 1, x);
+    p[5] = curve_lookup(kKernCurve5, 1, x);
+}
+// shot84.cpp weight_scale_for: accumulated_weight_scale of an n-frame burst
+float weight_scale_for(int n) {
+    if (n < 2) return 1.0f;
+    if (n < 4) return 3.0f;
+    if (n < 6) return 5.0f;
+    if (n < 16) return 15.0f;
+    if (n < 18) return 17.0f;
+    if (n < 52) return 51.0f;
+    return n < 86 ? 85.0f : 255.0f;
+}
+// mfm84.cpp merge uniforms of one frame (MergeP); base = the reference (zero flow, no frame weight)
+Sb84MergeP merge_params(const Shot &s, const float gains[4], const float blt[4], const float fso[4], int tw, int th,
+                        bool base) {
+    Sb84MergeP P;
+    std::memset(&P, 0, sizeof P);
+    const float gts[4] = {(float)s.GW, (float)s.GH, 1.0f / (float)s.GW, 1.0f / (float)s.GH};
+    const float b15[4] = {1.5f / (float)s.W, 1.5f / (float)s.H, 1.0f - 1.5f / (float)s.W, 1.0f - 1.5f / (float)s.H};
+    for (int i = 0; i < 4; ++i) {
+        P.ts[i] = gts[i]; P.gains[i] = gains[i]; P.blt[i] = blt[i]; P.border[i] = b15[i];
+        P.fso[i] = base ? 0.0f : fso[i];
+    }
+    P.cov_rg[0] = s.p[8]; P.cov_rg[1] = s.p[9] - s.p[8]; P.cov_rg[2] = s.p[10]; P.cov_rg[3] = s.p[11] - s.p[10];
+    P.cov_b[0] = s.p[12]; P.cov_b[1] = s.p[13] - s.p[12];
+    P.frame_w = base ? 0.0f : 1.0f;
+    P.W = s.W; P.H = s.H; P.GW = s.GW; P.GH = s.GH; P.QW = s.QW; P.QH = s.QH;
+    P.tw = base ? 4 : tw; P.th = base ? 4 : th;
+    P.type_off_x = (s.bayer == 1 || s.bayer == 4) ? 1 : 0;
+    P.type_off_y = (s.bayer == 1 || s.bayer == 3) ? 1 : 0;
+    P.OW = s.OW;
+    P.is_base = base ? 1 : 0;
+    return P;
+}
+// ---- debug ("Save Debug Data" = Config::rob63s_dump_dir, PC: ROB84S_DUMP_DIR): per-row FNV-1a 64 hashes of the
+// kernel covariance codes (r84_covKK.bin, K = 0 the reference) and of the normalised merge (m84_normhash.bin, RGBA16F
+// bits); PC: ROB84S_FULL_DUMP=dir writes them whole (cov_fK.u32, norm.u16) for the replica comparison
+uint64_t fnv_row(const void *p, size_t n_u16) {
+    const uint16_t *v = (const uint16_t *)p;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n_u16; ++i) h = (h ^ (uint64_t)v[i]) * 0x100000001b3ull;
+    return h;
+}
+void dump_cov(const Shot &s, int k) {
+    if (!s.dump_dir.empty()) {
+        std::vector<uint64_t> h((size_t)s.GH);
+        for (int y = 0; y < s.GH; ++y) h[(size_t)y] = fnv_row((const uint32_t *)s.cov.cpu + (size_t)y * s.GW, (size_t)s.GW * 2);
+        char fn[1024];
+        std::snprintf(fn, sizeof fn, "%s/r84_cov%02d.bin", s.dump_dir.c_str(), k);
+        if (FILE *f = std::fopen(fn, "wb")) { std::fwrite(h.data(), 8, h.size(), f); std::fclose(f); }
+    }
+    if (!s.full_dir.empty()) {
+        char fn[1024];
+        std::snprintf(fn, sizeof fn, "%s/cov_f%d.u32", s.full_dir.c_str(), k);
+        if (FILE *f = std::fopen(fn, "wb")) { std::fwrite(s.cov.cpu, 4, (size_t)s.GW * s.GH, f); std::fclose(f); }
+    }
+}
+// enqueue one frame's merge over every accumulator band (raw = s.rawk, cov = s.cov, dil = s.dil, flow = s.flow)
+void enqueue_merge(Shot &s, Sb84MergeP P, SbBuf84 flow) {
+    for (size_t b = 0; b < s.acc.size(); ++b) {
+        P.y0 = (int)b * s.band_rows;
+        P.rows = std::min(s.band_rows, s.OH - P.y0);
+        s.dev->merge(P, s.alu, s.rawk, s.cov, s.dil, flow, s.tox, s.toy, s.acc[b]);
+    }
+    ++s.merged;
 }
 
 }  // namespace
@@ -481,9 +659,13 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     s.min_iso = cfg.rcam_rob_min_iso > 0.0 ? (int)std::lround(cfg.rcam_rob_min_iso) : 0;
     s.x_fallback = ref.exposure;
     s.unblocker = cfg.rcam63_unblocker;
+    if (!cfg.rob63s_dump_dir.empty()) s.dump_dir = cfg.rob63s_dump_dir;
+    else if (const char *e = std::getenv("ROB84S_DUMP_DIR")) s.dump_dir = e;
+    if (const char *e = std::getenv("ROB84S_FULL_DUMP")) s.full_dir = e;
     const float fr2016 = 2016.0f / (float)s.GW;
-    s.motion_thresh = fr2016 * kMotionFactor;
-    s.unb_thresh = fr2016 * kUnbFactor;
+    s.rv = cfg.rcam84_rob;   // Robustness Values (defaults = RCam 8.4: kMultRgb, kBoost, ...)
+    s.motion_thresh = fr2016 * (kMotionFactor * s.rv.motion_thresh);
+    s.unb_thresh = fr2016 * (kUnbFactor * s.rv.unb_thresh);
     // ---- the variant and the device first: a device without the fast kernels (the CPU on the phone -- Config::
     // rcam63_rob_cpu, or Metal unavailable) runs the EXACT passes, which read the ALU tables, so they must be loaded
     s.fast = !cfg.rcam63_rob_exact;
@@ -518,8 +700,9 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     s.tqx = D.alloc(tqx.size() * 4); s.tqy = D.alloc(tqy.size() * 4);
     s.baseref = D.alloc(gpx * 8); s.alt = D.alloc(gpx * 8); s.cov = D.alloc(gpx * 4);
     s.rej = D.alloc(gpx); s.dil = D.alloc(qpx); s.rawk = D.alloc(rpx * 2); s.lutk = D.alloc(80 * 4);
+    s.lut_rej = D.alloc(80 * 4);
     SbBuf84 guide0 = D.alloc(gpx * 8);
-    if (!s.tgx || !s.tgy || !s.tqx || !s.tqy || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !s.lutk ||
+    if (!s.tgx || !s.tgy || !s.tqx || !s.tqy || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !s.lutk || !s.lut_rej ||
         !guide0)
         return fail("out of memory");
     std::memcpy(s.tgx.cpu, tgx.data(), tgx.size() * 4);
@@ -536,12 +719,57 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         s.snr = estimate_snr(s.msl, (float)s.noise_s, (float)s.noise_o);
         s.force_rgb = s.snr <= kForceRgbSnr;
     }
+    // ---- merge-kernel parameters (the guide pass's covariance; setup_shot84) and the 8.4 merge's buffers
+    s.N = std::max(1, cfg.burst_frame_count);
+    kernel_params(s.snr, s.N, s.p);
+    s.weight_scale = weight_scale_for(s.N);
+    if (cfg.rcam84_merge_enabled) {
+        const int S = (int)std::lround(cfg.scale);
+        const size_t opx = (size_t)s.W * S * (size_t)s.H * S;
+        if (!(S == 1 || S == 2) || std::fabs(cfg.scale - (float)S) > 1e-6f) s.merge_why_not = "output scale not 1x or 2x";
+        else if (cfg.burst_frame_count < 1) s.merge_why_not = "burst frame count unknown";
+        else if (opx * 12 > kMergeAccMax) s.merge_why_not = "output too large for the 8.4 merge's accumulators";
+        else {
+            s.S = S; s.OW = s.W * S; s.OH = s.H * S;
+            s.band_rows = (int)std::max<size_t>(1, kMergeBandBytes / ((size_t)s.OW * 12));
+            const std::vector<float> tox = tc_table(s.OW), toy = tc_table(s.OH);
+            s.tox = D.alloc(tox.size() * 4); s.toy = D.alloc(toy.size() * 4); s.accum = D.alloc(qpx);
+            bool ok = s.tox && s.toy && s.accum;
+            for (int y0 = 0; ok && y0 < s.OH; y0 += s.band_rows) {
+                s.acc.push_back(D.alloc((size_t)std::min(s.band_rows, s.OH - y0) * s.OW * 12));
+                ok = (bool)s.acc.back();
+            }
+            if (!ok) {
+                s.merge_why_not = "out of memory (8.4 merge accumulators)";
+                for (SbBuf84 *b : {&s.tox, &s.toy, &s.accum})
+                    if (*b) D.release(*b);
+                for (SbBuf84 &b : s.acc)
+                    if (b) D.release(b);
+                s.acc.clear();
+            } else {
+                std::memcpy(s.tox.cpu, tox.data(), tox.size() * 4);
+                std::memcpy(s.toy.cpu, toy.data(), toy.size() * 4);
+                // normalised merge (gains: (DN - black) / (white - black) x wb, wb = 1 / AsShotNeutral) -> this app's
+                // values (sensor_values' inverse: (DN - black) / (white - black) x wb / wb(G) x the frame's raw gain)
+                const float wbg = cfg.white_balance[1] > 0.f ? cfg.white_balance[1] : 1.f;
+                const float g = ref.raw_gain > 0.f ? ref.raw_gain : 1.f;
+                const float wb84[3] = {s.wb[0], s.wb[1], s.wb[3]};
+                for (int c = 0; c < 3; ++c) {
+                    const float w = cfg.white_balance[c] / wbg;
+                    const float wbs = (std::isfinite(w) && w > 0.f) ? w : 1.f;
+                    s.to_app[c] = g * wbs / wb84[c];
+                }
+                s.merge = true;
+            }
+        }
+    }
     std::memcpy(s.rawk.cpu, dn.data(), rpx * 2);
     {   // unblocker map (cpu/unblocker84); the unblocker toggle off = all zero (never caps a weight)
         float S4[4], O4[4];
         for (int c = 0; c < 4; ++c) { S4[c] = (float)s.noise_s; O4[c] = (float)s.noise_o; }
         const mfm84::Unblocker84Params up = mfm84::unblocker84_params_from_dng(
-            (mfm84::Cfa84)s.bayer, s.black_site, s.white, S4, O4, 8, kUnbScale, kUnbOffset);
+            (mfm84::Cfa84)s.bayer, s.black_site, s.white, S4, O4, 8, std::max(0.0f, s.rv.unb_scale),
+            std::max(0.0f, s.rv.unb_offset));
         std::vector<uint8_t> unb;
         mfm84::unblocker84(dn.data(), s.W, s.H, s.W, up, unb, s.uw, s.uh);
         if (!s.unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
@@ -560,10 +788,15 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     BP.GW = s.GW; BP.GH = s.GH;
     D.guide(guide_params(s, gains, blt, clip), s.alu, s.rawk, s.lutk, s.tgx, s.tgy, guide0, s.cov);
     D.baseref(BP, s.alu, guide0, s.tgx, s.tgy, s.baseref);
+    if (s.merge) {   // the reference first (frame 0 of the replica's loop): zero flow, no frame weight, its own covariance
+        const float zero4[4] = {0, 0, 0, 0};
+        enqueue_merge(s, merge_params(s, gains, blt, zero4, 4, 4, true), s.lutk);   // (flow not read: placeholder)
+    }
     D.commit();
     const bool ok = D.wait(&w);
     D.release(guide0);
     if (!ok) return fail("GPU: " + w);
+    if (s.merge) dump_cov(s, 0);
     std::fprintf(stderr, "[rob84s] %s\n", describe(s).c_str());
     return sp;
 }
@@ -606,16 +839,23 @@ Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int t
     for (int i = 0; i < 4; ++i) { R.ts[i] = gts[i]; R.nsb[i] = nsb[i]; R.border[i] = b15[i]; R.fso[i] = fso[i]; }
     R.unb_scale[0] = R.unb_scale[1] = 1.0f;
     R.unb_thresh = s.unb_thresh;
-    R.boost = kBoost; R.boost_var = kBoostVar; R.motion_thresh = s.motion_thresh;
-    R.cdm[0] = kMultRgb; R.cdm[1] = kMultGreen;
+    R.boost = s.rv.boost; R.boost_var = s.rv.boost_var; R.motion_thresh = s.motion_thresh;   // RCam: kBoost, kBoostVar
+    R.cdm[0] = s.rv.cdm_rgb; R.cdm[1] = s.rv.cdm_green;                                       // RCam: kMultRgb, kMultGreen
     R.k_green = kFvsGreen; R.k_rgb = kFvsRgb;
     R.W = s.W; R.H = s.H; R.GW = s.GW; R.GH = s.GH; R.tw = tw; R.th = th; R.uw = s.uw; R.uh = s.uh;
     Sb84DilateP DP;
     std::memset(&DP, 0, sizeof DP);
     for (int i = 0; i < 4; ++i) DP.ts[i] = gts[i];
-    DP.bias = kDilateBias; DP.inv_div = 0.5f; DP.GW = s.GW; DP.GH = s.GH; DP.QW = s.QW; DP.QH = s.QH;
+    DP.bias = kDilateBias; DP.inv_div = 1.0f / (s.rv.dilate_div > 0.0f ? s.rv.dilate_div : 2.0f); DP.GW = s.GW; DP.GH = s.GH; DP.QW = s.QW; DP.QH = s.QH;
     D.guide(guide_params(s, gains, blt, clip), s.alu, s.rawk, s.lutk, s.tgx, s.tgy, s.alt, s.cov);
-    D.reject(R, s.alu, s.baseref, s.alt, s.flow, s.unb, s.lutk, s.tgx, s.tgy, s.rej);
+    SbBuf84 lut_r = s.lutk;   // the rejection's noise LUT: x Robustness Values noise scale (the guide keeps the real one)
+    if (s.rv.noise_scale != 1.0f && s.rv.noise_scale > 0.0f) {
+        const float *a = (const float *)s.lutk.cpu;
+        float *d = (float *)s.lut_rej.cpu;
+        for (int i = 0; i < 80; ++i) d[i] = a[i] * s.rv.noise_scale;
+        lut_r = s.lut_rej;
+    }
+    D.reject(R, s.alu, s.baseref, s.alt, s.flow, s.unb, lut_r, s.tgx, s.tgy, s.rej);
     std::string w;
     if (pre_dilate && *pre_dilate) {   // the rejection is finished first, then the caller's test on it (HF rejection)
         D.commit();
@@ -623,6 +863,13 @@ Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int t
         (*pre_dilate)((uint8_t *)s.rej.cpu, s.GW, s.GH);
     }
     D.dilate(DP, s.alu, s.rej, s.tqx, s.tqy, s.dil);
+    if (s.merge) {   // the 8.4 merge of this frame: accumulated mask, then the merge pass over the output bands
+        Sb84AccumP AP;
+        std::memset(&AP, 0, sizeof AP);
+        AP.scale = s.weight_scale; AP.QW = s.QW; AP.QH = s.QH;
+        D.accum(AP, s.alu, s.dil, s.tqx, s.tqy, s.accum);
+        enqueue_merge(s, merge_params(s, gains, blt, fso, tw, th, false), s.flow);
+    }
     D.commit();
     if (!D.wait(&w)) return fail("GPU: " + w);
     // Debug: rejection (GH x GW), dilated (QH x QW), flow texture -- the app's "Save Debug Data" folder
@@ -641,6 +888,7 @@ Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int t
             std::fclose(f);
         }
     }
+    if (s.merge) dump_cov(s, s.merged - 1);
     Image q(s.QH, s.QW, 1);
     const uint8_t *d8 = (const uint8_t *)s.dil.cpu;
     for (size_t i = 0; i < q.data.size(); ++i) q.data[i] = (float)d8[i] / 255.0f;
@@ -658,6 +906,84 @@ int fixq(float u, int n) {
 
 bool is_fast(const Shot &s) { return s.fast; }
 
+bool merge_active(const Shot &s) { return s.merge; }
+const std::string &merge_why_not(const Shot &s) { return s.merge_why_not; }
+int out_w(const Shot &s) { return s.OW; }
+int out_h(const Shot &s) { return s.OH; }
+int merged_frames(const Shot &s) { return s.merged; }
+
+bool merged_rows(const Shot &cs, int y0, int rows, float *out, uint16_t *norm16, std::string *why) {
+    Shot &s = const_cast<Shot &>(cs);
+    if (!s.merge) {
+        if (why) *why = "8.4 merge not active";
+        return false;
+    }
+    if (y0 < 0 || rows < 0 || y0 + rows > s.OH) {
+        if (why) *why = "8.4 merge: rows out of range";
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(s.mu);
+    std::string w;
+    if (!s.dev->wait(&w)) {
+        if (why) *why = "8.4 merge: GPU: " + w;
+        return false;
+    }
+    // the replica's normalise pass (sb84_norm_pixel: rgb = acc x fp16(rcp(max(weight, 1e-7))), alpha from the
+    // accumulated mask) on the host. The fast variant (no ALU tables) divides natively.
+    Sb84NormP NP;
+    std::memset(&NP, 0, sizeof NP);
+    NP.a_scale = s.weight_scale / (float)s.N;
+    NP.a_bias = 1.0f / (float)s.N;
+    NP.OW = s.OW; NP.QW = s.QW; NP.QH = s.QH;
+    const sb84_u8 *A = (const sb84_u8 *)s.alu.cpu;
+    const float *tx = (const float *)s.tox.cpu, *ty = (const float *)s.toy.cpu;
+    const bool fast = s.fast;
+    std::vector<uint16_t> dbg;   // the RGBA16F rows for the debug hashes / dumps
+    if (!s.dump_dir.empty() || !s.full_dir.empty()) dbg.resize((size_t)rows * s.OW * 4);
+    uint16_t *nb = dbg.empty() ? nullptr : dbg.data();
+    hhsr::parallel_rows(rows, 0, [&](int i) {
+        const int y = y0 + i, b = y / s.band_rows, ly = y - b * s.band_rows;
+        const uint16_t *row = (const uint16_t *)s.acc[(size_t)b].cpu + (size_t)ly * s.OW * 6;
+        for (int x = 0; x < s.OW; ++x) {
+            sb84_u32 a6[6], o4[4] = {0, 0, 0, 0};
+            for (int c = 0; c < 6; ++c) a6[c] = row[(size_t)x * 6 + c];
+            if (!fast) {
+                sb84_norm_pixel(A, NP, (const sb84_u8 *)s.accum.cpu, tx[x], ty[y], a6, o4);
+            } else {
+                for (int c = 0; c < 3; ++c) {
+                    const float inv = sb84_q16(1.0f / sb84_max(sb84_h2f(a6[3 + c]), SB84_K_1EM7));
+                    o4[c] = sb84_f2h(sb84_h2f(a6[c]) * inv, true);
+                }
+            }
+            float *o = out + ((size_t)i * s.OW + x) * 3;
+            for (int c = 0; c < 3; ++c) o[c] = sb84_h2f(o4[c]) * s.to_app[c];
+            if (norm16)
+                for (int c = 0; c < 4; ++c) norm16[((size_t)i * s.OW + x) * 4 + c] = (uint16_t)o4[c];
+            if (nb)
+                for (int c = 0; c < 4; ++c) nb[((size_t)i * s.OW + x) * 4 + c] = (uint16_t)o4[c];
+        }
+    });
+    if (nb) {   // debug: per-row hashes (m84_normhash.bin, 8 bytes per output row at row y) / the whole texture (PC)
+        auto put = [&](const std::string &fn, size_t off, const void *data, size_t bytes) {
+            FILE *f = std::fopen(fn.c_str(), "r+b");
+            if (!f) f = std::fopen(fn.c_str(), "w+b");
+            if (!f) return;
+            std::fseek(f, (long)off, SEEK_SET);
+            std::fwrite(data, 1, bytes, f);
+            std::fclose(f);
+        };
+        if (!s.dump_dir.empty()) {
+            std::vector<uint64_t> h((size_t)rows);
+            for (int i = 0; i < rows; ++i) h[(size_t)i] = fnv_row(nb + (size_t)i * s.OW * 4, (size_t)s.OW * 4);
+            put(s.dump_dir + "/m84_normhash.bin", (size_t)y0 * 8, h.data(), h.size() * 8);
+        }
+        if (!s.full_dir.empty()) {   // (PC only: 64-bit file offsets via fseeko64 are not needed below 2 GB)
+            put(s.full_dir + "/norm.u16", (size_t)y0 * s.OW * 8, nb, (size_t)rows * s.OW * 8);
+        }
+    }
+    return true;
+}
+
 std::string describe(const Shot &s) {
     char b[768];
     std::snprintf(b, sizeof b,
@@ -666,7 +992,17 @@ std::string describe(const Shot &s) {
                   s.device.c_str(), (int)s.fast, s.dn_loader ? "from the loader" : "recovered", s.W, s.H, s.bayer, s.white, s.wb[0],
                   s.wb[1], s.wb[3], s.noise_s, s.noise_o, (double)s.msl, (double)s.snr, (int)s.force_rgb, s.uw, s.uh,
                   s.unblocker ? "on" : "OFF", s.QW, s.QH);
-    return b;
+    std::string r = b;
+    char m[512];
+    if (s.merge)
+        std::snprintf(m, sizeof m,
+                      " | 8.4 merge %dx%d (x%d, %zu band(s) of %d rows), N %d, kernel p0..p5 %.9g %.9g %.9g %.9g %.9g %.9g, "
+                      "weight scale %.9g",
+                      s.OW, s.OH, s.S, s.acc.size(), s.band_rows, s.N, (double)s.p[0], (double)s.p[1], (double)s.p[2],
+                      (double)s.p[3], (double)s.p[4], (double)s.p[5], (double)s.weight_scale);
+    else
+        std::snprintf(m, sizeof m, " | 8.4 merge off%s%s", s.merge_why_not.empty() ? "" : ": ", s.merge_why_not.c_str());
+    return r + m;
 }
 
 }  // namespace rob84s

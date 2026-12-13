@@ -748,6 +748,15 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_align"]) cfg.rcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
     // ... with RCam 8.4's aligner in place of 6.3's (core/rcam84/align; Config default on, not in Settings)
     if (tuning[@"rcam84_align"]) cfg.rcam84_align_enabled = tuning[@"rcam84_align"].boolValue;
+    if (tuning[@"rcam84_merge"]) cfg.rcam84_merge_enabled = tuning[@"rcam84_merge"].boolValue;
+    // Robustness Values (Settings > Robustness): "rcam63_rob_<name>" / "rcam84_rob_<name>" (hhsr::RobValues)
+    for (int i = 0; i < hhsr::RobValues::kCount; ++i) {
+        NSString *n = @(hhsr::RobValues::name(i));
+        NSNumber *v63 = tuning[[@"rcam63_rob_" stringByAppendingString:n]];
+        NSNumber *v84 = tuning[[@"rcam84_rob_" stringByAppendingString:n]];
+        if ([v63 isKindOfClass:NSNumber.class]) cfg.rcam63_rob.at(i) = v63.floatValue;
+        if ([v84 isKindOfClass:NSNumber.class]) cfg.rcam84_rob.at(i) = v84.floatValue;
+    }
     if (tuning[@"gcam63_align_tile"]) {
         const int t = tuning[@"gcam63_align_tile"].intValue;
         cfg.rcam63_align_tile = (t == 16 || t == 32 || t == 64) ? t : 0;
@@ -2159,6 +2168,9 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.rob84s_enabled = false;
     // nor the high-frequency rejection: stars are all high frequency, and the dark sky's flow is irregular
     cfg.rcam_hf_reject_enabled = false;
+    // nor the Robustness Values: astro keeps RCam's
+    cfg.rcam63_rob = hhsr::RobValues::defaults63();
+    cfg.rcam84_rob = hhsr::RobValues::defaults84();
     // and the fast robustness kernels (hundreds of frames; the exact model is for verification)
     cfg.rcam63_rob_exact = false;
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
