@@ -97,6 +97,10 @@ std::string last_error();
 // kernels -- so the first burst does not pay it. Thread-safe; later calls return at once.
 void prewarm(bool fast);
 
+// the frame's sensor values (DN, W x H, raster): the loader's copy, else recovered from the normalised pixels as the
+// robustness itself does. false without pixels on the host.
+bool frame_sensor_values(const hhsr::Image &im, const hhsr::Config &cfg, std::vector<uint16_t> &out);
+
 // the run's values (sizes, SNR, force_rgb, unblocker grid, device), for the log
 std::string describe(const Shot &shot);
 

@@ -25,6 +25,12 @@
 #include "core/rcam84/mfm/mfm84_libimport.h"
 #include "core/rob63s/rob63s.h"
 #include "core/night/night_plan.h"
+#include "core/devnoise.h"
+#include "core/learned_rob.h"
+#include "core/learned_rob_coreml.h"
+#include "core/zip_extract.h"
+#include <mutex>
+#include <sys/sysctl.h>
 
 using namespace hhsr;
 
@@ -463,6 +469,88 @@ static inline void render_python14_pixel(float r, float g, float b,
 // capture data, not a tuning scalar, and the process entry points are one-shot.
 static std::vector<float> g_pending_gyro_seed;
 
+// Application Support/<name>/ (created on request). The user's imports live there, excluded from backup, never
+// bundled.
+static NSURL *AppSupportSubdir(NSString *name, BOOL create_dir) {
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
+                     .firstObject URLByAppendingPathComponent:name isDirectory:YES];
+    if (!dir) return nil;
+    if (create_dir) [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+// Settings > Calibrated Noise Model (core/devnoise.h): the user's device noise table (text), copied to
+// Application Support/devnoise/device_noise.txt.
+static NSString *DeviceNoisePath(BOOL create_dir) {
+    NSURL *dir = AppSupportSubdir(@"devnoise", create_dir);
+    return dir ? [dir URLByAppendingPathComponent:@"device_noise.txt"].path : nil;
+}
+
+static std::mutex g_devnoise_mu;
+static bool g_devnoise_tried = false;
+
+// Load the imported table once (again after an import); the switch = the setting.
+static void DeviceNoiseSync(bool on) {
+    {
+        std::lock_guard<std::mutex> lk(g_devnoise_mu);
+        if (!g_devnoise_tried) {
+            g_devnoise_tried = true;
+            NSString *p = DeviceNoisePath(NO);
+            if (p && [NSFileManager.defaultManager fileExistsAtPath:p]) hhsr::devnoise::load(p.UTF8String);
+        }
+    }
+    hhsr::devnoise::set_enabled(on);
+}
+
+// The camera this phone captured with, for devnoise::lookup: its identifier ("iPhone15,4") + the DNG Model.
+static std::string DeviceNoiseCamera(const std::string &model) {
+    std::string id;
+    size_t len = 0;
+    if (sysctlbyname("hw.machine", nullptr, &len, nullptr, 0) == 0 && len > 0) {
+        id.assign(len, '\0');
+        if (sysctlbyname("hw.machine", &id[0], &len, nullptr, 0) != 0) id.clear();
+        while (!id.empty() && id.back() == '\0') id.pop_back();
+    }
+    return model.empty() ? id : id + " " + model;
+}
+
+// Settings > Learned Robustness (core/learned_rob.h): the user's compiled Core ML model, kept at
+// Application Support/learned_robustness/model.mlmodelc.
+static NSString *LearnedModelPath(BOOL create_dir) {
+    NSURL *dir = AppSupportSubdir(@"learned_robustness", create_dir);
+    return dir ? [dir URLByAppendingPathComponent:@"model.mlmodelc" isDirectory:YES].path : nil;
+}
+
+static std::mutex g_learned_mu;
+static bool g_learned_tried = false;
+static std::string g_learned_status = "not imported";
+
+// Load the imported model once (again after an import) and register it as the runner. Without it the burst fails
+// with the reason set here.
+static void LearnedRobSyncLocked() {
+    if (g_learned_tried) return;
+    g_learned_tried = true;
+    NSString *p = LearnedModelPath(NO);
+    BOOL is_dir = NO;
+    if (!p || ![NSFileManager.defaultManager fileExistsAtPath:p isDirectory:&is_dir] || !is_dir) {
+        learned_rob::coreml_uninstall();
+        g_learned_status = "not imported";
+        learned_rob::set_unavailable_reason("no learned model imported (Settings > Learned Robustness)");
+        return;
+    }
+    std::string why;
+    if (learned_rob::coreml_install(p.UTF8String, &why)) {
+        g_learned_status = "installed";
+    } else {
+        g_learned_status = "cannot load (" + why + ")";
+        learned_rob::set_unavailable_reason("the imported learned model cannot be loaded: " + why);
+    }
+}
+static void LearnedRobSync() {
+    std::lock_guard<std::mutex> lk(g_learned_mu);
+    LearnedRobSyncLocked();
+}
+
 static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Config& cfg) {
     if (tuning[@"hdr_mode"]) cfg.hdr_mode = tuning[@"hdr_mode"].boolValue;
     // Gyro seed is applied even when `tuning` is nil, then cleared (one-shot).
@@ -732,11 +820,18 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
     // Biquadratic Sampling: the robustness samples |texel| with the 3 x 3 biquadratic instead of the bicubic
     if (tuning[@"rcam_biquadratic"]) cfg.rcam_biquadratic_enabled = tuning[@"rcam_biquadratic"].boolValue;
+    // No Noise Model: the 6.3 rejection allows nothing for noise (the guide and the SNR keep the noise model)
+    if (tuning[@"rcam63_rob_noise_blind"]) cfg.rcam63_rob_noise_blind = tuning[@"rcam63_rob_noise_blind"].boolValue;
     // Base Frame Selection / Drop Blurry Frames (core/rcam63_frame_select.h): RCam 6.3's reference choice and
     // blurry-frame release before the merge
     if (tuning[@"rcam63_base_select"]) cfg.rcam63_base_select_enabled = tuning[@"rcam63_base_select"].boolValue;
     if (tuning[@"rcam63_blur_drop"]) cfg.rcam63_blur_drop_enabled = tuning[@"rcam63_blur_drop"].boolValue;
     if (tuning[@"rcam63_rough_index"]) cfg.rcam63_rough_index = tuning[@"rcam63_rough_index"].intValue;
+    // Calibrated Noise Model (core/devnoise.h): the imported device noise table replaces the frames' NoiseProfile
+    if (tuning[@"device_noise_model"]) DeviceNoiseSync(tuning[@"device_noise_model"].boolValue);
+    // Learned Robustness (core/learned_rob.h): the imported learned model's weight replaces the 6.3 mask per frame
+    if (tuning[@"learned_rob"]) cfg.learned_rob_enabled = tuning[@"learned_rob"].boolValue;
+    if (cfg.learned_rob_enabled) LearnedRobSync();
     // Robustness Values (Settings > Robustness Values): "rcam63_rob_<name>" (hhsr::RobValues)
     for (int i = 0; i < hhsr::RobValues::kCount; ++i) {
         NSNumber *v63 = tuning[[@"rcam63_rob_" stringByAppendingString:@(hhsr::RobValues::name(i))]];
@@ -1212,6 +1307,9 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
                  cfg.black_levels[0], cfg.black_levels[1], cfg.black_levels[2],
                  cfg.white_level);
     cfg.debug_string_capture = full_log;
+    // Settings > Calibrated Noise Model: this phone's calibrated model at the capture ISO replaces the NoiseProfile
+    // (cfg.cfa set above); off / no table / camera not in the table: unchanged
+    hhsr::apply_device_noise(cfg, DeviceNoiseCamera(cfg.camera_model), cfg.capture_lens_model, cfg.capture_iso);
 
     std::vector<double> color;
     CollectNumbers(FirstValueForKeys(dng, @[@"ColorMatrix1", @"ColorMatrix2"]), color);
@@ -1948,6 +2046,97 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     return s ? s : @"";
 }
 
+// the first folder at or below dir holding a compiled Core ML model (coremldata.bin), nil if none
+static NSString *FindCompiledModel(NSString *dir) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"coremldata.bin"]]) return dir;
+    NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:dir];
+    for (NSString *rel in en) {
+        if (![rel.lastPathComponent isEqualToString:@"coremldata.bin"]) continue;
+        NSString *parent = [[dir stringByAppendingPathComponent:rel] stringByDeletingLastPathComponent];
+        if ([parent.lastPathComponent isEqualToString:@"analytics"]) continue;   // the model's own sub-folder
+        return parent;
+    }
+    return nil;
+}
+
++ (NSString *)importLearnedRobustnessModelFromPath:(NSString *)path {
+    std::lock_guard<std::mutex> lk(g_learned_mu);
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dst = LearnedModelPath(YES);
+    if (!dst || path.length == 0) return @"Learned model: not imported";
+    NSString *tmp = [[dst stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"import"];
+    [fm removeItemAtPath:tmp error:nil];
+    [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL is_dir = NO;
+    if (![fm fileExistsAtPath:path isDirectory:&is_dir]) return @"Learned model: cannot open the file";
+    NSError *err = nil;
+    if (is_dir) {   // the .mlmodelc folder itself
+        if (![fm copyItemAtPath:path toPath:[tmp stringByAppendingPathComponent:@"model.mlmodelc"] error:&err]) {
+            [fm removeItemAtPath:tmp error:nil];
+            return [NSString stringWithFormat:@"Learned model: cannot copy the folder (%@)", err.localizedDescription];
+        }
+    } else {        // a .zip of it
+        std::string why;
+        if (!hhsr::zip_extract_all(path.UTF8String, tmp.UTF8String, &why)) {
+            [fm removeItemAtPath:tmp error:nil];
+            return [NSString stringWithFormat:@"Learned model: %s", why.c_str()];
+        }
+    }
+    NSString *found = FindCompiledModel(tmp);
+    if (!found) {
+        [fm removeItemAtPath:tmp error:nil];
+        return @"Learned model: no compiled Core ML model (.mlmodelc) in it";
+    }
+    learned_rob::coreml_uninstall();
+    [fm removeItemAtPath:dst error:nil];
+    if (![fm moveItemAtPath:found toPath:dst error:&err]) {
+        [fm removeItemAtPath:tmp error:nil];
+        g_learned_tried = false;
+        LearnedRobSyncLocked();
+        return [NSString stringWithFormat:@"Learned model: cannot store it (%@)", err.localizedDescription];
+    }
+    [fm removeItemAtPath:tmp error:nil];
+    [[NSURL fileURLWithPath:dst isDirectory:YES] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    g_learned_tried = false;
+    LearnedRobSyncLocked();
+    if (g_learned_status != "installed") [fm removeItemAtPath:dst error:nil];   // not a usable model: keep nothing
+    return [NSString stringWithFormat:@"Learned model: %s", g_learned_status.c_str()];
+}
+
++ (NSString *)learnedRobustnessStatus {
+    LearnedRobSync();
+    std::lock_guard<std::mutex> lk(g_learned_mu);
+    return [NSString stringWithFormat:@"Learned model: %s", g_learned_status.c_str()];
+}
+
++ (NSString *)importDeviceNoiseFromPath:(NSString *)path {
+    NSString *dst = DeviceNoisePath(YES);
+    if (!dst || path.length == 0) return @"Noise table: not installed";
+    std::string status;
+    {
+        std::lock_guard<std::mutex> lk(g_devnoise_mu);
+        g_devnoise_tried = true;   // import_table loads it
+        if (hhsr::devnoise::import_table(path.UTF8String, dst.UTF8String, &status))
+            [[NSURL fileURLWithPath:dst] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [NSString stringWithFormat:@"Noise table: %s", status.c_str()];
+}
+
++ (NSString *)deviceNoiseStatus {
+    NSString *p = DeviceNoisePath(NO);
+    if (!p) return @"Noise table: not installed";
+    DeviceNoiseSync(hhsr::devnoise::enabled());
+    std::string s = hhsr::devnoise::status(p.UTF8String);
+    hhsr::devnoise::Eval ev;
+    if (hhsr::devnoise::loaded()) {
+        const bool found = hhsr::devnoise::lookup_table(DeviceNoiseCamera(std::string()), "back camera", 100.f, ev);
+        s += found ? std::string("; this phone: ") + ev.label.substr(0, ev.label.rfind(','))
+                   : std::string("; this phone: not in the table");
+    }
+    return [NSString stringWithFormat:@"Noise table: %s", s.c_str()];
+}
+
 + (void)setGyroSeed:(NSArray<NSNumber *> *)seed {
     g_pending_gyro_seed.clear();
     if (seed.count == 0) return;
@@ -2234,9 +2423,12 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     // nor the Robustness Values: astro keeps RCam's
     cfg.rcam63_rob = hhsr::RobValues::defaults63();
     cfg.rcam_biquadratic_enabled = false;
+    cfg.rcam63_rob_noise_blind = false;
     // nor frame selection: the frames are merged as they arrive (and no raw view of the whole burst exists)
     cfg.rcam63_base_select_enabled = false;
     cfg.rcam63_blur_drop_enabled = false;
+    // nor Learned Robustness: astro keeps the 6.3 mask
+    cfg.learned_rob_enabled = false;
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
     NSDictionary *first = provider(0);
     if (![first isKindOfClass:NSDictionary.class]) return NO;

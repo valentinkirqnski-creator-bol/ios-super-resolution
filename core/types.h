@@ -1949,6 +1949,11 @@ struct Config {
     // SampleBiquadraticAbsolute) instead of the B-spline bicubic (4 x 4). Only the sampling changes: same sqrt guide,
     // noise LUT and constants. Astrophotography always keeps the bicubic.
     bool  rcam_biquadratic_enabled   = false;
+    // Settings "No Noise Model" (tuning key "rcam63_rob_noise_blind"): the 6.3 rejection runs with (practically) zero
+    // noise -- nothing is allowed for as noise, the divisor is the local variance alone and the motion boost needs no
+    // texture above the noise. Every difference counts: stricter, flat noisy areas reject much more. The guide
+    // (green-only gate) and the shot SNR keep the real noise. Off = the noise model (default). Not in astro.
+    bool  rcam63_rob_noise_blind     = false;
     // RCam 6.3 frame selection (core/rcam63_frame_select.h; RCam 6.3.017's own rules and constants, before the merge):
     // Base Frame Selection (tuning "rcam63_base_select", default off): the reference is the frame RCam 6.3 picks
     // (sharpest among the 4 frames nearest the shutter press in time, within 205 ms of it, x (1 - saturated fraction)
@@ -1961,6 +1966,16 @@ struct Config {
     // Not a user setting: the frame nearest the shutter press (RCam's zsl_rough_base_frame_index), in the order the
     // loader is given; 0 for a burst captured after the press, the last frame for a ZSL ring (oldest first).
     int   rcam63_rough_index         = 0;
+    // Learned Robustness (tuning "learned_rob", default off; with the RCam robustness): each comparison frame's mask is
+    // an imported learned network's merge weight (core/learned_rob.h) instead of the 6.3 rejection. No model imported:
+    // the burst fails with the reason. Astrophotography always off.
+    bool  learned_rob_enabled        = false;
+    // Settings > Calibrated Noise Model (core/devnoise.h): the camera's calibrated model at the frame's ISO, per CFA site
+    // (row-major 2x2), when the loader / bridge found one. alpha_dng / beta_dng then hold its per-colour values
+    // (greens averaged); the RCam robustness reads the per-site values. false: the NoiseProfile, unchanged.
+    bool  has_device_noise = false;
+    float device_noise_s[4] = {0, 0, 0, 0};
+    float device_noise_o[4] = {0, 0, 0, 0};
     // RCam MFM Robustness = RCam 6.3.017 MFM's exact robustness (core/rob63s; replaces the operator above when
     // robustness_rcam_enabled). rob63s_mask_uv: set by the pipeline when it runs -- the per-frame mask is RCam 6.3's
     // dilated weight at guide resolution (raw / 2) and the merge reads it as RCam 6.3's merge shader does

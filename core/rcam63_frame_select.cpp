@@ -280,8 +280,9 @@ void fill_meta(RawFrame& f, const Config& cfg, double shutter_s, double iso, dou
             const int c = std::max(0, std::min(2, (int)cfg.cfa.p[i][j]));
             f.black[i * 2 + j] = cfg.has_black_levels ? cfg.black_levels[c] : 0.f;
             // DNG NoiseProfile, first plane, for every CFA site (as the 6.3 engine fills dng_noise_model_bayer)
-            f.noise_s[i * 2 + j] = cfg.alpha_dng[0];
-            f.noise_o[i * 2 + j] = cfg.beta_dng[0];
+            // (Settings > Calibrated Noise Model on: the device model of this site)
+            f.noise_s[i * 2 + j] = cfg.has_device_noise ? cfg.device_noise_s[i * 2 + j] : cfg.alpha_dng[0];
+            f.noise_o[i * 2 + j] = cfg.has_device_noise ? cfg.device_noise_o[i * 2 + j] : cfg.beta_dng[0];
         }
     f.exp_ms = (float)(shutter_s * 1000.0);
     f.analog_gain = (min_iso > 0.0 && iso > 0.0) ? (float)(iso / min_iso) : 1.f;

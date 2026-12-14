@@ -16,6 +16,11 @@ struct CameraView: View {
     /// Manual capture controls (burst length, shutter) shown above the
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
+    /// Settings > Learned Robustness / Calibrated Noise Model: the user's imports (never bundled)
+    @State private var showLearnedModelImporter = false
+    @State private var learnedModelStatus = SRBridge.learnedRobustnessStatus()
+    @State private var showDeviceNoiseImporter = false
+    @State private var deviceNoiseStatus = SRBridge.deviceNoiseStatus()
     @State private var showGallery = false
 
     var body: some View {
@@ -1280,6 +1285,68 @@ struct CameraView: View {
     }
 
 
+    private var learnedModelInstalled: Bool { learnedModelStatus.hasSuffix(": installed") }
+    private var deviceNoiseInstalled: Bool { deviceNoiseStatus.contains("installed,") }
+
+    /// Settings > Learned Robustness (core/learned_rob.h): an imported learned model's weight instead of the 6.3 mask.
+    private var learnedRobustnessSection: some View {
+        Section(header: Text("Learned Robustness")) {
+            Toggle("Learned Robustness", isOn: $cam.tuningParams.learned_rob)
+                .disabled(!learnedModelInstalled && !cam.tuningParams.learned_rob)
+            Text("Off by default. For research. Each frame's merge weight comes from an imported learned model instead of the 6.3 robustness mask: a trained network compares the frame with the reference, using this app's alignment, and the weight is scaled so a frame that matches the reference perfectly is fully merged. The noise model and Robustness Values do not apply to it. Slower than the 6.3 mask (the model runs on overlapping tiles of every frame). Needs a model imported below; turned on without one, the burst fails with a message. Not in Astrophotography or HDR mode; nothing changes while Robustness is off.")
+                .font(.footnote).foregroundColor(.secondary)
+            Button("Import Learned Model\u{2026}") { showLearnedModelImporter = true }
+                .fileImporter(isPresented: $showLearnedModelImporter,
+                              allowedContentTypes: [.zip, .folder, .package, .data, .item],
+                              allowsMultipleSelection: false) { result in
+                    guard case .success(let urls) = result, let url = urls.first else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    learnedModelStatus = "Learned model: importing\u{2026}"
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let status = SRBridge.importLearnedRobustnessModel(fromPath: url.path)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        DispatchQueue.main.async { learnedModelStatus = status }
+                    }
+                }
+            Text(learnedModelStatus)
+                .font(.footnote)
+                .foregroundColor(learnedModelInstalled ? .secondary : .orange)
+            Text("The model is not part of the app: pick a compiled Core ML model once (a .zip of its .mlmodelc folder, or the folder). It is kept on this device only.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
+    /// Settings > Calibrated Noise Model (core/devnoise.h): an imported device noise table instead of the NoiseProfile.
+    private var noiseModelSection: some View {
+        Section(header: Text("Calibrated Noise Model")) {
+            Toggle("Calibrated Noise Model", isOn: $cam.tuningParams.device_noise_model)
+                .disabled(!deviceNoiseInstalled && !cam.tuningParams.device_noise_model)
+            Text("Off by default. The robustness and the merge judge noise with this phone's measured noise model, per colour channel and at the shot's ISO, instead of the DNG's NoiseProfile (which iOS overstates at low ISO on iPhone 15). Cameras not in the table keep the NoiseProfile. Needs a table imported below.")
+                .font(.footnote).foregroundColor(.secondary)
+            Button("Import Noise Table\u{2026}") { showDeviceNoiseImporter = true }
+                .fileImporter(isPresented: $showDeviceNoiseImporter,
+                              allowedContentTypes: [.plainText, .text, .data, .item],
+                              allowsMultipleSelection: false) { result in
+                    guard case .success(let urls) = result, let url = urls.first else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    deviceNoiseStatus = "Noise table: importing\u{2026}"
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let status = SRBridge.importDeviceNoise(fromPath: url.path)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        DispatchQueue.main.async {
+                            // success: the status with this phone's camera; failure: the import's reason
+                            deviceNoiseStatus = status.contains("installed,") ? SRBridge.deviceNoiseStatus() : status
+                        }
+                    }
+                }
+            Text(deviceNoiseStatus)
+                .font(.footnote)
+                .foregroundColor(deviceNoiseInstalled ? .secondary : .orange)
+            Text("The table is not part of the app: pick a device noise table (text file) once. It is kept on this device only.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
     private var tuningSettingsView: some View {
         NavigationView {
             Form {
@@ -1377,13 +1444,21 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
-                Section(header: Text("Robustness Values")) {
-                    Toggle("Biquadratic Sampling", isOn: $cam.tuningParams.rcam_biquadratic)
-                    Text("Off by default. The robustness compares the reference and each aligned frame through a smaller 3 x 3 biquadratic filter instead of the 4 x 4 bicubic, so it sees finer detail and is stricter on edges that do not line up. The guide, noise model and Robustness Values are unchanged. Not in Astrophotography.")
-                        .font(.footnote).foregroundColor(.secondary)
-                    DisclosureGroup("Robustness Values") {
-                        robustnessValueRows()
+                // (a Group: the Form stays within ViewBuilder's 10 children)
+                Group {
+                    Section(header: Text("Robustness Values")) {
+                        Toggle("Biquadratic Sampling", isOn: $cam.tuningParams.rcam_biquadratic)
+                        Text("Off by default. The robustness compares the reference and each aligned frame through a smaller 3 x 3 biquadratic filter instead of the 4 x 4 bicubic, so it sees finer detail and is stricter on edges that do not line up. The guide, noise model and Robustness Values are unchanged. Not in Astrophotography.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        Toggle("No Noise Model", isOn: $cam.tuningParams.rcam63_rob_noise_blind)
+                        Text("Off by default. The robustness runs without its noise model: nothing is allowed for as noise, so every difference between a frame and the reference counts, including the noise itself. Much stricter: flat, noisy areas (sky, walls, shadows) reject far more and keep mostly the reference, so they get noisier, while ghosts and misaligned edges are rejected sooner. Noise Scale has no effect while it is on. The alignment, the green-only gate and the shot's noise level keep the noise model. Has no effect on Learned Robustness, which uses no noise model. Not in Astrophotography.")
+                            .font(.footnote).foregroundColor(.secondary)
+                        DisclosureGroup("Robustness Values") {
+                            robustnessValueRows()
+                        }
                     }
+                    learnedRobustnessSection
+                    noiseModelSection
                 }
 
                 Section(header: Text("Frame Selection")) {

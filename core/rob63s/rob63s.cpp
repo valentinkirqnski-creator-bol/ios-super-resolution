@@ -469,6 +469,10 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     // float copy gives the same values)
     s.noise_s = (double)cfg.alpha_dng[0];
     s.noise_o = (double)cfg.beta_dng[0];
+    if (cfg.has_device_noise) {   // Settings > Calibrated Noise Model: per CFA site below; the green model in the log
+        s.noise_s = (double)cfg.alpha_dng[1];
+        s.noise_o = (double)cfg.beta_dng[1];
+    }
     s.exp_ref = ref.shutter_s;
     s.iso_ref = (int)std::lround(ref.iso);
     s.min_iso = cfg.rcam_rob_min_iso > 0.0 ? (int)std::lround(cfg.rcam_rob_min_iso) : 0;
@@ -508,6 +512,10 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     for (int c = 0; c < 3; ++c) base.neutral[c] = s.neutral[c];
     base.noise_s = s.noise_s;
     base.noise_o = s.noise_o;
+    if (cfg.has_device_noise) {
+        base.nz4 = true;
+        for (int k = 0; k < 4; ++k) { base.nz_s[k] = cfg.device_noise_s[k]; base.nz_o[k] = cfg.device_noise_o[k]; }
+    }
     for (int i = 0; i < 2; ++i)
         for (int j = 0; j < 2; ++j) base.cfa[i][j] = std::max(0, std::min(2, (int)cfg.cfa.p[i][j]));
     mfm63::ShotParams shp{};
@@ -518,7 +526,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         const int rect[4] = {0, s.W, 0, s.H};
         s.msl = mfm63::mean_signal_level(base.px.data(), s.W, s.H, rect, s.bayer, base.black, base.white);
         float ns[4], no[4];
-        for (int c = 0; c < 4; ++c) { ns[c] = (float)base.noise_s; no[c] = (float)base.noise_o; }
+        for (int k = 0; k < 4; ++k) { ns[k] = mfm63::site_noise_s(base, k); no[k] = mfm63::site_noise_o(base, k); }
         s.snr = mfm63::estimate_snr(s.msl, ns, no, s.bayer);
         s.force_rgb = s.snr <= K::kForceRgbSnr;
     }
@@ -532,6 +540,9 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::memcpy(one[0].black, base.black, sizeof base.black);
     std::memcpy(one[0].cfa, base.cfa, sizeof base.cfa);
     one[0].noise_s = base.noise_s; one[0].noise_o = base.noise_o;
+    one[0].nz4 = base.nz4;
+    std::memcpy(one[0].nz_s, base.nz_s, sizeof base.nz_s);
+    std::memcpy(one[0].nz_o, base.nz_o, sizeof base.nz_o);
     one[0].px.swap(base.px);
     // Speed (same values): the base guide + base reference filter are submitted to the GPU first, and the GPU runs them
     // while the CPU computes the unblocker and, at the same time on another thread, the RCam 6.3 aligner's base pyramid.
@@ -571,8 +582,10 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::memcpy(s.tgx.cpu, tgx.data(), tgx.size() * 4);
     std::memcpy(s.tgy.cpu, tgy.data(), tgy.size() * 4);
     std::memcpy(s.lut.cpu, lut.data(), 160);
-    {   // the rejection's noise LUT (x Robustness Values noise scale; the guide keeps the real one)
-        const float k = s.rv.noise_scale > 0.0f ? s.rv.noise_scale : 1.0f;
+    {   // the rejection's noise LUT (x Robustness Values noise scale; the guide keeps the real one).
+        // Config::rcam63_rob_noise_blind ("No Noise Model"): 1e-6 of the LUT, not 0, so a flat, noiseless pixel
+        // (difference 0, variance 0) divides 0 by a tiny floor instead of 0 by 0
+        const float k = cfg.rcam63_rob_noise_blind ? 1.0e-6f : s.rv.noise_scale > 0.0f ? s.rv.noise_scale : 1.0f;
         float *d = (float *)s.lut_rej.cpu;
         for (int i = 0; i < 40; ++i) d[i] = lut[(size_t)i] * k;
     }
@@ -1023,6 +1036,10 @@ std::string describe(const Shot &s) {
         d += b;
     }
     return d;
+}
+
+bool frame_sensor_values(const hhsr::Image &im, const hhsr::Config &cfg, std::vector<uint16_t> &out) {
+    return sensor_values(im, cfg, out);
 }
 
 }  // namespace rob63s

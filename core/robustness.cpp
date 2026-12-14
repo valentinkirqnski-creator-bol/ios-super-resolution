@@ -1,6 +1,7 @@
 #include "stages.h"
 #include "grid_offset.h"
 #include "rob63s/rob63s.h"
+#include "learned_rob.h"
 #include "robustness_nn.h"
 #include "robustness_refine_shared.h"
 #include "rob_mask_nn.h"
@@ -2677,6 +2678,9 @@ RefStats init_robustness(const Image& ref_raw, const Config& cfg) {
         std::string why;
         st.rob63s = rob63s::init_shot(*src, cfg, &why);
         if (!st.rob63s) std::fprintf(stderr, "[rob63s] RCam 6.3 robustness unavailable: %s\n", why.c_str());
+        // Learned Robustness: the imported network's mask replaces RCam's per-frame weight (the RCam shot stays: the
+        // merge's fetch tables come from it). Without it the pipeline fails the burst (learned_rob::last_error()).
+        if (st.rob63s && cfg.learned_rob_enabled) st.learned = learned_rob::init(*src, cfg, &why);
         // No fallback to another operator: without st.rob63s the pipeline fails the burst with rob63s::last_error().
         return st;
     }
@@ -4781,6 +4785,10 @@ Image compute_robustness(const Image& comp_raw, const RefStats& ref_stats,
             src = &host;
         }
 #endif
+        if (cfg.learned_rob_enabled) {
+            if (!ref_stats.learned) return Image();
+            return learned_rob::frame_weight(*src, *ref_stats.learned, flow, tile_size, cfg);
+        }
         return rob63s::frame_weight(*src, *ref_stats.rob63s, flow, tile_size, cfg);
     }
     bool refined_on_gpu = false;

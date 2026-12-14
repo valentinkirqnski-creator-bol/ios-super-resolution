@@ -8,6 +8,7 @@
 #include <vector>
 
 namespace rob63s { struct Shot; }
+namespace learned_rob { struct Ref; }
 #include <complex>
 #include <string>
 
@@ -191,6 +192,9 @@ struct RefStats {
     // the base frame's noise LUT, unblocker, guide + base reference filter. Set only on that path; compute_robustness
     // then returns its per-frame weight.
     std::shared_ptr<rob63s::Shot> rob63s;
+    // Learned Robustness (Config::learned_rob_enabled, with the RCam robustness): the reference's planes and its
+    // weight against itself (core/learned_rob.h); compute_robustness then returns the learned mask instead of RCam's.
+    std::shared_ptr<learned_rob::Ref> learned;
 }; // guide resolution [h/2, w/2, ch] for Bayer (means_hires/stds_hires: raw [h, w, ch])
 RefStats init_robustness(const Image& ref_raw, const Config& cfg);
 // Eq. 9 for the raw-resolution robustness path: 2x2 min-reduce to the guide

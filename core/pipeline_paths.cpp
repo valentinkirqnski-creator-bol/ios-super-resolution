@@ -24,6 +24,7 @@
 #include "burst_consensus.h"
 #include "cref.h"
 #include "rob63s/rob63s.h"
+#include "learned_rob.h"
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
 #include "rawlens_pipeline.h"
 #endif
@@ -1875,6 +1876,11 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         report("Error: RCam MFM Robustness (RCam 6.3) cannot run: " + (why.empty() ? std::string("unknown reason") : why), 1.f);
         return Image();
     }
+    if (work.rob63s_mask_uv && work.learned_rob_enabled && !ref_stats.learned) {
+        const std::string why = learned_rob::last_error();
+        report("Error: " + (why.empty() ? std::string("Learned Robustness cannot run") : why), 1.f);
+        return Image();
+    }
     prof_add_cpu("ref:robustness+kernels", prof_now_ms() - t_ref_analyze);
     prof_mark_memory("ref:analyzed");
     if (debug) append_cov_summary(debug_summary, "cov_ref", ref_covs);
@@ -2751,8 +2757,9 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         // RCam robustness (RCam 6.3, rob63s): a frame it could not grade fails the burst (no other operator stands
         // in). A frame without alignment contributes nothing, as on every robustness path.
         if (work.rob63s_mask_uv && (rob.h <= 0 || rob.w <= 0) && flow.ny > 0 && flow.nx > 0) {
-            const std::string why = rob63s::last_error();
-            report("Error: RCam MFM Robustness (RCam 6.3) failed on frame " + std::to_string(k + 1) + ": " +
+            const std::string why = work.learned_rob_enabled ? learned_rob::last_error() : rob63s::last_error();
+            report("Error: " + std::string(work.learned_rob_enabled ? "Learned Robustness" : "RCam MFM Robustness (RCam 6.3)") +
+                       " failed on frame " + std::to_string(k + 1) + ": " +
                        (why.empty() ? std::string("unknown reason") : why), 1.f);
             if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
             return Image();

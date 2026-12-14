@@ -29,6 +29,10 @@ Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
 // A DNG's EXIF ExposureTime (s, the rational) and ISOSpeedRatings, as RCam 6.3 MFM's reader takes them (RCam
 // robustness, core/rob63s). False when either is missing.
 bool read_exif_exposure_iso(const std::string& path, double* exp_s, int* iso);
+// Settings > Calibrated Noise Model (core/devnoise.h): the camera's calibrated model at iso replaces cfg's NoiseProfile
+// (alpha_dng / beta_dng per colour, device_noise_* per CFA site; cfg.cfa must be set). Appends a line to
+// cfg.debug_string_capture. false (cfg unchanged): the switch is off, no table, or the camera is not in it.
+bool apply_device_noise(Config& cfg, const std::string& camera, const std::string& lens, float iso);
 
 // A DNG's capture time (EXIF DateTimeOriginal + SubsecTimeOriginal) in ns on a local-time axis: only differences
 // within a burst are meaningful. False when DateTimeOriginal is missing.

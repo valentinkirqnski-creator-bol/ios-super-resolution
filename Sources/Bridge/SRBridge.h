@@ -66,6 +66,20 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)rcam84LibraryStatus;
 /// Why the last requested RCam 8.4 finishing did not run (empty when it ran or was not requested).
 + (NSString *)rcam84LastFinishNote;
+/// Settings > Learned Robustness (core/learned_rob.h): the user's compiled Core ML model (a .zip of its .mlmodelc
+/// folder, or the folder), kept in Application Support/learned_robustness/ (excluded from backup, never bundled). With
+/// the tuning key "learned_rob" on, its weight replaces the 6.3 robustness mask per frame; without a usable model the
+/// burst fails. Returns the status line.
++ (NSString *)importLearnedRobustnessModelFromPath:(NSString *)path;
+/// "Learned model: installed" / "not imported" / "cannot load (...)".
++ (NSString *)learnedRobustnessStatus;
+/// Settings > Calibrated Noise Model (core/devnoise.h): the user's device noise table (text, core/devnoise.h format),
+/// copied to Application Support/devnoise/ (excluded from backup, never bundled). With the tuning key
+/// "device_noise_model" on, the phone's calibrated per-site model at the frame's ISO replaces the DNG NoiseProfile;
+/// cameras not in the table keep the NoiseProfile. Returns the status line.
++ (NSString *)importDeviceNoiseFromPath:(NSString *)path;
+/// "Noise table: installed, N cameras of M devices; this phone: ..." / "Noise table: not installed".
++ (NSString *)deviceNoiseStatus;
 
 + (BOOL)exportJPEGFromLinearDNG:(NSString *)dngPath
                          toPath:(NSString *)jpgPath;

@@ -123,12 +123,21 @@ struct TuningParams: Equatable, Codable {
     /// Biquadratic Sampling (Config::rcam_biquadratic_enabled): the 6.3 robustness samples the reference and the aligned
     /// frame with the 3 x 3 Dodgson biquadratic of |texel| instead of the 4 x 4 bicubic. Default off.
     var rcam_biquadratic: Bool = false
+    /// No Noise Model (Config::rcam63_rob_noise_blind): the 6.3 rejection allows nothing for noise, so every
+    /// difference counts. Default off (the noise model).
+    var rcam63_rob_noise_blind: Bool = false
     /// Base Frame Selection (Config::rcam63_base_select_enabled): the reference is the frame RCam 6.3's base frame
     /// selection picks (core/rcam63_frame_select.h) instead of the first frame. Default off.
     var rcam63_base_select: Bool = false
     /// Drop Blurry Frames (Config::rcam63_blur_drop_enabled): RCam 6.3's blurry-frame release before the merge
     /// (bursts of more than 9 frames). Default off.
     var rcam63_blur_drop: Bool = false
+    /// Learned Robustness (Config::learned_rob_enabled): the imported learned model's weight replaces the 6.3 mask per
+    /// frame (core/learned_rob.h). Default off; on without an imported model, the burst fails.
+    var learned_rob: Bool = false
+    /// Calibrated Noise Model (core/devnoise.h): the imported device noise table replaces the frames' NoiseProfile.
+    /// Default off; without a table (or a camera not in it), nothing changes.
+    var device_noise_model: Bool = false
     /// Codec for the output DNG image strip. Every option is lossless -- the
     /// decoded 16-bit samples are identical to the bit -- so this trades file
     /// size against write cost, never quality.
@@ -349,7 +358,9 @@ struct TuningParams: Equatable, Codable {
         case rcam_save_reference = "gcam_save_reference"
         case rcam63_rob
         case rcam_biquadratic
+        case rcam63_rob_noise_blind
         case rcam63_base_select, rcam63_blur_drop
+        case learned_rob, device_noise_model
         case dng_codec, dng_store_unwhitened
         case merge_arch
         case align_match_14
@@ -409,8 +420,11 @@ struct TuningParams: Equatable, Codable {
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
         rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
+        rcam63_rob_noise_blind = try c.decodeIfPresent(Bool.self, forKey: .rcam63_rob_noise_blind) ?? rcam63_rob_noise_blind
         rcam63_base_select = try c.decodeIfPresent(Bool.self, forKey: .rcam63_base_select) ?? rcam63_base_select
         rcam63_blur_drop = try c.decodeIfPresent(Bool.self, forKey: .rcam63_blur_drop) ?? rcam63_blur_drop
+        learned_rob = try c.decodeIfPresent(Bool.self, forKey: .learned_rob) ?? learned_rob
+        device_noise_model = try c.decodeIfPresent(Bool.self, forKey: .device_noise_model) ?? device_noise_model
         if let v = try c.decodeIfPresent([Float].self, forKey: .rcam63_rob), v.count == TuningParams.robValueNames.count {
             rcam63_rob = v
         }
@@ -3110,8 +3124,11 @@ final class CameraModel: NSObject, ObservableObject {
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
             "rcam_biquadratic": NSNumber(value: tuningParams.rcam_biquadratic),
+            "rcam63_rob_noise_blind": NSNumber(value: tuningParams.rcam63_rob_noise_blind),
             "rcam63_base_select": NSNumber(value: tuningParams.rcam63_base_select),
             "rcam63_blur_drop": NSNumber(value: tuningParams.rcam63_blur_drop),
+            "learned_rob": NSNumber(value: tuningParams.learned_rob),
+            "device_noise_model": NSNumber(value: tuningParams.device_noise_model),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),
             "dng_store_unwhitened": NSNumber(value: tuningParams.dng_store_unwhitened),
             "merge_arch": NSNumber(value: tuningParams.merge_arch),
