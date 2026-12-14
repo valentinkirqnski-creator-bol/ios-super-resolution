@@ -744,6 +744,9 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam_hf_reject"]) cfg.rcam_hf_reject_enabled = tuning[@"rcam_hf_reject"].boolValue;
     // Robustness off = every frame at full weight (same alignment and merge)
     if (tuning[@"rcam_rejection"]) cfg.rcam_rejection_enabled = tuning[@"rcam_rejection"].boolValue;
+    // Forward-Backward Check: flow tiles that do not come back to their start get no shift
+    if (tuning[@"align_fb_check"]) cfg.align_fb_check_enabled = tuning[@"align_fb_check"].boolValue;
+    if (tuning[@"align_fb_tolerance"]) cfg.align_fb_tolerance = tuning[@"align_fb_tolerance"].floatValue;
     if (tuning[@"rcam_hf_loss_threshold"]) cfg.rcam_hf_loss_threshold = tuning[@"rcam_hf_loss_threshold"].floatValue;
     if (tuning[@"rcam_hf_texture_snr"]) cfg.rcam_hf_texture_snr = tuning[@"rcam_hf_texture_snr"].floatValue;
     // RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner (core/rcam63/align) feeds the RCam robustness + merge
@@ -2172,6 +2175,8 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.rcam_hf_reject_enabled = false;
     // and always rejects (Robustness on)
     cfg.rcam_rejection_enabled = true;
+    // and no forward-backward check (hundreds of frames: it would double the alignment time)
+    cfg.align_fb_check_enabled = false;
     // nor the Robustness Values: astro keeps RCam's
     cfg.rcam63_rob = hhsr::RobValues::defaults63();
     cfg.rcam84_rob = hhsr::RobValues::defaults84();

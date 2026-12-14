@@ -1992,6 +1992,12 @@ struct Config {
     // RCam robustness masks (6.3 and 8.4) are replaced by 255 after they are computed, before the merge reads them;
     // same alignment and merge. Astrophotography always keeps it on.
     bool  rcam_rejection_enabled     = true;
+    // Forward-Backward Check (tuning "align_fb_check", default off; this app's own, RCam has none; with the RCam
+    // aligner, 6.3 or 8.4): each frame is also aligned the other way (the reference to the frame, same aligner and
+    // layout). A flow tile whose shift, followed by the backward shift where it lands, does not come back within
+    // align_fb_tolerance raw px of its start gets no shift at all (0). Roughly doubles the alignment time.
+    bool  align_fb_check_enabled     = false;
+    float align_fb_tolerance         = 1.0f;   // raw px (tuning "align_fb_tolerance")
     // Robustness Values (RobValues above): the 6.3 and 8.4 rejection constants; astro always uses the defaults
     RobValues rcam63_rob = RobValues::defaults63();
     RobValues rcam84_rob = RobValues::defaults84();

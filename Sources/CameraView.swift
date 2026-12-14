@@ -1380,6 +1380,12 @@ struct CameraView: View {
                     Toggle("Robustness", isOn: $cam.tuningParams.rcam_rejection)
                     Text("On by default. Off = nothing is rejected: every frame is merged at full weight everywhere, with the same alignment and merge. Moving subjects and badly aligned areas then ghost or double, which shows what the robustness was removing. Astrophotography always keeps it on.")
                         .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Forward-Backward Check", isOn: $cam.tuningParams.align_fb_check)
+                    if cam.tuningParams.align_fb_check {
+                        ispRow("Tolerance (raw px)", $cam.tuningParams.align_fb_tolerance, 0.25...4.0)
+                    }
+                    Text("Off by default. Each frame is also aligned the other way, the reference back to the frame. A tile whose shift, followed by the backward shift where it lands, does not come back to where it started (within the tolerance) is an outlier and gets no shift at all. Smaller tolerance = more tiles lose their shift. About doubles the alignment time. Not in Astrophotography.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Bit-Exact Robustness", isOn: $cam.tuningParams.rcam_rob_exact)
                     Text("On by default. The robustness runs the exact GPU model, so its masks and the values the merge reads are bit-identical to the PC reference build. Off = faster native kernels whose masks differ slightly (about 1.4% of pixels, almost all by a few codes). Astrophotography always uses the fast kernels.")
                         .font(.footnote).foregroundColor(.secondary)

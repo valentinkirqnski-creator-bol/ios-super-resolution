@@ -244,6 +244,8 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     // --- RCam / MFM ---
     if (has("robustness_gcam_enabled")) cfg.robustness_rcam_enabled = bv("robustness_gcam_enabled");
     if (has("rcam_rejection")) cfg.rcam_rejection_enabled = bv("rcam_rejection");
+    if (has("align_fb_check")) cfg.align_fb_check_enabled = bv("align_fb_check");
+    if (has("align_fb_tolerance")) cfg.align_fb_tolerance = fv("align_fb_tolerance");
     if (has("gcam_mult"))      cfg.rcam_mult = fv("gcam_mult");
     if (has("gcam_thresh"))    cfg.rcam_thresh = fv("gcam_thresh");
     if (has("gcam_boost"))     cfg.rcam_boost = fv("gcam_boost");

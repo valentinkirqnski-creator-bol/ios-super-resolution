@@ -331,6 +331,13 @@ struct Shot {
     // tw x th, origin -layout offset; fso63 then holds the 8.4 base flow_scale_offset). One frame at a time (al84_mu).
     std::shared_ptr<hhsr::rcam84a::Aligner> al84;
     hhsr::rcam84a::Layout L84;
+    // Config::align_fb_check_enabled (this app's own; RCam has no such check): the reference's sensor values, kept for
+    // aligning the reference back to each frame; fb_tol = Config::align_fb_tolerance (raw px); fb_threads for the
+    // backward 8.4 aligner
+    bool fb = false;
+    float fb_tol = 1.0f;
+    int fb_threads = 0;
+    std::vector<uint16_t> fb_ref_px;
     mutable std::mutex al84_mu;
     mutable std::mutex mu;
     SbBuf alu, tgx, tgy, unb, lut, lut_rej, baseref, alt, cov, rej, dil, rawk, flow;
@@ -582,6 +589,12 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::memcpy(one[0].cfa, base.cfa, sizeof base.cfa);
     one[0].noise_s = base.noise_s; one[0].noise_o = base.noise_o;
     one[0].px.swap(base.px);
+    if (cfg.align_fb_check_enabled && cfg.rcam63_align_enabled) {   // forward-backward check: the reference, kept
+        s.fb = true;
+        s.fb_tol = cfg.align_fb_tolerance > 0.0f ? cfg.align_fb_tolerance : 1.0f;
+        s.fb_threads = cfg.num_threads;
+        s.fb_ref_px = one[0].px;
+    }
     // Speed (same values): the base guide + base reference filter are submitted to the GPU first, and the GPU runs them
     // while the CPU computes the unblocker and, at the same time on another thread, the RCam 6.3 aligner's base pyramid.
     // The three read the base frame's sensor values only and write separate outputs; the unblocker map is uploaded
@@ -1058,6 +1071,58 @@ void grid_jitter(int i, int stride, int &jx, int &jy) {
     jy = (int)std::round(hhsr::kRcamGridOffsetY[j] * st);
 }
 
+// Forward-backward check (Config::align_fb_check_enabled; this app's own, RCam 6.3 / 8.4 have none). fwd: the frame's
+// flow texture (the frame aligned to the reference) with its flow_scale_offset fso_f; bwd: the reference aligned to the
+// frame (same aligner, same layout, no grid offset) with fso_b. Both are read where the merge applies them: texel t of a
+// texture covers the guide (gray) pixels g with floor(((g + 0.5) / GW * fso.x + fso.z) * tw) = t. For each forward
+// texel: start at the centre of its pixels, move by its shift, read the backward shift there (bilinear between the
+// backward texels' centres) and move by that. If that does not come back to the start within tol_raw raw px, the
+// forward shift is an outlier and the texel gets no shift at all (xy = 0; z, the 3x3 extent, is kept).
+// Returns the texels zeroed; *med = the median round-trip error (raw px).
+static size_t fb_check_texture(std::vector<uint16_t> &fwd, const float fso_f[4], const std::vector<uint16_t> &bwd,
+                               const float fso_b[4], int tw, int th, int GW, int GH, float tol_raw, float *med) {
+    const float fGW = (float)GW, fGH = (float)GH, ftw = (float)tw, fth = (float)th;
+    auto bwd_at = [&](int x, int y, int c) {
+        x = std::min(std::max(x, 0), tw - 1);
+        y = std::min(std::max(y, 0), th - 1);
+        return sb_h2f(bwd[((size_t)y * tw + x) * 4 + c]);
+    };
+    const float tol2 = tol_raw * tol_raw;
+    std::vector<float> err((size_t)tw * th, 0.0f);
+    size_t n = 0;
+    for (int y = 0; y < th; ++y)
+        for (int x = 0; x < tw; ++x) {
+            uint16_t *t = &fwd[((size_t)y * tw + x) * 4];
+            const float fx = sb_h2f(t[0]) * fGW, fy = sb_h2f(t[1]) * fGH;   // gray px
+            const float gx = (((float)x + 0.5f) / ftw - fso_f[2]) / fso_f[0] * fGW - 0.5f;   // start (gray px)
+            const float gy = (((float)y + 0.5f) / fth - fso_f[3]) / fso_f[1] * fGH - 0.5f;
+            const float qx = gx + fx, qy = gy + fy;   // where the shift lands in the frame
+            // backward texel coordinate, clamped (fmax / fmin also map NaN into range; NaN still fails via the shift)
+            const float kx = std::fmin(std::fmax(((qx + 0.5f) / fGW * fso_b[0] + fso_b[2]) * ftw - 0.5f, -1.0f), ftw);
+            const float ky = std::fmin(std::fmax(((qy + 0.5f) / fGH * fso_b[1] + fso_b[3]) * fth - 0.5f, -1.0f), fth);
+            const float x0f = std::floor(kx), y0f = std::floor(ky);
+            const float ax = kx - x0f, ay = ky - y0f;
+            const int ix = (int)x0f, iy = (int)y0f;
+            float b[2];
+            for (int c = 0; c < 2; ++c)
+                b[c] = (1.0f - ay) * ((1.0f - ax) * bwd_at(ix, iy, c) + ax * bwd_at(ix + 1, iy, c)) +
+                       ay * ((1.0f - ax) * bwd_at(ix, iy + 1, c) + ax * bwd_at(ix + 1, iy + 1, c));
+            const float ex = 2.0f * (fx + b[0] * fGW), ey = 2.0f * (fy + b[1] * fGH);   // round trip, raw px
+            const float e2 = ex * ex + ey * ey;
+            err[(size_t)y * tw + x] = std::sqrt(e2);
+            if (!(e2 <= tol2)) {   // also NaN
+                t[0] = 0;
+                t[1] = 0;
+                ++n;
+            }
+        }
+    if (med) {
+        std::nth_element(err.begin(), err.begin() + err.size() / 2, err.end());
+        *med = err.empty() ? 0.0f : err[err.size() / 2];
+    }
+    return n;
+}
+
 bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField &out, std::string *why, double *ms,
                  int jitter_index) {
     auto fail = [&](const std::string &w) {
@@ -1099,6 +1164,21 @@ bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField 
         if (!ok) return fail(aw);
         const int tw = s.L84.tw, th = s.L84.th;
         if (tex.size() != (size_t)tw * th * 4) return fail("flow texture size");
+        if (s.fb && s.fb_ref_px.size() == n) {   // forward-backward check: the reference aligned back to this frame
+            hhsr::rcam84a::Sensor fs;
+            fs.px = px; fs.w = s.W; fs.h = s.H;
+            hhsr::rcam84a::Sensor rs;
+            rs.px = s.fb_ref_px.data(); rs.w = s.W; rs.h = s.H;
+            std::string bw;
+            auto back = hhsr::rcam84a::Aligner::create(fs, s.white, s.black_site, s.a63_tile, s.fb_threads, &bw);
+            std::vector<uint16_t> btex;
+            if (!back || !back->align(rs, xk / x0, 0, 0, btex, &bw) || btex.size() != tex.size())
+                return fail("forward-backward check: " + (bw.empty() ? std::string("backward alignment") : bw));
+            float med = 0.0f;
+            const size_t z = fb_check_texture(tex, fso, btex, s.fso63, tw, th, s.GW, s.GH, s.fb_tol, &med);
+            std::fprintf(stderr, "[rob63s] forward-backward check (8.4 aligner): %zu of %d tiles no shift (tolerance %.3g raw px, "
+                         "median round trip %.3f raw px)\n", z, tw * th, (double)s.fb_tol, (double)med);
+        }
         flow_from_texture(std::make_shared<const std::vector<uint16_t>>(std::move(tex)), tw, th, fso, s.W, s.H, out);
         if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;
@@ -1130,6 +1210,28 @@ bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField 
     }
     const int tw = s.L63.tw, th = s.L63.th;
     if (tex.size() != (size_t)tw * th * 4) return fail("flow texture size");
+    if (s.fb && s.fb_ref_px.size() == n) {   // forward-backward check: the reference aligned back to this frame
+        std::vector<uint16_t> btex;
+        try {
+            rcam63::RawFrame fb = rf;   // this frame as the base
+            fb.gain = align_gain(xk, xk);
+            fb.grid_offset_x = 0;
+            fb.grid_offset_y = 0;
+            const rcam63::BasePyramid bp = rcam63::build_base(fb, s.prm63);
+            rcam63::RawFrame ra = fb;   // the reference as the frame aligned to it
+            ra.data = s.fb_ref_px.data();
+            ra.gain = align_gain(xk, x0);
+            const rcam63::Flow bf = rcam63::align_frame(bp, ra, s.prm63, nullptr);
+            btex = rcam63::to_flow_texture(bf, 1.0f / (float)bf.gray_w, 1.0f / (float)bf.gray_h, true);
+        } catch (const std::exception &e) {
+            return fail(std::string("forward-backward check: ") + e.what());
+        }
+        if (btex.size() != tex.size()) return fail("forward-backward check: backward flow texture size");
+        float med = 0.0f;
+        const size_t z = fb_check_texture(tex, fso, btex, s.fso63, tw, th, s.GW, s.GH, s.fb_tol, &med);
+        std::fprintf(stderr, "[rob63s] forward-backward check (6.3 aligner): %zu of %d tiles no shift (tolerance %.3g raw px, "
+                     "median round trip %.3f raw px)\n", z, tw * th, (double)s.fb_tol, (double)med);
+    }
     flow_from_texture(std::make_shared<const std::vector<uint16_t>>(std::move(tex)), tw, th, fso, s.W, s.H, out);
     if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;

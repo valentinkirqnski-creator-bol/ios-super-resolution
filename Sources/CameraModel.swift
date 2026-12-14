@@ -129,6 +129,10 @@ struct TuningParams: Equatable, Codable {
     /// Robustness (Config::rcam_rejection_enabled): off = every frame is merged at full weight everywhere (the 6.3 / 8.4
     /// masks are replaced by 1 before the merge reads them); same alignment and merge. Default on. Not in Astrophotography.
     var rcam_rejection: Bool = true
+    /// Forward-Backward Check (Config::align_fb_check_enabled, this app's own): each frame is also aligned the other way;
+    /// a flow tile whose shift does not come back to its start within align_fb_tolerance raw px gets no shift. Default off.
+    var align_fb_check: Bool = false
+    var align_fb_tolerance: Float = 1.0
     /// Robustness Values (Config::rcam63_rob / rcam84_rob = hhsr::RobValues): the 6.3 and 8.4 rejection constants,
     /// in robValueNames order (tuning keys "rcam63_rob_<name>" / "rcam84_rob_<name>"). The defaults are RCam's own, so
     /// left there every mask stays bit-identical. Astrophotography always uses the defaults.
@@ -365,6 +369,7 @@ struct TuningParams: Equatable, Codable {
         case rcam84_robustness, rcam84_merge
         case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
         case rcam_rejection
+        case align_fb_check, align_fb_tolerance
         case rcam63_rob, rcam84_rob
         case rcam_rob_exact, save_debug_data
         case dng_codec, dng_store_unwhitened
@@ -431,6 +436,8 @@ struct TuningParams: Equatable, Codable {
         rcam_hf_loss_threshold = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_loss_threshold) ?? rcam_hf_loss_threshold
         rcam_hf_texture_snr = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_texture_snr) ?? rcam_hf_texture_snr
         rcam_rejection = try c.decodeIfPresent(Bool.self, forKey: .rcam_rejection) ?? rcam_rejection
+        align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
+        align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
         if let v = try c.decodeIfPresent([Float].self, forKey: .rcam63_rob), v.count == TuningParams.robValueNames.count {
             rcam63_rob = v
         }
@@ -3137,6 +3144,8 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam_hf_loss_threshold": NSNumber(value: tuningParams.rcam_hf_loss_threshold),
             "rcam_hf_texture_snr": NSNumber(value: tuningParams.rcam_hf_texture_snr),
             "rcam_rejection": NSNumber(value: tuningParams.rcam_rejection),
+            "align_fb_check": NSNumber(value: tuningParams.align_fb_check),
+            "align_fb_tolerance": NSNumber(value: tuningParams.align_fb_tolerance),
             "rcam_rob_exact": NSNumber(value: tuningParams.rcam_rob_exact),
             "save_debug_data": NSNumber(value: tuningParams.save_debug_data),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),
