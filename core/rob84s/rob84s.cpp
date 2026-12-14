@@ -863,6 +863,11 @@ Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int t
         (*pre_dilate)((uint8_t *)s.rej.cpu, s.GW, s.GH);
     }
     D.dilate(DP, s.alu, s.rej, s.tqx, s.tqy, s.dil);
+    if (!cfg.rcam_rejection_enabled) {   // Robustness off (Config::rcam_rejection_enabled): every pixel at full weight,
+        D.commit();                      // before the 8.4 merge's accumulated mask and merge pass read it
+        if (!D.wait(&w)) return fail("GPU: " + w);
+        std::memset(s.dil.cpu, 255, (size_t)s.QW * s.QH);
+    }
     if (s.merge) {   // the 8.4 merge of this frame: accumulated mask, then the merge pass over the output bands
         Sb84AccumP AP;
         std::memset(&AP, 0, sizeof AP);

@@ -126,6 +126,9 @@ struct TuningParams: Equatable, Codable {
     var rcam_hf_reject: Bool = false
     var rcam_hf_loss_threshold: Float = 0.75
     var rcam_hf_texture_snr: Float = 4.0
+    /// Robustness (Config::rcam_rejection_enabled): off = every frame is merged at full weight everywhere (the 6.3 / 8.4
+    /// masks are replaced by 1 before the merge reads them); same alignment and merge. Default on. Not in Astrophotography.
+    var rcam_rejection: Bool = true
     /// Robustness Values (Config::rcam63_rob / rcam84_rob = hhsr::RobValues): the 6.3 and 8.4 rejection constants,
     /// in robValueNames order (tuning keys "rcam63_rob_<name>" / "rcam84_rob_<name>"). The defaults are RCam's own, so
     /// left there every mask stays bit-identical. Astrophotography always uses the defaults.
@@ -361,6 +364,7 @@ struct TuningParams: Equatable, Codable {
         case rcam_save_reference = "gcam_save_reference"
         case rcam84_robustness, rcam84_merge
         case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
+        case rcam_rejection
         case rcam63_rob, rcam84_rob
         case rcam_rob_exact, save_debug_data
         case dng_codec, dng_store_unwhitened
@@ -426,6 +430,7 @@ struct TuningParams: Equatable, Codable {
         rcam_hf_reject = try c.decodeIfPresent(Bool.self, forKey: .rcam_hf_reject) ?? rcam_hf_reject
         rcam_hf_loss_threshold = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_loss_threshold) ?? rcam_hf_loss_threshold
         rcam_hf_texture_snr = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_texture_snr) ?? rcam_hf_texture_snr
+        rcam_rejection = try c.decodeIfPresent(Bool.self, forKey: .rcam_rejection) ?? rcam_rejection
         if let v = try c.decodeIfPresent([Float].self, forKey: .rcam63_rob), v.count == TuningParams.robValueNames.count {
             rcam63_rob = v
         }
@@ -3131,6 +3136,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam_hf_reject": NSNumber(value: tuningParams.rcam_hf_reject),
             "rcam_hf_loss_threshold": NSNumber(value: tuningParams.rcam_hf_loss_threshold),
             "rcam_hf_texture_snr": NSNumber(value: tuningParams.rcam_hf_texture_snr),
+            "rcam_rejection": NSNumber(value: tuningParams.rcam_rejection),
             "rcam_rob_exact": NSNumber(value: tuningParams.rcam_rob_exact),
             "save_debug_data": NSNumber(value: tuningParams.save_debug_data),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),

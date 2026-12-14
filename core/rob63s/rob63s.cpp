@@ -963,6 +963,8 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     D.commit();
     if (!D.wait(&w)) return fail("GPU: " + w);
     PS.lap("rob63s:frame:guide+reject+dilate(gpu)");
+    if (!cfg.rcam_rejection_enabled)   // Robustness off (Config::rcam_rejection_enabled): every pixel at full weight
+        std::memset(s.dil.cpu, 255, (size_t)s.GW * s.GH);
     if (!s.dump_dir.empty()) {   // verification: this frame's flow texture, masks
         char fn[1024];
         std::snprintf(fn, sizeof fn, "%s/frame%02d.bin", s.dump_dir.c_str(), ++s.dump_idx);

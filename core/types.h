@@ -1988,6 +1988,10 @@ struct Config {
     bool  rcam84_merge_enabled       = true;
     // set by the pipeline when the shot runs the 8.4 merge: this app's merge passes are skipped (not a setting)
     bool  rcam84_merge_active        = false;
+    // Robustness (tuning "rcam_rejection", default on). Off = every frame is merged at full weight everywhere: the
+    // RCam robustness masks (6.3 and 8.4) are replaced by 255 after they are computed, before the merge reads them;
+    // same alignment and merge. Astrophotography always keeps it on.
+    bool  rcam_rejection_enabled     = true;
     // Robustness Values (RobValues above): the 6.3 and 8.4 rejection constants; astro always uses the defaults
     RobValues rcam63_rob = RobValues::defaults63();
     RobValues rcam84_rob = RobValues::defaults84();
