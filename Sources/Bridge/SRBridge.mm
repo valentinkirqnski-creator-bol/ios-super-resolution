@@ -730,6 +730,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
+    // Biquadratic Sampling: the robustness samples |texel| with the 3 x 3 biquadratic instead of the bicubic
+    if (tuning[@"rcam_biquadratic"]) cfg.rcam_biquadratic_enabled = tuning[@"rcam_biquadratic"].boolValue;
     // Robustness Values (Settings > Robustness Values): "rcam63_rob_<name>" (hhsr::RobValues)
     for (int i = 0; i < hhsr::RobValues::kCount; ++i) {
         NSNumber *v63 = tuning[[@"rcam63_rob_" stringByAppendingString:@(hhsr::RobValues::name(i))]];
@@ -2127,6 +2129,7 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.rcam_save_reference = false;
     // nor the Robustness Values: astro keeps RCam's
     cfg.rcam63_rob = hhsr::RobValues::defaults63();
+    cfg.rcam_biquadratic_enabled = false;
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
     NSDictionary *first = provider(0);
     if (![first isKindOfClass:NSDictionary.class]) return NO;

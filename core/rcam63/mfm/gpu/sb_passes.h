@@ -35,6 +35,7 @@ struct SbGuideP {
 struct SbBaseRefP {
     float ts[4];   // guide W, H, 1/W, 1/H
     int GW, GH;
+    int biquad;    // 1: biquadratic |texel| sampling (sb_biquad_abs) instead of the B-spline bicubic
 };
 struct SbRejectP {
     float ts[4];              // guide W, H, 1/W, 1/H
@@ -46,6 +47,7 @@ struct SbRejectP {
     float boost, boost_var_thresh, motion_thresh;
     float cdm[2];
     int GW, GH, tw, th, uw, uh;
+    int biquad;               // 1: biquadratic sampling of the alternate frame (sb_biquad_abs)
 };
 struct SbDilateP {
     float ts[4];
@@ -219,6 +221,25 @@ inline void sb_bicubic_abs(sb_alu_t alu, SB_DEV const sb_u16 *t, int w, int h, f
     }
 }
 
+// Dodgson approximating quadratic of |texel| through four bilinear taps (RCam 8.4 SampleBiquadraticAbsolute, the
+// sampler of its REJECTION_ONLY build): per axis c = f^2 - f + 1/2, f = fract(uv * size); taps at uv -/+ c texels;
+// the mean of the four |taps|. A 3 x 3 footprint (weights 1/8, 3/4, 1/8 on a texel centre) vs the bicubic's 4 x 4.
+inline void sb_biquad_abs(SB_DEV const sb_u16 *t, int w, int h, float u, float v, float ts0, float ts1, float ts2,
+                          float ts3, SB_THREAD float *out) {
+    const float xu = u * ts0, xv = v * ts1;
+    const float fu = xu - sb_floor(xu), fv = xv - sb_floor(xv);
+    const float cu = sb_mad(fu, fu, -fu) + 0.5f, cv = sb_mad(fv, fv, -fv) + 0.5f;
+    const float u0 = sb_mad(-cu, ts2, u), u1 = sb_mad(cu, ts2, u);
+    const float v0 = sb_mad(-cv, ts3, v), v1 = sb_mad(cv, ts3, v);
+    float s0[4], s1[4], s2[4], s3[4];
+    sb_sample_h4(t, w, h, u0, v0, s0);
+    sb_sample_h4(t, w, h, u0, v1, s1);
+    sb_sample_h4(t, w, h, u1, v1, s2);
+    sb_sample_h4(t, w, h, u1, v0, s3);
+    for (int k = 0; k < 4; ++k)
+        out[k] = (((sb_fabs(s0[k]) + sb_fabs(s1[k])) + sb_fabs(s2[k])) + sb_fabs(s3[k])) * 0.25f;
+}
+
 // ------------------------------------------------------------------ guide pass (passes.h guide_pixel)
 // writes the RGBA16F guide (RTZ) and the RGB10_A2 covariance codes of guide pixel (gx, gy)
 inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, SB_DEV const float *lut, float tcx, float tcy,
@@ -371,7 +392,8 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
 inline void sb_baseref_pixel(sb_alu_t alu, SbBaseRefP P, SB_DEV const sb_u16 *guide0, float tcx, float tcy,
                              SB_THREAD sb_u32 *out_h4) {
     float out[4], c[4];
-    sb_bicubic_abs(alu, guide0, P.GW, P.GH, tcx, tcy, P.ts[0], P.ts[1], P.ts[2], P.ts[3], out);
+    if (P.biquad != 0) sb_biquad_abs(guide0, P.GW, P.GH, tcx, tcy, P.ts[0], P.ts[1], P.ts[2], P.ts[3], out);
+    else sb_bicubic_abs(alu, guide0, P.GW, P.GH, tcx, tcy, P.ts[0], P.ts[1], P.ts[2], P.ts[3], out);
     sb_sample_h4(guide0, P.GW, P.GH, tcx, tcy, c);
     if (c[3] < 0.0f) out[3] = -out[3];
     for (int i = 0; i < 4; ++i) out_h4[i] = sb_f2h(out[i], true);
@@ -396,7 +418,8 @@ inline sb_u32 sb_reject_pixel(sb_alu_t alu, SbRejectP P, SB_DEV const sb_u16 *ba
     const bool green_only = R[3] < 0.0f;
     R[3] = sb_fabs(R[3]);
     float C[4];
-    sb_bicubic_abs(alu, alt, P.GW, P.GH, wu, wv, P.ts[0], P.ts[1], P.ts[2], P.ts[3], C);
+    if (P.biquad != 0) sb_biquad_abs(alt, P.GW, P.GH, wu, wv, P.ts[0], P.ts[1], P.ts[2], P.ts[3], C);
+    else sb_bicubic_abs(alu, alt, P.GW, P.GH, wu, wv, P.ts[0], P.ts[1], P.ts[2], P.ts[3], C);
     const float luma = green_only ? R[1] : sb_dot13(R[0], R[1], R[2]);
     float nv[4];
     sb_sample_lut(lut, sb_mad(luma, P.nsb[0], P.nsb[2]), sb_mad(0.0f, P.nsb[1], P.nsb[3]), nv);

@@ -1378,6 +1378,9 @@ struct CameraView: View {
                 }
 
                 Section(header: Text("Robustness Values")) {
+                    Toggle("Biquadratic Sampling", isOn: $cam.tuningParams.rcam_biquadratic)
+                    Text("Off by default. The robustness compares the reference and each aligned frame through a smaller 3 x 3 biquadratic filter instead of the 4 x 4 bicubic, so it sees finer detail and is stricter on edges that do not line up. The guide, noise model and Robustness Values are unchanged. Not in Astrophotography.")
+                        .font(.footnote).foregroundColor(.secondary)
                     DisclosureGroup("Robustness Values") {
                         robustnessValueRows()
                     }

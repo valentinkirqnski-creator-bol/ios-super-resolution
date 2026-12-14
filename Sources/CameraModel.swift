@@ -120,6 +120,9 @@ struct TuningParams: Equatable, Codable {
                                 "motion_thresh", "unb_thresh", "unb_scale", "unb_offset", "dilate_div"]
     static let rob63Defaults: [Float] = [0.15, 1.5, 1.0, 6.0, 25.0, 1.0, 1.0, 0.2, 0.45, 3.0]
     var rcam63_rob: [Float] = TuningParams.rob63Defaults
+    /// Biquadratic Sampling (Config::rcam_biquadratic_enabled): the 6.3 robustness samples the reference and the aligned
+    /// frame with the 3 x 3 Dodgson biquadratic of |texel| instead of the 4 x 4 bicubic. Default off.
+    var rcam_biquadratic: Bool = false
     /// Codec for the output DNG image strip. Every option is lossless -- the
     /// decoded 16-bit samples are identical to the bit -- so this trades file
     /// size against write cost, never quality.
@@ -339,6 +342,7 @@ struct TuningParams: Equatable, Codable {
         case robustness_enabled, robustness_save_mask
         case rcam_save_reference = "gcam_save_reference"
         case rcam63_rob
+        case rcam_biquadratic
         case dng_codec, dng_store_unwhitened
         case merge_arch
         case align_match_14
@@ -397,6 +401,7 @@ struct TuningParams: Equatable, Codable {
         robustness_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_enabled) ?? robustness_enabled
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
+        rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
         if let v = try c.decodeIfPresent([Float].self, forKey: .rcam63_rob), v.count == TuningParams.robValueNames.count {
             rcam63_rob = v
         }
@@ -3092,6 +3097,7 @@ final class CameraModel: NSObject, ObservableObject {
             "robustness_enabled": NSNumber(value: tuningParams.robustness_enabled),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
+            "rcam_biquadratic": NSNumber(value: tuningParams.rcam_biquadratic),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),
             "dng_store_unwhitened": NSNumber(value: tuningParams.dng_store_unwhitened),
             "merge_arch": NSNumber(value: tuningParams.merge_arch),

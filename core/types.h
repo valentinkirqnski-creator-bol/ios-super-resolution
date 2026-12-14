@@ -1944,6 +1944,11 @@ struct Config {
     bool  rcam_save_reference        = false;
     // Robustness Values (RobValues above): the 6.3 rejection constants; astro always uses the defaults
     RobValues rcam63_rob = RobValues::defaults63();
+    // Biquadratic Sampling (tuning "rcam_biquadratic", default off): the 6.3 robustness samples the reference's
+    // filtered guide and the aligned alternate frame with the Dodgson biquadratic of |texel| (3 x 3, RCam 8.4's
+    // SampleBiquadraticAbsolute) instead of the B-spline bicubic (4 x 4). Only the sampling changes: same sqrt guide,
+    // noise LUT and constants. Astrophotography always keeps the bicubic.
+    bool  rcam_biquadratic_enabled   = false;
     // RCam MFM Robustness = RCam 6.3.017 MFM's exact robustness (core/rob63s; replaces the operator above when
     // robustness_rcam_enabled). rob63s_mask_uv: set by the pipeline when it runs -- the per-frame mask is RCam 6.3's
     // dilated weight at guide resolution (raw / 2) and the merge reads it as RCam 6.3's merge shader does
