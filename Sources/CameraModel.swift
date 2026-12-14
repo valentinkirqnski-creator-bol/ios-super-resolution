@@ -113,6 +113,13 @@ struct TuningParams: Equatable, Codable {
     /// Save Reference Frame: also save the reference frame alone through the same merge (<stem>_reference.dng,
     /// Config::rcam_save_reference) to Photos as its own asset. Not in Night mode / Astrophotography / HDR mode.
     var rcam_save_reference: Bool = false
+    /// Robustness Values (Config::rcam63_rob = hhsr::RobValues): the 6.3 rejection constants, in robValueNames order
+    /// (tuning keys "rcam63_rob_<name>"). The defaults are RCam's own, so left there every mask stays bit-identical.
+    /// Astrophotography always uses the defaults.
+    static let robValueNames = ["cdm_rgb", "cdm_green", "noise_scale", "boost", "boost_var",
+                                "motion_thresh", "unb_thresh", "unb_scale", "unb_offset", "dilate_div"]
+    static let rob63Defaults: [Float] = [0.15, 1.5, 1.0, 6.0, 25.0, 1.0, 1.0, 0.2, 0.45, 3.0]
+    var rcam63_rob: [Float] = TuningParams.rob63Defaults
     /// Codec for the output DNG image strip. Every option is lossless -- the
     /// decoded 16-bit samples are identical to the bit -- so this trades file
     /// size against write cost, never quality.
@@ -331,6 +338,7 @@ struct TuningParams: Equatable, Codable {
         case global_prealignment_max_shift
         case robustness_enabled, robustness_save_mask
         case rcam_save_reference = "gcam_save_reference"
+        case rcam63_rob
         case dng_codec, dng_store_unwhitened
         case merge_arch
         case align_match_14
@@ -389,6 +397,9 @@ struct TuningParams: Equatable, Codable {
         robustness_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_enabled) ?? robustness_enabled
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         rcam_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam_save_reference) ?? rcam_save_reference
+        if let v = try c.decodeIfPresent([Float].self, forKey: .rcam63_rob), v.count == TuningParams.robValueNames.count {
+            rcam63_rob = v
+        }
         // Older presets carry the boolean. Only an explicit `true` is honoured,
         // and it maps to the codec that actually earns the name "lossless".
         //
@@ -3058,7 +3069,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     /// The tuning dictionary every merge sends to the bridge (bursts and astrophotography).
     private func makeTuningDict() -> [String: NSNumber] {
-        return [
+        var d: [String: NSNumber] = [
             "r_t": NSNumber(value: tuningParams.r_t),
             "r_s1": NSNumber(value: tuningParams.r_s1),
             "r_s2": NSNumber(value: tuningParams.r_s2),
@@ -3128,6 +3139,11 @@ final class CameraModel: NSObject, ObservableObject {
             "gcam84_finish_jpeg": NSNumber(value: false),   // RCam 8.4 finishing removed from Settings: JPG uses the app's finish
             "gcam84_nightsight": NSNumber(value: tuningParams.rcam84_lowlight),
         ]
+        // Robustness Values: one key per value (hhsr::RobValues order)
+        for (i, n) in TuningParams.robValueNames.enumerated() where i < tuningParams.rcam63_rob.count {
+            d["rcam63_rob_" + n] = NSNumber(value: tuningParams.rcam63_rob[i])
+        }
+        return d
     }
 
     private func processBurst() {

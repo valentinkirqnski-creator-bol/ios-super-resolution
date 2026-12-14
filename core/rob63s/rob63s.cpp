@@ -49,6 +49,16 @@ using hhsr::FlowField;
 using hhsr::Image;
 using mfm63::SbBuf;
 namespace K = mfm63::consts;
+// Config::rcam63_rob (Robustness Values) defaults = RCam 6.3's constants, so the default masks stay RCam's to the bit
+static_assert(hhsr::RobValues::defaults63().cdm_rgb == K::kColorDiffRgb &&
+                  hhsr::RobValues::defaults63().cdm_green == K::kColorDiffGreen &&
+                  hhsr::RobValues::defaults63().boost == K::kMotionBoost &&
+                  hhsr::RobValues::defaults63().boost_var == K::kMotionBoostVar &&
+                  hhsr::RobValues::defaults63().unb_scale == K::kUnblockerScale &&
+                  hhsr::RobValues::defaults63().unb_offset == K::kUnblockerOffset &&
+                  hhsr::RobValues::defaults63().motion_thresh == 1.0f && hhsr::RobValues::defaults63().unb_thresh == 1.0f &&
+                  hhsr::RobValues::defaults63().noise_scale == 1.0f && hhsr::RobValues::defaults63().dilate_div == 3.0f,
+              "RobValues::defaults63 must equal RCam 6.3's rejection constants");
 
 namespace {
 // stage timing (prof.h buckets "rob63s:...")
@@ -287,14 +297,15 @@ struct Shot {
     rcam63::AlignParams prm63;
     rcam63::BasePyramid bp63;                     // the base frame's pyramid (Aligner::init)
     mutable std::mutex mu;
-    SbBuf alu, tgx, tgy, unb, lut, baseref, alt, cov, rej, dil, rawk, flow;
+    SbBuf alu, tgx, tgy, unb, lut, lut_rej, baseref, alt, cov, rej, dil, rawk, flow;
+    hhsr::RobValues rv = hhsr::RobValues::defaults63();   // Config::rcam63_rob
     int uw = 0, uh = 0;
     mutable int flow_cap = 0;            // texels the flow buffer holds
     ~Shot() {
         if (!dev) return;
         std::string w;
         dev->wait(&w);
-        for (SbBuf *b : {&alu, &tgx, &tgy, &unb, &lut, &baseref, &alt, &cov, &rej, &dil, &rawk, &flow})
+        for (SbBuf *b : {&alu, &tgx, &tgy, &unb, &lut, &lut_rej, &baseref, &alt, &cov, &rej, &dil, &rawk, &flow})
             if (*b) dev->release(*b);
     }
 };
@@ -462,6 +473,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     s.min_iso = cfg.rcam_rob_min_iso > 0.0 ? (int)std::lround(cfg.rcam_rob_min_iso) : 0;
     s.x_fallback = ref.exposure;
     s.flowref = K::kFlowScaleRef / (float)s.GW;
+    s.rv = cfg.rcam63_rob;
     // ---- ALU tables
     ProfStage PS;
     s.fast = !cfg.rcam63_rob_exact;
@@ -548,15 +560,20 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     PS.lap("rob63s:shot:unorm8-table");
     const std::vector<float> tgx = tc_table(s.GW), tgy = tc_table(s.GH);
     s.tgx = D.alloc(tgx.size() * 4); s.tgy = D.alloc(tgy.size() * 4);
-    s.lut = D.alloc(40 * 4);
+    s.lut = D.alloc(40 * 4); s.lut_rej = D.alloc(40 * 4);
     s.baseref = D.alloc(gpx * 8); s.alt = D.alloc(gpx * 8); s.cov = D.alloc(gpx * 4);
     s.rej = D.alloc(gpx); s.dil = D.alloc(gpx); s.rawk = D.alloc(rpx * 2);
     SbBuf guide0 = D.alloc(gpx * 8);
-    if (!s.tgx || !s.tgy || !s.lut || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !guide0)
+    if (!s.tgx || !s.tgy || !s.lut || !s.lut_rej || !s.baseref || !s.alt || !s.cov || !s.rej || !s.dil || !s.rawk || !guide0)
         return fail("out of memory");
     std::memcpy(s.tgx.cpu, tgx.data(), tgx.size() * 4);
     std::memcpy(s.tgy.cpu, tgy.data(), tgy.size() * 4);
     std::memcpy(s.lut.cpu, lut.data(), 160);
+    {   // the rejection's noise LUT (x Robustness Values noise scale; the guide keeps the real one)
+        const float k = s.rv.noise_scale > 0.0f ? s.rv.noise_scale : 1.0f;
+        float *d = (float *)s.lut_rej.cpu;
+        for (int i = 0; i < 40; ++i) d[i] = lut[(size_t)i] * k;
+    }
     std::memcpy(s.rawk.cpu, one[0].px.data(), rpx * 2);
     PS.lap("rob63s:shot:alloc+upload");
     // ---- base guide + base reference filter (X_base / X_base: the engine's guide(0)): submitted, not waited for yet
@@ -611,7 +628,8 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         base_fut = std::async(std::launch::async, [rf, prm]() { return rcam63::build_base(rf, prm); });
     }
     // ---- unblocker of the base frame (this thread, while the GPU and the base pyramid run)
-    std::vector<uint8_t> unb = mfm63::unblocker(one, shp, s.uw, s.uh);
+    std::vector<uint8_t> unb = mfm63::unblocker(one, shp, s.uw, s.uh, std::max(0.0f, s.rv.unb_scale),
+                                                std::max(0.0f, s.rv.unb_offset));
     // Config::rcam63_unblocker off: an all-zero map (same size), so the rejection pass's min(1 - unblocker, w) = w
     if (!cfg.rcam63_unblocker) std::fill(unb.begin(), unb.end(), (uint8_t)0);
     PS.lap("rob63s:shot:unblocker");
@@ -754,24 +772,24 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     if (gtex)
         for (int i = 0; i < 4; ++i) R.fso[i] = flow.rcam_fso[i];
     R.unb_scale[0] = R.unb_scale[1] = 1.0f;
-    R.unb_thresh = s.flowref * K::kUnblockerReduction;
+    R.unb_thresh = s.flowref * (K::kUnblockerReduction * s.rv.unb_thresh);
     const float lw = 10.0f, lh = 1.0f;
     R.nsb[0] = (lw + -1.0f) / lw; R.nsb[1] = (lh + -1.0f) / lh; R.nsb[2] = 0.5f / lw; R.nsb[3] = 0.5f / lh;
     R.border[0] = 1.5f / fW; R.border[1] = 1.5f / fH; R.border[2] = 1.0f - 1.5f / fW; R.border[3] = 1.0f - 1.5f / fH;
-    R.boost = K::kMotionBoost;
-    R.boost_var_thresh = K::kMotionBoostVar;
-    R.motion_thresh = s.flowref * K::kMotionThresh;
-    R.cdm[0] = K::kColorDiffRgb;
-    R.cdm[1] = K::kColorDiffGreen;
+    R.boost = s.rv.boost;                                       // RCam: K::kMotionBoost (6)
+    R.boost_var_thresh = s.rv.boost_var;                        // RCam: K::kMotionBoostVar (25)
+    R.motion_thresh = s.flowref * (K::kMotionThresh * s.rv.motion_thresh);
+    R.cdm[0] = s.rv.cdm_rgb;                                    // RCam: K::kColorDiffRgb (0.15)
+    R.cdm[1] = s.rv.cdm_green;                                  // RCam: K::kColorDiffGreen (1.5)
     R.GW = s.GW; R.GH = s.GH; R.tw = tw; R.th = th; R.uw = s.uw; R.uh = s.uh;
     SbDilateP DP;
     std::memset(&DP, 0, sizeof DP);
     std::memcpy(DP.ts, R.ts, sizeof DP.ts);
     DP.GW = s.GW; DP.GH = s.GH;
-    DP.inv_div = 1.0f / 3.0f;   // RCam: 25 taps / 3
+    DP.inv_div = 1.0f / (s.rv.dilate_div > 0.0f ? s.rv.dilate_div : 3.0f);   // RCam: 25 taps / 3
     // ---- guide of this frame, rejection, dilate
     D.guide(guide_params(s, x0, xk), s.alu, s.rawk, s.lut, s.tgx, s.tgy, s.alt, s.cov);
-    D.reject(R, s.alu, s.baseref, s.alt, s.flow, s.unb, s.lut, s.tgx, s.tgy, s.rej);
+    D.reject(R, s.alu, s.baseref, s.alt, s.flow, s.unb, s.lut_rej, s.tgx, s.tgy, s.rej);
     D.dilate(DP, s.alu, s.rej, s.tgx, s.tgy, s.dil);
     D.commit();
     std::string w;

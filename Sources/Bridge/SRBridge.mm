@@ -730,6 +730,11 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
+    // Robustness Values (Settings > Robustness Values): "rcam63_rob_<name>" (hhsr::RobValues)
+    for (int i = 0; i < hhsr::RobValues::kCount; ++i) {
+        NSNumber *v63 = tuning[[@"rcam63_rob_" stringByAppendingString:@(hhsr::RobValues::name(i))]];
+        if ([v63 isKindOfClass:NSNumber.class]) cfg.rcam63_rob.at(i) = v63.floatValue;
+    }
     // RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner (core/rcam63/align) feeds the RCam robustness + merge
     if (tuning[@"gcam63_align"]) cfg.rcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
     if (tuning[@"gcam63_align_tile"]) {
@@ -2120,6 +2125,8 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     // and reloads every frame per band).
     cfg.merge_arch = 2;
     cfg.rcam_save_reference = false;
+    // nor the Robustness Values: astro keeps RCam's
+    cfg.rcam63_rob = hhsr::RobValues::defaults63();
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
     NSDictionary *first = provider(0);
     if (![first isKindOfClass:NSDictionary.class]) return NO;

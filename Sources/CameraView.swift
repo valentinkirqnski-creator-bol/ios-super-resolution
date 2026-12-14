@@ -968,6 +968,61 @@ struct CameraView: View {
         }
     }
 
+    /// Settings > Robustness Values: the 6.3 robustness's rejection constants (TuningParams.rcam63_rob in robValueNames
+    /// order) and a reset. Grouped so no builder block has more than 10 children.
+    @ViewBuilder private func robustnessValueRows() -> some View {
+        let vals = $cam.tuningParams.rcam63_rob
+        let dv = { (i: Int) -> String in String(format: "%g", TuningParams.rob63Defaults[i]) }
+        Group {
+            Text("The robustness's own rejection constants. At the defaults every mask is bit-identical to the PC reference build; moving any value makes it this app's own robustness. Astrophotography always uses the defaults.")
+                .font(.footnote).foregroundColor(.secondary)
+            ispRow("Rejection strength (RGB)", robValue(vals, 0), 0.0...1.0, "%.3f")
+            Text("Default \(dv(0)). How hard a colour difference beyond the noise counts: the distance is multiplied by this, and the frame's weight falls off with the distance. Higher rejects more (fewer ghosts, more noise); lower keeps more frames.")
+                .font(.footnote).foregroundColor(.secondary)
+            ispRow("Rejection strength (green-only)", robValue(vals, 1), 0.0...16.0)
+            Text("Default \(dv(1)). The same for the green-only test, used on detailed pixels (green varies more than 3\u{00D7} the noise) instead of the RGB one; in low light (SNR 10 or below) every pixel uses the RGB test.")
+                .font(.footnote).foregroundColor(.secondary)
+            ispRow("Noise scale", robValue(vals, 2), 0.25...4.0)
+            Text("Default \(dv(2)). Multiplies the noise the rejection allows for (the structure and kernels keep the real noise). Higher tolerates bigger differences as noise (keeps more frames, more ghost risk); lower rejects sooner.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+        Group {
+            ispRow("Motion boost", robValue(vals, 3), 1.0...20.0, "%.1f")
+            Text("Default \(dv(3)). Extra rejection where the motion is uneven: the distance is multiplied by this where the reference is textured and the local motion vectors disagree (both thresholds below). 1 = no boost.")
+                .font(.footnote).foregroundColor(.secondary)
+            ispRow("Boost texture threshold", robValue(vals, 4), 1.0...100.0, "%.0f")
+            Text("Default \(dv(4)). The boost applies only where the reference's local variance is above this many times the noise. Higher = only strongly textured areas.")
+                .font(.footnote).foregroundColor(.secondary)
+            ispRow("Boost motion threshold (\u{00D7})", robValue(vals, 5), 0.1...10.0)
+            Text("Default \(dv(5)). Multiplies the motion threshold of the boost: it applies only where neighbouring tiles' motion vectors differ by more than this (1 = about 0.4 sensor pixels). Higher = only where motion clearly breaks.")
+                .font(.footnote).foregroundColor(.secondary)
+            ispRow("Unblocker motion threshold (\u{00D7})", robValue(vals, 6), 0.1...10.0)
+            Text("Default \(dv(6)). Multiplies the unblocker's motion threshold: it acts only where neighbouring tiles' motion differs by more than this. Higher = fewer places.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+        Group {
+            ispRow("Unblocker scale", robValue(vals, 7), 0.0...1.0)
+            ispRow("Unblocker offset", robValue(vals, 8), 0.0...1.0)
+            Text("Defaults \(dv(7)) and \(dv(8)). The unblocker caps a frame's weight in tiles that would lose detail, by scale \u{00D7} (detail loss - offset), from 0 to 1. Higher scale = stronger cut; higher offset = only tiles that lose more detail.")
+                .font(.footnote).foregroundColor(.secondary)
+            ispRow("Dilate divisor", robValue(vals, 9), 1.0...8.0, "%.1f")
+            Text("Default \(dv(9)). How far rejection spreads to neighbouring pixels: the rejection summed around a pixel is divided by this before it lowers the weight. Higher = rejection spreads less (keeps more around moving edges); lower = a wider halo.")
+                .font(.footnote).foregroundColor(.secondary)
+            Button("Reset to Defaults") {
+                cam.tuningParams.rcam63_rob = TuningParams.rob63Defaults
+            }
+            .disabled(cam.tuningParams.rcam63_rob == TuningParams.rob63Defaults)
+            Text("Resets every Robustness Value to the defaults.")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
+    /// One value of the Robustness Values set (out-of-range index: 0, ignored on write)
+    private func robValue(_ a: Binding<[Float]>, _ i: Int) -> Binding<Float> {
+        Binding(get: { i < a.wrappedValue.count ? a.wrappedValue[i] : 0 },
+                set: { v in if i < a.wrappedValue.count { a.wrappedValue[i] = v } })
+    }
+
     /// Label, live value and slider as ONE view. Twelve parameters at two
     /// children each would blow SwiftUI's 10-child ViewBuilder limit whatever
     /// way the sections were split.
@@ -1320,6 +1375,12 @@ struct CameraView: View {
                     Toggle("Save Reference Frame", isOn: $cam.tuningParams.rcam_save_reference)
                     Text("Off by default. Saves a second image to Photos with the output: the reference frame on its own, run through the same merge at the same output size (48 MP at 2x) and saved the same way (DNG or JPG). Comparing it with the output shows exactly what the other frames added. Runs as a second pass after the output is written, so the burst takes longer. Not in Night mode, Astrophotography or HDR mode.")
                         .font(.footnote).foregroundColor(.secondary)
+                }
+
+                Section(header: Text("Robustness Values")) {
+                    DisclosureGroup("Robustness Values") {
+                        robustnessValueRows()
+                    }
                 }
 
                 Section(header: Text("Robustness Mask")) {

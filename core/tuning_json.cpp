@@ -267,6 +267,10 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("gcam_sabre_gpu_guide"))    cfg.rcam_mfm_gpu_guide = bv("gcam_sabre_gpu_guide");
     if (has("gcam_sabre_raw_res"))      cfg.rcam_mfm_raw_res = bv("gcam_sabre_raw_res");
     if (has("gcam_save_reference"))     cfg.rcam_save_reference = bv("gcam_save_reference");
+    for (int i = 0; i < RobValues::kCount; ++i) {   // Robustness Values: "rcam63_rob_<name>"
+        const std::string k63 = std::string("rcam63_rob_") + RobValues::name(i);
+        if (has(k63.c_str())) cfg.rcam63_rob.at(i) = fv(k63.c_str());
+    }
     if (has("gcam_sabre_bilinear_upscale")) cfg.rcam_mfm_bilinear_upscale = bv("gcam_sabre_bilinear_upscale");
     if (has("gcam_sabre_min5x5"))       cfg.rcam_mfm_min5x5 = bv("gcam_sabre_min5x5");
     if (has("gcam_sabre_merge_res"))    cfg.rcam_mfm_merge_res = bv("gcam_sabre_merge_res");

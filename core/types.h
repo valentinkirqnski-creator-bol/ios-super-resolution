@@ -485,6 +485,30 @@ struct CFA {
     }
 };
 
+// The rejection constants of the 6.3 robustness (Settings > Robustness Values; tuning keys "rcam63_rob_<name>"). The
+// defaults are RCam 6.3's own (masks bit-identical). motion_thresh / unb_thresh are multipliers of RCam's 1e-4
+// thresholds; noise_scale scales the noise LUT of the rejection only (the guide keeps the real one); dilate_div divides
+// the dilated sum (RCam: 25 taps / 3).
+struct RobValues {
+    float cdm_rgb, cdm_green, noise_scale, boost, boost_var, motion_thresh, unb_thresh, unb_scale, unb_offset, dilate_div;
+    static constexpr RobValues defaults63() { return {0.15f, 1.5f, 1.0f, 6.0f, 25.0f, 1.0f, 1.0f, 0.2f, 0.45f, 3.0f}; }
+    // the tuning keys: "rcam63_rob_" + name(i), i = 0 .. kCount - 1 in field order
+    static constexpr int kCount = 10;
+    static const char *name(int i) {
+        static const char *const n[kCount] = {"cdm_rgb", "cdm_green", "noise_scale", "boost", "boost_var",
+                                              "motion_thresh", "unb_thresh", "unb_scale", "unb_offset", "dilate_div"};
+        return n[i];
+    }
+    float &at(int i) {
+        switch (i) {
+            case 0: return cdm_rgb;       case 1: return cdm_green;     case 2: return noise_scale;
+            case 3: return boost;         case 4: return boost_var;     case 5: return motion_thresh;
+            case 6: return unb_thresh;    case 7: return unb_scale;     case 8: return unb_offset;
+            default: return dilate_div;
+        }
+    }
+};
+
 // Full pipeline configuration, mirroring configs/default.yaml.
 struct Config {
     float scale = 1.0f;
@@ -1918,6 +1942,8 @@ struct Config {
     // written, with the reference fed in as both frames: the copy aligns at zero motion and lands on exactly
     // the reference's own samples, so every output pixel is the reference's value. Requires robustness_rcam_enabled.
     bool  rcam_save_reference        = false;
+    // Robustness Values (RobValues above): the 6.3 rejection constants; astro always uses the defaults
+    RobValues rcam63_rob = RobValues::defaults63();
     // RCam MFM Robustness = RCam 6.3.017 MFM's exact robustness (core/rob63s; replaces the operator above when
     // robustness_rcam_enabled). rob63s_mask_uv: set by the pipeline when it runs -- the per-frame mask is RCam 6.3's
     // dilated weight at guide resolution (raw / 2) and the merge reads it as RCam 6.3's merge shader does
