@@ -1949,6 +1949,18 @@ struct Config {
     // SampleBiquadraticAbsolute) instead of the B-spline bicubic (4 x 4). Only the sampling changes: same sqrt guide,
     // noise LUT and constants. Astrophotography always keeps the bicubic.
     bool  rcam_biquadratic_enabled   = false;
+    // RCam 6.3 frame selection (core/rcam63_frame_select.h; RCam 6.3.017's own rules and constants, before the merge):
+    // Base Frame Selection (tuning "rcam63_base_select", default off): the reference is the frame RCam 6.3 picks
+    // (sharpest among the 4 frames nearest the shutter press in time, within 205 ms of it, x (1 - saturated fraction)
+    // x its distance weight, nearest = the rough index below) instead of frame 0. Drop Blurry Frames (tuning "rcam63_blur_drop", default off): with
+    // more than 9 frames, up to min(n - 9, 3) frames scoring at most 0.85 x the reference's are left out of the
+    // merge, blurriest first. Each frame's capture time comes from the loader's caller (EXIF / the capture
+    // timestamp); a burst without them fails. Astrophotography and HDR mode always off.
+    bool  rcam63_base_select_enabled = false;
+    bool  rcam63_blur_drop_enabled   = false;
+    // Not a user setting: the frame nearest the shutter press (RCam's zsl_rough_base_frame_index), in the order the
+    // loader is given; 0 for a burst captured after the press, the last frame for a ZSL ring (oldest first).
+    int   rcam63_rough_index         = 0;
     // RCam MFM Robustness = RCam 6.3.017 MFM's exact robustness (core/rob63s; replaces the operator above when
     // robustness_rcam_enabled). rob63s_mask_uv: set by the pipeline when it runs -- the per-frame mask is RCam 6.3's
     // dilated weight at guide resolution (raw / 2) and the merge reads it as RCam 6.3's merge shader does

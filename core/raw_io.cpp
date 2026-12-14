@@ -29,6 +29,9 @@ struct DngRcamTags {
     int iso = 0;
     double neutral[3] = {0.0, 0.0, 0.0};
     bool has_exp = false, has_iso = false, has_neutral = false;
+    // EXIF DateTimeOriginal (0x9003) / SubsecTimeOriginal (0x9291), ASCII: the frame's capture time (frame selection,
+    // core/rcam63_frame_select)
+    std::string datetime, subsec;
 };
 static bool read_dng_rcam_tags(const std::string& path, DngRcamTags& t) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -76,6 +79,22 @@ static bool read_dng_rcam_tags(const std::string& path, DngRcamTags& t) {
                     t.has_exp = t.exp_s > 0.0;
                 }
             }
+            if ((tag == 0x9003 || tag == 0x9291) && typ == 2 && cnt >= 1 && cnt <= 64) {
+                std::string& dst = tag == 0x9003 ? t.datetime : t.subsec;
+                if (dst.empty()) {
+                    char b[64] = {0};
+                    if (cnt <= 4) std::memcpy(b, e + 8, cnt);
+                    else {
+                        const long here = std::ftell(f);
+                        if (std::fseek(f, (long)val, SEEK_SET) != 0 || std::fread(b, 1, cnt, f) != cnt) b[0] = 0;
+                        std::fseek(f, here, SEEK_SET);
+                    }
+                    b[63] = 0;
+                    size_t len = 0;
+                    while (len < cnt && len < 63 && b[len]) ++len;
+                    dst.assign(b, len);
+                }
+            }
             if (tag == 0x8827 && typ == 3 && cnt >= 1 && !t.has_iso) {   // SHORT, first value inline
                 t.iso = (int)u16(e + 8);
                 t.has_iso = t.iso > 0;
@@ -105,6 +124,29 @@ bool read_exif_exposure_iso(const std::string& path, double* exp_s, int* iso) {
     if (exp_s) *exp_s = t.has_exp ? t.exp_s : 0.0;
     if (iso) *iso = t.has_iso ? t.iso : 0;
     return t.has_exp && t.has_iso;
+}
+
+bool read_exif_capture_time_ns(const std::string& path, int64_t* ns) {
+    DngRcamTags t;
+    if (!read_dng_rcam_tags(path, t) || t.datetime.size() < 19) return false;
+    int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
+    if (std::sscanf(t.datetime.c_str(), "%d:%d:%d %d:%d:%d", &Y, &M, &D, &h, &m, &sec) != 6) return false;
+    // days from 1970-01-01 (proleptic Gregorian; no time zone: only differences within a burst are used)
+    const int y = Y - (M <= 2 ? 1 : 0);
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const int yoe = y - era * 400;
+    const int doy = (153 * (M + (M > 2 ? -3 : 9)) + 2) / 5 + D - 1;
+    const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = (int64_t)era * 146097 + doe - 719468;
+    int64_t v = ((days * 24 + h) * 60 + m) * 60 + sec;
+    v *= 1000000000ll;
+    int64_t frac = 0, scale = 100000000ll;
+    for (char c : t.subsec) {
+        if (c < '0' || c > '9') break;
+        if (scale > 0) { frac += (int64_t)(c - '0') * scale; scale /= 10; }
+    }
+    if (ns) *ns = v + frac;
+    return true;
 }
 
 std::vector<Image> synth_burst(int h, int w, int n, unsigned seed) {

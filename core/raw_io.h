@@ -9,6 +9,7 @@
 #include "types.h"
 #include <vector>
 #include <string>
+#include <cstdint>
 
 namespace hhsr {
 
@@ -28,6 +29,10 @@ Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
 // A DNG's EXIF ExposureTime (s, the rational) and ISOSpeedRatings, as RCam 6.3 MFM's reader takes them (RCam
 // robustness, core/rob63s). False when either is missing.
 bool read_exif_exposure_iso(const std::string& path, double* exp_s, int* iso);
+
+// A DNG's capture time (EXIF DateTimeOriginal + SubsecTimeOriginal) in ns on a local-time axis: only differences
+// within a burst are meaningful. False when DateTimeOriginal is missing.
+bool read_exif_capture_time_ns(const std::string& path, int64_t* ns);
 
 // Brightness matching within a burst (Config::exposure_match_enabled): per-2x2-CFA-site median and maximum of
 // a raw frame's inner 3/4 (the maxima cap brightened pixels at the reference's saturation), and in-place scaling

@@ -1386,6 +1386,15 @@ struct CameraView: View {
                     }
                 }
 
+                Section(header: Text("Frame Selection")) {
+                    Toggle("Base Frame Selection", isOn: $cam.tuningParams.rcam63_base_select)
+                    Text("Off by default. The reference frame is chosen by sharpness instead of always being the first frame: among the frames captured within 205 ms of the shutter press (at most the 4 closest), the sharpest, discounted for clipped highlights and for its distance in time from the press. When the frames are 205 ms or more apart, the frame nearest the press is kept (with ZSL on, the newest buffered frame). Not in Night mode, Astrophotography or HDR mode.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Drop Blurry Frames", isOn: $cam.tuningParams.rcam63_blur_drop)
+                    Text("Off by default. Bursts of more than 9 frames leave out up to 3 of the blurriest frames (one for each frame over 9), and only frames at most 85% as sharp as the reference. Bursts of 9 frames or fewer are merged whole. Not in Night mode, Astrophotography or HDR mode.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
                 Section(header: Text("Robustness Mask")) {
                     Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
                     Text("Off by default. When on, each burst also saves its robustness mask (white = the other frames were merged, black = rejected, so only the reference frame was used) to Photos as a separate JPEG next to the photo.")

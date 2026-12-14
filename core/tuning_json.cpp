@@ -268,6 +268,9 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("gcam_sabre_raw_res"))      cfg.rcam_mfm_raw_res = bv("gcam_sabre_raw_res");
     if (has("gcam_save_reference"))     cfg.rcam_save_reference = bv("gcam_save_reference");
     if (has("rcam_biquadratic"))        cfg.rcam_biquadratic_enabled = bv("rcam_biquadratic");
+    if (has("rcam63_base_select"))      cfg.rcam63_base_select_enabled = bv("rcam63_base_select");
+    if (has("rcam63_blur_drop"))        cfg.rcam63_blur_drop_enabled = bv("rcam63_blur_drop");
+    if (has("rcam63_rough_index"))      cfg.rcam63_rough_index = (int)fv("rcam63_rough_index");
     for (int i = 0; i < RobValues::kCount; ++i) {   // Robustness Values: "rcam63_rob_<name>"
         const std::string k63 = std::string("rcam63_rob_") + RobValues::name(i);
         if (has(k63.c_str())) cfg.rcam63_rob.at(i) = fv(k63.c_str());

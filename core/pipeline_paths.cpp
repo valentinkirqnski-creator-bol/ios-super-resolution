@@ -3704,10 +3704,67 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     return preview;
 }
 
-Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loader_in,
+bool select_burst_frames_rcam63(int frame_count, const fs63::RawFrameFn& raw_view, const Config& cfg,
+                                const ProgressFn& progress, std::vector<int>* order) {
+    auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
+    order->clear();
+    if (!raw_view) {
+        report("Error: Frame selection failed: this input has no raw frame view", 1.f);
+        return false;
+    }
+    report("Frame selection", 0.005f);
+    const fs63::Selection s = fs63::select_frames(frame_count, raw_view, cfg.rcam63_base_select_enabled,
+                                                  cfg.rcam63_blur_drop_enabled, cfg.rcam63_rough_index);
+    std::printf("[rcam63 frame selection]\n%s", s.log.c_str());
+    std::fflush(stdout);
+    if (!s.ok) {
+        report("Error: Frame selection failed: " + s.why, 1.f);
+        return false;
+    }
+    if (!s.unreadable.empty()) {   // no sensor values or no capture time: RCam's rules cannot be applied
+        report("Error: Frame selection failed: frame " + std::to_string(s.unreadable[0] + 1) +
+               " has no raw data or capture time", 1.f);
+        return false;
+    }
+    if (s.order.size() < 2) {
+        report("Error: Frame selection failed: fewer than 2 frames left", 1.f);
+        return false;
+    }
+    std::string msg = "Frame selection: reference frame " + std::to_string(s.base + 1) + " of " +
+                      std::to_string(frame_count);
+    if (cfg.rcam63_blur_drop_enabled) {
+        if (s.dropped.empty()) msg += ", no blurry frames dropped";
+        else {
+            msg += ", dropped blurry frame" + std::string(s.dropped.size() > 1 ? "s" : "");
+            for (size_t i = 0; i < s.dropped.size(); ++i)
+                msg += (i ? ", " : " ") + std::to_string(s.dropped[i] + 1);
+        }
+    }
+    report(msg, 0.008f);
+    *order = s.order;
+    return true;
+}
+
+Image process_burst_loader_to_dng(int frame_count_in, const RawFrameLoaderFn& loader_caller,
                                   const Config& cfg, const std::string& dng_path,
                                   const ProgressFn& progress, int maxPreviewDim,
-                                  int* ref_index_out) {
+                                  int* ref_index_out, const fs63::RawFrameFn& raw_view) {
+    // RCam 6.3 frame selection (Config::rcam63_base_select_enabled / rcam63_blur_drop_enabled): RCam 6.3.017's
+    // base frame and blurry-frame release on the frames' own sensor values, then the loader is read in the
+    // selected order (reference first, released frames left out). It never falls back: a burst it cannot
+    // run on fails with the reason.
+    std::vector<int> order;
+    if ((cfg.rcam63_base_select_enabled || cfg.rcam63_blur_drop_enabled) &&
+        !select_burst_frames_rcam63(frame_count_in, raw_view, cfg, progress, &order))
+        return Image();
+    const int frame_count = order.empty() ? frame_count_in : (int)order.size();
+    const RawFrameLoaderFn loader_in = order.empty() ? loader_caller :
+        RawFrameLoaderFn([&loader_caller, order](int index, Config& c, bool is_reference, int crop_h, int crop_w) {
+            if (index < 0 || index >= (int)order.size()) return Image();
+            return loader_caller(order[(size_t)index], c, is_reference, crop_h, crop_w);
+        });
+    auto caller_index = [&order](int i) { return (order.empty() || i < 0 || i >= (int)order.size()) ? i : order[(size_t)i]; };
+
     // <stem>_reference.dng beside the output: removed first so a file from an earlier run (imports reuse
     // one output name) is never saved with this one.
     const fs::path ref_dng = fs::path(dng_path).parent_path() /
@@ -3733,7 +3790,7 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     if (preview.h <= 0)
         preview = process_burst_loader_to_dng_impl(frame_count, loader_in, main_cfg, dng_path, progress,
                                                    maxPreviewDim, &ref_index);
-    if (ref_index_out) *ref_index_out = ref_index;
+    if (ref_index_out) *ref_index_out = caller_index(ref_index);
     if (preview.h <= 0 || !cfg.robustness_rcam_enabled || !cfg.rcam_save_reference) return preview;
 
     // Save Reference Frame: the reference alone through the same merge. The merge needs a comparison frame,
@@ -3776,13 +3833,42 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
         }
         cfg.rcam_rob_min_iso = (double)mn;
     }
+    // RCam 6.3 frame selection: each file's sensor values (decoded with the burst's crop, kept while selecting)
+    // and its EXIF capture time (DateTimeOriginal + SubSecTimeOriginal). A file without one fails the selection.
+    double sel_min_iso = cfg.rcam_rob_min_iso;
+    if ((cfg.rcam63_base_select_enabled || cfg.rcam63_blur_drop_enabled) && sel_min_iso <= 0.0) {
+        for (const std::string& p : paths) {
+            double t = 0.0;
+            int iso = 0;
+            if (!read_exif_exposure_iso(p, &t, &iso) || iso <= 0) { sel_min_iso = 0.0; break; }
+            sel_min_iso = sel_min_iso <= 0.0 ? (double)iso : std::min(sel_min_iso, (double)iso);
+        }
+    }
+    const fs63::RawFrameFn raw_view = [&](int k, fs63::RawFrame& f) {
+        if (k < 0 || k >= (int)paths.size()) return false;
+        int64_t ts = 0;
+        if (!read_exif_capture_time_ns(paths[(size_t)k], &ts)) return false;
+        Config c = cfg;
+        c.robustness_enabled = true;          // keeps the sensor values (Image::dn)
+        c.robustness_rcam_enabled = true;
+        const Image im = load_raw_frame(paths[(size_t)k], c, true, 0, 0);
+        if (!im.dn || im.dn->size() != (size_t)im.w * (size_t)im.h) return false;
+        f.dn = im.dn->data();
+        f.w = im.w;
+        f.h = im.h;
+        f.stride = (size_t)im.w;
+        f.keep = im.dn;
+        fs63::fill_meta(f, c, im.shutter_s, im.iso, sel_min_iso);
+        f.ts_ns = ts;
+        return true;
+    };
     return process_burst_loader_to_dng(
         (int)paths.size(),
         [&](int index, Config& work, bool is_reference, int crop_h, int crop_w) {
             if (index < 0 || index >= (int)paths.size()) return Image();
             return load_raw_frame(paths[(size_t)index], work, is_reference, crop_h, crop_w);
         },
-        cfg, dng_path, progress, maxPreviewDim, ref_index_out);
+        cfg, dng_path, progress, maxPreviewDim, ref_index_out, raw_view);
 }
 
 } // namespace hhsr

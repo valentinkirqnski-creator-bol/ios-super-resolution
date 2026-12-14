@@ -62,6 +62,7 @@ targets:
           - "flow_consensus.cpp"
           - "isa_prealign.cpp"
           - "raw_io.cpp"
+          - "rcam63_frame_select.cpp"
           - "dng_writer.cpp"
           - "ljpeg.cpp"
           - "snr_tuning.cpp"

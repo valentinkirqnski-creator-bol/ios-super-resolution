@@ -732,6 +732,11 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
     // Biquadratic Sampling: the robustness samples |texel| with the 3 x 3 biquadratic instead of the bicubic
     if (tuning[@"rcam_biquadratic"]) cfg.rcam_biquadratic_enabled = tuning[@"rcam_biquadratic"].boolValue;
+    // Base Frame Selection / Drop Blurry Frames (core/rcam63_frame_select.h): RCam 6.3's reference choice and
+    // blurry-frame release before the merge
+    if (tuning[@"rcam63_base_select"]) cfg.rcam63_base_select_enabled = tuning[@"rcam63_base_select"].boolValue;
+    if (tuning[@"rcam63_blur_drop"]) cfg.rcam63_blur_drop_enabled = tuning[@"rcam63_blur_drop"].boolValue;
+    if (tuning[@"rcam63_rough_index"]) cfg.rcam63_rough_index = tuning[@"rcam63_rough_index"].intValue;
     // Robustness Values (Settings > Robustness Values): "rcam63_rob_<name>" (hhsr::RobValues)
     for (int i = 0; i < hhsr::RobValues::kCount; ++i) {
         NSNumber *v63 = tuning[[@"rcam63_rob_" stringByAppendingString:@(hhsr::RobValues::name(i))]];
@@ -1214,6 +1219,75 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
         cfg.has_color_matrix = true;
         for (int i = 0; i < 9; ++i) cfg.color_matrix[i] = (float)color[(size_t)i];
     }
+}
+
+// RCam 6.3 frame selection's view of a capture dictionary (core/rcam63_frame_select.h): the sensor values in place
+// (no copy; the NSData is retained by the view), cropped to the window the merge decodes (input_crop_zoom), the
+// frame's own black / white / CFA / NoiseProfile, EXIF exposure and ISO, and its capture time ("timestamp",
+// seconds, AVCapturePhoto.timestamp). False when any of them is missing.
+static bool RawViewFromFrameDictionary(NSDictionary *frame, const Config& base_cfg, double min_iso,
+                                       hhsr::fs63::RawFrame& f) {
+    if (![frame isKindOfClass:NSDictionary.class]) return false;
+    NSNumber *tsn = frame[@"timestamp"];
+    if (![tsn isKindOfClass:NSNumber.class] || !std::isfinite(tsn.doubleValue)) return false;
+    NSData *data = frame[@"data"];
+    if (![data isKindOfClass:NSData.class]) {
+        NSString *path = frame[@"path"];
+        if ([path isKindOfClass:NSString.class])
+            data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    }
+    NSNumber *wn = frame[@"width"], *hn = frame[@"height"], *bn = frame[@"bytesPerRow"];
+    if (![data isKindOfClass:NSData.class] || ![wn isKindOfClass:NSNumber.class] ||
+        ![hn isKindOfClass:NSNumber.class] || ![bn isKindOfClass:NSNumber.class])
+        return false;
+    const int w = wn.intValue, h = hn.intValue, bpr = bn.intValue;
+    if (w <= 0 || h <= 0 || bpr < w * 2 || (bpr & 1) || ((uintptr_t)data.bytes & 1u) ||
+        data.length < (NSUInteger)((size_t)bpr * (size_t)h))
+        return false;
+    // the crop DecodeRawFrameDictionary takes for input_crop_zoom (centred, even extents and origin)
+    int y0 = 0, x0 = 0, oh = h, ow = w;
+    if (base_cfg.input_crop_zoom > 1.f) {
+        const float z = base_cfg.input_crop_zoom;
+        const int ch = (int)((float)h / z + 1e-4f) & ~1;
+        const int cw = (int)((float)w / z + 1e-4f) & ~1;
+        if (ch > 0 && cw > 0) {
+            y0 = ((h - ch) / 2) & ~1;
+            x0 = ((w - cw) / 2) & ~1;
+            oh = ch;
+            ow = cw;
+        }
+    }
+    Config c = base_cfg;
+    FillReferenceMetadataFromRawFrame(frame, c);
+    NSDictionary *fx = EXIFMetadata(DictValue(frame, @"metadata"));
+    std::vector<double> ev;
+    CollectNumbers(FirstValueForKeys(fx, @[(__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), ev);
+    const double shutter = (!ev.empty() && std::isfinite(ev[0]) && ev[0] > 0.0) ? ev[0] : 0.0;
+    const double iso = (double)std::lround((double)FirstNumber(FirstValueForKeys(fx, @[
+        (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f));
+    CFTypeRef held = CFBridgingRetain(data);
+    f.keep = std::shared_ptr<const void>(data.bytes, [held](const void *) { CFRelease(held); });
+    f.dn = (const uint16_t *)((const uint8_t *)data.bytes + (size_t)y0 * (size_t)bpr + (size_t)x0 * 2u);
+    f.w = ow;
+    f.h = oh;
+    f.stride = (size_t)bpr / 2u;
+    hhsr::fs63::fill_meta(f, c, shutter, iso, min_iso);
+    f.ts_ns = (int64_t)std::llround(tsn.doubleValue * 1e9);
+    return true;
+}
+
+// The burst's lowest EXIF ISO (RCam's exposure normalisation), 0 if a frame has none.
+static double BurstMinIso(NSArray<NSDictionary<NSString *, id> *> *frames) {
+    double mn = 0.0;
+    for (NSDictionary *frame in frames) {
+        if (![frame isKindOfClass:NSDictionary.class]) return 0.0;
+        NSDictionary *fx = EXIFMetadata(DictValue(frame, @"metadata"));
+        const double iso = (double)std::lround((double)FirstNumber(FirstValueForKeys(fx, @[
+            (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.f));
+        if (!(iso > 0.0)) return 0.0;
+        mn = mn > 0.0 ? std::min(mn, iso) : iso;
+    }
+    return mn;
 }
 
 // gpu_slot is the burst frame index, so the decode can write straight into that
@@ -1945,15 +2019,21 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     }
 
     Image preview;
+    int ref_index = 0;
     @autoreleasepool {
         preview = process_burst_paths_to_dng(
-            vpaths, cfg, std::string(outPath.UTF8String), cb, 256);
+            vpaths, cfg, std::string(outPath.UTF8String), cb, 256, &ref_index);
     }
 
     if (preview.w <= 0) return NO;
 
-    // JPEG: RCam 8.4 finishing while the reference DNG still exists (<out>.rcam84.jpg)
-    RunRcam84Finishing(tuning, std::string(outPath.UTF8String), vpaths.front(), nil);
+    // JPEG: RCam 8.4 finishing while the reference DNG still exists (<out>.rcam84.jpg); with frame selection
+    // (Base Frame Selection / Drop Blurry Frames), the file it chose as the reference
+    std::string finishRef = vpaths.front();
+    if ((cfg.rcam63_base_select_enabled || cfg.rcam63_blur_drop_enabled) && ref_index >= 0 &&
+        ref_index < (int)vpaths.size())
+        finishRef = vpaths[(size_t)ref_index];
+    RunRcam84Finishing(tuning, std::string(outPath.UTF8String), finishRef, nil);
 
     // The capture succeeded and wrote `outPath`; let the JPEG exporter attach
     // this shot's EXIF (matched by path in BuildJpegExportOpts).
@@ -2023,7 +2103,30 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
         return YES;
     }
 
+    // Base Frame Selection / Drop Blurry Frames: RCam 6.3's selection reads the frames in place, then the merge gets
+    // them in the selected order (reference first, dropped frames left out). Reordered here, not by the pipeline:
+    // the loader's index is the frame's GPU slot, so it must be the merge's own position.
     NSArray<NSDictionary<NSString *, id> *> *heldFrames = frames;
+    const bool select63 = cfg.rcam63_base_select_enabled || cfg.rcam63_blur_drop_enabled;
+    if (select63) {
+        const Config view_cfg = cfg;
+        const double view_min_iso = cfg.rcam_rob_min_iso > 0.0 ? cfg.rcam_rob_min_iso : BurstMinIso(frames);
+        const hhsr::fs63::RawFrameFn raw_view = [frames, view_cfg, view_min_iso](int k, hhsr::fs63::RawFrame& f) {
+            if (k < 0 || k >= (int)frames.count) return false;
+            @autoreleasepool {
+                return RawViewFromFrameDictionary(frames[(NSUInteger)k], view_cfg, view_min_iso, f);
+            }
+        };
+        std::vector<int> order;
+        bool selected = false;
+        @autoreleasepool { selected = select_burst_frames_rcam63((int)frames.count, raw_view, cfg, cb, &order); }
+        if (!selected) return NO;
+        NSMutableArray<NSDictionary<NSString *, id> *> *ordered = [NSMutableArray arrayWithCapacity:order.size()];
+        for (int k : order) [ordered addObject:frames[(NSUInteger)k]];
+        heldFrames = ordered;
+        cfg.rcam63_base_select_enabled = false;   // applied: the merge takes heldFrames as given
+        cfg.rcam63_blur_drop_enabled = false;
+    }
     RawFrameLoaderFn loader =
         [heldFrames](int index, Config& work, bool is_reference, int crop_h, int crop_w) {
             if (index < 0 || index >= (int)heldFrames.count) return Image();
@@ -2036,13 +2139,14 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     Image preview;
     @autoreleasepool {
         preview = process_burst_loader_to_dng(
-            (int)frames.count, loader, cfg, std::string(outPath.UTF8String), cb, 256);
+            (int)heldFrames.count, loader, cfg, std::string(outPath.UTF8String), cb, 256);
     }
 
     if (preview.w <= 0) return NO;
 
-    // JPEG: RCam 8.4 finishing while the captured reference frame still exists (<out>.rcam84.jpg)
-    RunRcam84Finishing(tuning, std::string(outPath.UTF8String), std::string(), frames.firstObject);
+    // JPEG: RCam 8.4 finishing while the captured reference frame still exists (<out>.rcam84.jpg); with frame
+    // selection, the frame it chose as the reference (first of heldFrames)
+    RunRcam84Finishing(tuning, std::string(outPath.UTF8String), std::string(), heldFrames.firstObject);
 
     // The capture succeeded and wrote `outPath`; let the JPEG exporter attach
     // this shot's EXIF (matched by path in BuildJpegExportOpts).
@@ -2130,6 +2234,9 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     // nor the Robustness Values: astro keeps RCam's
     cfg.rcam63_rob = hhsr::RobValues::defaults63();
     cfg.rcam_biquadratic_enabled = false;
+    // nor frame selection: the frames are merged as they arrive (and no raw view of the whole burst exists)
+    cfg.rcam63_base_select_enabled = false;
+    cfg.rcam63_blur_drop_enabled = false;
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
     NSDictionary *first = provider(0);
     if (![first isKindOfClass:NSDictionary.class]) return NO;

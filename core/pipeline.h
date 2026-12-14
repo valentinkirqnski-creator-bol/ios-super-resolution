@@ -3,6 +3,7 @@
 // Top-level pipeline entry point, mirroring super_resolution.py:main()/process().
 //
 #include "types.h"
+#include "rcam63_frame_select.h"
 #include <vector>
 #include <functional>
 
@@ -49,10 +50,22 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
 // Same low-memory mobile path, but frames are supplied by a caller-owned loader.
 // This lets iOS feed RAW pixel buffers directly while preserving the exact same
 // alignment, robustness, merge, and DNG output stages.
+// raw_view: frame k's sensor values, CFA metadata and capture time for RCam 6.3's frame selection
+// (Config::rcam63_base_select_enabled / rcam63_blur_drop_enabled). With either option on, the loader is then
+// called with the caller's index of each selected frame (reference first, dropped frames left out) and
+// ref_index_out is in the caller's own order. Required when either option is on: without it the burst fails.
+// A loader that keys per-position state on its index (the app's GPU frame slots) must not be remapped: select
+// with select_burst_frames_rcam63, reorder its own frames, and call this with both options off.
 Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loader,
                                   const Config& cfg, const std::string& dng_path,
                                   const ProgressFn& progress, int maxPreviewDim = 512,
-                                  int* ref_index_out = nullptr);
+                                  int* ref_index_out = nullptr,
+                                  const fs63::RawFrameFn& raw_view = nullptr);
+
+// RCam 6.3 frame selection on its own (the options in cfg): *order = the frames to merge, reference first, then
+// the kept frames in burst order. False (after an "Error: ..." progress line) when it cannot run.
+bool select_burst_frames_rcam63(int frame_count, const fs63::RawFrameFn& raw_view, const Config& cfg,
+                                const ProgressFn& progress, std::vector<int>* order);
 
 // Write accumulated robustness as 8-bit PGM (mean R over comps → gray).
 // Path: replace ".dng" with "_robustness<name_suffix>.pgm", or append that.
