@@ -382,6 +382,7 @@ struct Shot {
     mutable int dump_idx = 0;            // debug dumps written (r84_frameKK.bin, K = 1 ..)
     SbBuf84 alu, tgx, tgy, tqx, tqy, unb, baseref, alt, cov, rej, dil, rawk, lutk, lut_rej, flow;
     hhsr::RobValues rv = hhsr::RobValues::defaults84();   // Config::rcam84_rob
+    int biquad = 0;                      // Config::rcam_biquadratic_enabled: biquadratic sampling in baseref / reject
     int uw = 0, uh = 0;
     mutable int flow_cap = 0;
     // ---- 8.4 merge (Config::rcam84_merge_enabled)
@@ -663,6 +664,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     else if (const char *e = std::getenv("ROB84S_DUMP_DIR")) s.dump_dir = e;
     if (const char *e = std::getenv("ROB84S_FULL_DUMP")) s.full_dir = e;
     const float fr2016 = 2016.0f / (float)s.GW;
+    s.biquad = cfg.rcam_biquadratic_enabled ? 1 : 0;
     s.rv = cfg.rcam84_rob;   // Robustness Values (defaults = RCam 8.4: kMultRgb, kBoost, ...)
     s.motion_thresh = fr2016 * (kMotionFactor * s.rv.motion_thresh);
     s.unb_thresh = fr2016 * (kUnbFactor * s.rv.unb_thresh);
@@ -786,6 +788,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::memset(&BP, 0, sizeof BP);
     BP.ts[0] = (float)s.GW; BP.ts[1] = (float)s.GH; BP.ts[2] = 1.0f / (float)s.GW; BP.ts[3] = 1.0f / (float)s.GH;
     BP.GW = s.GW; BP.GH = s.GH;
+    BP.biquad = s.biquad;
     D.guide(guide_params(s, gains, blt, clip), s.alu, s.rawk, s.lutk, s.tgx, s.tgy, guide0, s.cov);
     D.baseref(BP, s.alu, guide0, s.tgx, s.tgy, s.baseref);
     if (s.merge) {   // the reference first (frame 0 of the replica's loop): zero flow, no frame weight, its own covariance
@@ -843,6 +846,7 @@ Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int t
     R.cdm[0] = s.rv.cdm_rgb; R.cdm[1] = s.rv.cdm_green;                                       // RCam: kMultRgb, kMultGreen
     R.k_green = kFvsGreen; R.k_rgb = kFvsRgb;
     R.W = s.W; R.H = s.H; R.GW = s.GW; R.GH = s.GH; R.tw = tw; R.th = th; R.uw = s.uw; R.uh = s.uh;
+    R.biquad = s.biquad;
     Sb84DilateP DP;
     std::memset(&DP, 0, sizeof DP);
     for (int i = 0; i < 4; ++i) DP.ts[i] = gts[i];

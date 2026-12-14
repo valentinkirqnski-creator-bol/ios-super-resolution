@@ -1386,6 +1386,9 @@ struct CameraView: View {
                     }
                     Text("Off by default. Each frame is also aligned the other way, the reference back to the frame. A tile whose shift, followed by the backward shift where it lands, does not come back to where it started (within the tolerance) is an outlier and gets no shift at all. Smaller tolerance = more tiles lose their shift. About doubles the alignment time. Not in Astrophotography.")
                         .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Biquadratic Sampling", isOn: $cam.tuningParams.rcam_biquadratic)
+                    Text("Off by default. The robustness compares the reference and each aligned frame through a smaller 3 x 3 biquadratic filter instead of the 4 x 4 bicubic, so it sees finer detail and is stricter on edges that do not line up. The guide, noise model and Robustness Values are unchanged. Works with the 6.3 and 8.4 robustness, exact and fast. Not in Astrophotography.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Bit-Exact Robustness", isOn: $cam.tuningParams.rcam_rob_exact)
                     Text("On by default. The robustness runs the exact GPU model, so its masks and the values the merge reads are bit-identical to the PC reference build. Off = faster native kernels whose masks differ slightly (about 1.4% of pixels, almost all by a few codes). Astrophotography always uses the fast kernels.")
                         .font(.footnote).foregroundColor(.secondary)

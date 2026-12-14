@@ -133,6 +133,9 @@ struct TuningParams: Equatable, Codable {
     /// a flow tile whose shift does not come back to its start within align_fb_tolerance raw px gets no shift. Default off.
     var align_fb_check: Bool = false
     var align_fb_tolerance: Float = 1.0
+    /// Biquadratic Sampling (Config::rcam_biquadratic_enabled): the 6.3 and 8.4 robustness samples the reference and the
+    /// aligned frame with the 3 x 3 Dodgson biquadratic of |texel| instead of the 4 x 4 bicubic. Default off.
+    var rcam_biquadratic: Bool = false
     /// Robustness Values (Config::rcam63_rob / rcam84_rob = hhsr::RobValues): the 6.3 and 8.4 rejection constants,
     /// in robValueNames order (tuning keys "rcam63_rob_<name>" / "rcam84_rob_<name>"). The defaults are RCam's own, so
     /// left there every mask stays bit-identical. Astrophotography always uses the defaults.
@@ -370,6 +373,7 @@ struct TuningParams: Equatable, Codable {
         case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
         case rcam_rejection
         case align_fb_check, align_fb_tolerance
+        case rcam_biquadratic
         case rcam63_rob, rcam84_rob
         case rcam_rob_exact, save_debug_data
         case dng_codec, dng_store_unwhitened
@@ -438,6 +442,7 @@ struct TuningParams: Equatable, Codable {
         rcam_rejection = try c.decodeIfPresent(Bool.self, forKey: .rcam_rejection) ?? rcam_rejection
         align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
         align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
+        rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
         if let v = try c.decodeIfPresent([Float].self, forKey: .rcam63_rob), v.count == TuningParams.robValueNames.count {
             rcam63_rob = v
         }
@@ -3146,6 +3151,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam_rejection": NSNumber(value: tuningParams.rcam_rejection),
             "align_fb_check": NSNumber(value: tuningParams.align_fb_check),
             "align_fb_tolerance": NSNumber(value: tuningParams.align_fb_tolerance),
+            "rcam_biquadratic": NSNumber(value: tuningParams.rcam_biquadratic),
             "rcam_rob_exact": NSNumber(value: tuningParams.rcam_rob_exact),
             "save_debug_data": NSNumber(value: tuningParams.save_debug_data),
             "dng_codec": NSNumber(value: tuningParams.dng_codec),

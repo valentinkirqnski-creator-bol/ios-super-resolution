@@ -342,6 +342,7 @@ struct Shot {
     mutable std::mutex mu;
     SbBuf alu, tgx, tgy, unb, lut, lut_rej, baseref, alt, cov, rej, dil, rawk, flow;
     hhsr::RobValues rv = hhsr::RobValues::defaults63();   // Config::rcam63_rob
+    int biquad = 0;                      // Config::rcam_biquadratic_enabled: biquadratic sampling in baseref / reject
     int uw = 0, uh = 0;
     mutable int flow_cap = 0;            // texels the flow buffer holds
     // Config::rob84s_enabled: the 8.4 robustness grades the frames (on the flow texture built here); this shot
@@ -525,6 +526,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     s.x_fallback = ref.exposure;
     s.flowref = K::kFlowScaleRef / (float)s.GW;
     s.rv = cfg.rcam63_rob;
+    s.biquad = cfg.rcam_biquadratic_enabled ? 1 : 0;
     // Config::rob84s_enabled: the 8.4 robustness (rob84s) grades the frames, so the 6.3 robustness's own setup (ALU
     // tables, noise LUT, unblocker, base guide + reference filter, their buffers) is skipped; the 6.3 aligner's base
     // pyramid (and the SNR that picks its tile size) and the flow texture stay
@@ -652,6 +654,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
         std::memset(&BP, 0, sizeof BP);
         BP.ts[0] = (float)s.GW; BP.ts[1] = (float)s.GH; BP.ts[2] = 1.0f / (float)s.GW; BP.ts[3] = 1.0f / (float)s.GH;
         BP.GW = s.GW; BP.GH = s.GH;
+        BP.biquad = s.biquad;
         D.guide(guide_params(s, x0, x0), s.alu, s.rawk, s.lut, s.tgx, s.tgy, guide0, s.cov);
         D.baseref(BP, s.alu, guide0, s.tgx, s.tgy, s.baseref);
         D.commit();
@@ -957,6 +960,7 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     R.cdm[0] = s.rv.cdm_rgb;                                    // RCam: K::kColorDiffRgb (0.15)
     R.cdm[1] = s.rv.cdm_green;                                  // RCam: K::kColorDiffGreen (1.5)
     R.GW = s.GW; R.GH = s.GH; R.tw = tw; R.th = th; R.uw = s.uw; R.uh = s.uh;
+    R.biquad = s.biquad;
     SbDilateP DP;
     std::memset(&DP, 0, sizeof DP);
     std::memcpy(DP.ts, R.ts, sizeof DP.ts);

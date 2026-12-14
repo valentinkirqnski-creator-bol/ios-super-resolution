@@ -2000,6 +2000,11 @@ struct Config {
     float align_fb_tolerance         = 1.0f;   // raw px (tuning "align_fb_tolerance")
     // Robustness Values (RobValues above): the 6.3 and 8.4 rejection constants; astro always uses the defaults
     RobValues rcam63_rob = RobValues::defaults63();
+    // Biquadratic Sampling (tuning "rcam_biquadratic", default off): the 6.3 and 8.4 robustness samples the reference's
+    // filtered guide and the aligned alternate frame with the Dodgson biquadratic of |texel| (3 x 3, RCam 8.4's
+    // SampleBiquadraticAbsolute) instead of the B-spline bicubic (4 x 4). Only the sampling changes: same sqrt guide,
+    // noise LUT and constants. Astrophotography always keeps the bicubic.
+    bool  rcam_biquadratic_enabled   = false;
     RobValues rcam84_rob = RobValues::defaults84();
     // Resources/rcam63/mfm63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
     std::string rcam_rob63_alu_path;
