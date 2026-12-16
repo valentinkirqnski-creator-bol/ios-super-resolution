@@ -157,9 +157,13 @@ struct TuningParams: Equatable, Codable {
     var mfsr84_k_detail: Float = 0.25
     var mfsr84_k_denoise_override: Bool = false
     var mfsr84_k_denoise: Float = 3.0
+    /// RCam's resolve after the merge (tuning "mfsr84_resolve", default on = the exact path). Off = the merge without
+    /// the resolve: the merged colour everywhere, no demosaic blend where few frames merged.
+    var mfsr84_resolve: Bool = true
     /// "Exact" status of RCam 8.4 MFSR: every value at its default and no kernel override.
     var mfsr84IsDefault: Bool {
         mfsr84_rob == TuningParams.mfsr84RobDefaults && !mfsr84_k_detail_override && !mfsr84_k_denoise_override
+            && mfsr84_resolve
     }
     /// Forward-Backward Check (Config::align_fb_check_enabled, this app's own): each frame is also aligned the other way;
     /// a flow tile whose shift does not come back to its start within align_fb_tolerance raw px gets no shift. Default off.
@@ -407,6 +411,7 @@ struct TuningParams: Equatable, Codable {
         case rob_cnn
         case ssr_merge, ssr_grid_offset
         case mfsr84, mfsr84_rob, mfsr84_k_detail_override, mfsr84_k_detail, mfsr84_k_denoise_override, mfsr84_k_denoise
+        case mfsr84_resolve
         case align_fb_check, align_fb_tolerance
         case rcam_biquadratic
         case rcam63_rob, rcam84_rob
@@ -486,6 +491,7 @@ struct TuningParams: Equatable, Codable {
         mfsr84_k_detail = try c.decodeIfPresent(Float.self, forKey: .mfsr84_k_detail) ?? mfsr84_k_detail
         mfsr84_k_denoise_override = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_k_denoise_override) ?? mfsr84_k_denoise_override
         mfsr84_k_denoise = try c.decodeIfPresent(Float.self, forKey: .mfsr84_k_denoise) ?? mfsr84_k_denoise
+        mfsr84_resolve = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_resolve) ?? mfsr84_resolve
         align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
         align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
         rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
@@ -3263,6 +3269,7 @@ final class CameraModel: NSObject, ObservableObject {
         }
         d["mfsr84_k_detail"] = NSNumber(value: tuningParams.mfsr84_k_detail_override ? tuningParams.mfsr84_k_detail : Float(-1))
         d["mfsr84_k_denoise"] = NSNumber(value: tuningParams.mfsr84_k_denoise_override ? tuningParams.mfsr84_k_denoise : Float(-1))
+        d["mfsr84_resolve"] = NSNumber(value: tuningParams.mfsr84_resolve)
         return d
     }
 

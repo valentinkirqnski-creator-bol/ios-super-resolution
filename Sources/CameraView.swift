@@ -1047,6 +1047,9 @@ struct CameraView: View {
                 .foregroundColor(mfsr84LibStatus.contains("md5 OK") ? .secondary : .orange)
             Text("The engine reads RCam 8.4's tuning from its library, which is not part of the app: pick libgcastartup.so (arm64, version 8.4.167), its APK, or the .apkm bundle once; it is checked (md5 f5e5c600\u{2026}) and kept on this device only.")
                 .font(.footnote).foregroundColor(.secondary)
+            Toggle("RCam 8.4 MFSR Resolve", isOn: $cam.tuningParams.mfsr84_resolve)
+            Text("On by default (RCam's exact output). After the merge, RCam's resolve blends every pixel between the merged colour and a demosaic of the merged mosaic: where few frames merged (motion, rejected areas, edges of the frame) the demosaic takes over, where many merged the merge is kept. Off = the merge without the resolve: the merged colour everywhere (same white balance gains, black and white level), no demosaic blend and no green-imbalance correction. Not RCam-exact.")
+                .font(.footnote).foregroundColor(.secondary)
             DisclosureGroup("RCam 8.4 MFSR Values") {
                 mfsr84ValueRows()
             }
@@ -1074,6 +1077,7 @@ struct CameraView: View {
             cam.tuningParams.mfsr84_rob = TuningParams.mfsr84RobDefaults
             cam.tuningParams.mfsr84_k_detail_override = false
             cam.tuningParams.mfsr84_k_denoise_override = false
+            cam.tuningParams.mfsr84_resolve = true
         }
         .disabled(cam.tuningParams.mfsr84IsDefault)
     }

@@ -5,7 +5,7 @@
 // MergeOptions, shot setup, alignment, noise LUTs, unblocker, guide + kernel covariance, base reference filter,
 // rejection, dilate, accumulate, merge, normalise, resolve. Always 2x: the full frame merged onto the 2x output grid
 // (the engine's Full2x mode), the first 8 frames of the burst. On the PC its DNG is bit-identical to the reference
-// program's (`sabre84 --mode full2x`, burst12 and burst9: every pixel, every frame's masks, the merge-count map).
+// program's (`mfsr84 --mode full2x`, burst12 and burst9: every pixel, every frame's masks, the merge-count map).
 //
 // Outputs beside dng_path:
 //   <dng_path>              Adobe-layout linear DNG (LinearRaw, 3 x 16 bit, levels gray_scale x black / white, e.g.

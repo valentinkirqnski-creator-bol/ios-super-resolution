@@ -2026,6 +2026,9 @@ struct Config {
     float mfsr84_rob[15]             = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     float mfsr84_k_detail            = -1.0f;
     float mfsr84_k_denoise           = -1.0f;
+    // tuning "mfsr84_resolve" (default true = RCam's resolve, the exact path); false = the merge without the resolve
+    // (mfm84::EngineOptions::resolve: the merged colour everywhere, no demosaic blend where few frames merged)
+    bool  mfsr84_resolve             = true;
     // Forward-Backward Check (tuning "align_fb_check", default off; this app's own, RCam has none; with the RCam
     // aligner, 6.3 or 8.4): each frame is also aligned the other way (the reference to the frame, same aligner and
     // layout). A flow tile whose shift, followed by the backward shift where it lands, does not come back within

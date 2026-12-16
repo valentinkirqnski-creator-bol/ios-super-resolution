@@ -254,6 +254,7 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     }
     if (has("mfsr84_k_detail")) cfg.mfsr84_k_detail = fv("mfsr84_k_detail");
     if (has("mfsr84_k_denoise")) cfg.mfsr84_k_denoise = fv("mfsr84_k_denoise");
+    if (has("mfsr84_resolve")) cfg.mfsr84_resolve = bv("mfsr84_resolve");
     if (has("ssr_grid_offset")) cfg.ssr_grid_offset_enabled = bv("ssr_grid_offset");
     if (has("align_fb_check")) cfg.align_fb_check_enabled = bv("align_fb_check");
     if (has("rcam_biquadratic")) cfg.rcam_biquadratic_enabled = bv("rcam_biquadratic");

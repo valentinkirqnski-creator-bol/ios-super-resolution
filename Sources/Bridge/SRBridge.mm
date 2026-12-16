@@ -762,6 +762,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     }
     if (tuning[@"mfsr84_k_detail"]) cfg.mfsr84_k_detail = tuning[@"mfsr84_k_detail"].floatValue;
     if (tuning[@"mfsr84_k_denoise"]) cfg.mfsr84_k_denoise = tuning[@"mfsr84_k_denoise"].floatValue;
+    if (tuning[@"mfsr84_resolve"]) cfg.mfsr84_resolve = tuning[@"mfsr84_resolve"].boolValue;
     if (cfg.mfsr84_enabled) {
         NSString *lib = Rcam84LibraryPath(NO);
         if (lib && [NSFileManager.defaultManager fileExistsAtPath:lib]) cfg.mfsr84_lib_path = lib.UTF8String;

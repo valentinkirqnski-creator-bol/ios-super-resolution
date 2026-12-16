@@ -107,6 +107,11 @@ struct EngineOptions {
     Mode mode = Mode::X1;
     int max_frames = 8;            // the reference merges the first 8 frames (file order) ...
     bool frame_selection = true;   // ... after RCam's shot-level frame selection (base frame, order, drops; select84)
+    // true = RCam's resolve (the exact path): every output pixel blends the merged colour with a demosaic of the merged
+    // mosaic, by a weight from the merged frame count (few frames -> the demosaic). false (APP, not RCam) = the merge
+    // without the resolve (resolve84_rows_passthrough): the merged colour everywhere, with only RCam's final gain, black
+    // and white level, rounding and CFA-phase offset (no demosaic blend, no green-imbalance step).
+    bool resolve = true;
     bool keep_frames = false;      // true: the frames' pixels are copied to the device, not moved (a second run)
     // Alignment-corruption hook ("Robustness stress test"): called for every alternate frame k (merge order, k >= 1)
     // after RCam's alignment (rcam84::align_frame) and before ConvertAlignment's median / uv scaling / fp16

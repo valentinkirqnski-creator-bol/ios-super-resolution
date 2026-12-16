@@ -947,7 +947,11 @@ bool run_mfm84(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         if (done >= y_end) return true;
         const int y1 = y_end, rows = y1 - done;
         out16.assign((size_t)rows * OW * 3, 0);
-        rcam84::resolve84_rows(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, rp, done, y1, out16.data(), 3, (ptrdiff_t)OW * 3, 0);
+        if (opt.resolve)
+            rcam84::resolve84_rows(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, rp, done, y1, out16.data(), 3, (ptrdiff_t)OW * 3, 0);
+        else   // the merge without the resolve (EngineOptions::resolve)
+            rcam84::resolve84_rows_passthrough(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, rp, done, y1, out16.data(), 3,
+                                               (ptrdiff_t)OW * 3);
         for (const uint16_t v : out16) {   // diagnostics + guard (no value above black = empty)
             dg_out_min = std::min<unsigned>(dg_out_min, v);
             dg_out_max = std::max<unsigned>(dg_out_max, v);
