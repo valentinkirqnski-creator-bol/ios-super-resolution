@@ -1408,6 +1408,11 @@ struct CameraView: View {
                     Toggle("Handheld MFSR Merge", isOn: $cam.tuningParams.ssr_merge)
                     Text("Off by default. The whole burst goes through a separate super-resolution merge instead of this app's alignment, robustness and merge: the 2026 revision of the open-source handheld multi-frame super-resolution (Wronski et al. 2019, MIT licence), reproduced stage for stage on the GPU. Its own pyramid alignment, noise-aware rejection with a soft 5 x 5 dilation, and steerable kernels. 1x and 2x; the other merge and robustness options do not apply to it, and Save Robustness Mask saves its accumulated mask. Needs the DNG noise profile. Not in Astrophotography.")
                         .font(.footnote).foregroundColor(.secondary)
+                    if cam.tuningParams.ssr_merge {
+                        Toggle("Handheld MFSR Grid Offset", isOn: $cam.tuningParams.ssr_grid_offset)
+                        Text("Off by default (= the merge exactly as published). Each comparison frame is aligned on its own tile grid, shifted by up to half a grid step (4 guide pixels), and the merge reads that frame's motion through the same shift. A tile has one motion vector, so where the motion changes across the frame (rotation, depth) its borders leave small steps; with the offset they fall in a different place in every frame and average out instead of stacking into visible lines. Same rejection and kernels.")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                     Toggle("Reject High-Frequency Artifacts", isOn: $cam.tuningParams.rcam_hf_reject)
                     if cam.tuningParams.rcam_hf_reject {
                         HStack {

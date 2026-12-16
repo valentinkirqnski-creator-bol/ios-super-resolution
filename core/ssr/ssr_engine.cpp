@@ -1,6 +1,8 @@
 // ssr_engine.cpp - the SSR merge driver (ssr_engine.h): the reference's super_resolution.main, stage for stage.
 #include "ssr_engine.h"
 
+#include "../grid_offset.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -48,6 +50,17 @@ struct Buf {
 bool fail(std::string* why, const std::string& s) {
     if (why) *why = s;
     return false;
+}
+
+// g shifted by (sx, sy) guide px, edges repeated: out(x, y) = g(x + sx, y + sy). Same size, so the flow grid keeps
+// its fw x fh tiles; tile t of the shifted grey covers guide columns 8 t + sx .. 8 t + sx + 15.
+Plane shift_plane(const Plane& g, int sx, int sy) {
+    Plane o(g.w, g.h);
+    for (int y = 0; y < g.h; ++y) {
+        const int yy = std::min(g.h - 1, std::max(0, y + sy));
+        for (int x = 0; x < g.w; ++x) o.at(x, y) = g.at(std::min(g.w - 1, std::max(0, x + sx)), yy);
+    }
+    return o;
 }
 
 }  // namespace
@@ -175,15 +188,39 @@ bool run(const Input& in, Dev& dev, const Sink& sink, const Progress& progress, 
     // ---- pass 1: per comparison frame, alignment (CPU) then guide, rejection, dilation (device)
     std::vector<Buf> flowtex((size_t)n), dil((size_t)n);
     std::vector<std::vector<float>> vmin_row((size_t)n), vmax_row((size_t)n);
+    // per frame flow-grid origin in uv (Input::grid_offset; else the reference's 4 / gw, 4 / gh for every frame)
+    std::vector<float> foff_x((size_t)n, P.flow_off_x), foff_y((size_t)n, P.flow_off_y);
     double ms_align = 0, ms_dev1 = 0;
+    if (in.grid_offset) logf("SSR: per-frame grid offset on");
     for (int k = 1; k < n; ++k) {
         report("SSR: aligning", 0.05f + 0.55f * (float)(k - 1) / (float)std::max(1, n - 1));
         if (!load(k)) return false;
         const double ta = now_ms();
         normalise(dn[(size_t)k].as<uint16_t>(), mr, 0, norm.data());
         Plane gk = grey(norm.data(), W, H);
-        Pyramid pk = build_pyramid(gk, r, false);
-        Flow f = align(pref, pk, r);
+        int sx = 0, sy = 0;
+        if (in.grid_offset) {
+            int ox = 0, oy = 0;
+            rcam_grid_offset_raw(k, ox, oy, 16);   // raw px, even; guide px = half (at most +-4, half the 8 px step)
+            sx = ox / 2;
+            sy = oy / 2;
+        }
+        Flow f;
+        if (sx != 0 || sy != 0) {
+            // both greys shifted by the same amount: the displacement of a tile is unchanged, only the grid moves
+            const Pyramid pref_k = build_pyramid(shift_plane(gref, sx, sy), r, true);
+            const Pyramid pk = build_pyramid(shift_plane(gk, sx, sy), r, false);
+            f = align(pref_k, pk, r);
+            foff_x[(size_t)k] = (float)((0.5 * (16 - 8) + sx) / gref.w);
+            foff_y[(size_t)k] = (float)((0.5 * (16 - 8) + sy) / gref.h);
+        } else {
+            const Pyramid pk = build_pyramid(gk, r, false);
+            f = align(pref, pk, r);
+        }
+        if (in.grid_offset) {
+            std::snprintf(line, sizeof line, "SSR: frame %d grid offset %+d %+d guide px", k, sx, sy);
+            logf(line);
+        }
         std::vector<float> tex;
         prepare_flow(f, gref.w, gref.h, tex);
         if (tex.size() != NF) return fail(why, "flow texture size mismatch");
@@ -209,13 +246,16 @@ bool run(const Input& in, Dev& dev, const Sink& sink, const Progress& progress, 
         }
         if (!finite) return fail(why, "frame " + std::to_string(k) + ": non-finite flow");
         const double td = now_ms();
-        P.is_ref = 0;
+        SsrP Pk = P;
+        Pk.is_ref = 0;
+        Pk.flow_off_x = foff_x[(size_t)k];
+        Pk.flow_off_y = foff_y[(size_t)k];
         void* b0[] = {dn[(size_t)k].p, dnl.p, lut.p, st.p};
         void* b1[] = {ref_stats.p, st.p, flowtex[(size_t)k].p, lut.p, unb.p, rej.p};
         void* b2[] = {rej.p, dil[(size_t)k].p, acc.p};
-        if (!dev.dispatch(Kern::Guide, P.gw, P.gh, P, b0, 4, why) ||
-            !dev.dispatch(Kern::Reject, P.gw, P.gh, P, b1, 6, why) ||
-            !dev.dispatch(Kern::Dilate, P.dw, P.dh, P, b2, 3, why) || !dev.sync(why))
+        if (!dev.dispatch(Kern::Guide, P.gw, P.gh, Pk, b0, 4, why) ||
+            !dev.dispatch(Kern::Reject, P.gw, P.gh, Pk, b1, 6, why) ||
+            !dev.dispatch(Kern::Dilate, P.dw, P.dh, Pk, b2, 3, why) || !dev.sync(why))
             return false;
         ms_dev1 += now_ms() - td;
     }
@@ -242,8 +282,8 @@ bool run(const Input& in, Dev& dev, const Sink& sink, const Progress& progress, 
         const double v0 = (y0 + 0.5) / P.oh, v1 = (y1 - 0.5) / P.oh;
         double lo = 0, hi = 0;
         if (k > 0) {
-            int f0 = (int)std::floor((v0 - P.flow_off_y) * P.flow_scale_y * P.fh) - 1;
-            int f1 = (int)std::floor((v1 - P.flow_off_y) * P.flow_scale_y * P.fh) + 1;
+            int f0 = (int)std::floor((v0 - foff_y[(size_t)k]) * P.flow_scale_y * P.fh) - 1;
+            int f1 = (int)std::floor((v1 - foff_y[(size_t)k]) * P.flow_scale_y * P.fh) + 1;
             f0 = std::min(P.fh - 1, std::max(0, f0));
             f1 = std::min(P.fh - 1, std::max(0, f1));
             lo = vmin_row[(size_t)k][(size_t)f0];
@@ -284,6 +324,8 @@ bool run(const Input& in, Dev& dev, const Sink& sink, const Progress& progress, 
             window(k, y0, y1, &a, &b);
             SsrP Q = P;
             Q.is_ref = k == 0 ? 1 : 0;
+            Q.flow_off_x = foff_x[(size_t)k];
+            Q.flow_off_y = foff_y[(size_t)k];
             Q.py0 = a;
             Q.prows = b - a + 1;
             Q.band_y0 = y0;

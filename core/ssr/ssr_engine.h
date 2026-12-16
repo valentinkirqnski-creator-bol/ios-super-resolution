@@ -51,6 +51,11 @@ struct Input {
     std::function<bool(int k, uint16_t* dst, std::string* why)> load;
     int scale = 2;   // output scale (1 or 2)
     int band_rows = 0;   // output rows per band; 0 = automatic (~48 MB of accumulators). The result does not depend on it.
+    // Per-frame grid offset (this app's option, not in the reference; off = the reference exactly): comparison frame k
+    // is aligned on a tile grid shifted by the per-frame offset of core/grid_offset.h (whole guide px, up to half the
+    // 8 px flow-grid step), and its rejection and fusion read that frame's flow through the same shift, so the steps a
+    // tile's single motion vector leaves at tile borders fall in a different place in every frame.
+    bool grid_offset = false;
 };
 
 struct Output {

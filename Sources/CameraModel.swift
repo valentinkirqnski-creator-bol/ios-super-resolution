@@ -137,6 +137,9 @@ struct TuningParams: Equatable, Codable {
     /// super-resolution, 2026 revision, reproduced stage for stage) in place of this app's alignment, robustness and
     /// merge. Default off. Not in Astrophotography.
     var ssr_merge: Bool = false
+    /// Handheld MFSR Grid Offset (Config::ssr_grid_offset_enabled): with Handheld MFSR Merge, each comparison frame is
+    /// aligned on its own shifted tile grid so tile-border steps average out. Default off (= the merge as published).
+    var ssr_grid_offset: Bool = false
     /// Forward-Backward Check (Config::align_fb_check_enabled, this app's own): each frame is also aligned the other way;
     /// a flow tile whose shift does not come back to its start within align_fb_tolerance raw px gets no shift. Default off.
     var align_fb_check: Bool = false
@@ -381,7 +384,7 @@ struct TuningParams: Equatable, Codable {
         case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
         case rcam_rejection
         case rob_cnn
-        case ssr_merge
+        case ssr_merge, ssr_grid_offset
         case align_fb_check, align_fb_tolerance
         case rcam_biquadratic
         case rcam63_rob, rcam84_rob
@@ -452,6 +455,7 @@ struct TuningParams: Equatable, Codable {
         rcam_rejection = try c.decodeIfPresent(Bool.self, forKey: .rcam_rejection) ?? rcam_rejection
         rob_cnn = try c.decodeIfPresent(Bool.self, forKey: .rob_cnn) ?? rob_cnn
         ssr_merge = try c.decodeIfPresent(Bool.self, forKey: .ssr_merge) ?? ssr_merge
+        ssr_grid_offset = try c.decodeIfPresent(Bool.self, forKey: .ssr_grid_offset) ?? ssr_grid_offset
         align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
         align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
         rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
@@ -3163,6 +3167,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam_rejection": NSNumber(value: tuningParams.rcam_rejection),
             "rob_cnn": NSNumber(value: tuningParams.rob_cnn),
             "ssr_merge": NSNumber(value: tuningParams.ssr_merge),
+            "ssr_grid_offset": NSNumber(value: tuningParams.ssr_grid_offset),
             "align_fb_check": NSNumber(value: tuningParams.align_fb_check),
             "align_fb_tolerance": NSNumber(value: tuningParams.align_fb_tolerance),
             "rcam_biquadratic": NSNumber(value: tuningParams.rcam_biquadratic),

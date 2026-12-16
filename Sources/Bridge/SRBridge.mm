@@ -748,6 +748,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rob_cnn"]) cfg.rob_cnn_enabled = tuning[@"rob_cnn"].boolValue;
     // Handheld MFSR Merge: the whole burst through core/ssr in place of the alignment, robustness and merge
     if (tuning[@"ssr_merge"]) cfg.ssr_merge_enabled = tuning[@"ssr_merge"].boolValue;
+    if (tuning[@"ssr_grid_offset"]) cfg.ssr_grid_offset_enabled = tuning[@"ssr_grid_offset"].boolValue;
     // Forward-Backward Check: flow tiles that do not come back to their start get no shift
     if (tuning[@"align_fb_check"]) cfg.align_fb_check_enabled = tuning[@"align_fb_check"].boolValue;
     if (tuning[@"align_fb_tolerance"]) cfg.align_fb_tolerance = tuning[@"align_fb_tolerance"].floatValue;

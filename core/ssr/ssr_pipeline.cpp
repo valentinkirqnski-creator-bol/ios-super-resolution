@@ -81,6 +81,7 @@ Image process_burst_ssr_to_dng(int frame_count, const RawFrameLoaderFn& loader, 
     if ((scale != 1 && scale != 2) || std::fabs(work.scale - (float)scale) > 1e-6f) return fail("scale must be 1x or 2x");
     in.frames = frame_count;
     in.scale = scale;
+    in.grid_offset = work.ssr_grid_offset_enabled;
     std::shared_ptr<const std::vector<uint16_t>> ref_dn = ref.dn;
     ref = Image();
     in.load = [&](int k, uint16_t* dst, std::string* e) -> bool {

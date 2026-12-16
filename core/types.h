@@ -2007,6 +2007,11 @@ struct Config {
     // (Config::scale). Reads the frames' sensor values (Image::dn: both loaders keep them while this is on) and the
     // DNG NoiseProfile (noise_profile_raw). A failure fails the burst with the reason. Not in Astrophotography.
     bool  ssr_merge_enabled          = false;
+    // "Handheld MFSR Grid Offset" (tuning "ssr_grid_offset", default off = the merge exactly as published): with
+    // ssr_merge_enabled, every comparison frame is aligned on a tile grid shifted by its own offset (core/grid_offset.h,
+    // whole guide px, up to half the 8 px flow-grid step) and the merge reads its flow through the same shift, so tile
+    // border steps fall in a different place in every frame and average out (ssr::Input::grid_offset).
+    bool  ssr_grid_offset_enabled    = false;
     // Forward-Backward Check (tuning "align_fb_check", default off; this app's own, RCam has none; with the RCam
     // aligner, 6.3 or 8.4): each frame is also aligned the other way (the reference to the frame, same aligner and
     // layout). A flow tile whose shift, followed by the backward shift where it lands, does not come back within
