@@ -1405,6 +1405,9 @@ struct CameraView: View {
                         .disabled(!cam.tuningParams.rcam84_robustness)
                     Text("On by default (needs Newer Robustness). The merge itself is 8.4's: the edge direction and strength come from a structure tensor of 16 green gradients per pixel quad, the kernel shape from 8.4's noise-aware rules, and each frame is gathered from the 3x3 raw pixels around its aligned position and accumulated in half precision, bit-identical to the PC reference build. Off = this app's own merge kernels. Outputs above about 55 MP, the Save Reference Frame image and Astrophotography use this app's merge.")
                         .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Handheld MFSR Merge", isOn: $cam.tuningParams.ssr_merge)
+                    Text("Off by default. The whole burst goes through a separate super-resolution merge instead of this app's alignment, robustness and merge: the 2026 revision of the open-source handheld multi-frame super-resolution (Wronski et al. 2019, MIT licence), reproduced stage for stage on the GPU. Its own pyramid alignment, noise-aware rejection with a soft 5 x 5 dilation, and steerable kernels. 1x and 2x; the other merge and robustness options do not apply to it, and Save Robustness Mask saves its accumulated mask. Needs the DNG noise profile. Not in Astrophotography.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Reject High-Frequency Artifacts", isOn: $cam.tuningParams.rcam_hf_reject)
                     if cam.tuningParams.rcam_hf_reject {
                         HStack {

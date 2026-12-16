@@ -746,6 +746,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam_rejection"]) cfg.rcam_rejection_enabled = tuning[@"rcam_rejection"].boolValue;
     // CNN Robustness: the learned network's weight in place of the 6.3 / 8.4 mask (core/rob_cnn)
     if (tuning[@"rob_cnn"]) cfg.rob_cnn_enabled = tuning[@"rob_cnn"].boolValue;
+    // Handheld MFSR Merge: the whole burst through core/ssr in place of the alignment, robustness and merge
+    if (tuning[@"ssr_merge"]) cfg.ssr_merge_enabled = tuning[@"ssr_merge"].boolValue;
     // Forward-Backward Check: flow tiles that do not come back to their start get no shift
     if (tuning[@"align_fb_check"]) cfg.align_fb_check_enabled = tuning[@"align_fb_check"].boolValue;
     if (tuning[@"align_fb_tolerance"]) cfg.align_fb_tolerance = tuning[@"align_fb_tolerance"].floatValue;
@@ -1212,6 +1214,13 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
 
     std::vector<double> noise;
     CollectNumbers(FirstValueForKeys(dng, @[@"NoiseProfile"]), noise);
+    // the tag's doubles as stored (Handheld MFSR Merge, core/ssr): up to 4 (S, O) planes
+    cfg.noise_profile_pairs = 0;
+    if (noise.size() >= 2 && noise.size() % 2u == 0) {
+        const size_t keep = std::min<size_t>(noise.size() / 2u, 4u);
+        for (size_t i = 0; i < 2u * keep; ++i) cfg.noise_profile_raw[i] = noise[i];
+        cfg.noise_profile_pairs = (int)keep;
+    }
     std::string noise_log;
     if (noise.size() >= 2) {
         const size_t nplanes = noise.size() / 2u;
@@ -1375,7 +1384,8 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // RCam robustness (core/rob63s = RCam 6.3 MFM's robustness passes) reads the frame's own sensor values, shutter
     // and ISO: kept beside the decoded plane (the final crop window), attached to the returned Image below
     std::shared_ptr<const std::vector<uint16_t>> keep_dn;
-    if (cfg.robustness_enabled && cfg.robustness_rcam_enabled && out_h > 0 && out_w > 0) {
+    // (and the Handheld MFSR Merge, core/ssr, which merges the sensor values themselves)
+    if (((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled) && out_h > 0 && out_w > 0) {
         auto v = std::make_shared<std::vector<uint16_t>>((size_t)out_h * (size_t)out_w);
         for (int y = 0; y < out_h; ++y)
             std::memcpy(v->data() + (size_t)y * out_w, base + (size_t)(src_y0 + y) * (size_t)bytes_per_row + (size_t)src_x0 * 2u,
@@ -2181,6 +2191,8 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.rcam_rejection_enabled = true;
     // with its own robustness (no CNN Robustness)
     cfg.rob_cnn_enabled = false;
+    // and its own merge (no Handheld MFSR Merge)
+    cfg.ssr_merge_enabled = false;
     // and no forward-backward check (hundreds of frames: it would double the alignment time)
     cfg.align_fb_check_enabled = false;
     // and the bicubic sampling

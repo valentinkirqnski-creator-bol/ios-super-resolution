@@ -535,6 +535,10 @@ struct Config {
     float alpha_dng[3] = {1.80710882e-4f, 1.80710882e-4f, 1.80710882e-4f};
     float beta_dng[3]  = {3.1937599182128e-6f, 3.1937599182128e-6f, 3.1937599182128e-6f};
     bool  has_noise_profile = false;
+    // The DNG NoiseProfile exactly as stored: (S, O) doubles per plane, noise_profile_pairs planes (0 = none read).
+    // Set beside alpha_dng / beta_dng by both loaders; the Handheld MFSR Merge (core/ssr) uses these exact values.
+    int    noise_profile_pairs = 0;
+    double noise_profile_raw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
     // The effective noise model, derived rather than stored.
     //
@@ -1997,6 +2001,12 @@ struct Config {
     // expected noise, and its weight replaces the 6.3 / 8.4 robustness mask (written where Robustness off writes 255;
     // the 8.4 mask gets its 2 x 2 mean). Same alignment and merge. Ignored with Robustness off; astro keeps it off.
     bool  rob_cnn_enabled            = false;
+    // "Handheld MFSR Merge" (tuning "ssr_merge", default off; core/ssr, MIT): the whole burst through the 2026
+    // revision of Lafenetre's handheld multi-frame super-resolution (Wronski et al. 2019), reproduced stage for stage
+    // (core/ssr/ssr_engine.h), in place of this app's alignment, robustness and merge. Reference = frame 0; 1x / 2x
+    // (Config::scale). Reads the frames' sensor values (Image::dn: both loaders keep them while this is on) and the
+    // DNG NoiseProfile (noise_profile_raw). A failure fails the burst with the reason. Not in Astrophotography.
+    bool  ssr_merge_enabled          = false;
     // Forward-Backward Check (tuning "align_fb_check", default off; this app's own, RCam has none; with the RCam
     // aligner, 6.3 or 8.4): each frame is also aligned the other way (the reference to the frame, same aligner and
     // layout). A flow tile whose shift, followed by the backward shift where it lands, does not come back within

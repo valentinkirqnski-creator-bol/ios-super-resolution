@@ -245,6 +245,7 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("robustness_gcam_enabled")) cfg.robustness_rcam_enabled = bv("robustness_gcam_enabled");
     if (has("rcam_rejection")) cfg.rcam_rejection_enabled = bv("rcam_rejection");
     if (has("rob_cnn")) cfg.rob_cnn_enabled = bv("rob_cnn");
+    if (has("ssr_merge")) cfg.ssr_merge_enabled = bv("ssr_merge");
     if (has("align_fb_check")) cfg.align_fb_check_enabled = bv("align_fb_check");
     if (has("rcam_biquadratic")) cfg.rcam_biquadratic_enabled = bv("rcam_biquadratic");
     if (has("align_fb_tolerance")) cfg.align_fb_tolerance = fv("align_fb_tolerance");
