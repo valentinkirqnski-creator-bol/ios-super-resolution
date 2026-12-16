@@ -303,6 +303,7 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("rcam63_rob_cpu")) cfg.rcam63_rob_cpu = bv("rcam63_rob_cpu");
     if (has("rcam63_align")) cfg.rcam63_align_enabled = bv("rcam63_align");
     if (has("rcam84_align")) cfg.rcam84_align_enabled = bv("rcam84_align");
+    if (has("rcam84_lookup_fix")) cfg.rcam84_lookup_fix = bv("rcam84_lookup_fix");
     if (has("rcam84_merge")) cfg.rcam84_merge_enabled = bv("rcam84_merge");
     for (int i = 0; i < RobValues::kCount; ++i) {   // Robustness Values: "rcam63_rob_<name>" / "rcam84_rob_<name>"
         const std::string k63 = std::string("rcam63_rob_") + RobValues::name(i);

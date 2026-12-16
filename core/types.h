@@ -1986,6 +1986,13 @@ struct Config {
     // second median; 8.4's merge tile layout and flow_scale_offset. Same tile choice (rcam63_align_tile / SNR rule). Off =
     // RCam 6.3's aligner + 8.4's grid jitter as before. CPU, as RCam (Halide).
     bool  rcam84_align_enabled       = true;
+    // "Fix 8.4 Flow Lookup" (tuning "rcam84_lookup_fix"): RCam 8.4's rejection / merge read the 8.4 flow texture through
+    // flow_scale_offset = (grid jitter / GW, GH) only, while its aligner measured tile t over a window centred on
+    // 8 t + layout.ox + 7.5 - jitter (12 MP: layout (-12, -16)); every pixel then takes the vector of a tile 8 / 12 grey px
+    // up-left (tile-border artifacts, extra misalignment under rotation). On: the lookup adds the layout origin and half
+    // window, so each pixel reads the tile whose window is centred on it (default). Off = RCam 8.4 exactly. Used by the 8.4
+    // alignment in this app's merge (rob63s::align_frame) and by RCam 8.4 MFSR (mfm84::EngineOptions::flow_lookup_centred).
+    bool  rcam84_lookup_fix          = true;
     // RCam 8.4 merge (tuning "rcam84_merge", default on; needs rob84s_enabled): RCam 8.4.167 MFM's own guide-pass
     // structure tensor + kernel covariance, merge pass, accumulated mask and normalise (rob84s.h) replace this app's
     // kernels and merge; bit-identical to the 8.4 replica on the same frames and flow. Off = the app's merge.

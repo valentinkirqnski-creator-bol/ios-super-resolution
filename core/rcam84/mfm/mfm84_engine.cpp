@@ -640,6 +640,13 @@ bool run_mfm84(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         fso[1] = (float)GH / (L_ * (float)th);
         fso[2] = (float)s.jx[(size_t)k] * (1.0f / (float)GW);
         fso[3] = (float)s.jy[(size_t)k] * (1.0f / (float)GH);
+        if (opt.flow_lookup_centred) {   // EngineOptions::flow_lookup_centred: index = floor((x + 0.5 + jx + shift) / S)
+            const int S = s.flow_stride, tl = std::min(2 * S, s.align_tile), sh = (s.align_tile - tl) / 2;
+            const float shx = (float)(-s.layout.ox - sh) - 0.5f * (float)(tl - S);
+            const float shy = (float)(-s.layout.oy - sh) - 0.5f * (float)(tl - S);
+            fso[2] = ((float)s.jx[(size_t)k] + shx) / ((float)S * (float)tw);
+            fso[3] = ((float)s.jy[(size_t)k] + shy) / ((float)S * (float)th);
+        }
     };
     // the pre-alignment model of frame k as the kernels' per-pixel displacement in texture units (u = (q + 0.5) / GW):
     // d_u = (m0 - 1) u + m1 (GH / GW) v + (m2 - 0.5 (m0 - 1) - 0.5 m1) / GW, d_v likewise; false = RCam's exact path

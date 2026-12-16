@@ -1048,7 +1048,7 @@ struct CameraView: View {
     /// Settings > Robustness > RCam 8.4 MFSR: the toggle, the library import and (when on) its tuning.
     @ViewBuilder private func mfsr84Rows() -> some View {
         Toggle("RCam 8.4 MFSR (2x DNG)", isOn: $cam.tuningParams.mfsr84)
-        Text("Off by default. The whole burst goes through the RCam 8.4 MFM engine instead of this app's alignment, robustness and merge: its own frame selection (base frame and order), tile alignment, noise-aware robustness, steerable-kernel merge and resolve, the same code as the PC reference build (bit-identical DNG there). Always a 2x DNG: the full frame on the doubled grid (12 MP in, 48 MP out), from the first 8 frames. Save Robustness Mask saves its accumulated mask (white = every frame merged). Needs the RCam 8.4 library below and the DNG noise profile. Not in Astrophotography.")
+        Text("Off by default. The whole burst goes through the RCam 8.4 MFM engine instead of this app's alignment, robustness and merge: its own frame selection (base frame and order), tile alignment, noise-aware robustness, steerable-kernel merge and resolve, the same code as the PC reference build (bit-identical DNG there with Fix 8.4 Flow Lookup off). Always a 2x DNG: the full frame on the doubled grid (12 MP in, 48 MP out), from the first 8 frames. Save Robustness Mask saves its accumulated mask (white = every frame merged). Fix 8.4 Flow Lookup (above) applies here too: switch it off for RCam's exact output. Needs the RCam 8.4 library below and the DNG noise profile. Not in Astrophotography.")
             .font(.footnote).foregroundColor(.secondary)
         if cam.tuningParams.mfsr84 {
             Button("Import RCam 8.4 library\u{2026}") { showMfsr84LibImporter = true }
@@ -1085,10 +1085,13 @@ struct CameraView: View {
     /// The 15 robustness values and the two merge-kernel overrides of RCam 8.4 MFSR (TuningParams.mfsr84_rob in
     /// mfsr84RobNames order). Defaults = RCam 8.4's own, sent as "RCam's value" (the exact path).
     @ViewBuilder private func mfsr84ValueRows() -> some View {
-        let exact = cam.tuningParams.mfsr84IsDefault && cam.tuningParams.rcam_rejection
-        Text(exact ? "Exact (RCam 8.4 defaults)" : "Modified (not RCam-exact)")
+        let values = cam.tuningParams.mfsr84IsDefault && cam.tuningParams.rcam_rejection
+        let exact = values && !cam.tuningParams.rcam84_lookup_fix
+        Text(exact ? "Exact (RCam 8.4 defaults)"
+             : values ? "RCam 8.4 values, flow lookup fixed (Fix 8.4 Flow Lookup off = exact)"
+             : "Modified (not RCam-exact)")
             .font(.footnote)
-            .foregroundColor(exact ? .secondary : .orange)
+            .foregroundColor(exact || values ? .secondary : .orange)
         ForEach(0..<Self.mfsr84ValueInfo.count, id: \.self) { i in
             let info = Self.mfsr84ValueInfo[i]
             ispRow(info.title, robValue($cam.tuningParams.mfsr84_rob, i), info.range, info.fmt)
@@ -1525,6 +1528,9 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("CNN Robustness", isOn: $cam.tuningParams.rob_cnn)
                     Text("Off by default. Experimental. A small learned network looks at each 3 x 3 neighbourhood of the reference and of every aligned frame, removes the expected noise, and decides how much of the frame to merge there. Its weight replaces the 6.3 / 8.4 robustness mask (8.4: averaged to its coarser grid); alignment and merge stay the same, and Save Robustness Mask saves the network's mask. It catches small misalignments better but also rejects some clean edges. Needs Robustness on. Not in Astrophotography.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Fix 8.4 Flow Lookup", isOn: $cam.tuningParams.rcam84_lookup_fix)
+                    Text("On by default. The 8.4 aligner measures each tile's motion over a 16 px window, but RCam 8.4's rejection and merge look the motion up one tile to the left and one and a half tiles up from where it was measured (its lookup leaves out the tile grid's own offset). Where motion changes across the picture (hand rotation, parallax, moving subjects) every pixel then gets the wrong tile's motion: extra misalignment that grows with rotation, and steps at tile borders. On = each pixel reads the tile whose window is centred on it. Off = RCam 8.4 exactly. Also used by RCam 8.4 MFSR.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Forward-Backward Check", isOn: $cam.tuningParams.align_fb_check)
                     if cam.tuningParams.align_fb_check {

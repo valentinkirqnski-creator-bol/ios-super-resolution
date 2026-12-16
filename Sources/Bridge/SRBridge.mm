@@ -782,6 +782,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam63_align"]) cfg.rcam63_align_enabled = tuning[@"rcam63_align"].boolValue;
     // ... with RCam 8.4's aligner in place of 6.3's (core/rcam84/align; Config default on, not in Settings)
     if (tuning[@"rcam84_align"]) cfg.rcam84_align_enabled = tuning[@"rcam84_align"].boolValue;
+    // Fix 8.4 Flow Lookup (Settings > Robustness; Config::rcam84_lookup_fix, default on)
+    if (tuning[@"rcam84_lookup_fix"]) cfg.rcam84_lookup_fix = tuning[@"rcam84_lookup_fix"].boolValue;
     if (tuning[@"rcam84_merge"]) cfg.rcam84_merge_enabled = tuning[@"rcam84_merge"].boolValue;
     // Robustness Values (Settings > Robustness): "rcam63_rob_<name>" / "rcam84_rob_<name>" (hhsr::RobValues)
     for (int i = 0; i < hhsr::RobValues::kCount; ++i) {

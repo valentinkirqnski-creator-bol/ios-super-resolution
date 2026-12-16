@@ -175,6 +175,10 @@ struct TuningParams: Equatable, Codable {
     /// Forward-Backward Check (Config::align_fb_check_enabled, this app's own): each frame is also aligned the other way;
     /// a flow tile whose shift does not come back to its start within align_fb_tolerance raw px gets no shift. Default off.
     var align_fb_check: Bool = false
+    /// Fix 8.4 Flow Lookup (Config::rcam84_lookup_fix, default on): the rejection and merge read each pixel's motion from
+    /// the 8.4 tile whose window is centred on it (RCam 8.4 itself reads the tile 8 / 12 grey px up-left). Off = RCam 8.4
+    /// exactly. Applies to the 8.4 alignment of the RCam robustness path and to RCam 8.4 MFSR.
+    var rcam84_lookup_fix: Bool = true
     var align_fb_tolerance: Float = 1.0
     /// Biquadratic Sampling (Config::rcam_biquadratic_enabled): the 6.3 and 8.4 robustness samples the reference and the
     /// aligned frame with the 3 x 3 Dodgson biquadratic of |texel| instead of the 4 x 4 bicubic. Default off.
@@ -421,6 +425,7 @@ struct TuningParams: Equatable, Codable {
         case mfsr84, mfsr84_rob, mfsr84_k_detail_override, mfsr84_k_detail, mfsr84_k_denoise_override, mfsr84_k_denoise
         case mfsr84_resolve, mfsr84_save_reference
         case align_fb_check, align_fb_tolerance
+        case rcam84_lookup_fix
         case rcam_biquadratic
         case rcam63_rob, rcam84_rob
         case rcam_rob_exact, save_debug_data
@@ -505,6 +510,7 @@ struct TuningParams: Equatable, Codable {
         mfsr84_resolve = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_resolve) ?? mfsr84_resolve
         mfsr84_save_reference = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_save_reference) ?? mfsr84_save_reference
         align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
+        rcam84_lookup_fix = try c.decodeIfPresent(Bool.self, forKey: .rcam84_lookup_fix) ?? rcam84_lookup_fix
         align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
         rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
         if let v = try c.decodeIfPresent([Float].self, forKey: .rcam63_rob), v.count == TuningParams.robValueNames.count {
@@ -3218,6 +3224,7 @@ final class CameraModel: NSObject, ObservableObject {
             "ssr_grid_offset": NSNumber(value: tuningParams.ssr_grid_offset),
             "mfsr84": NSNumber(value: tuningParams.mfsr84),
             "align_fb_check": NSNumber(value: tuningParams.align_fb_check),
+            "rcam84_lookup_fix": NSNumber(value: tuningParams.rcam84_lookup_fix),
             "align_fb_tolerance": NSNumber(value: tuningParams.align_fb_tolerance),
             "rcam_biquadratic": NSNumber(value: tuningParams.rcam_biquadratic),
             "rcam_rob_exact": NSNumber(value: tuningParams.rcam_rob_exact),

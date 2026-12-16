@@ -1232,7 +1232,19 @@ bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField 
         // offset from 8.4's tables on its 8 gray px flow grid, then ConvertAlignment; flow_scale_offset.zw = offset / GW, GH
         int jx = 0, jy = 0;
         hhsr::rcam84a::grid_offset(jitter_index, 8, jx, jy);
-        const float fso[4] = {s.fso63[0], s.fso63[1], (float)jx * (1.0f / (float)s.GW), (float)jy * (1.0f / (float)s.GH)};
+        float fso[4] = {s.fso63[0], s.fso63[1], (float)jx * (1.0f / (float)s.GW), (float)jy * (1.0f / (float)s.GH)};
+        float fso_b[4] = {s.fso63[0], s.fso63[1], s.fso63[2], s.fso63[3]};   // the backward texture (no grid offset)
+        if (cfg.rcam84_lookup_fix) {
+            // Config::rcam84_lookup_fix: texel = floor((g + 0.5 + j + shift) / 8), shift = -layout origin - window inset -
+            // (window - stride) / 2, so each grey pixel reads the tile whose final 8.4 window is centred on it
+            const int S = 8, tl = std::min(2 * S, s.a63_tile), sh = (s.a63_tile - tl) / 2;
+            const float shx = (float)(-s.L84.ox - sh) - 0.5f * (float)(tl - S);
+            const float shy = (float)(-s.L84.oy - sh) - 0.5f * (float)(tl - S);
+            fso[2] = ((float)jx + shx) / ((float)S * (float)s.L84.tw);
+            fso[3] = ((float)jy + shy) / ((float)S * (float)s.L84.th);
+            fso_b[2] = shx / ((float)S * (float)s.L84.tw);
+            fso_b[3] = shy / ((float)S * (float)s.L84.th);
+        }
         hhsr::rcam84a::Sensor cs;
         cs.px = px; cs.w = s.W; cs.h = s.H;
         std::vector<uint16_t> tex;
@@ -1256,7 +1268,7 @@ bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField 
             if (!back || !back->align(rs, xk / x0, 0, 0, btex, &bw) || btex.size() != tex.size())
                 return fail("forward-backward check: " + (bw.empty() ? std::string("backward alignment") : bw));
             float med = 0.0f;
-            const size_t z = fb_check_texture(tex, fso, btex, s.fso63, tw, th, s.GW, s.GH, s.fb_tol, &med);
+            const size_t z = fb_check_texture(tex, fso, btex, fso_b, tw, th, s.GW, s.GH, s.fb_tol, &med);
             std::fprintf(stderr, "[rob63s] forward-backward check (8.4 aligner): %zu of %d tiles no shift (tolerance %.3g raw px, "
                          "median round trip %.3f raw px)\n", z, tw * th, (double)s.fb_tol, (double)med);
         }

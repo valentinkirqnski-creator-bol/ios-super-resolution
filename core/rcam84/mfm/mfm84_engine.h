@@ -112,6 +112,12 @@ struct EngineOptions {
     // without the resolve (resolve84_rows_passthrough): the merged colour everywhere, with only RCam's final gain, black
     // and white level, rounding and CFA-phase offset (no demosaic blend, no green-imbalance step).
     bool resolve = true;
+    // APP (not RCam): the rejection / merge flow lookup on the aligner's centred tile layout. RCam's flow_scale_offset
+    // carries only the frame's grid jitter (jx / GW), so pixel x reads tile floor((x + 0.5) / S + jx / S) while the
+    // aligner measured tile t over the window centred at S t + layout.ox + sh + (tl - 1) / 2 - jx: every pixel takes the
+    // vector of a tile (-layout.ox - sh - (tl - S) / 2) grey px up-left (8 / 12 for 12 MP). true = the tile whose window
+    // is centred on the pixel. (Engine default false = RCam exactly; the app sets it from Config::rcam84_lookup_fix.)
+    bool flow_lookup_centred = false;
     bool keep_frames = false;      // true: the frames' pixels are copied to the device, not moved (a second run)
     // Alignment-corruption hook ("Robustness stress test"): called for every alternate frame k (merge order, k >= 1)
     // after RCam's alignment (rcam84::align_frame) and before ConvertAlignment's median / uv scaling / fp16
