@@ -45,6 +45,7 @@
 #include "../parallel.h"
 #include "../rob63s_fetch_shared.h"
 #include "../rob84s/rob84s.h"
+#include "../rob_cnn/rob_cnn.h"
 
 namespace rob63s {
 
@@ -348,6 +349,9 @@ struct Shot {
     // Config::rob84s_enabled: the 8.4 robustness grades the frames (on the flow texture built here); this shot
     // keeps the 6.3 aligner and the merge's fetch / texel tables
     std::shared_ptr<rob84s::Shot> s84;
+    // Config::rob_cnn_enabled: CNN Robustness (core/rob_cnn) -- the reference's guide on the network's device; its
+    // weight replaces the 6.3 / 8.4 mask of every frame (frame_weight)
+    std::shared_ptr<robcnn::Ctx> cnn;
     // Config::rcam_hf_reject_enabled: the reference's high-frequency artifact map (hhsr::hf_artifact_map, GW x GH, 0 / 1;
     // empty = off) and the guide pixels' texture coordinates the rejection pass uses (tc_table), for apply_hf_reject
     std::vector<uint8_t> hf;
@@ -568,6 +572,14 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     mfm63::ShotParams shp{};
     for (int c = 0; c < 4; ++c) shp.wb[c] = s.wb[c];
     PS.lap("rob63s:shot:sensor-values");
+    // CNN Robustness (Config::rob_cnn_enabled; not with Robustness off, which keeps every pixel): the reference's guide
+    if (cfg.rob_cnn_enabled && cfg.rcam_rejection_enabled) {
+        std::string cw;
+        s.cnn = robcnn::begin_shot(base.px.data(), s.W, s.H, s.site, s.black_site, (float)s.white, s.wb, s.noise_s,
+                                   s.noise_o, &cw);
+        if (!s.cnn) return fail("CNN Robustness: " + cw);
+        PS.lap("rob63s:shot:cnn-reference");
+    }
     // ---- mean signal level, SNR, force_reference_color_rgb (cpu/shot.cpp)
     {
         const int rect[4] = {0, s.W, 0, s.H};
@@ -829,6 +841,45 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     return sp;
 }
 
+// CNN Robustness: the displacement the merge applies at every raw pixel of the 1x grid (merge.cpp accumulate_comp:
+// RCam's flow texture through the frame's flow_scale_offset, else this app's tile of the pixel / dense / affine flow),
+// averaged over each CFA quad -> fx / fy at guide resolution (raw px). The network was trained on exactly this.
+static void cnn_guide_flow(const FlowField &flow, const Config &cfg, int W, int H, int tile_size, std::vector<float> &fx,
+                           std::vector<float> &fy) {
+    const int GW = W / 2, GH = H / 2;
+    fx.assign((size_t)GW * GH, 0.0f);
+    fy.assign((size_t)GW * GH, 0.0f);
+    const bool gtex = flow.rcam_tex && flow.rcam_tw == flow.nx && flow.rcam_th == flow.ny;
+    std::vector<int> colx((size_t)W), rowy((size_t)H);
+    for (int x = 0; x < W; ++x)
+        colx[(size_t)x] = gtex ? rcam_texel(x, W, flow.rcam_fso[0], flow.rcam_fso[2], flow.nx)
+                               : hhsr::offset_tile((float)x + 0.5f, flow.tile_off_x, tile_size, flow.nx);
+    for (int y = 0; y < H; ++y)
+        rowy[(size_t)y] = gtex ? rcam_texel(y, H, flow.rcam_fso[1], flow.rcam_fso[3], flow.ny)
+                               : hhsr::offset_tile((float)y + 0.5f, flow.tile_off_y, tile_size, flow.ny);
+    const bool dense = flow.has_dense(), affine = !dense && cfg.affine_flow_enabled && flow.has_affine();
+    hhsr::parallel_rows(GH, 0, [&](int gy) {
+        for (int gx = 0; gx < GW; ++gx) {
+            float sx = 0.0f, sy = 0.0f;
+            for (int a = 0; a < 2; ++a)
+                for (int b = 0; b < 2; ++b) {
+                    const int y = 2 * gy + a, x = 2 * gx + b;
+                    float vx, vy;
+                    if (dense) flow.sample_dense((float)y, (float)x, vx, vy);
+                    else if (affine) flow.sample_affine((float)y, (float)x, tile_size, vx, vy);
+                    else {
+                        vx = flow.dx(rowy[(size_t)y], colx[(size_t)x]);
+                        vy = flow.dy(rowy[(size_t)y], colx[(size_t)x]);
+                    }
+                    sx += vx;
+                    sy += vy;
+                }
+            fx[(size_t)gy * GW + gx] = 0.25f * sx;
+            fy[(size_t)gy * GW + gx] = 0.25f * sy;
+        }
+    });
+}
+
 Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int tile_size, const Config &cfg) {
     Shot &s = const_cast<Shot &>(cs);   // device buffers are reused frame by frame (under s.mu)
     auto fail = [&](const std::string &w) {
@@ -853,6 +904,26 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     PS.lap("rob63s:frame:sensor-values+upload");
     float x0 = 1.0f, xk = 1.0f;
     exposure_pair(s, comp, x0, xk);
+    // CNN Robustness (Config::rob_cnn_enabled): this frame's weight from the network, written over the 6.3 / 8.4 mask
+    // below (where Robustness off writes 255)
+    std::vector<float> cnn_mask;
+    if (s.cnn) {
+        std::vector<uint16_t> dnk;
+        const uint16_t *pk = nullptr;
+        if (!s.s84) pk = (const uint16_t *)s.rawk.cpu;   // (the 6.3 path uploaded this frame's sensor values above)
+        else {
+            if (!sensor_values(comp, cfg, dnk)) return fail("no sensor values for the frame");
+            pk = dnk.data();
+        }
+        std::vector<float> fx, fy;
+        cnn_guide_flow(flow, cfg, s.W, s.H, tile_size, fx, fy);
+        std::string cw;
+        if (!robcnn::frame_mask(*s.cnn, pk, xk > 0.0f ? x0 / xk : 1.0f, fx.data(), fy.data(), cnn_mask, &cw))
+            return fail("CNN Robustness: " + cw);
+        std::fprintf(stderr, "[rob_cnn] frame: inputs %.0f ms, network (%s) %.0f ms\n", s.cnn->ms_guides,
+                     s.cnn->gpu->name(), s.cnn->ms_net);
+        PS.lap("rob63s:frame:cnn");
+    }
     // ---- flow texture: RCam 6.3's ConvertAlignment format (core/rcam63_align.cpp to_flow_texture) on THIS app's tile
     // flow, one texel per tile of the FlowField (tw x th = nx x ny), as the merge reads it (no further median):
     //   x / y = the tile's vector in texture units: gray px (raw / 2) x (1 / gray width), as RCam scales its gray-px
@@ -928,8 +999,12 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
                     apply_hf_reject(rej, gw, gh, s.hf, s.hf_tcx, s.hf_tcy, (const uint16_t *)s.flow.cpu, tw, th, fso84,
                                     s.hf_motion);
             };
+        // CNN Robustness: the network's weight replaces the 8.4 dilated mask (QW x QH = guide / 2: the 2 x 2 mean)
+        std::function<void(uint8_t *, int, int)> cnn84;
+        if (!cnn_mask.empty())
+            cnn84 = [&](uint8_t *dil, int qw, int qh) { robcnn::write_u8(cnn_mask, s.GW, s.GH, dil, qw, qh); };
         Image q = rob84s::frame_weight(comp, *s.s84, (const uint16_t *)s.flow.cpu, tw, th, fso84, cfg, &w84,
-                                       hf84 ? &hf84 : nullptr);
+                                       hf84 ? &hf84 : nullptr, cnn84 ? &cnn84 : nullptr);
         if (q.h <= 0) return fail(w84);
         set_error("");
         PS.lap("rob63s:frame:rob84s");
@@ -980,6 +1055,8 @@ Image frame_weight(const Image &comp, const Shot &cs, const FlowField &flow, int
     D.commit();
     if (!D.wait(&w)) return fail("GPU: " + w);
     PS.lap("rob63s:frame:guide+reject+dilate(gpu)");
+    if (!cnn_mask.empty() && !robcnn::write_u8(cnn_mask, s.GW, s.GH, (uint8_t *)s.dil.cpu, s.GW, s.GH))
+        return fail("CNN Robustness: mask size");   // CNN Robustness (Config::rob_cnn_enabled): its weight, 1:1
     if (!cfg.rcam_rejection_enabled)   // Robustness off (Config::rcam_rejection_enabled): every pixel at full weight
         std::memset(s.dil.cpu, 255, (size_t)s.GW * s.GH);
     if (!s.dump_dir.empty()) {   // verification: this frame's flow texture, masks

@@ -1380,6 +1380,9 @@ struct CameraView: View {
                     Toggle("Robustness", isOn: $cam.tuningParams.rcam_rejection)
                     Text("On by default. Off = nothing is rejected: every frame is merged at full weight everywhere, with the same alignment and merge. Moving subjects and badly aligned areas then ghost or double, which shows what the robustness was removing. Astrophotography always keeps it on.")
                         .font(.footnote).foregroundColor(.secondary)
+                    Toggle("CNN Robustness", isOn: $cam.tuningParams.rob_cnn)
+                    Text("Off by default. Experimental. A small learned network looks at each 3 x 3 neighbourhood of the reference and of every aligned frame, removes the expected noise, and decides how much of the frame to merge there. Its weight replaces the 6.3 / 8.4 robustness mask (8.4: averaged to its coarser grid); alignment and merge stay the same, and Save Robustness Mask saves the network's mask. It catches small misalignments better but also rejects some clean edges. Needs Robustness on. Not in Astrophotography.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Forward-Backward Check", isOn: $cam.tuningParams.align_fb_check)
                     if cam.tuningParams.align_fb_check {
                         ispRow("Tolerance (raw px)", $cam.tuningParams.align_fb_tolerance, 0.25...4.0)

@@ -744,6 +744,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam_hf_reject"]) cfg.rcam_hf_reject_enabled = tuning[@"rcam_hf_reject"].boolValue;
     // Robustness off = every frame at full weight (same alignment and merge)
     if (tuning[@"rcam_rejection"]) cfg.rcam_rejection_enabled = tuning[@"rcam_rejection"].boolValue;
+    // CNN Robustness: the learned network's weight in place of the 6.3 / 8.4 mask (core/rob_cnn)
+    if (tuning[@"rob_cnn"]) cfg.rob_cnn_enabled = tuning[@"rob_cnn"].boolValue;
     // Forward-Backward Check: flow tiles that do not come back to their start get no shift
     if (tuning[@"align_fb_check"]) cfg.align_fb_check_enabled = tuning[@"align_fb_check"].boolValue;
     if (tuning[@"align_fb_tolerance"]) cfg.align_fb_tolerance = tuning[@"align_fb_tolerance"].floatValue;
@@ -2177,6 +2179,8 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.rcam_hf_reject_enabled = false;
     // and always rejects (Robustness on)
     cfg.rcam_rejection_enabled = true;
+    // with its own robustness (no CNN Robustness)
+    cfg.rob_cnn_enabled = false;
     // and no forward-backward check (hundreds of frames: it would double the alignment time)
     cfg.align_fb_check_enabled = false;
     // and the bicubic sampling

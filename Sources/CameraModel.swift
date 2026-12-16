@@ -129,6 +129,10 @@ struct TuningParams: Equatable, Codable {
     /// Robustness (Config::rcam_rejection_enabled): off = every frame is merged at full weight everywhere (the 6.3 / 8.4
     /// masks are replaced by 1 before the merge reads them); same alignment and merge. Default on. Not in Astrophotography.
     var rcam_rejection: Bool = true
+    /// CNN Robustness (Config::rob_cnn_enabled): a small learned network grades every comparison frame per pixel and its
+    /// weight replaces the 6.3 / 8.4 robustness mask (core/rob_cnn); same alignment and merge. Default off. Ignored with
+    /// Robustness off; not in Astrophotography.
+    var rob_cnn: Bool = false
     /// Forward-Backward Check (Config::align_fb_check_enabled, this app's own): each frame is also aligned the other way;
     /// a flow tile whose shift does not come back to its start within align_fb_tolerance raw px gets no shift. Default off.
     var align_fb_check: Bool = false
@@ -372,6 +376,7 @@ struct TuningParams: Equatable, Codable {
         case rcam84_robustness, rcam84_merge
         case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
         case rcam_rejection
+        case rob_cnn
         case align_fb_check, align_fb_tolerance
         case rcam_biquadratic
         case rcam63_rob, rcam84_rob
@@ -440,6 +445,7 @@ struct TuningParams: Equatable, Codable {
         rcam_hf_loss_threshold = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_loss_threshold) ?? rcam_hf_loss_threshold
         rcam_hf_texture_snr = try c.decodeIfPresent(Float.self, forKey: .rcam_hf_texture_snr) ?? rcam_hf_texture_snr
         rcam_rejection = try c.decodeIfPresent(Bool.self, forKey: .rcam_rejection) ?? rcam_rejection
+        rob_cnn = try c.decodeIfPresent(Bool.self, forKey: .rob_cnn) ?? rob_cnn
         align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
         align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
         rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
@@ -3149,6 +3155,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam_hf_loss_threshold": NSNumber(value: tuningParams.rcam_hf_loss_threshold),
             "rcam_hf_texture_snr": NSNumber(value: tuningParams.rcam_hf_texture_snr),
             "rcam_rejection": NSNumber(value: tuningParams.rcam_rejection),
+            "rob_cnn": NSNumber(value: tuningParams.rob_cnn),
             "align_fb_check": NSNumber(value: tuningParams.align_fb_check),
             "align_fb_tolerance": NSNumber(value: tuningParams.align_fb_tolerance),
             "rcam_biquadratic": NSNumber(value: tuningParams.rcam_biquadratic),

@@ -33,10 +33,12 @@ std::shared_ptr<Shot> init_shot(const hhsr::Image &ref_raw, const hhsr::Config &
 // Per comparison frame: the dilated weight, QH x QW (= raw / 4), values code / 255. tex = the flow texture the rejection
 // reads (tw x th RGBA16F bits), fso = its flow_scale_offset. Empty image (+ why) on failure. pre_dilate (optional):
 // called on the finished rejection (R8 codes of 1 - weight, GW x GH) before the dilate reads it
-// (Config::rcam_hf_reject_enabled).
+// (Config::rcam_hf_reject_enabled). post_dilate (optional): called on the finished dilated mask (R8 codes of the
+// weight, QW x QH) before the 8.4 merge reads it (CNN Robustness: Config::rob_cnn_enabled replaces it).
 hhsr::Image frame_weight(const hhsr::Image &comp_raw, const Shot &shot, const uint16_t *tex, int tw, int th,
                          const float fso[4], const hhsr::Config &cfg, std::string *why = nullptr,
-                         const std::function<void(uint8_t *, int, int)> *pre_dilate = nullptr);
+                         const std::function<void(uint8_t *, int, int)> *pre_dilate = nullptr,
+                         const std::function<void(uint8_t *, int, int)> *post_dilate = nullptr);
 
 // the quarter-resolution mask size
 int mask_w(const Shot &shot);

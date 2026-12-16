@@ -1992,6 +1992,11 @@ struct Config {
     // RCam robustness masks (6.3 and 8.4) are replaced by 255 after they are computed, before the merge reads them;
     // same alignment and merge. Astrophotography always keeps it on.
     bool  rcam_rejection_enabled     = true;
+    // CNN Robustness (tuning "rob_cnn", default off; core/rob_cnn): a small learned network grades each comparison frame
+    // per guide pixel from the reference's and the frame's guides at the merge's displacement, after removing the
+    // expected noise, and its weight replaces the 6.3 / 8.4 robustness mask (written where Robustness off writes 255;
+    // the 8.4 mask gets its 2 x 2 mean). Same alignment and merge. Ignored with Robustness off; astro keeps it off.
+    bool  rob_cnn_enabled            = false;
     // Forward-Backward Check (tuning "align_fb_check", default off; this app's own, RCam has none; with the RCam
     // aligner, 6.3 or 8.4): each frame is also aligned the other way (the reference to the frame, same aligner and
     // layout). A flow tile whose shift, followed by the backward shift where it lands, does not come back within

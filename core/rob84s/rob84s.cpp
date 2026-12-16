@@ -805,7 +805,8 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
 }
 
 Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int tw, int th, const float fso[4],
-                   const Config &cfg, std::string *why, const std::function<void(uint8_t *, int, int)> *pre_dilate) {
+                   const Config &cfg, std::string *why, const std::function<void(uint8_t *, int, int)> *pre_dilate,
+                   const std::function<void(uint8_t *, int, int)> *post_dilate) {
     Shot &s = const_cast<Shot &>(cs);   // device buffers are reused frame by frame (under s.mu)
     auto fail = [&](const std::string &w) {
         if (why) *why = "8.4 robustness: " + w;
@@ -867,6 +868,11 @@ Image frame_weight(const Image &comp, const Shot &cs, const uint16_t *tex, int t
         (*pre_dilate)((uint8_t *)s.rej.cpu, s.GW, s.GH);
     }
     D.dilate(DP, s.alu, s.rej, s.tqx, s.tqy, s.dil);
+    if (post_dilate && *post_dilate && cfg.rcam_rejection_enabled) {   // the caller's mask in place of the dilated one
+        D.commit();                                                    // (CNN Robustness), before the 8.4 merge reads it
+        if (!D.wait(&w)) return fail("GPU: " + w);
+        (*post_dilate)((uint8_t *)s.dil.cpu, s.QW, s.QH);
+    }
     if (!cfg.rcam_rejection_enabled) {   // Robustness off (Config::rcam_rejection_enabled): every pixel at full weight,
         D.commit();                      // before the 8.4 merge's accumulated mask and merge pass read it
         if (!D.wait(&w)) return fail("GPU: " + w);

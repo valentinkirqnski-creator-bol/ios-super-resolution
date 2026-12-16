@@ -110,6 +110,13 @@ targets:
         includes:
           - "rob84s.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # CNN Robustness (Config::rob_cnn_enabled, Settings toggle, default off): the learned network's weight in place of
+      # the 6.3 / 8.4 mask. rob_cnn.cpp builds its inputs on the CPU; rob_cnn_metal.mm runs the network (rob_cnn_net.inc,
+      # the text the PC compiles as C++) compiled at run time. The weights are compiled in (rob_cnn_weights.h).
+      - path: core/rob_cnn
+        includes:
+          - "rob_cnn.cpp"
+          - "rob_cnn_metal.mm"
       - path: core/rcam84/mfm
         includes:
           - "cpu/unblocker84.cpp"
