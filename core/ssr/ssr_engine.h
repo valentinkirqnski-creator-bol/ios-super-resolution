@@ -56,6 +56,10 @@ struct Input {
     // 8 px flow-grid step), and its rejection and fusion read that frame's flow through the same shift, so the steps a
     // tile's single motion vector leaves at tile borders fall in a different place in every frame.
     bool grid_offset = false;
+    // Merge-kernel overrides (this app's option, not in the reference; <= 0 = the reference's own per-shot value from
+    // the SNR and frame count): k_detail (= Resolved::sigma_detail, the kernel's base size) and k_denoise (its widening
+    // in flat areas). They change only the fusion kernel (precision matrices), not alignment or rejection.
+    double k_detail = -1.0, k_denoise = -1.0;
 };
 
 struct Output {
@@ -63,7 +67,8 @@ struct Output {
     int mw = 0, mh = 0;        // accumulated rejection size (guide / 2), sensor orientation
     std::vector<float> acc;    // sum of the comparison frames' dilated rejection masks (0 .. frames - 1)
     double snr = 0;
-    Resolved params;
+    Resolved params;           // the values used (overrides applied)
+    double auto_k_detail = 0, auto_k_denoise = 0;   // the reference's own per-shot values (before the overrides)
     std::string log;           // timings, sizes, device
 };
 

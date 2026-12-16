@@ -66,6 +66,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)rcam84LibraryStatus;
 /// RCam 8.4 MFSR: RCam's own per-shot k_detail and k_denoise of the last successful run (empty before any run).
 + (NSArray<NSNumber *> *)mfsr84LastKernelValues;
+/// Handheld MFSR Merge: its own per-shot k_detail and k_denoise of the last successful run (empty before any run).
++ (NSArray<NSNumber *> *)ssrLastKernelValues;
 /// Why the last requested RCam 8.4 finishing did not run (empty when it ran or was not requested).
 + (NSString *)rcam84LastFinishNote;
 

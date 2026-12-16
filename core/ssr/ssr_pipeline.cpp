@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace hhsr {
@@ -19,6 +20,10 @@ void rawlens_preview_store_sample(Image& preview, int py, int px, f32 cn0, f32 c
                                   const Config& work, int nch);
 
 namespace {
+
+std::mutex g_k_mu;
+float g_last_k[2] = {0, 0};
+bool g_last_k_ok = false;
 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -82,6 +87,8 @@ Image process_burst_ssr_to_dng(int frame_count, const RawFrameLoaderFn& loader, 
     in.frames = frame_count;
     in.scale = scale;
     in.grid_offset = work.ssr_grid_offset_enabled;
+    in.k_detail = work.ssr_k_detail > 0.f ? (double)work.ssr_k_detail : -1.0;
+    in.k_denoise = work.ssr_k_denoise > 0.f ? (double)work.ssr_k_denoise : -1.0;
     std::shared_ptr<const std::vector<uint16_t>> ref_dn = ref.dn;
     ref = Image();
     in.load = [&](int k, uint16_t* dst, std::string* e) -> bool {
@@ -163,6 +170,12 @@ Image process_burst_ssr_to_dng(int frame_count, const RawFrameLoaderFn& loader, 
         return fail(err);
     }
     if (!writer.close()) return fail("DNG close failed");
+    {
+        std::lock_guard<std::mutex> lk(g_k_mu);
+        g_last_k[0] = (float)out.auto_k_detail;
+        g_last_k[1] = (float)out.auto_k_denoise;
+        g_last_k_ok = true;
+    }
     if (work.robustness_save_mask && frame_count > 1 && out.mw > 0 && out.mh > 0) {
         Image m(out.mh, out.mw, 1);
         std::copy(out.acc.begin(), out.acc.end(), m.data.begin());
@@ -177,6 +190,14 @@ Image process_burst_ssr_to_dng(int frame_count, const RawFrameLoaderFn& loader, 
     report(log, 0.995f);
     report("Done", 1.f);
     return preview;
+}
+
+bool ssr_last_kernel_values(float k[2]) {
+    std::lock_guard<std::mutex> lk(g_k_mu);
+    if (!g_last_k_ok) return false;
+    k[0] = g_last_k[0];
+    k[1] = g_last_k[1];
+    return true;
 }
 
 }  // namespace hhsr

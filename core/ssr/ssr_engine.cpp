@@ -110,7 +110,11 @@ bool run(const Input& in, Dev& dev, const Sink& sink, const Progress& progress, 
     std::vector<float> norm(N);
     normalise(dn[0].as<uint16_t>(), mr, 0, norm.data());
     out.snr = estimate_snr(norm.data(), W, H, m.alpha, m.beta);
-    const Resolved r = resolve(out.snr, n);
+    Resolved r = resolve(out.snr, n);
+    out.auto_k_detail = r.sigma_detail;
+    out.auto_k_denoise = r.k_denoise;
+    if (in.k_detail > 0.0) r.sigma_detail = in.k_detail;     // Input::k_detail / k_denoise (the app's overrides)
+    if (in.k_denoise > 0.0) r.k_denoise = in.k_denoise;
     out.params = r;
     Plane gref = grey(norm.data(), W, H);
     Pyramid pref = build_pyramid(gref, r, true);
@@ -133,6 +137,11 @@ bool run(const Input& in, Dev& dev, const Sink& sink, const Progress& progress, 
                   "k_denoise %.4g D_th %.4g D_tr %.4g, device %s", n, W, H, flip, out.snr, r.tiles[0], r.tiles[1],
                   r.tiles[2], r.tiles[3], r.tiles[4], r.sigma_detail, r.k_denoise, r.D_th, r.D_tr, dev.name());
     logf(line);
+    if (in.k_detail > 0.0 || in.k_denoise > 0.0) {
+        std::snprintf(line, sizeof line, "SSR: kernel overrides: k_detail %.4g (own %.4g), k_denoise %.4g (own %.4g)",
+                      r.sigma_detail, out.auto_k_detail, r.k_denoise, out.auto_k_denoise);
+        logf(line);
+    }
 
     // ---- uniforms (Python doubles cast to f32, as the reference's dispatch does)
     SsrP P{};

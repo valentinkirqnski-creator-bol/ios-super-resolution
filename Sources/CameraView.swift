@@ -1022,6 +1022,29 @@ struct CameraView: View {
             .font(.footnote).foregroundColor(.secondary)
     }
 
+    /// Settings > Robustness > Handheld MFSR Merge: k_detail / k_denoise overrides (off = the merge's own per-shot values).
+    /// Turning the toggle on starts both sliders at the merge's own values of the last shot when known.
+    @ViewBuilder private func ssrKernelRows() -> some View {
+        let last = SRBridge.ssrLastKernelValues().map { $0.floatValue }
+        let toggle = Binding<Bool>(get: { cam.tuningParams.ssr_k_override }, set: { v in
+            if v && last.count >= 2 {
+                cam.tuningParams.ssr_k_detail = min(1.0, max(0.05, last[0]))
+                cam.tuningParams.ssr_k_denoise = min(8.0, max(0.5, last[1]))
+            }
+            cam.tuningParams.ssr_k_override = v
+        })
+        Toggle("Handheld MFSR k_detail / k_denoise", isOn: toggle)
+        Text("Off by default (the merge's own values, chosen per shot from its noise level and frame count: k_detail 0.33 down to 0.25, k_denoise 4.2 down to 3.0 as the shot gets cleaner). On = these two values instead. k_detail is the merge kernel's base size: larger = smoother and less noisy, smaller = sharper but noisier. k_denoise is how much the kernel widens in flat, noisy areas: higher = stronger smoothing there. Only the merge kernel changes, not alignment or rejection.")
+            .font(.footnote).foregroundColor(.secondary)
+        if cam.tuningParams.ssr_k_override {
+            ispRow("k_detail", $cam.tuningParams.ssr_k_detail, 0.05...1.0, "%.3f")
+            ispRow("k_denoise", $cam.tuningParams.ssr_k_denoise, 0.5...8.0, "%.2f")
+        }
+        Text(last.count >= 2 ? String(format: "The merge's own values in the last shot: k_detail %.3f, k_denoise %.2f", Double(last[0]), Double(last[1]))
+                             : "The merge's own values are shown here after the first shot.")
+            .font(.footnote).foregroundColor(.secondary)
+    }
+
     /// Settings > Robustness > RCam 8.4 MFSR: the toggle, the library import and (when on) its tuning.
     @ViewBuilder private func mfsr84Rows() -> some View {
         Toggle("RCam 8.4 MFSR (2x DNG)", isOn: $cam.tuningParams.mfsr84)
@@ -1532,6 +1555,9 @@ struct CameraView: View {
                         Toggle("Handheld MFSR Grid Offset", isOn: $cam.tuningParams.ssr_grid_offset)
                         Text("Off by default (= the merge exactly as published). Each comparison frame is aligned on its own tile grid, shifted by up to half a grid step (4 guide pixels), and the merge reads that frame's motion through the same shift. A tile has one motion vector, so where the motion changes across the frame (rotation, depth) its borders leave small steps; with the offset they fall in a different place in every frame and average out instead of stacking into visible lines. Same rejection and kernels.")
                             .font(.footnote).foregroundColor(.secondary)
+                    }
+                    if cam.tuningParams.ssr_merge {
+                        ssrKernelRows()
                     }
                     mfsr84Rows()
                     Toggle("Reject High-Frequency Artifacts", isOn: $cam.tuningParams.rcam_hf_reject)

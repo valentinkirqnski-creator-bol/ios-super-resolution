@@ -16,4 +16,8 @@ Image process_burst_ssr_to_dng(int frame_count, const RawFrameLoaderFn& loader, 
                                const std::string& dng_path, const ProgressFn& progress, int maxPreviewDim,
                                std::string* why);
 
+// The merge's own per-shot k_detail / k_denoise of the last successful run (before Config::ssr_k_detail / ssr_k_denoise
+// overrides; Settings shows them beside the sliders); false before any run.
+bool ssr_last_kernel_values(float k[2]);
+
 }  // namespace hhsr

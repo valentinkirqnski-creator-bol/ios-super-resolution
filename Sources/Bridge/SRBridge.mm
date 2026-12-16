@@ -27,6 +27,7 @@
 #include "core/rob84s/rob84s.h"
 #include "core/night/night_plan.h"
 #include "core/rcam84/mfsr84_pipeline.h"
+#include "core/ssr/ssr_pipeline.h"
 
 // Application Support/rcam84/libgcastartup.so (the user-imported library; defined below)
 static NSString *Rcam84LibraryPath(BOOL create_dir);
@@ -753,6 +754,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     // Handheld MFSR Merge: the whole burst through core/ssr in place of the alignment, robustness and merge
     if (tuning[@"ssr_merge"]) cfg.ssr_merge_enabled = tuning[@"ssr_merge"].boolValue;
     if (tuning[@"ssr_grid_offset"]) cfg.ssr_grid_offset_enabled = tuning[@"ssr_grid_offset"].boolValue;
+    if (tuning[@"ssr_k_detail"]) cfg.ssr_k_detail = tuning[@"ssr_k_detail"].floatValue;
+    if (tuning[@"ssr_k_denoise"]) cfg.ssr_k_denoise = tuning[@"ssr_k_denoise"].floatValue;
     // RCam 8.4 MFSR: the whole burst through the RCam 8.4 MFM engine (core/rcam84/mfsr84_pipeline.h), a 2x DNG; its
     // robustness values and merge-kernel overrides (< 0 = RCam's own) and the imported library
     if (tuning[@"mfsr84"]) cfg.mfsr84_enabled = tuning[@"mfsr84"].boolValue;
@@ -1947,6 +1950,12 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
 + (NSArray<NSNumber *> *)mfsr84LastKernelValues {
     float k[2];
     if (!mfsr84_last_kernel_values(k)) return @[];
+    return @[@(k[0]), @(k[1])];
+}
+
++ (NSArray<NSNumber *> *)ssrLastKernelValues {
+    float k[2];
+    if (!ssr_last_kernel_values(k)) return @[];
     return @[@(k[0]), @(k[1])];
 }
 

@@ -140,6 +140,10 @@ struct TuningParams: Equatable, Codable {
     /// Handheld MFSR Grid Offset (Config::ssr_grid_offset_enabled): with Handheld MFSR Merge, each comparison frame is
     /// aligned on its own shifted tile grid so tile-border steps average out. Default off (= the merge as published).
     var ssr_grid_offset: Bool = false
+    /// Handheld MFSR kernel overrides (tuning "ssr_k_detail" / "ssr_k_denoise"; off = the merge's own per-shot values, -1)
+    var ssr_k_override: Bool = false
+    var ssr_k_detail: Float = 0.29
+    var ssr_k_denoise: Float = 3.6
     /// RCam 8.4 MFSR (Config::mfsr84_enabled): the whole burst through the RCam 8.4.167 MFM engine
     /// (core/rcam84/mfsr84_pipeline.h: its frame selection, alignment, robustness, merge and resolve) in place of this
     /// app's; always a 2x DNG (first 8 frames). Needs the imported RCam 8.4 library. Default off. Not in Astrophotography.
@@ -413,6 +417,7 @@ struct TuningParams: Equatable, Codable {
         case rcam_rejection
         case rob_cnn
         case ssr_merge, ssr_grid_offset
+        case ssr_k_override, ssr_k_detail, ssr_k_denoise
         case mfsr84, mfsr84_rob, mfsr84_k_detail_override, mfsr84_k_detail, mfsr84_k_denoise_override, mfsr84_k_denoise
         case mfsr84_resolve, mfsr84_save_reference
         case align_fb_check, align_fb_tolerance
@@ -486,6 +491,9 @@ struct TuningParams: Equatable, Codable {
         rob_cnn = try c.decodeIfPresent(Bool.self, forKey: .rob_cnn) ?? rob_cnn
         ssr_merge = try c.decodeIfPresent(Bool.self, forKey: .ssr_merge) ?? ssr_merge
         ssr_grid_offset = try c.decodeIfPresent(Bool.self, forKey: .ssr_grid_offset) ?? ssr_grid_offset
+        ssr_k_override = try c.decodeIfPresent(Bool.self, forKey: .ssr_k_override) ?? ssr_k_override
+        ssr_k_detail = try c.decodeIfPresent(Float.self, forKey: .ssr_k_detail) ?? ssr_k_detail
+        ssr_k_denoise = try c.decodeIfPresent(Float.self, forKey: .ssr_k_denoise) ?? ssr_k_denoise
         mfsr84 = try c.decodeIfPresent(Bool.self, forKey: .mfsr84) ?? mfsr84
         if let v = try c.decodeIfPresent([Float].self, forKey: .mfsr84_rob), v.count == TuningParams.mfsr84RobNames.count {
             mfsr84_rob = v
@@ -3274,6 +3282,8 @@ final class CameraModel: NSObject, ObservableObject {
         d["mfsr84_k_detail"] = NSNumber(value: tuningParams.mfsr84_k_detail_override ? tuningParams.mfsr84_k_detail : Float(-1))
         d["mfsr84_k_denoise"] = NSNumber(value: tuningParams.mfsr84_k_denoise_override ? tuningParams.mfsr84_k_denoise : Float(-1))
         d["mfsr84_resolve"] = NSNumber(value: tuningParams.mfsr84_resolve)
+        d["ssr_k_detail"] = NSNumber(value: tuningParams.ssr_k_override ? tuningParams.ssr_k_detail : Float(-1))
+        d["ssr_k_denoise"] = NSNumber(value: tuningParams.ssr_k_override ? tuningParams.ssr_k_denoise : Float(-1))
         d["mfsr84_save_reference"] = NSNumber(value: tuningParams.mfsr84_save_reference)
         return d
     }

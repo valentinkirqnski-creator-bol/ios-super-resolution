@@ -2012,6 +2012,10 @@ struct Config {
     // whole guide px, up to half the 8 px flow-grid step) and the merge reads its flow through the same shift, so tile
     // border steps fall in a different place in every frame and average out (ssr::Input::grid_offset).
     bool  ssr_grid_offset_enabled    = false;
+    // Handheld MFSR kernel overrides (tuning "ssr_k_detail" / "ssr_k_denoise"; <= 0 = the merge's own per-shot value,
+    // the published behaviour): the fusion kernel's base size and its widening in flat areas (ssr::Input::k_detail)
+    float ssr_k_detail               = -1.0f;
+    float ssr_k_denoise              = -1.0f;
     // "RCam 8.4 MFSR" (tuning "mfsr84", default off; core/rcam84/mfsr84_pipeline.h): the whole burst through the
     // RCam 8.4.167 MFM engine (core/rcam84/mfm/mfm84_engine.h, the same code as the 8.4 reference program: shot-level
     // frame selection, alignment, robustness, merge and resolve), in place of this app's alignment, robustness and merge.
