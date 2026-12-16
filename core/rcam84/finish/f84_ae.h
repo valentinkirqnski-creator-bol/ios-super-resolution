@@ -1,5 +1,5 @@
 // RCam 8.4.167 finishing reproduction: everything FinishImage computes before FinishRaw, our own
-// re-implementation (clean room; Google data read from the library at run time).
+// re-implementation (clean room; RCam data read from the library at run time).
 //   * MeasureMeanSignalLevelNormalized: FrameMetadata+0x1c (the oracle harness calls it first)
 //   * GetTuning (blueline, module 17): only the values the blob / AE consume
 //   * RunAe (-> ae_runner.cc -> ComputeAeResults): AeResults

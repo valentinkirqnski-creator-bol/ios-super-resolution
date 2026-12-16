@@ -1124,8 +1124,8 @@ inline void sb_guide_pixel(sb_alu_t alu, SbGuideP P, SB_DEV const sb_u16 *raw, S
     const float s2 = m2 + (bls - m2) * blur;
     const float l1 = s1 * s1, l2 = s2 * s2;
     // RCam's transpose(R) * diag(l1, l2) * R as the GPU compiler evaluates it (found by scratchpad/mfm63_fast,
-    // tools/diag_guide.py + fit_rr.py; with it the covariance codes, accumulators and image equal Google's run 100 %).
-    // The reference mfm63_repro used the unfused textbook sums here (its only residual vs Google).
+    // tools/diag_guide.py + fit_rr.py; with it the covariance codes, accumulators and image equal RCam's run 100 %).
+    // The reference mfm63_repro used the unfused textbook sums here (its only residual vs RCam).
     const float p00a = ev1[0] * l1, p00b = ev1[1] * l2;
     const float rr00 = sb_fma(p00b, ev1[1], p00a * ev1[0]);
     const float p11a = ev2[0] * l1, p11b = ev2[1] * l2;
@@ -1283,7 +1283,7 @@ inline void sb_merge_pixel(sb_alu_t alu, SbMergeP P, SB_DEV const sb_u16 *raw, S
             const float oxx = ox * ox, oyy = oy * oy;
             const float t1 = oxx * cx;
             const float t2 = sb_mad(oyy, cy, t1);
-            // cross term ((ox * oy) * cz) * 2: Google's GPU compile multiplies the first tap row (y = -1) as
+            // cross term ((ox * oy) * cz) * 2: RCam's GPU compile multiplies the first tap row (y = -1) as
             // ox * (oy * cz) (oy * cz shared by the row), the other rows as (ox * oy) * cz. Found with
             // scratchpad/g63fix/mergeoracle.py (the RCam-identical merge GLSL on this PC's GPU vs this model):
             // with it every fp16 accumulator of burst12 1x is identical after every frame.

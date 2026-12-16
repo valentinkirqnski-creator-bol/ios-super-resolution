@@ -4,7 +4,7 @@
 // the engine); memory-mapped read-only on Apple platforms (clean file-backed pages: the 99 MB library never counts as
 // dirty memory), read into memory elsewhere; the select / resolve tuning loaders read the same bytes (data(), size()).
 //
-// lib84.h - Google tuning DATA is never copied into our sources: it is read at run time from libgcastartup.so
+// lib84.h - RCam tuning DATA is never copied into our sources: it is read at run time from libgcastartup.so
 // (RCam 8.4.167, arm64, md5 f5e5c600084a1f5cbd2214ad9884e179) by virtual address (.text / .rodata file offset == vaddr).
 #pragma once
 #include <cstdint>

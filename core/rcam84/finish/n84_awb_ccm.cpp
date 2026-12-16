@@ -1,5 +1,5 @@
 // RCam 8.4.167 Low Light AWB illuminant CCM, clean-room reproduction. See n84_awb_ccm.h.
-// Built with -ffp-contract=off: Google's code here has no fused multiply-adds (checked against the emulator).
+// Built with -ffp-contract=off: RCam's code here has no fused multiply-adds (checked against the emulator).
 #include "n84_awb_ccm.h"
 
 #include <algorithm>
@@ -612,7 +612,7 @@ inline float dot_from(const float d[2], const float a[2], const float o[2]) {
 void line_matrix(const CcmLine& L, const float p[2], float out[9]) {
     const auto& E = L.entries;
     const int n = (int)E.size();
-    if (n == 0) { std::fill(out, out + 9, 0.f); return; }      // (Google: reads past an empty vector)
+    if (n == 0) { std::fill(out, out + 9, 0.f); return; }      // (RCam: reads past an empty vector)
     const float* o = E[0].pt;
     const float t = dot_from(L.d, p, o);
     int cnt = 0;

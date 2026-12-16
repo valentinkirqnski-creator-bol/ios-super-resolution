@@ -201,7 +201,7 @@ bool build_finish_raw_params(const Lib& lib, const ShotMeta& meta, FinishRawPara
     put<int32_t>(B, M, 0x110, (int32_t)lib.mov_seq({0x297433c}));            // +0x2f8 = 1
 
     // ---- StaticMetadata copy (+0x160), harness values
-    put_str(B, M, 0x160, "Google");
+    put_str(B, M, 0x160, "Google");   // the Pixel 3 make string, as the device reports it (data)
     put_str(B, M, 0x178, "Pixel 3");
     put_str(B, M, 0x190, "blueline");
     put<int32_t>(B, M, 0x1c0, 0);                                             // sensor id

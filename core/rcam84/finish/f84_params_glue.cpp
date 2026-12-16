@@ -1,5 +1,5 @@
 // PARAMS glue: the stray-light HDR-ratio factor (part of the stray-light C++) and the fillers of the
-// FRONT / BACK data-path parameter structs. Our own code; Google constants read from libgcastartup.so at run time.
+// FRONT / BACK data-path parameter structs. Our own code; RCam constants read from libgcastartup.so at run time.
 #include "f84_params.h"
 
 #include <algorithm>

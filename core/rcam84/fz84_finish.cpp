@@ -63,7 +63,7 @@ bool finish_merged_dng(const std::string &merged_dng, const std::string &base_dn
     auto fail = [&](const std::string &m) { if (why) *why = m; return false; };
     const auto t0 = std::chrono::steady_clock::now();
     out = Result();
-    if (lib_path.empty()) return fail("the Google Camera 8.4 library is not imported (Settings > Import Google Camera 8.4 library)");
+    if (lib_path.empty()) return fail("the RCam 8.4 library is not imported (Settings > Import RCam 8.4 library)");
     // ---- the merge
     std::vector<uint16_t> rgb;
     int W = 0, H = 0;

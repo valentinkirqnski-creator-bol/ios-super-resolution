@@ -1,5 +1,5 @@
 // rcam63_align.h - independent reimplementation of the burst alignment stage
-// (MFM / HDR+ "align_raw") of Google Camera 6.3.017 (librcam_jni.so, arm64).
+// (MFM / HDR+ "align_raw") of RCam 6.3.017 (librcam_jni.so, arm64).
 // VENDORED from the RCam 6.3 MFM engine (git f2b29a7 core/rcam63_align.h) for Config::rcam63_align_enabled
 // ("RCam 6.3 Alignment (exact)", core/rob63s); the .cpp runs its row loops on the app's thread pool, same results;
 // RawFrame::grid_offset_x / y adds RCam 8.4's per-frame grid jitter (0 = RCam 6.3 exactly).

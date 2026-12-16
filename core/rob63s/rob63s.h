@@ -1,8 +1,8 @@
-// rob63s.h - "RCam MFM Robustness" (Config::robustness_rcam_enabled): the per-frame weight of Google Camera
+// rob63s.h - "RCam MFM Robustness" (Config::robustness_rcam_enabled): the per-frame weight of RCam
 // 6.3.017's MFM, exactly, run on THIS app's frames and THIS app's tile flow. The per-pixel code is the RCam 6.3
 // MFM engine's (git f2b29a7, vendored into core/rcam63/mfm: gpu/sb_passes.h over the GPU model gpu/sb_gpu_model.h +
 // Resources/rcam63/mfm63_alu.bin, cpu/unblocker, cpu/noise_unb, cpu/preproc), which was verified bit-identical to
-// Google's own run (masks + image). Given the same frames and the same flow texture, the rejection and dilated masks
+// RCam's own run (masks + image). Given the same frames and the same flow texture, the rejection and dilated masks
 // are RCam 6.3's bit for bit.
 //
 // Per burst (init_shot):    the base frame's sensor values -> mean signal level, EstimateSnr (force_reference_color_rgb),

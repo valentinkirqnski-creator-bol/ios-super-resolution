@@ -130,10 +130,27 @@ targets:
           - "ssr_metal.mm"
           - "ssr_pipeline.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # RCam 8.4 MFSR (Config::mfsr84_enabled, Settings toggle, default off): the whole burst through the RCam 8.4.167 MFM
+      # engine (mfm84_engine.cpp: the 8.4 reference program's frame selection, MergeOptions, shot setup, alignment,
+      # resolve, DNG writer; the per-pixel passes on Metal through mfm84_metal.mm, exact GPU model) and its app glue
+      # core/rcam84/mfsr84_pipeline.cpp (a 2x DNG + the robustness mask). Strict FP: bit-exact needs no contraction.
       - path: core/rcam84/mfm
         includes:
           - "cpu/unblocker84.cpp"
+          - "cpu/align84.cpp"
+          - "cpu/mopt84.cpp"
+          - "cpu/png84.cpp"
+          - "cpu/rawio.cpp"
+          - "cpu/resolve84.cpp"
+          - "cpu/select84.cpp"
+          - "cpu/shot84.cpp"
+          - "mfm84_engine.cpp"
+          - "mfm84_io.cpp"
           - "mfm84_metal.mm"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      - path: core/rcam84
+        includes:
+          - "mfsr84_pipeline.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner. Bit-exactness needs IEEE float, no contraction of
       # a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).
@@ -147,7 +164,7 @@ targets:
         includes:
           - "rcam84_align.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # Night mode's shot planner (Google Camera's Low Light planner algorithm, our code and written-down tuning).
+      # Night mode's shot planner (RCam's Low Light planner algorithm, our code and written-down tuning).
       # Strict FP so it rounds like the reference it was checked against.
       - path: core/night
         includes:

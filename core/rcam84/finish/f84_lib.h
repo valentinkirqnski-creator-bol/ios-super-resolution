@@ -1,5 +1,5 @@
-// RCam 8.4.167 finishing reproduction: run-time reader of Google's library libgcastartup.so
-// (8.4.167, md5 f5e5c600084a1f5cbd2214ad9884e179). Every Google table / constant / training set used by the
+// RCam 8.4.167 finishing reproduction: run-time reader of RCam's library libgcastartup.so
+// (8.4.167, md5 f5e5c600084a1f5cbd2214ad9884e179). Every RCam table / constant / training set used by the
 // finishing reproduction is read from this file at run time by ELF virtual address; none is stored in our sources.
 // Address mapping: .rodata/.text/.data.rel.ro: file offset == vaddr; .data (vaddr >=): offset = vaddr-0x1000.
 // Pointers stored in .data.rel.ro / .data are R_AARCH64_RELATIVE relocated: use reloc_ptr() to read them.

@@ -17,6 +17,9 @@ struct CameraView: View {
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
     @State private var showGallery = false
+    // RCam 8.4 MFSR: the library import and RCam's own kernel values of the last shot
+    @State private var showMfsr84LibImporter = false
+    @State private var mfsr84LibStatus = SRBridge.rcam84LibraryStatus()
 
     var body: some View {
         GeometryReader { geo in
@@ -1019,6 +1022,116 @@ struct CameraView: View {
             .font(.footnote).foregroundColor(.secondary)
     }
 
+    /// Settings > Robustness > RCam 8.4 MFSR: the toggle, the library import and (when on) its tuning.
+    @ViewBuilder private func mfsr84Rows() -> some View {
+        Toggle("RCam 8.4 MFSR (2x DNG)", isOn: $cam.tuningParams.mfsr84)
+        Text("Off by default. The whole burst goes through the RCam 8.4 MFM engine instead of this app's alignment, robustness and merge: its own frame selection (base frame and order), tile alignment, noise-aware robustness, steerable-kernel merge and resolve, the same code as the PC reference build (bit-identical DNG there). Always a 2x DNG: the full frame on the doubled grid (12 MP in, 48 MP out), from the first 8 frames. Save Robustness Mask saves its accumulated mask (white = every frame merged). Needs the RCam 8.4 library below and the DNG noise profile. Not in Astrophotography.")
+            .font(.footnote).foregroundColor(.secondary)
+        if cam.tuningParams.mfsr84 {
+            Button("Import RCam 8.4 library\u{2026}") { showMfsr84LibImporter = true }
+                .fileImporter(isPresented: $showMfsr84LibImporter,
+                              allowedContentTypes: [.data, .item],
+                              allowsMultipleSelection: false) { result in
+                    guard case .success(let urls) = result, let url = urls.first else { return }
+                    // an .apkm is several hundred MB (its base.apk is inflated in memory): off the main thread
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    mfsr84LibStatus = "Library: importing\u{2026}"
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let status = SRBridge.importRcam84Library(fromPath: url.path)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        DispatchQueue.main.async { mfsr84LibStatus = status }
+                    }
+                }
+            Text(mfsr84LibStatus)
+                .font(.footnote)
+                .foregroundColor(mfsr84LibStatus.contains("md5 OK") ? .secondary : .orange)
+            Text("The engine reads RCam 8.4's tuning from its library, which is not part of the app: pick libgcastartup.so (arm64, version 8.4.167), its APK, or the .apkm bundle once; it is checked (md5 f5e5c600\u{2026}) and kept on this device only.")
+                .font(.footnote).foregroundColor(.secondary)
+            DisclosureGroup("RCam 8.4 MFSR Values") {
+                mfsr84ValueRows()
+            }
+        }
+    }
+
+    /// The 15 robustness values and the two merge-kernel overrides of RCam 8.4 MFSR (TuningParams.mfsr84_rob in
+    /// mfsr84RobNames order). Defaults = RCam 8.4's own, sent as "RCam's value" (the exact path).
+    @ViewBuilder private func mfsr84ValueRows() -> some View {
+        let exact = cam.tuningParams.mfsr84IsDefault && cam.tuningParams.rcam_rejection
+        Text(exact ? "Exact (RCam 8.4 defaults)" : "Modified (not RCam-exact)")
+            .font(.footnote)
+            .foregroundColor(exact ? .secondary : .orange)
+        ForEach(0..<Self.mfsr84ValueInfo.count, id: \.self) { i in
+            let info = Self.mfsr84ValueInfo[i]
+            ispRow(info.title, robValue($cam.tuningParams.mfsr84_rob, i), info.range, info.fmt)
+            Text("Default \(String(format: "%g", TuningParams.mfsr84RobDefaults[i])). \(info.help)")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+        mfsr84KernelRow("k_detail", $cam.tuningParams.mfsr84_k_detail_override, $cam.tuningParams.mfsr84_k_detail, 0, 0.05...1.0,
+                        "Base size of the merge kernel. Larger = wider kernel, smoother and less noisy; smaller = sharper but noisier.")
+        mfsr84KernelRow("k_denoise", $cam.tuningParams.mfsr84_k_denoise_override, $cam.tuningParams.mfsr84_k_denoise, 1, 0.5...8.0,
+                        "How much the kernel widens in flat, noisy areas. Higher = stronger smoothing there.")
+        Button("Reset to RCam 8.4 Defaults") {
+            cam.tuningParams.mfsr84_rob = TuningParams.mfsr84RobDefaults
+            cam.tuningParams.mfsr84_k_detail_override = false
+            cam.tuningParams.mfsr84_k_denoise_override = false
+        }
+        .disabled(cam.tuningParams.mfsr84IsDefault)
+    }
+
+    /// One merge-kernel value of RCam 8.4 MFSR: RCam's own per-shot value unless overridden, then a slider. Turning the
+    /// override on starts the slider at RCam's value of the last shot (clamped to the range) when known.
+    private func mfsr84KernelRow(_ title: String, _ on: Binding<Bool>, _ value: Binding<Float>, _ index: Int,
+                                 _ range: ClosedRange<Float>, _ help: String) -> some View {
+        let last = SRBridge.mfsr84LastKernelValues().map { $0.floatValue }
+        let lastText = index < last.count ? String(format: "RCam's own value in the last shot: %.3f", Double(last[index]))
+                                          : "RCam's own value is shown here after the first shot."
+        let toggle = Binding<Bool>(get: { on.wrappedValue }, set: { v in
+            if v && index < last.count { value.wrappedValue = min(range.upperBound, max(range.lowerBound, last[index])) }
+            on.wrappedValue = v
+        })
+        return VStack(alignment: .leading, spacing: 4) {
+            Toggle(title + (on.wrappedValue ? ": override" : ": RCam auto"), isOn: toggle)
+            if on.wrappedValue { ispRow(title, value, range, "%.2f") }
+            Text(lastText).font(.footnote).foregroundColor(.secondary)
+            Text(help).font(.footnote).foregroundColor(.secondary)
+        }
+    }
+
+    /// Title, slider range, format and explanation of each RCam 8.4 MFSR robustness value (mfsr84RobNames order).
+    private struct Mfsr84ValueInfo { let title: String; let range: ClosedRange<Float>; let fmt: String; let help: String }
+    private static let mfsr84ValueInfo: [Mfsr84ValueInfo] = [
+        Mfsr84ValueInfo(title: "Rejection strength (RGB)", range: 0.0...0.5, fmt: "%.3f",
+                        help: "Strictness of the colour comparison where all three channels are used. Higher = rejects more (fewer ghosts, more noise)."),
+        Mfsr84ValueInfo(title: "Rejection strength (green-only)", range: 0.0...2.0, fmt: "%.3f",
+                        help: "Strictness of the green comparison used on detailed pixels. Higher = rejects more."),
+        Mfsr84ValueInfo(title: "Motion boost", range: 1.0...20.0, fmt: "%.1f",
+                        help: "Extra strictness where the reference is textured and the local motion vectors disagree. 1 = no boost."),
+        Mfsr84ValueInfo(title: "Boost texture threshold", range: 1.0...100.0, fmt: "%.0f",
+                        help: "The boost applies only where the local variance is above this many times the noise. Lower = boost in more areas."),
+        Mfsr84ValueInfo(title: "Boost motion threshold", range: 0.0...0.01, fmt: "%.5f",
+                        help: "Local flow variation above (2016 / guide width) x this enables the boost. Lower = more areas boosted."),
+        Mfsr84ValueInfo(title: "Unblocker motion threshold", range: 0.0...0.01, fmt: "%.5f",
+                        help: "The unblocker acts only where the flow variation exceeds (2016 / guide width) x this."),
+        Mfsr84ValueInfo(title: "Unblocker scale", range: 0.0...1.0, fmt: "%.2f",
+                        help: "How strongly lost fine detail caps a frame's weight. Higher = caps more."),
+        Mfsr84ValueInfo(title: "Unblocker offset", range: 0.0...1.0, fmt: "%.2f",
+                        help: "Detail-loss ratio at which the unblocker starts. Lower = starts earlier."),
+        Mfsr84ValueInfo(title: "Noise allowance, green-only", range: 0.0...1.0, fmt: "%.4f",
+                        help: "Scales the noise and variance terms of the green-only comparison. Higher = tolerates more difference."),
+        Mfsr84ValueInfo(title: "Noise allowance, RGB", range: 0.0...1.0, fmt: "%.4f",
+                        help: "Scales the noise and variance terms of the RGB comparison. Higher = tolerates more difference."),
+        Mfsr84ValueInfo(title: "Green-only trigger (x noise)", range: 1.0...10.0, fmt: "%.2f",
+                        help: "A pixel is compared on green only when its green variance exceeds this many times the noise. Lower = green-only in more areas."),
+        Mfsr84ValueInfo(title: "Dilate bias", range: 0.0...1.0, fmt: "%.2f",
+                        help: "Dilated weight = 1 - (5 x 5 rejection sum - bias) / divisor. Higher = less spread of the rejection."),
+        Mfsr84ValueInfo(title: "Dilate divisor", range: 1.0...8.0, fmt: "%.2f",
+                        help: "A frame is fully rejected where its 5 x 5 rejection sum reaches bias + this. Lower = rejection spreads further."),
+        Mfsr84ValueInfo(title: "Noise model (x)", range: 0.25...4.0, fmt: "%.2f",
+                        help: "Scales the noise estimate used by the guide and the rejection. Higher = tolerates more difference (rejects less)."),
+        Mfsr84ValueInfo(title: "Accumulated weight scale (x)", range: 0.5...2.0, fmt: "%.2f",
+                        help: "Scales the frame-count normalisation of the accumulated mask; changes where the resolve's demosaic fallback blends in."),
+    ]
+
     /// One value of a Robustness Values set (out-of-range index: 0, ignored on write)
     private func robValue(_ a: Binding<[Float]>, _ i: Int) -> Binding<Float> {
         Binding(get: { i < a.wrappedValue.count ? a.wrappedValue[i] : 0 },
@@ -1413,6 +1526,7 @@ struct CameraView: View {
                         Text("Off by default (= the merge exactly as published). Each comparison frame is aligned on its own tile grid, shifted by up to half a grid step (4 guide pixels), and the merge reads that frame's motion through the same shift. A tile has one motion vector, so where the motion changes across the frame (rotation, depth) its borders leave small steps; with the offset they fall in a different place in every frame and average out instead of stacking into visible lines. Same rejection and kernels.")
                             .font(.footnote).foregroundColor(.secondary)
                     }
+                    mfsr84Rows()
                     Toggle("Reject High-Frequency Artifacts", isOn: $cam.tuningParams.rcam_hf_reject)
                     if cam.tuningParams.rcam_hf_reject {
                         HStack {

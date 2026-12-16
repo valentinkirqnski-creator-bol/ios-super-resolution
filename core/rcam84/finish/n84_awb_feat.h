@@ -1,7 +1,7 @@
 // RCam 8.4.167 Low Light AWB (FFCC): the two featurization Halide pipelines, clean-room C++ reproduction
-// (bit-exact vs Google's code in the emulator). Library: libgcastartup.so 8.4.167.
+// (bit-exact vs RCam's code in the emulator). Library: libgcastartup.so 8.4.167.
 //
-// Google's code (ELF vaddrs), both with the signature
+// RCam's code (ELF vaddrs), both with the signature
 //   int f(void* user_context, halide_buffer_t* image /*f32 [3][h][w]*/, halide_buffer_t* mask /*u8 [h][w]*/,
 //         halide_buffer_t* out /*f32 [2][64][64]*/, float first_bin_boundary, float bin_size)
 // (no further argument: x0 is Halide's user_context = Awb object + 0x500):

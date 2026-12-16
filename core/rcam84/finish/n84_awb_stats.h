@@ -1,7 +1,7 @@
 // RCam 8.4.167 Low Light AWB (FFCC): the raw-statistics Halide pipeline rcam::awb::AwbStatsRawHalide,
-// clean-room C++ reproduction (bit-exact vs Google's code in the emulator). Library: libgcastartup.so 8.4.167.
+// clean-room C++ reproduction (bit-exact vs RCam's code in the emulator). Library: libgcastartup.so 8.4.167.
 //
-// Google's code (ELF vaddrs):
+// RCam's code (ELF vaddrs):
 //   AwbStatsRawHalide, called by AwbStats::Run (wrapper):
 //   int f(void* user_context, halide_buffer_t* raw /*u16 [h][w]*/, halide_buffer_t* gain_map /*f32 x gw, y gh, c 4;
 //         stride.0 must be 4: memory [gh][gw][4]*/, halide_buffer_t* black /*f32 [4]*/, int white, int bayer,
@@ -53,7 +53,7 @@ struct StatsArgs {
 
 // raw: u16 Bayer [h][stride]; gain_map: f32 [gh][gw][4] (channel fastest); black[4] indexed by raw plane
 // 2 * (y & 1) + (x & 1); out: f32 [3][oh][ow] (R, G, B).
-// Returns false where Google's pipeline returns an error (Halide access_out_of_bounds, verified on ~700 failing
+// Returns false where RCam's pipeline returns an error (Halide access_out_of_bounds, verified on ~700 failing
 // fuzz cases): ow < 8 (output vectorised by 8), raw columns needed [min(2 x0, xe - 32), xe) with
 // xe = 2 (x0 + block_w ow) (rows of quads vectorised by 16), raw rows [2 y0, 2 (y0 + block_h oh)) outside [0, w) x
 // [0, h); out is then untouched.

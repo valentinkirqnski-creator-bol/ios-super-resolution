@@ -1,5 +1,5 @@
 // RCam 8.4.167 Low Light AWB colour transform, clean-room reproduction. See n84_awb_ct.h.
-// Built with -ffp-contract=off: every fused multiply-add of Google's code is an explicit std::fma / std::fmaf.
+// Built with -ffp-contract=off: every fused multiply-add of RCam's code is an explicit std::fma / std::fmaf.
 #include "n84_awb_ct.h"
 
 #include <algorithm>
@@ -15,7 +15,7 @@ inline float bf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 inline uint32_t fb(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 inline double bd(uint64_t u) { double f; std::memcpy(&f, &u, 8); return f; }
 
-// libm as Google's code calls it (the emulator oracle: correctly rounded double then float)
+// libm as RCam's code calls it (the emulator oracle: correctly rounded double then float)
 inline float libm_logf(float x) { return (float)std::log((double)x); }
 inline float libm_expf(float x) { return (float)std::exp((double)x); }
 

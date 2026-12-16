@@ -1,5 +1,5 @@
 // RCam 8.4.167 AWB (AwbHdrPlusHelper::Run with the blueline model), our clean-room reproduction.
-// Stages (address = the Google code each part reproduces; SPEC.md section 4):
+// Stages (address = the RCam code each part reproduces; SPEC.md section 4):
 //   model     awb_blueline.json + 4 tables from the library's file TOC (blueline TOC: adrp/add)
 //   stats     AwbStats::Run -> AwbStatsRawHalide (n84_awb_stats)
 //   lsb       log scene brightness (triangle-weighted mean of the sorted G stats)
@@ -10,7 +10,7 @@
 //   evaluate  EvaluateModelHalide (n84_awb_eval)
 //   ellipse; exp; RunCore: log, backward transform (n84_awb_ct), exp
 //   gains + rgb2rgb  Run -> CcmInterp (n84_awb_ccm)
-// Everything Google-specific (model JSON, tables, constants, calibration literals) is read from the library.
+// Everything RCam-specific (model JSON, tables, constants, calibration literals) is read from the library.
 #include "n84_awb.h"
 
 #include <algorithm>

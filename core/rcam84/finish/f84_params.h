@@ -1,7 +1,7 @@
 // RCam 8.4.167 finishing reproduction: derivation of every non-image argument FinishRaw / ProcessRaw pass to the
 // finishing stages (Pixel 3 "blueline" tuning), from
 //   (a) the FinishRawParams blob at FinishRaw's entry (0xb10 bytes, FinishRaw x0 after FinishShot's 3-channel switch),
-//   (b) Google data read from libgcastartup.so at run time (embedded tuning .binarypb files, map initialiser arrays,
+//   (b) RCam data read from libgcastartup.so at run time (embedded tuning .binarypb files, map initialiser arrays,
 //       code immediates),
 //   (c) the DNG-derived inputs (ShotMeta: NoiseProfile S/O; the blob holds only pointers to the noise vectors).
 // Our own clean-room code. Offsets below are FinishRawParams ("FRP") offsets unless marked PRP (ProcessRawParams).

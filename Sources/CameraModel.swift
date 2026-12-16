@@ -140,6 +140,27 @@ struct TuningParams: Equatable, Codable {
     /// Handheld MFSR Grid Offset (Config::ssr_grid_offset_enabled): with Handheld MFSR Merge, each comparison frame is
     /// aligned on its own shifted tile grid so tile-border steps average out. Default off (= the merge as published).
     var ssr_grid_offset: Bool = false
+    /// RCam 8.4 MFSR (Config::mfsr84_enabled): the whole burst through the RCam 8.4.167 MFM engine
+    /// (core/rcam84/mfsr84_pipeline.h: its frame selection, alignment, robustness, merge and resolve) in place of this
+    /// app's; always a 2x DNG (first 8 frames). Needs the imported RCam 8.4 library. Default off. Not in Astrophotography.
+    var mfsr84: Bool = false
+    /// Its 15 robustness values, in mfsr84RobNames order (tuning keys "mfsr84_rob_<name>"). A value equal to its default
+    /// (RCam 8.4's own) is sent as -1, so untouched values keep the exact path.
+    static let mfsr84RobNames = ["mult_rgb", "mult_green", "boost", "boost_var", "motion_factor", "unb_factor",
+                                 "unb_scale", "unb_offset", "fvs_green", "fvs_rgb", "green_ratio", "dilate_bias",
+                                 "dilate_div", "noise_mult", "wscale_mult"]
+    static let mfsr84RobDefaults: [Float] = [0.07, 0.35, 6.0, 25.0, 0.0001, 0.0001, 0.2, 0.45, 0.211665, 0.0898866,
+                                             3.0, 0.2, 2.0, 1.0, 1.0]
+    var mfsr84_rob: [Float] = TuningParams.mfsr84RobDefaults
+    /// Merge-kernel overrides (tuning "mfsr84_k_detail" / "mfsr84_k_denoise"; off = RCam's own per-shot value, -1)
+    var mfsr84_k_detail_override: Bool = false
+    var mfsr84_k_detail: Float = 0.25
+    var mfsr84_k_denoise_override: Bool = false
+    var mfsr84_k_denoise: Float = 3.0
+    /// "Exact" status of RCam 8.4 MFSR: every value at its default and no kernel override.
+    var mfsr84IsDefault: Bool {
+        mfsr84_rob == TuningParams.mfsr84RobDefaults && !mfsr84_k_detail_override && !mfsr84_k_denoise_override
+    }
     /// Forward-Backward Check (Config::align_fb_check_enabled, this app's own): each frame is also aligned the other way;
     /// a flow tile whose shift does not come back to its start within align_fb_tolerance raw px gets no shift. Default off.
     var align_fb_check: Bool = false
@@ -338,7 +359,7 @@ struct TuningParams: Equatable, Codable {
     // here without changing the other silently splits the two.
     var jpeg_match_python14: Bool = false
     /// JPG output through the RCam 8.4.167 finishing (as the FuzeFrame MFM replica) instead of this app's finish.
-    /// Needs the imported Google Camera 8.4 library; falls back to the app's finish (with a note) when it cannot run.
+    /// Needs the imported RCam 8.4 library; falls back to the app's finish (with a note) when it cannot run.
     var rcam84_finish: Bool = true
     /// With rcam84_finish: RCam 8.4's Low Light finishing (its own white balance + night exposure), the replica's default.
     var rcam84_lowlight: Bool = true
@@ -379,12 +400,13 @@ struct TuningParams: Equatable, Codable {
         case global_prealignment_rotation_range_deg, global_prealignment_rotation_step_deg
         case global_prealignment_max_shift
         case robustness_enabled, robustness_save_mask
-        case rcam_save_reference = "gcam_save_reference"
+        case rcam_save_reference
         case rcam84_robustness, rcam84_merge
         case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
         case rcam_rejection
         case rob_cnn
         case ssr_merge, ssr_grid_offset
+        case mfsr84, mfsr84_rob, mfsr84_k_detail_override, mfsr84_k_detail, mfsr84_k_denoise_override, mfsr84_k_denoise
         case align_fb_check, align_fb_tolerance
         case rcam_biquadratic
         case rcam63_rob, rcam84_rob
@@ -405,7 +427,7 @@ struct TuningParams: Equatable, Codable {
         case hdr_black_percentile, hdr_vibrance
         case hdrplus_gain, hdrplus_compression
         case jpeg_match_python14
-        case rcam84_finish = "gcam84_finish", rcam84_lowlight = "gcam84_nightsight"
+        case rcam84_finish, rcam84_lowlight = "rcam84_night_mode"
         case isp_enabled, isp_exposure_ev, isp_local_strength, isp_highlight
         case isp_shadow, isp_black_point, isp_warmth, isp_contrast
         case isp_vibrance, isp_saturation, isp_local_contrast, isp_skin_protect
@@ -456,6 +478,14 @@ struct TuningParams: Equatable, Codable {
         rob_cnn = try c.decodeIfPresent(Bool.self, forKey: .rob_cnn) ?? rob_cnn
         ssr_merge = try c.decodeIfPresent(Bool.self, forKey: .ssr_merge) ?? ssr_merge
         ssr_grid_offset = try c.decodeIfPresent(Bool.self, forKey: .ssr_grid_offset) ?? ssr_grid_offset
+        mfsr84 = try c.decodeIfPresent(Bool.self, forKey: .mfsr84) ?? mfsr84
+        if let v = try c.decodeIfPresent([Float].self, forKey: .mfsr84_rob), v.count == TuningParams.mfsr84RobNames.count {
+            mfsr84_rob = v
+        }
+        mfsr84_k_detail_override = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_k_detail_override) ?? mfsr84_k_detail_override
+        mfsr84_k_detail = try c.decodeIfPresent(Float.self, forKey: .mfsr84_k_detail) ?? mfsr84_k_detail
+        mfsr84_k_denoise_override = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_k_denoise_override) ?? mfsr84_k_denoise_override
+        mfsr84_k_denoise = try c.decodeIfPresent(Float.self, forKey: .mfsr84_k_denoise) ?? mfsr84_k_denoise
         align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
         align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
         rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
@@ -638,7 +668,7 @@ final class CameraModel: NSObject, ObservableObject {
     /// makeTuningDict() plus the Night mode / Astrophotography alignment tile.
     private func nightTuningDict() -> [String: NSNumber] {
         var t = makeTuningDict()
-        t["gcam63_align_tile"] = NSNumber(value: nightAlignTile)
+        t["rcam63_align_tile"] = NSNumber(value: nightAlignTile)
         return t
     }
     /// Astrophotography: every frame at the camera's longest shutter (capped at the total time) and its highest ISO,
@@ -698,7 +728,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     // MARK: Night mode
 
-    /// Night mode: the shutter takes a night shot planned like Google Camera's Low Light (core/night/night_plan.h:
+    /// Night mode: the shutter takes a night shot planned like RCam's Low Light (core/night/night_plan.h:
     /// its planner picks the frame count, the exposure time and the ISO from the camera's metering and the gyro),
     /// the frames merged at 1x with the burst algorithm as they arrive (the astro capture machinery). Persisted;
     /// default off. Night mode and Astrophotography exclude each other.
@@ -3158,7 +3188,7 @@ final class CameraModel: NSObject, ObservableObject {
             "global_prealignment_max_shift": NSNumber(value: tuningParams.global_prealignment_max_shift),
             "robustness_enabled": NSNumber(value: tuningParams.robustness_enabled),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
-            "gcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
+            "rcam_save_reference": NSNumber(value: tuningParams.rcam_save_reference),
             "rcam84_robustness": NSNumber(value: tuningParams.rcam84_robustness),
             "rcam84_merge": NSNumber(value: tuningParams.rcam84_merge),
             "rcam_hf_reject": NSNumber(value: tuningParams.rcam_hf_reject),
@@ -3168,6 +3198,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rob_cnn": NSNumber(value: tuningParams.rob_cnn),
             "ssr_merge": NSNumber(value: tuningParams.ssr_merge),
             "ssr_grid_offset": NSNumber(value: tuningParams.ssr_grid_offset),
+            "mfsr84": NSNumber(value: tuningParams.mfsr84),
             "align_fb_check": NSNumber(value: tuningParams.align_fb_check),
             "align_fb_tolerance": NSNumber(value: tuningParams.align_fb_tolerance),
             "rcam_biquadratic": NSNumber(value: tuningParams.rcam_biquadratic),
@@ -3217,14 +3248,21 @@ final class CameraModel: NSObject, ObservableObject {
             "hdrplus_gain": NSNumber(value: tuningParams.hdrplus_gain),
             "hdrplus_compression": NSNumber(value: tuningParams.hdrplus_compression),
             "hdr_mode": NSNumber(value: hdrMode),
-            "gcam84_finish_jpeg": NSNumber(value: false),   // RCam 8.4 finishing removed from Settings: JPG uses the app's finish
-            "gcam84_nightsight": NSNumber(value: tuningParams.rcam84_lowlight),
+            "rcam84_finish_jpeg": NSNumber(value: false),   // RCam 8.4 finishing removed from Settings: JPG uses the app's finish
+            "rcam84_night_mode": NSNumber(value: tuningParams.rcam84_lowlight),
         ]
         // Robustness Values: one key per value (hhsr::RobValues order)
         for (i, n) in TuningParams.robValueNames.enumerated() {
             if i < tuningParams.rcam63_rob.count { d["rcam63_rob_" + n] = NSNumber(value: tuningParams.rcam63_rob[i]) }
             if i < tuningParams.rcam84_rob.count { d["rcam84_rob_" + n] = NSNumber(value: tuningParams.rcam84_rob[i]) }
         }
+        // RCam 8.4 MFSR: -1 = RCam's own value (the exact path) for every value left at its default / not overridden
+        let mr = tuningParams.mfsr84_rob
+        for (i, n) in TuningParams.mfsr84RobNames.enumerated() where i < mr.count {
+            d["mfsr84_rob_" + n] = NSNumber(value: mr[i] == TuningParams.mfsr84RobDefaults[i] ? Float(-1) : mr[i])
+        }
+        d["mfsr84_k_detail"] = NSNumber(value: tuningParams.mfsr84_k_detail_override ? tuningParams.mfsr84_k_detail : Float(-1))
+        d["mfsr84_k_denoise"] = NSNumber(value: tuningParams.mfsr84_k_denoise_override ? tuningParams.mfsr84_k_denoise : Float(-1))
         return d
     }
 
@@ -3286,7 +3324,7 @@ final class CameraModel: NSObject, ObservableObject {
         // Normal photos (Night mode and Astrophotography off; they use nightTuningDict()): the 6.3 aligner's tile is
         // fixed at 16 gray px (32 raw px) instead of its SNR rule, which switches to 64 / 32 in very dark scenes.
         var tuningDict = makeTuningDict()
-        tuningDict["gcam63_align_tile"] = NSNumber(value: 16)
+        tuningDict["rcam63_align_tile"] = NSNumber(value: 16)
 
         var preview: UIImage?
         let inputURLs = capturedDNGs
@@ -3430,7 +3468,7 @@ final class CameraModel: NSObject, ObservableObject {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
         // RCam 8.4 finishing, written by the bridge right after the merge (<stem>.rcam84.jpg)
-        let rcam = dngURL.deletingPathExtension().appendingPathExtension("gcam84.jpg")
+        let rcam = dngURL.deletingPathExtension().appendingPathExtension("rcam84.jpg")
         if FileManager.default.fileExists(atPath: rcam.path),
            (try? FileManager.default.moveItem(at: rcam, to: outURL)) != nil {
             return outURL

@@ -523,7 +523,8 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
     // beside the normalised plane (same geometry, cropped with it below)
     std::vector<uint16_t> dn;
     // (and the Handheld MFSR Merge, core/ssr, which merges the sensor values themselves)
-    const bool keep_dn = (cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled;
+    // (and RCam 8.4 MFSR, core/rcam84/mfsr84_pipeline.h)
+    const bool keep_dn = (cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled || cfg.mfsr84_enabled;
     int dn_w = img.w;
     if (keep_dn) {
         dn.resize((size_t)img.h * img.w);
@@ -592,7 +593,7 @@ Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
     if (shutter > 0.0 && iso > 0.0) img.exposure = (f32)(shutter * iso);
     // RCam robustness (core/rob63s): exposure time and ISO as RCam 6.3's reader takes them (EXIF rational / SHORT), and
     // the reference's AsShotNeutral rationals (RCam's white-balance gains are f32(1 / neutral))
-    if (cfg.robustness_enabled && cfg.robustness_rcam_enabled) {
+    if ((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.mfsr84_enabled) {
         DngRcamTags t;
         read_dng_rcam_tags(path, t);
         img.shutter_s = t.has_exp ? t.exp_s : shutter;

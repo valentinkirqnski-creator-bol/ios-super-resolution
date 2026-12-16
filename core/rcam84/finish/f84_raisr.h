@@ -1,6 +1,6 @@
 // RCam 8.4.167 ResampleRAISR2020 (FinishShot resampling method 2), our own clean-room reimplementation.
 //
-// Every piece of Google data it needs (the nano-RAISR 5x5 filter bank, the hash thresholds / angle configuration,
+// Every piece of RCam data it needs (the nano-RAISR 5x5 filter bank, the hash thresholds / angle configuration,
 // the randomness LUT, the compositer parameters and the code-encoded constants of the luma / structure-tensor
 // pipelines) is read at run time from libgcastartup.so (8.4.167) through f84::Lib; nothing is stored in this source.
 //

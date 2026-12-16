@@ -1,5 +1,5 @@
 // RCam 8.4.167 Low Light AWB (FFCC): EvaluateModelHalide, clean-room C++ reproduction.
-// Built with -ffp-contract=off: every fused multiply-add of Google's code is an explicit FMA helper; every float
+// Built with -ffp-contract=off: every fused multiply-add of RCam's code is an explicit FMA helper; every float
 // operation goes through AArch64-semantics helpers (NaN propagation order, default NaN 0x7fc00000).
 //
 // Pipeline (Halide; addresses of the stages inside):
@@ -20,8 +20,8 @@
 //                sequential sums), first trigonometric moments (libm sinf / cosf, FMA), atan2f -> circular mean
 //                in bins, rounded (ties-to-even) mean -> wrapped bin offsets w in [1, 64], E[w], E[w^2] per axis,
 //                E[w_u w_v] over the joint softmax (vector exp again) -> 5 outputs.
-// Constants are read from the library (eval_load); nothing of Google's is stored here.
-// Operation order was established with a dynamic symbolic dataflow trace of Google's code in the emulator
+// Constants are read from the library (eval_load); nothing of RCam's is stored here.
+// Operation order was established with a dynamic symbolic dataflow trace of RCam's code in the emulator
 // (tests/symtrace.py: per output element the exact expression DAG) and the structure checked node by node; the
 // Ord8 / Ord64 flags record LLVM's operand order of commutative adds per stage (affects only which NaN propagates).
 // Verified bit-exact (both outputs, incl. NaN payloads) vs the emulator: tests/eval_gen.py + tests/t_awb_eval.cpp.

@@ -1,5 +1,5 @@
-// night_plan.cpp - see night_plan.h. Our own code (the algorithm of Google Camera 8.4.167's Low Light planner,
-// reproduced bit-exactly against the library on the PC; no Google code). Float arithmetic follows RCam's operation
+// night_plan.cpp - see night_plan.h. Our own code (the algorithm of RCam 8.4.167's Low Light planner,
+// reproduced bit-exactly against the library on the PC; no RCam code). Float arithmetic follows RCam's operation
 // order (single precision, no fused multiply-add: built with -ffp-contract=off); the absl::Duration parts use absl's
 // integer / double algorithms.
 #include "night_plan.h"

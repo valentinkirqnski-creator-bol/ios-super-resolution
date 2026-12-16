@@ -1,7 +1,7 @@
 // RCam 8.4.167 Low Light AWB (FFCC): the model-evaluation Halide pipeline, clean-room C++ reproduction
-// (bit-exact vs Google's code in the emulator). Library: libgcastartup.so 8.4.167.
+// (bit-exact vs RCam's code in the emulator). Library: libgcastartup.so 8.4.167.
 //
-// Google's code (ELF vaddrs):
+// RCam's code (ELF vaddrs):
 //   EvaluateModelHalide (FFCC inference calls it)
 //   int f(void* user_context, halide_buffer_t* hist /*f32 [4][64][64]*/, halide_buffer_t* kdft /*f32 [8][33][64]*/,
 //         halide_buffer_t* bias /*f32 [64][64]*/, halide_buffer_t* out5 /*f32 [5]*/,
@@ -30,7 +30,7 @@ namespace f84 {
 namespace awb {
 
 struct EvalConsts {
-    float twr[64], twi[64];      // forward twiddles W64^n = (cos, -sin)(2 pi n / 64), n = 0..49, as Google tabulates
+    float twr[64], twi[64];      // forward twiddles W64^n = (cos, -sin)(2 pi n / 64), n = 0..49, as RCam tabulates
     float sqrt_half;             // W8 multiplier
     float g_r2c, g_c2r;          // 0.5 (forward, r2c unzip gain), 1/4096 (inverse)
     float log2e, ln2, neg_ln2;   // exp range reduction (vector form uses ln2 via FMLS, scalar form -ln2 via FMADD)

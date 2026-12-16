@@ -1,6 +1,6 @@
 #pragma once
 // Blurry-frame drop (Config::blur_drop_enabled), in the spirit of RCam's frame selection (MeasureSharpnessRaw):
-// our own implementation and our own numbers, no Google data.
+// our own implementation and our own numbers, no RCam data.
 //
 // Sharpness of a frame = the energy of its finest green detail in the central part of the frame: for every green
 // sample g0 and the two diagonal greens below it (gl, gr), d1 = gl - g0 and d2 = gr - g0; the mean of d1^2 + d2^2

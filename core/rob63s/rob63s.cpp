@@ -687,7 +687,7 @@ std::shared_ptr<Shot> init_shot(const Image &ref, const Config &cfg, std::string
     std::future<std::shared_ptr<hhsr::rcam84a::Aligner>> al84_fut;
     std::string al84_err;
     if (cfg.rcam63_align_enabled && cfg.rcam84_align_enabled) {
-        // RCam 8.4 Alignment (exact) (sabre84.cpp AlignBurst setup): the 8.4 MergeRaw tile layout of the gray view,
+        // RCam 8.4 Alignment (exact) (mfsr84.cpp AlignBurst setup): the 8.4 MergeRaw tile layout of the gray view,
         // align origin -2 x its offset, the frames' sensor values, the CFA-site black levels, white, the same tile
         // choice as below; flow_scale_offset (GW / (8 tw), GH / (8 th), jitter / GW, GH) -- 8.4's, no layout term
         s.a63 = true;
@@ -1228,7 +1228,7 @@ bool align_frame(const Image &comp, const Shot &s, const Config &cfg, FlowField 
     float x0 = 1.0f, xk = 1.0f;
     exposure_pair(s, comp, x0, xk);
     if (s.al84) {
-        // RCam 8.4 Alignment (exact) (sabre84.cpp AlignBurst): gain X_base / X_k (8.4: no 4x rule), the frame's grid
+        // RCam 8.4 Alignment (exact) (mfsr84.cpp AlignBurst): gain X_base / X_k (8.4: no 4x rule), the frame's grid
         // offset from 8.4's tables on its 8 gray px flow grid, then ConvertAlignment; flow_scale_offset.zw = offset / GW, GH
         int jx = 0, jy = 0;
         hhsr::rcam84a::grid_offset(jitter_index, 8, jx, jy);

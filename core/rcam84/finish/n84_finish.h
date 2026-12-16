@@ -5,7 +5,7 @@
 //   -> FinishImage with the Low Light AeShotParams (ux_mode 4, relighting off: n84_ae_run / n84_ae_blob)
 //   -> the shared finishing of rcam84_repro/finish (ProcessRaw, RAISR2020, JPEG).
 //
-// All Google data (AWB model JSON + tables, calibration, tuning, AE exemplars, filters...) is read from
+// All RCam data (AWB model JSON + tables, calibration, tuning, AE exemplars, filters...) is read from
 // libgcastartup.so 8.4.167 (md5 f5e5c600084a1f5cbd2214ad9884e179) at run time.
 #pragma once
 #include <cstdint>

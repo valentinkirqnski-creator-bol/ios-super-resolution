@@ -37,7 +37,7 @@ NS_ASSUME_NONNULL_BEGIN
                                             settings:(AVCapturePhotoSettings *)settings
                                             delegate:(id<AVCapturePhotoCaptureDelegate>)delegate;
 
-// Night mode: how many frames to take and at which exposure time / ISO (Google Camera's Low Light planner,
+// Night mode: how many frames to take and at which exposure time / ISO (RCam's Low Light planner,
 // core/night/night_plan.h). Input keys: exposure_s, iso, target_offset_ev (the camera's auto exposure),
 // min_exposure_s, max_exposure_s, min_iso, max_iso, focal_px (a 4032-wide frame), gyro_rad_s (< 0 = unknown).
 // Returns frames (NSNumber int), exposure_s, iso, tet_ms, clamped (BOOL), note (NSString); nil + *why on failure.
@@ -61,9 +61,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// Uses the same renderer as the embedded DNG preview. No CI sharpen or NR.
 /// RCam 8.4 finishing for JPEG output: when the tuning has "rcam84_finish_jpeg" = YES, processDNGs / processRawFrames
 /// also write <outPath without .dng>.rcam84.jpg (the RCam 8.4.167 finishing reproduction, as the FuzeFrame MFM
-/// replica; "rcam84_lowlight" = Low Light finishing). Google's library is imported by the user (never bundled).
+/// replica; "rcam84_lowlight" = Low Light finishing). RCam's library is imported by the user (never bundled).
 + (NSString *)importRcam84LibraryFromPath:(NSString *)path;
 + (NSString *)rcam84LibraryStatus;
+/// RCam 8.4 MFSR: RCam's own per-shot k_detail and k_denoise of the last successful run (empty before any run).
++ (NSArray<NSNumber *> *)mfsr84LastKernelValues;
 /// Why the last requested RCam 8.4 finishing did not run (empty when it ran or was not requested).
 + (NSString *)rcam84LastFinishNote;
 

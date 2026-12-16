@@ -1,4 +1,5 @@
 #include "tuning_json.h"
+#include "rcam84/mfsr84_pipeline.h"
 
 #include <algorithm>
 #include <cmath>
@@ -242,54 +243,61 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("motion_geom_reject_enabled")) cfg.motion_geom_reject_enabled = bv("motion_geom_reject_enabled");
 
     // --- RCam / MFM ---
-    if (has("robustness_gcam_enabled")) cfg.robustness_rcam_enabled = bv("robustness_gcam_enabled");
+    if (has("robustness_rcam_enabled")) cfg.robustness_rcam_enabled = bv("robustness_rcam_enabled");
     if (has("rcam_rejection")) cfg.rcam_rejection_enabled = bv("rcam_rejection");
     if (has("rob_cnn")) cfg.rob_cnn_enabled = bv("rob_cnn");
     if (has("ssr_merge")) cfg.ssr_merge_enabled = bv("ssr_merge");
+    if (has("mfsr84")) cfg.mfsr84_enabled = bv("mfsr84");
+    for (int i = 0; i < kMfsr84RobCount; ++i) {
+        const std::string k = std::string("mfsr84_rob_") + mfsr84_rob_name(i);
+        if (has(k.c_str())) cfg.mfsr84_rob[i] = fv(k.c_str());
+    }
+    if (has("mfsr84_k_detail")) cfg.mfsr84_k_detail = fv("mfsr84_k_detail");
+    if (has("mfsr84_k_denoise")) cfg.mfsr84_k_denoise = fv("mfsr84_k_denoise");
     if (has("ssr_grid_offset")) cfg.ssr_grid_offset_enabled = bv("ssr_grid_offset");
     if (has("align_fb_check")) cfg.align_fb_check_enabled = bv("align_fb_check");
     if (has("rcam_biquadratic")) cfg.rcam_biquadratic_enabled = bv("rcam_biquadratic");
     if (has("align_fb_tolerance")) cfg.align_fb_tolerance = fv("align_fb_tolerance");
-    if (has("gcam_mult"))      cfg.rcam_mult = fv("gcam_mult");
-    if (has("gcam_thresh"))    cfg.rcam_thresh = fv("gcam_thresh");
-    if (has("gcam_boost"))     cfg.rcam_boost = fv("gcam_boost");
-    if (has("gcam_tex_gate"))  cfg.rcam_tex_gate = fv("gcam_tex_gate");
-    if (has("gcam_irr_gate"))  cfg.rcam_irr_gate = fv("gcam_irr_gate");
-    if (has("gcam_green_k"))   cfg.rcam_green_k = fv("gcam_green_k");
-    if (has("gcam_dilate_soft")) cfg.rcam_dilate_soft = fv("gcam_dilate_soft");
-    if (has("gcam_filter_var_scale")) cfg.rcam_filter_var_scale = fv("gcam_filter_var_scale");
-    if (has("gcam_sabre_green_factor")) cfg.rcam_mfm_green_factor = fv("gcam_sabre_green_factor");
-    if (has("gcam_sabre_clip_point"))   cfg.rcam_mfm_clip_point = fv("gcam_sabre_clip_point");
-    if (has("gcam_sabre_k_rgb"))        cfg.rcam_mfm_k_rgb = fv("gcam_sabre_k_rgb");
-    if (has("gcam_sabre_k_green"))      cfg.rcam_mfm_k_green = fv("gcam_sabre_k_green");
-    if (has("gcam_sabre_rob_noise"))    cfg.rcam_mfm_rob_noise = fv("gcam_sabre_rob_noise");
-    if (has("gcam_sabre_mult_rgb"))     cfg.rcam_mfm_mult_rgb = fv("gcam_sabre_mult_rgb");
-    if (has("gcam_sabre_mult_green"))   cfg.rcam_mfm_mult_green = fv("gcam_sabre_mult_green");
-    if (has("gcam_sabre_boost"))        cfg.rcam_mfm_boost = fv("gcam_sabre_boost");
-    if (has("gcam_sabre_boost_var_mult")) cfg.rcam_mfm_boost_var_mult = fv("gcam_sabre_boost_var_mult");
-    if (has("gcam_sabre_motion_thresh")) cfg.rcam_mfm_motion_thresh = fv("gcam_sabre_motion_thresh");
-    if (has("gcam_sabre_dilate_deadzone")) cfg.rcam_mfm_dilate_deadzone = fv("gcam_sabre_dilate_deadzone");
-    if (has("gcam_sabre_dilate_div"))   cfg.rcam_mfm_dilate_div = fv("gcam_sabre_dilate_div");
-    if (has("gcam_sabre_gpu"))          cfg.rcam_mfm_gpu = bv("gcam_sabre_gpu");
-    if (has("gcam_sabre_gpu_guide"))    cfg.rcam_mfm_gpu_guide = bv("gcam_sabre_gpu_guide");
-    if (has("gcam_sabre_raw_res"))      cfg.rcam_mfm_raw_res = bv("gcam_sabre_raw_res");
-    if (has("gcam_save_reference"))     cfg.rcam_save_reference = bv("gcam_save_reference");
-    if (has("gcam_sabre_bilinear_upscale")) cfg.rcam_mfm_bilinear_upscale = bv("gcam_sabre_bilinear_upscale");
-    if (has("gcam_sabre_min5x5"))       cfg.rcam_mfm_min5x5 = bv("gcam_sabre_min5x5");
-    if (has("gcam_sabre_merge_res"))    cfg.rcam_mfm_merge_res = bv("gcam_sabre_merge_res");
-    if (has("gcam_sabre_min_window"))   cfg.rcam_mfm_min_window = std::max(1, std::min(31, iv("gcam_sabre_min_window")));
-    if (has("gcam_sabre_noise_model"))  cfg.rcam_mfm_noise_model = bv("gcam_sabre_noise_model");
-    if (has("gcam_sabre_dilate_2x"))    cfg.rcam_mfm_dilate_2x = bv("gcam_sabre_dilate_2x");
-    if (has("gcam_sabre_rejection_only")) cfg.rcam_mfm_rejection_only = bv("gcam_sabre_rejection_only");
-    if (has("gcam_sabre_flow_bilinear")) cfg.rcam_mfm_flow_bilinear = bv("gcam_sabre_flow_bilinear");
-    if (has("gcam_structure_match")) cfg.rcam_structure_match = bv("gcam_structure_match");
+    if (has("rcam_mult"))      cfg.rcam_mult = fv("rcam_mult");
+    if (has("rcam_thresh"))    cfg.rcam_thresh = fv("rcam_thresh");
+    if (has("rcam_boost"))     cfg.rcam_boost = fv("rcam_boost");
+    if (has("rcam_tex_gate"))  cfg.rcam_tex_gate = fv("rcam_tex_gate");
+    if (has("rcam_irr_gate"))  cfg.rcam_irr_gate = fv("rcam_irr_gate");
+    if (has("rcam_green_k"))   cfg.rcam_green_k = fv("rcam_green_k");
+    if (has("rcam_dilate_soft")) cfg.rcam_dilate_soft = fv("rcam_dilate_soft");
+    if (has("rcam_filter_var_scale")) cfg.rcam_filter_var_scale = fv("rcam_filter_var_scale");
+    if (has("rcam_mfm_green_factor")) cfg.rcam_mfm_green_factor = fv("rcam_mfm_green_factor");
+    if (has("rcam_mfm_clip_point"))   cfg.rcam_mfm_clip_point = fv("rcam_mfm_clip_point");
+    if (has("rcam_mfm_k_rgb"))        cfg.rcam_mfm_k_rgb = fv("rcam_mfm_k_rgb");
+    if (has("rcam_mfm_k_green"))      cfg.rcam_mfm_k_green = fv("rcam_mfm_k_green");
+    if (has("rcam_mfm_rob_noise"))    cfg.rcam_mfm_rob_noise = fv("rcam_mfm_rob_noise");
+    if (has("rcam_mfm_mult_rgb"))     cfg.rcam_mfm_mult_rgb = fv("rcam_mfm_mult_rgb");
+    if (has("rcam_mfm_mult_green"))   cfg.rcam_mfm_mult_green = fv("rcam_mfm_mult_green");
+    if (has("rcam_mfm_boost"))        cfg.rcam_mfm_boost = fv("rcam_mfm_boost");
+    if (has("rcam_mfm_boost_var_mult")) cfg.rcam_mfm_boost_var_mult = fv("rcam_mfm_boost_var_mult");
+    if (has("rcam_mfm_motion_thresh")) cfg.rcam_mfm_motion_thresh = fv("rcam_mfm_motion_thresh");
+    if (has("rcam_mfm_dilate_deadzone")) cfg.rcam_mfm_dilate_deadzone = fv("rcam_mfm_dilate_deadzone");
+    if (has("rcam_mfm_dilate_div"))   cfg.rcam_mfm_dilate_div = fv("rcam_mfm_dilate_div");
+    if (has("rcam_mfm_gpu"))          cfg.rcam_mfm_gpu = bv("rcam_mfm_gpu");
+    if (has("rcam_mfm_gpu_guide"))    cfg.rcam_mfm_gpu_guide = bv("rcam_mfm_gpu_guide");
+    if (has("rcam_mfm_raw_res"))      cfg.rcam_mfm_raw_res = bv("rcam_mfm_raw_res");
+    if (has("rcam_save_reference"))     cfg.rcam_save_reference = bv("rcam_save_reference");
+    if (has("rcam_mfm_bilinear_upscale")) cfg.rcam_mfm_bilinear_upscale = bv("rcam_mfm_bilinear_upscale");
+    if (has("rcam_mfm_min5x5"))       cfg.rcam_mfm_min5x5 = bv("rcam_mfm_min5x5");
+    if (has("rcam_mfm_merge_res"))    cfg.rcam_mfm_merge_res = bv("rcam_mfm_merge_res");
+    if (has("rcam_mfm_min_window"))   cfg.rcam_mfm_min_window = std::max(1, std::min(31, iv("rcam_mfm_min_window")));
+    if (has("rcam_mfm_noise_model"))  cfg.rcam_mfm_noise_model = bv("rcam_mfm_noise_model");
+    if (has("rcam_mfm_dilate_2x"))    cfg.rcam_mfm_dilate_2x = bv("rcam_mfm_dilate_2x");
+    if (has("rcam_mfm_rejection_only")) cfg.rcam_mfm_rejection_only = bv("rcam_mfm_rejection_only");
+    if (has("rcam_mfm_flow_bilinear")) cfg.rcam_mfm_flow_bilinear = bv("rcam_mfm_flow_bilinear");
+    if (has("rcam_structure_match")) cfg.rcam_structure_match = bv("rcam_structure_match");
     if (has("ref_demosaic_hard")) cfg.ref_demosaic_hard = bv("ref_demosaic_hard");
     if (has("blur_drop_enabled")) cfg.blur_drop_enabled = bv("blur_drop_enabled");
-    if (has("gcam_unblocker_enabled")) cfg.rcam_unblocker_enabled = bv("gcam_unblocker_enabled");
-    if (has("gcam63_unblocker")) cfg.rcam63_unblocker = bv("gcam63_unblocker");
-    if (has("gcam63_rob_exact")) cfg.rcam63_rob_exact = bv("gcam63_rob_exact");
-    if (has("gcam63_rob_cpu")) cfg.rcam63_rob_cpu = bv("gcam63_rob_cpu");
-    if (has("gcam63_align")) cfg.rcam63_align_enabled = bv("gcam63_align");
+    if (has("rcam_unblocker_enabled")) cfg.rcam_unblocker_enabled = bv("rcam_unblocker_enabled");
+    if (has("rcam63_unblocker")) cfg.rcam63_unblocker = bv("rcam63_unblocker");
+    if (has("rcam63_rob_exact")) cfg.rcam63_rob_exact = bv("rcam63_rob_exact");
+    if (has("rcam63_rob_cpu")) cfg.rcam63_rob_cpu = bv("rcam63_rob_cpu");
+    if (has("rcam63_align")) cfg.rcam63_align_enabled = bv("rcam63_align");
     if (has("rcam84_align")) cfg.rcam84_align_enabled = bv("rcam84_align");
     if (has("rcam84_merge")) cfg.rcam84_merge_enabled = bv("rcam84_merge");
     for (int i = 0; i < RobValues::kCount; ++i) {   // Robustness Values: "rcam63_rob_<name>" / "rcam84_rob_<name>"
@@ -299,18 +307,18 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
         if (has(k84.c_str())) cfg.rcam84_rob.at(i) = fv(k84.c_str());
     }
     if (has("rawlens_mfsr")) cfg.rawlens_mfsr_enabled = bv("rawlens_mfsr");
-    if (has("gcam_unblocker_scale")) cfg.rcam_unblocker_scale = fv("gcam_unblocker_scale");
-    if (has("gcam_unblocker_offset")) cfg.rcam_unblocker_offset = fv("gcam_unblocker_offset");
-    if (has("gcam_sabre_kernel"))       cfg.rcam_mfm_kernel = bv("gcam_sabre_kernel");
-    if (has("gcam_cov_shrinked_sigma")) cfg.rcam_cov_shrinked_sigma = fv("gcam_cov_shrinked_sigma");
-    if (has("gcam_cov_stretched_sigma")) cfg.rcam_cov_stretched_sigma = fv("gcam_cov_stretched_sigma");
-    if (has("gcam_cov_gradient_clip"))  cfg.rcam_cov_gradient_clip = fv("gcam_cov_gradient_clip");
-    if (has("gcam_cov_base_sigma"))     cfg.rcam_cov_base_sigma = fv("gcam_cov_base_sigma");
-    if (has("gcam_cov_blurred_sigma"))  cfg.rcam_cov_blurred_sigma = fv("gcam_cov_blurred_sigma");
-    if (has("gcam_cov_gradient_transition")) cfg.rcam_cov_gradient_transition = fv("gcam_cov_gradient_transition");
-    if (has("gcam_cov_scale"))          cfg.rcam_cov_scale = fv("gcam_cov_scale");
-    if (has("gcam_sabre_k_rgb_biquad")) cfg.rcam_mfm_k_rgb_biquad = fv("gcam_sabre_k_rgb_biquad");
-    if (has("gcam_sabre_k_green_biquad")) cfg.rcam_mfm_k_green_biquad = fv("gcam_sabre_k_green_biquad");
+    if (has("rcam_unblocker_scale")) cfg.rcam_unblocker_scale = fv("rcam_unblocker_scale");
+    if (has("rcam_unblocker_offset")) cfg.rcam_unblocker_offset = fv("rcam_unblocker_offset");
+    if (has("rcam_mfm_kernel"))       cfg.rcam_mfm_kernel = bv("rcam_mfm_kernel");
+    if (has("rcam_cov_shrinked_sigma")) cfg.rcam_cov_shrinked_sigma = fv("rcam_cov_shrinked_sigma");
+    if (has("rcam_cov_stretched_sigma")) cfg.rcam_cov_stretched_sigma = fv("rcam_cov_stretched_sigma");
+    if (has("rcam_cov_gradient_clip"))  cfg.rcam_cov_gradient_clip = fv("rcam_cov_gradient_clip");
+    if (has("rcam_cov_base_sigma"))     cfg.rcam_cov_base_sigma = fv("rcam_cov_base_sigma");
+    if (has("rcam_cov_blurred_sigma"))  cfg.rcam_cov_blurred_sigma = fv("rcam_cov_blurred_sigma");
+    if (has("rcam_cov_gradient_transition")) cfg.rcam_cov_gradient_transition = fv("rcam_cov_gradient_transition");
+    if (has("rcam_cov_scale"))          cfg.rcam_cov_scale = fv("rcam_cov_scale");
+    if (has("rcam_mfm_k_rgb_biquad")) cfg.rcam_mfm_k_rgb_biquad = fv("rcam_mfm_k_rgb_biquad");
+    if (has("rcam_mfm_k_green_biquad")) cfg.rcam_mfm_k_green_biquad = fv("rcam_mfm_k_green_biquad");
 
     // --- mask fetch / geom reject / edge misalign ---
     if (has("robustness_guide_res_bilinear")) cfg.robustness_guide_res_bilinear = bv("robustness_guide_res_bilinear");

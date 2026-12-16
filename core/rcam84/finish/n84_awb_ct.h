@@ -1,7 +1,7 @@
 // RCam 8.4.167 Low Light AWB: the per-unit colour transform of the FFCC estimator (color_transform.cc),
-// clean-room C++ reproduction (bit-exact vs Google's code in the emulator). Library: libgcastartup.so 8.4.167.
+// clean-room C++ reproduction (bit-exact vs RCam's code in the emulator). Library: libgcastartup.so 8.4.167.
 //
-// Google's code (ELF vaddrs):
+// RCam's code (ELF vaddrs):
 //   CreateColorTransform (unit points X, reference points Y, type 3, 16383, 2, ...)
 //     type 3 ("RBF"): fit -> RBF model {W n x 2 at +0x88, X at +0xa0, sigma 0.3, lambda 0.1}
 //     forward LUT (64 x 64 x 2 over [ln(1/16383), ln(16383)]^2, lambda $_3 = RBF eval)
@@ -10,7 +10,7 @@
 //     cost functor (float RBF + analytic Jacobian).
 // RBF map (log-chroma u = ln(G/R), v = ln(G/B)):  f(p) = p + sum_i k_i(p) W_i,
 //     k_i = exp(-(d_i - min_j d_j) / sigma) / sum_j(...),  d_i = |p - X_i|   (Eigen float, exact op order).
-// Every constant / table is read from the library at run time (Lib); nothing of Google's is stored here.
+// Every constant / table is read from the library at run time (Lib); nothing of RCam's is stored here.
 #pragma once
 #include <cstdint>
 #include <string>

@@ -3115,8 +3115,8 @@ static id<MTLBuffer> rcam_guide_build_gpu(const Image& raw, const Config& cfg, c
         raw.data.size() < (size_t)raw.h * (size_t)raw.w)
         return nil;
     auto& c = ctx();
-    id<MTLComputePipelineState> gpipe = c.pipe("rob_gcam_guide");
-    id<MTLComputePipelineState> fpipe = c.pipe("rob_gcam_prefilter");
+    id<MTLComputePipelineState> gpipe = c.pipe("rob_rcam_guide");
+    id<MTLComputePipelineState> fpipe = c.pipe("rob_rcam_prefilter");
     if (!gpipe || !fpipe) return nil;
     const int gh = raw.h / 2, gw = raw.w / 2;
     id<MTLBuffer> b_out = nil;
@@ -3188,7 +3188,7 @@ Image compute_robustness_rcam_mfm_metal(const Image& comp_raw, const RefStats& r
     const Image& refg = ref_stats.rcam_guide;
     if (refg.h <= 0 || refg.w <= 0 || refg.c < 4) return Image();
     auto& c = ctx();
-    id<MTLComputePipelineState> pipe = c.pipe("rob_gcam_sabre");
+    id<MTLComputePipelineState> pipe = c.pipe("rob_rcam_mfm");
     if (!pipe) return Image();                 // kernel absent -> CPU fallback
     // rcam_mfm_raw_res: evaluate on the input-frame (raw) grid, Dodgson-upsampling the
     // guide stats (ref unwarped, comp warped), compg prefiltered to match ref. Twin of
@@ -3314,7 +3314,7 @@ Image compute_robustness_rcam_mfm_metal(const Image& comp_raw, const RefStats& r
     // run on the host below.
     const int min_win = std::max(1, cfg.rcam_mfm_min_window);  // n x n window (default 5)
     Image dil;
-    id<MTLComputePipelineState> dpipe = c.pipe("rob_gcam_dilate");
+    id<MTLComputePipelineState> dpipe = c.pipe("rob_rcam_dilate");
     // Run the soft §7 dilate on the GPU for BOTH guide-res and raw/merge-res (resample):
     // rob_rcam_dilate operates on b_R at its own dims, so it works at raw res too. The 2x
     // guide->quarter downsample is forced OFF on the resample path (already finer than the

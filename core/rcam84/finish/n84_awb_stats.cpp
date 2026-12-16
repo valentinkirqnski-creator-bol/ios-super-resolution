@@ -1,7 +1,7 @@
 // RCam 8.4.167 Low Light AWB (FFCC): AwbStatsRawHalide, clean-room C++ reproduction.
 // Built with -ffp-contract=off: the two fused multiply-adds of the gain-map interpolation are explicit Fma helpers;
 // every float operation follows AArch64 semantics (NaN propagation order, default NaN 0x7fc00000, -0 < +0 in
-// FMIN / FMAX). Operation order established with a dynamic symbolic dataflow trace of Google's code in the
+// FMIN / FMAX). Operation order established with a dynamic symbolic dataflow trace of RCam's code in the
 // emulator (tests/symtrace.py via tests/stats_trace.py) and black-box calls (tests/stats_emu.py).
 //
 // Stages (Halide; addresses inside):

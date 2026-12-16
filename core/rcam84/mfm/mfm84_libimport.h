@@ -1,4 +1,4 @@
-// mfm84_libimport.h - installs Google Camera 8.4.167's libgcastartup.so (arm64) on the phone. The library is NEVER
+// mfm84_libimport.h - installs RCam 8.4.167's libgcastartup.so (arm64) on the phone. The library is NEVER
 // part of the repository or the IPA (public repo, public CI artifacts): the user imports it once in Settings, as
 //   * the .so itself,
 //   * the RCam 8.4.167 APK (lib/arm64-v8a/libgcastartup.so is extracted), or

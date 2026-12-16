@@ -1,4 +1,4 @@
-// grid_offset.h - per-frame flow-grid offset (Config::align_grid_offset_enabled), as Google Camera 8.4 does it: every
+// grid_offset.h - per-frame flow-grid offset (Config::align_grid_offset_enabled), as RCam 8.4 does it: every
 // comparison frame's alignment tile grid starts at a different place, so the small steps a tile's single motion vector
 // leaves at tile borders (rotation, parallax) land in a different place in every frame and average out in the merge
 // instead of stacking on the same rows into a visible break.

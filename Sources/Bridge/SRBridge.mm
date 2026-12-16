@@ -26,6 +26,10 @@
 #include "core/rob63s/rob63s.h"
 #include "core/rob84s/rob84s.h"
 #include "core/night/night_plan.h"
+#include "core/rcam84/mfsr84_pipeline.h"
+
+// Application Support/rcam84/libgcastartup.so (the user-imported library; defined below)
+static NSString *Rcam84LibraryPath(BOOL create_dir);
 
 using namespace hhsr;
 
@@ -683,56 +687,56 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         cfg.flow_fb_beta = tuning[@"flow_fb_beta"].floatValue;
     if (tuning[@"motion_geom_reject_enabled"])
         cfg.motion_geom_reject_enabled = tuning[@"motion_geom_reject_enabled"].boolValue;
-    if (tuning[@"robustness_gcam_enabled"])
-        cfg.robustness_rcam_enabled = tuning[@"robustness_gcam_enabled"].boolValue;
-    if (tuning[@"gcam_mult"])       cfg.rcam_mult = tuning[@"gcam_mult"].floatValue;
-    if (tuning[@"gcam_thresh"])     cfg.rcam_thresh = tuning[@"gcam_thresh"].floatValue;
-    if (tuning[@"gcam_boost"])      cfg.rcam_boost = tuning[@"gcam_boost"].floatValue;
-    if (tuning[@"gcam_tex_gate"])   cfg.rcam_tex_gate = tuning[@"gcam_tex_gate"].floatValue;
-    if (tuning[@"gcam_irr_gate"])   cfg.rcam_irr_gate = tuning[@"gcam_irr_gate"].floatValue;
-    if (tuning[@"gcam_green_k"])    cfg.rcam_green_k = tuning[@"gcam_green_k"].floatValue;
-    if (tuning[@"gcam_dilate_soft"]) cfg.rcam_dilate_soft = tuning[@"gcam_dilate_soft"].floatValue;
-    if (tuning[@"gcam_filter_var_scale"]) cfg.rcam_filter_var_scale = tuning[@"gcam_filter_var_scale"].floatValue;
+    if (tuning[@"robustness_rcam_enabled"])
+        cfg.robustness_rcam_enabled = tuning[@"robustness_rcam_enabled"].boolValue;
+    if (tuning[@"rcam_mult"])       cfg.rcam_mult = tuning[@"rcam_mult"].floatValue;
+    if (tuning[@"rcam_thresh"])     cfg.rcam_thresh = tuning[@"rcam_thresh"].floatValue;
+    if (tuning[@"rcam_boost"])      cfg.rcam_boost = tuning[@"rcam_boost"].floatValue;
+    if (tuning[@"rcam_tex_gate"])   cfg.rcam_tex_gate = tuning[@"rcam_tex_gate"].floatValue;
+    if (tuning[@"rcam_irr_gate"])   cfg.rcam_irr_gate = tuning[@"rcam_irr_gate"].floatValue;
+    if (tuning[@"rcam_green_k"])    cfg.rcam_green_k = tuning[@"rcam_green_k"].floatValue;
+    if (tuning[@"rcam_dilate_soft"]) cfg.rcam_dilate_soft = tuning[@"rcam_dilate_soft"].floatValue;
+    if (tuning[@"rcam_filter_var_scale"]) cfg.rcam_filter_var_scale = tuning[@"rcam_filter_var_scale"].floatValue;
     // RCam MFM exact path (active whenever robustness_rcam_enabled).
-    if (tuning[@"gcam_sabre_green_factor"])   cfg.rcam_mfm_green_factor = tuning[@"gcam_sabre_green_factor"].floatValue;
-    if (tuning[@"gcam_sabre_clip_point"])     cfg.rcam_mfm_clip_point = tuning[@"gcam_sabre_clip_point"].floatValue;
-    if (tuning[@"gcam_sabre_k_rgb"])          cfg.rcam_mfm_k_rgb = tuning[@"gcam_sabre_k_rgb"].floatValue;
-    if (tuning[@"gcam_sabre_k_green"])        cfg.rcam_mfm_k_green = tuning[@"gcam_sabre_k_green"].floatValue;
-    if (tuning[@"gcam_sabre_rob_noise"])      cfg.rcam_mfm_rob_noise = tuning[@"gcam_sabre_rob_noise"].floatValue;
-    if (tuning[@"gcam_sabre_mult_rgb"])       cfg.rcam_mfm_mult_rgb = tuning[@"gcam_sabre_mult_rgb"].floatValue;
-    if (tuning[@"gcam_sabre_mult_green"])     cfg.rcam_mfm_mult_green = tuning[@"gcam_sabre_mult_green"].floatValue;
-    if (tuning[@"gcam_sabre_boost"])          cfg.rcam_mfm_boost = tuning[@"gcam_sabre_boost"].floatValue;
-    if (tuning[@"gcam_sabre_boost_var_mult"]) cfg.rcam_mfm_boost_var_mult = tuning[@"gcam_sabre_boost_var_mult"].floatValue;
-    if (tuning[@"gcam_sabre_motion_thresh"])  cfg.rcam_mfm_motion_thresh = tuning[@"gcam_sabre_motion_thresh"].floatValue;
-    if (tuning[@"gcam_sabre_dilate_deadzone"]) cfg.rcam_mfm_dilate_deadzone = tuning[@"gcam_sabre_dilate_deadzone"].floatValue;
-    if (tuning[@"gcam_sabre_dilate_div"])     cfg.rcam_mfm_dilate_div = tuning[@"gcam_sabre_dilate_div"].floatValue;
-    if (tuning[@"gcam_sabre_gpu"])            cfg.rcam_mfm_gpu = tuning[@"gcam_sabre_gpu"].boolValue;
-    if (tuning[@"gcam_sabre_gpu_guide"])      cfg.rcam_mfm_gpu_guide = tuning[@"gcam_sabre_gpu_guide"].boolValue;
-    if (tuning[@"gcam_sabre_raw_res"])        cfg.rcam_mfm_raw_res = tuning[@"gcam_sabre_raw_res"].boolValue;
-    if (tuning[@"gcam_save_reference"])       cfg.rcam_save_reference = tuning[@"gcam_save_reference"].boolValue;
-    if (tuning[@"gcam_sabre_bilinear_upscale"]) cfg.rcam_mfm_bilinear_upscale = tuning[@"gcam_sabre_bilinear_upscale"].boolValue;
-    if (tuning[@"gcam_sabre_min5x5"]) cfg.rcam_mfm_min5x5 = tuning[@"gcam_sabre_min5x5"].boolValue;
-    if (tuning[@"gcam_sabre_merge_res"]) cfg.rcam_mfm_merge_res = tuning[@"gcam_sabre_merge_res"].boolValue;
-    if (tuning[@"gcam_sabre_min_window"])
-        cfg.rcam_mfm_min_window = std::max(1, std::min(31, tuning[@"gcam_sabre_min_window"].intValue));
-    if (tuning[@"gcam_sabre_noise_model"])    cfg.rcam_mfm_noise_model = tuning[@"gcam_sabre_noise_model"].boolValue;
-    if (tuning[@"gcam_sabre_dilate_2x"])      cfg.rcam_mfm_dilate_2x = tuning[@"gcam_sabre_dilate_2x"].boolValue;
-    if (tuning[@"gcam_sabre_rejection_only"]) cfg.rcam_mfm_rejection_only = tuning[@"gcam_sabre_rejection_only"].boolValue;
-    if (tuning[@"gcam_sabre_flow_bilinear"]) cfg.rcam_mfm_flow_bilinear = tuning[@"gcam_sabre_flow_bilinear"].boolValue;
-    if (tuning[@"gcam_structure_match"]) cfg.rcam_structure_match = tuning[@"gcam_structure_match"].boolValue;
+    if (tuning[@"rcam_mfm_green_factor"])   cfg.rcam_mfm_green_factor = tuning[@"rcam_mfm_green_factor"].floatValue;
+    if (tuning[@"rcam_mfm_clip_point"])     cfg.rcam_mfm_clip_point = tuning[@"rcam_mfm_clip_point"].floatValue;
+    if (tuning[@"rcam_mfm_k_rgb"])          cfg.rcam_mfm_k_rgb = tuning[@"rcam_mfm_k_rgb"].floatValue;
+    if (tuning[@"rcam_mfm_k_green"])        cfg.rcam_mfm_k_green = tuning[@"rcam_mfm_k_green"].floatValue;
+    if (tuning[@"rcam_mfm_rob_noise"])      cfg.rcam_mfm_rob_noise = tuning[@"rcam_mfm_rob_noise"].floatValue;
+    if (tuning[@"rcam_mfm_mult_rgb"])       cfg.rcam_mfm_mult_rgb = tuning[@"rcam_mfm_mult_rgb"].floatValue;
+    if (tuning[@"rcam_mfm_mult_green"])     cfg.rcam_mfm_mult_green = tuning[@"rcam_mfm_mult_green"].floatValue;
+    if (tuning[@"rcam_mfm_boost"])          cfg.rcam_mfm_boost = tuning[@"rcam_mfm_boost"].floatValue;
+    if (tuning[@"rcam_mfm_boost_var_mult"]) cfg.rcam_mfm_boost_var_mult = tuning[@"rcam_mfm_boost_var_mult"].floatValue;
+    if (tuning[@"rcam_mfm_motion_thresh"])  cfg.rcam_mfm_motion_thresh = tuning[@"rcam_mfm_motion_thresh"].floatValue;
+    if (tuning[@"rcam_mfm_dilate_deadzone"]) cfg.rcam_mfm_dilate_deadzone = tuning[@"rcam_mfm_dilate_deadzone"].floatValue;
+    if (tuning[@"rcam_mfm_dilate_div"])     cfg.rcam_mfm_dilate_div = tuning[@"rcam_mfm_dilate_div"].floatValue;
+    if (tuning[@"rcam_mfm_gpu"])            cfg.rcam_mfm_gpu = tuning[@"rcam_mfm_gpu"].boolValue;
+    if (tuning[@"rcam_mfm_gpu_guide"])      cfg.rcam_mfm_gpu_guide = tuning[@"rcam_mfm_gpu_guide"].boolValue;
+    if (tuning[@"rcam_mfm_raw_res"])        cfg.rcam_mfm_raw_res = tuning[@"rcam_mfm_raw_res"].boolValue;
+    if (tuning[@"rcam_save_reference"])       cfg.rcam_save_reference = tuning[@"rcam_save_reference"].boolValue;
+    if (tuning[@"rcam_mfm_bilinear_upscale"]) cfg.rcam_mfm_bilinear_upscale = tuning[@"rcam_mfm_bilinear_upscale"].boolValue;
+    if (tuning[@"rcam_mfm_min5x5"]) cfg.rcam_mfm_min5x5 = tuning[@"rcam_mfm_min5x5"].boolValue;
+    if (tuning[@"rcam_mfm_merge_res"]) cfg.rcam_mfm_merge_res = tuning[@"rcam_mfm_merge_res"].boolValue;
+    if (tuning[@"rcam_mfm_min_window"])
+        cfg.rcam_mfm_min_window = std::max(1, std::min(31, tuning[@"rcam_mfm_min_window"].intValue));
+    if (tuning[@"rcam_mfm_noise_model"])    cfg.rcam_mfm_noise_model = tuning[@"rcam_mfm_noise_model"].boolValue;
+    if (tuning[@"rcam_mfm_dilate_2x"])      cfg.rcam_mfm_dilate_2x = tuning[@"rcam_mfm_dilate_2x"].boolValue;
+    if (tuning[@"rcam_mfm_rejection_only"]) cfg.rcam_mfm_rejection_only = tuning[@"rcam_mfm_rejection_only"].boolValue;
+    if (tuning[@"rcam_mfm_flow_bilinear"]) cfg.rcam_mfm_flow_bilinear = tuning[@"rcam_mfm_flow_bilinear"].boolValue;
+    if (tuning[@"rcam_structure_match"]) cfg.rcam_structure_match = tuning[@"rcam_structure_match"].boolValue;
     if (tuning[@"ref_demosaic_hard"]) cfg.ref_demosaic_hard = tuning[@"ref_demosaic_hard"].boolValue;
     if (tuning[@"blur_drop_enabled"]) cfg.blur_drop_enabled = tuning[@"blur_drop_enabled"].boolValue;
-    if (tuning[@"gcam_unblocker_enabled"]) cfg.rcam_unblocker_enabled = tuning[@"gcam_unblocker_enabled"].boolValue;
+    if (tuning[@"rcam_unblocker_enabled"]) cfg.rcam_unblocker_enabled = tuning[@"rcam_unblocker_enabled"].boolValue;
     // RCam MFM robustness (core/rob63s = RCam 6.3.017 MFM's robustness passes): its GPU-model tables
     {
         NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm63_alu" ofType:@"bin"];
         if (alu) cfg.rcam_rob63_alu_path = alu.UTF8String;
     }
-    if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
-    if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
+    if (tuning[@"rcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"rcam63_unblocker"].boolValue;
+    if (tuning[@"rcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"rcam63_rob_exact"].boolValue;
     // Bit-Exact Robustness (Settings; not in MfmProfile: the user's setting)
     if (tuning[@"rcam_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"rcam_rob_exact"].boolValue;
-    if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
+    if (tuning[@"rcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"rcam63_rob_cpu"].boolValue;
     // Newer Robustness (8.4) (core/rob84s = RCam 8.4.167 MFM's robustness passes on the 6.3 path's flow): its GPU-model
     // tables + the toggle (not in MfmProfile: the user's setting)
     {
@@ -749,6 +753,19 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     // Handheld MFSR Merge: the whole burst through core/ssr in place of the alignment, robustness and merge
     if (tuning[@"ssr_merge"]) cfg.ssr_merge_enabled = tuning[@"ssr_merge"].boolValue;
     if (tuning[@"ssr_grid_offset"]) cfg.ssr_grid_offset_enabled = tuning[@"ssr_grid_offset"].boolValue;
+    // RCam 8.4 MFSR: the whole burst through the RCam 8.4 MFM engine (core/rcam84/mfsr84_pipeline.h), a 2x DNG; its
+    // robustness values and merge-kernel overrides (< 0 = RCam's own) and the imported library
+    if (tuning[@"mfsr84"]) cfg.mfsr84_enabled = tuning[@"mfsr84"].boolValue;
+    for (int i = 0; i < kMfsr84RobCount; ++i) {
+        NSString *k = [NSString stringWithFormat:@"mfsr84_rob_%s", mfsr84_rob_name(i)];
+        if (tuning[k]) cfg.mfsr84_rob[i] = tuning[k].floatValue;
+    }
+    if (tuning[@"mfsr84_k_detail"]) cfg.mfsr84_k_detail = tuning[@"mfsr84_k_detail"].floatValue;
+    if (tuning[@"mfsr84_k_denoise"]) cfg.mfsr84_k_denoise = tuning[@"mfsr84_k_denoise"].floatValue;
+    if (cfg.mfsr84_enabled) {
+        NSString *lib = Rcam84LibraryPath(NO);
+        if (lib && [NSFileManager.defaultManager fileExistsAtPath:lib]) cfg.mfsr84_lib_path = lib.UTF8String;
+    }
     // Forward-Backward Check: flow tiles that do not come back to their start get no shift
     if (tuning[@"align_fb_check"]) cfg.align_fb_check_enabled = tuning[@"align_fb_check"].boolValue;
     if (tuning[@"align_fb_tolerance"]) cfg.align_fb_tolerance = tuning[@"align_fb_tolerance"].floatValue;
@@ -757,7 +774,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam_hf_loss_threshold"]) cfg.rcam_hf_loss_threshold = tuning[@"rcam_hf_loss_threshold"].floatValue;
     if (tuning[@"rcam_hf_texture_snr"]) cfg.rcam_hf_texture_snr = tuning[@"rcam_hf_texture_snr"].floatValue;
     // RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner (core/rcam63/align) feeds the RCam robustness + merge
-    if (tuning[@"gcam63_align"]) cfg.rcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
+    if (tuning[@"rcam63_align"]) cfg.rcam63_align_enabled = tuning[@"rcam63_align"].boolValue;
     // ... with RCam 8.4's aligner in place of 6.3's (core/rcam84/align; Config default on, not in Settings)
     if (tuning[@"rcam84_align"]) cfg.rcam84_align_enabled = tuning[@"rcam84_align"].boolValue;
     if (tuning[@"rcam84_merge"]) cfg.rcam84_merge_enabled = tuning[@"rcam84_merge"].boolValue;
@@ -769,18 +786,18 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         if ([v63 isKindOfClass:NSNumber.class]) cfg.rcam63_rob.at(i) = v63.floatValue;
         if ([v84 isKindOfClass:NSNumber.class]) cfg.rcam84_rob.at(i) = v84.floatValue;
     }
-    if (tuning[@"gcam63_align_tile"]) {
-        const int t = tuning[@"gcam63_align_tile"].intValue;
+    if (tuning[@"rcam63_align_tile"]) {
+        const int t = tuning[@"rcam63_align_tile"].intValue;
         cfg.rcam63_align_tile = (t == 16 || t == 32 || t == 64) ? t : 0;
     }
-    if (tuning[@"gcam_unblocker_scale"]) cfg.rcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
-    if (tuning[@"gcam_unblocker_offset"]) cfg.rcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
-    if (tuning[@"gcam_structure_tau_strength"]) cfg.rcam_structure_tau_strength = tuning[@"gcam_structure_tau_strength"].floatValue;
-    if (tuning[@"gcam_structure_tau_angle"]) cfg.rcam_structure_tau_angle = tuning[@"gcam_structure_tau_angle"].floatValue;
-    if (tuning[@"gcam_structure_noise_k"]) cfg.rcam_structure_noise_k = tuning[@"gcam_structure_noise_k"].floatValue;
-    if (tuning[@"gcam_structure_min_window"]) cfg.rcam_structure_min_window = std::max(1, tuning[@"gcam_structure_min_window"].intValue);
-    if (tuning[@"gcam_sabre_kernel"])        cfg.rcam_mfm_kernel = tuning[@"gcam_sabre_kernel"].boolValue;
-    if (tuning[@"gcam_cov_scale"])           cfg.rcam_cov_scale = tuning[@"gcam_cov_scale"].floatValue;
+    if (tuning[@"rcam_unblocker_scale"]) cfg.rcam_unblocker_scale = tuning[@"rcam_unblocker_scale"].floatValue;
+    if (tuning[@"rcam_unblocker_offset"]) cfg.rcam_unblocker_offset = tuning[@"rcam_unblocker_offset"].floatValue;
+    if (tuning[@"rcam_structure_tau_strength"]) cfg.rcam_structure_tau_strength = tuning[@"rcam_structure_tau_strength"].floatValue;
+    if (tuning[@"rcam_structure_tau_angle"]) cfg.rcam_structure_tau_angle = tuning[@"rcam_structure_tau_angle"].floatValue;
+    if (tuning[@"rcam_structure_noise_k"]) cfg.rcam_structure_noise_k = tuning[@"rcam_structure_noise_k"].floatValue;
+    if (tuning[@"rcam_structure_min_window"]) cfg.rcam_structure_min_window = std::max(1, tuning[@"rcam_structure_min_window"].intValue);
+    if (tuning[@"rcam_mfm_kernel"])        cfg.rcam_mfm_kernel = tuning[@"rcam_mfm_kernel"].boolValue;
+    if (tuning[@"rcam_cov_scale"])           cfg.rcam_cov_scale = tuning[@"rcam_cov_scale"].floatValue;
     if (tuning[@"robustness_guide_res_bilinear"])
         cfg.robustness_guide_res_bilinear = tuning[@"robustness_guide_res_bilinear"].boolValue;
     if (tuning[@"merge_robustness_bilinear"])
@@ -894,50 +911,50 @@ static NSDictionary<NSString *, NSNumber *> *MfmProfile() {
         @"frame_drop_min_frames": @(2),
         @"frame_drop_radius": @(9),
         @"frame_drop_tile_score": @(0.7f),
-        @"gcam_boost": @(8.0f),
-        @"gcam_cov_scale": @(1.0f),
-        @"gcam_dilate_soft": @(1.0f),
-        @"gcam_filter_var_scale": @(1.0f),
-        @"gcam_green_k": @(0.0f),
-        @"gcam_irr_gate": @(0.5f),
-        @"gcam_mult": @(1.0f),
-        @"gcam_sabre_bilinear_upscale": @NO,
-        @"gcam_sabre_boost": @(6.0f),
-        @"gcam_sabre_boost_var_mult": @(25.0f),
-        @"gcam_sabre_clip_point": @(1.0f),
-        @"gcam_sabre_dilate_2x": @NO,
-        @"gcam_sabre_dilate_deadzone": @(0.2f),
-        @"gcam_sabre_dilate_div": @(2.0f),
-        @"gcam_sabre_flow_bilinear": @NO,
-        @"gcam_sabre_gpu": @YES,
-        @"gcam_sabre_gpu_guide": @YES,
-        @"gcam_sabre_green_factor": @(3.0f),
-        @"gcam_sabre_k_green": @(0.211665f),
-        @"gcam_sabre_k_rgb": @(0.0898866f),
-        @"gcam_sabre_kernel": @NO,
-        @"gcam_sabre_merge_res": @NO,
-        @"gcam_sabre_min5x5": @NO,
-        @"gcam_sabre_min_window": @(5),
-        @"gcam_sabre_motion_thresh": @(0.00019236641f),
-        @"gcam_sabre_mult_green": @(0.35f),
-        @"gcam_sabre_mult_rgb": @(0.07f),
-        @"gcam_sabre_noise_model": @NO,
-        @"gcam_sabre_raw_res": @YES,
-        @"gcam_sabre_rejection_only": @NO,
-        @"gcam_sabre_rob_noise": @(0.0f),
-        @"gcam_structure_match": @NO,
-        @"gcam_structure_min_window": @(3),
-        @"gcam_structure_noise_k": @(1.0f),
-        @"gcam_structure_tau_angle": @(0.35f),
-        @"gcam_structure_tau_strength": @(0.7f),
-        @"gcam_tex_gate": @(1.5f),
-        @"gcam_thresh": @(0.5f),
-        @"gcam_unblocker_enabled": @NO,
-        @"gcam_unblocker_offset": @(0.15f),
-        @"gcam_unblocker_scale": @(8.0f),
-        @"gcam63_align": @YES,   // fixed setting
-        @"gcam63_rob_cpu": @NO,
-        @"gcam63_unblocker": @YES,   // fixed setting
+        @"rcam_boost": @(8.0f),
+        @"rcam_cov_scale": @(1.0f),
+        @"rcam_dilate_soft": @(1.0f),
+        @"rcam_filter_var_scale": @(1.0f),
+        @"rcam_green_k": @(0.0f),
+        @"rcam_irr_gate": @(0.5f),
+        @"rcam_mult": @(1.0f),
+        @"rcam_mfm_bilinear_upscale": @NO,
+        @"rcam_mfm_boost": @(6.0f),
+        @"rcam_mfm_boost_var_mult": @(25.0f),
+        @"rcam_mfm_clip_point": @(1.0f),
+        @"rcam_mfm_dilate_2x": @NO,
+        @"rcam_mfm_dilate_deadzone": @(0.2f),
+        @"rcam_mfm_dilate_div": @(2.0f),
+        @"rcam_mfm_flow_bilinear": @NO,
+        @"rcam_mfm_gpu": @YES,
+        @"rcam_mfm_gpu_guide": @YES,
+        @"rcam_mfm_green_factor": @(3.0f),
+        @"rcam_mfm_k_green": @(0.211665f),
+        @"rcam_mfm_k_rgb": @(0.0898866f),
+        @"rcam_mfm_kernel": @NO,
+        @"rcam_mfm_merge_res": @NO,
+        @"rcam_mfm_min5x5": @NO,
+        @"rcam_mfm_min_window": @(5),
+        @"rcam_mfm_motion_thresh": @(0.00019236641f),
+        @"rcam_mfm_mult_green": @(0.35f),
+        @"rcam_mfm_mult_rgb": @(0.07f),
+        @"rcam_mfm_noise_model": @NO,
+        @"rcam_mfm_raw_res": @YES,
+        @"rcam_mfm_rejection_only": @NO,
+        @"rcam_mfm_rob_noise": @(0.0f),
+        @"rcam_structure_match": @NO,
+        @"rcam_structure_min_window": @(3),
+        @"rcam_structure_noise_k": @(1.0f),
+        @"rcam_structure_tau_angle": @(0.35f),
+        @"rcam_structure_tau_strength": @(0.7f),
+        @"rcam_tex_gate": @(1.5f),
+        @"rcam_thresh": @(0.5f),
+        @"rcam_unblocker_enabled": @NO,
+        @"rcam_unblocker_offset": @(0.15f),
+        @"rcam_unblocker_scale": @(8.0f),
+        @"rcam63_align": @YES,   // fixed setting
+        @"rcam63_rob_cpu": @NO,
+        @"rcam63_unblocker": @YES,   // fixed setting
         @"global_homography_enabled": @NO,
         @"global_prealignment_choose_reference": @NO,
         @"global_prealignment_enabled": @NO,
@@ -993,7 +1010,7 @@ static NSDictionary<NSString *, NSNumber *> *MfmProfile() {
         @"robust_nn_v15_enabled": @NO,
         @"robustness_bicubic_guide": @NO,
         @"robustness_enabled": @YES,   // fixed setting
-        @"robustness_gcam_enabled": @YES,   // fixed setting
+        @"robustness_rcam_enabled": @YES,   // fixed setting
         @"robustness_guide_res_bilinear": @NO,
         @"robustness_per_channel": @NO,
         @"robustness_perceptual_sqrt": @NO,
@@ -1386,7 +1403,8 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // and ISO: kept beside the decoded plane (the final crop window), attached to the returned Image below
     std::shared_ptr<const std::vector<uint16_t>> keep_dn;
     // (and the Handheld MFSR Merge, core/ssr, which merges the sensor values themselves)
-    if (((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled) && out_h > 0 && out_w > 0) {
+    // (and RCam 8.4 MFSR, core/rcam84/mfsr84_pipeline.h)
+    if (((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled || cfg.mfsr84_enabled) && out_h > 0 && out_w > 0) {
         auto v = std::make_shared<std::vector<uint16_t>>((size_t)out_h * (size_t)out_w);
         for (int y = 0; y < out_h; ++y)
             std::memcpy(v->data() + (size_t)y * out_w, base + (size_t)(src_y0 + y) * (size_t)bytes_per_row + (size_t)src_x0 * 2u,
@@ -1809,7 +1827,7 @@ static std::string g_rcam84_finish_note;
 
 static NSString *Rcam84LibraryPath(BOOL create_dir) {
     NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
-                     .firstObject URLByAppendingPathComponent:@"gcam84" isDirectory:YES];
+                     .firstObject URLByAppendingPathComponent:@"rcam84" isDirectory:YES];
     if (!dir) return nil;
     if (create_dir) [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
     return [dir URLByAppendingPathComponent:@"libgcastartup.so"].path;
@@ -1819,7 +1837,7 @@ static std::string Rcam84JpegPathFor(const std::string &dng) {
     std::string p = dng;
     const std::string suf = ".dng";
     if (p.size() >= suf.size() && p.compare(p.size() - suf.size(), suf.size(), suf) == 0) p.resize(p.size() - suf.size());
-    return p + ".gcam84.jpg";
+    return p + ".rcam84.jpg";
 }
 
 // The merge's reference (frame 0) from a captured raw frame dictionary: tight u16 Bayer + its DNG / EXIF metadata.
@@ -1878,8 +1896,8 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     g_rcam84_finish_note.clear();
     const std::string jp = Rcam84JpegPathFor(out_dng);
     std::remove(jp.c_str());
-    if (!tuning || ![tuning[@"gcam84_finish_jpeg"] boolValue]) return;
-    const bool night = tuning[@"gcam84_nightsight"] ? [tuning[@"gcam84_nightsight"] boolValue] : true;
+    if (!tuning || ![tuning[@"rcam84_finish_jpeg"] boolValue]) return;
+    const bool night = tuning[@"rcam84_night_mode"] ? [tuning[@"rcam84_night_mode"] boolValue] : true;
     NSString *lib = Rcam84LibraryPath(NO);
     if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
         g_rcam84_finish_note = "the RCam 8.4 library is not imported (Settings > RCam 8.4 finishing)";
@@ -1922,6 +1940,12 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     NSString *p = Rcam84LibraryPath(NO);
     if (!p) return @"Library: not installed";
     return [NSString stringWithFormat:@"Library: %s", mfm84::rcam84_library_status(p.UTF8String).c_str()];
+}
+
++ (NSArray<NSNumber *> *)mfsr84LastKernelValues {
+    float k[2];
+    if (!mfsr84_last_kernel_values(k)) return @[];
+    return @[@(k[0]), @(k[1])];
 }
 
 + (NSString *)rcam84LastFinishNote {
@@ -2192,8 +2216,9 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.rcam_rejection_enabled = true;
     // with its own robustness (no CNN Robustness)
     cfg.rob_cnn_enabled = false;
-    // and its own merge (no Handheld MFSR Merge)
+    // and its own merge (no Handheld MFSR Merge, no RCam 8.4 MFSR)
     cfg.ssr_merge_enabled = false;
+    cfg.mfsr84_enabled = false;
     // and no forward-backward check (hundreds of frames: it would double the alignment time)
     cfg.align_fb_check_enabled = false;
     // and the bicubic sampling

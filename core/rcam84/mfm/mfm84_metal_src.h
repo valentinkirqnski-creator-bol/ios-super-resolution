@@ -822,7 +822,7 @@ struct Sb84RejectP {
     float boost, boost_var, motion_thresh;
     float cdm[2];             // color_difference_multiplier (rgb, green-only)
     float k_green, k_rgb;     // kFilterVarianceScale (green-only, rgb)
-    float pre[6];             // global pre-alignment (NOT Google's): flow += (pre0 u + pre1 v + pre2, pre3 u + pre4 v + pre5)
+    float pre[6];             // global pre-alignment (NOT RCam's): flow += (pre0 u + pre1 v + pre2, pre3 u + pre4 v + pre5)
     int pre_on;               //   in texture units, added to the residual tile flow; 0 = RCam's exact path
     int W, H, GW, GH, tw, th, uw, uh;
     int biquad;               // 1: biquadratic sampling of the alternate frame (sb84_biquad_abs)
@@ -1183,7 +1183,7 @@ inline sb84_u32 sb84_reject_pixel(sb84_alu_t alu, Sb84RejectP P, SB84_DEV const 
     const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
     float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]);
     const float fl2 = sb84_h2f(flow[fo + 2]);
-    if (P.pre_on != 0) {   // global pre-alignment (not Google's): the model's per-pixel displacement + the residual tile flow
+    if (P.pre_on != 0) {   // global pre-alignment (not RCam's): the model's per-pixel displacement + the residual tile flow
         fl0 = fl0 + sb84_mad(tcx, P.pre[0], sb84_mad(tcy, P.pre[1], P.pre[2]));
         fl1 = fl1 + sb84_mad(tcx, P.pre[3], sb84_mad(tcy, P.pre[4], P.pre[5]));
     }
@@ -1292,7 +1292,7 @@ inline void sb84_merge_pixel(sb84_alu_t alu, Sb84MergeP P, SB84_DEV const sb84_u
         const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
         fl0 = sb84_h2f(flow[fo]);
         fl1 = sb84_h2f(flow[fo + 1]);
-        if (P.pre_on != 0) {   // global pre-alignment (not Google's), as in the rejection pass
+        if (P.pre_on != 0) {   // global pre-alignment (not RCam's), as in the rejection pass
             fl0 = fl0 + sb84_mad(tcx, P.pre[0], sb84_mad(tcy, P.pre[1], P.pre[2]));
             fl1 = fl1 + sb84_mad(tcx, P.pre[3], sb84_mad(tcy, P.pre[4], P.pre[5]));
         }

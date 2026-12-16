@@ -1,11 +1,11 @@
 // RCam 8.4.167 finishing, our own clean-room reproduction: MFM merge + burst DNG metadata -> JPEG, byte-identical
-// to Google's own finishing (Pixel 3 "blueline" tuning) run in the ARM64 emulator (finish84.py / rcam84_mfm.exe).
+// to RCam's own finishing (Pixel 3 "blueline" tuning) run in the ARM64 emulator (finish84.py / rcam84_mfm.exe).
 //
 //   FinishImage: MSL + AE + FinishRawParams (f84_ae) -> stage parameters (f84_params)
 //   ProcessRaw (CPU path): front stages (f84_front) -> back stages (f84_back) -> u8 RGB at the merge size
 //   optional ResampleRAISR2020 2x (f84_raisr) -> WriteJpgToMemory (f84_jpeg)
 //
-// All Google data (tuning, AE training data, filters, tables) is read from libgcastartup.so 8.4.167
+// All RCam data (tuning, AE training data, filters, tables) is read from libgcastartup.so 8.4.167
 // (md5 f5e5c600084a1f5cbd2214ad9884e179) at run time.
 #pragma once
 #include <cstdint>

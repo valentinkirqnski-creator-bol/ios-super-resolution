@@ -1,7 +1,7 @@
 // RCam 8.4.167 Low Light AWB: the illuminant-dependent colour matrix (rgb2rgb) of AwbHdrPlusHelper,
-// clean-room C++ reproduction (bit-exact vs Google's code in the emulator). Library: libgcastartup.so 8.4.167.
+// clean-room C++ reproduction (bit-exact vs RCam's code in the emulator). Library: libgcastartup.so 8.4.167.
 //
-// Google's code (ELF vaddrs):
+// RCam's code (ELF vaddrs):
 //   helper ctor (CreateAwbHdrPlusHelper): 7 "lights" {int id, float pt[2], float M[9]}:
 //     id / pt = the unit calibration points (pt = (logf(1/r), logf(1/b)), the RBF transform's X),
 //     M = per-illuminant 3x3 literals materialised in code (blueline branch, csel on
@@ -17,7 +17,7 @@
 //     else: M interpolated along the sorted line entries at p (middle row = 1 - others).
 //   AwbHdrPlusHelper::Run glue: m = fmin(b < r ? b : r, 1),
 //     gains (r/m, 1/m, 1/m, b/m), x = (logf r, logf b), rgb2rgb (row-major) = transpose(out), method 1.
-// Every constant / table is read from the library at run time (Lib); nothing of Google's is stored here.
+// Every constant / table is read from the library at run time (Lib); nothing of RCam's is stored here.
 #pragma once
 #include <cstdint>
 #include <string>
@@ -58,7 +58,7 @@ struct CcmTable {                    // helper+0xbd0
 // Per-illuminant matrices of the helper ctor for the blueline model (sensor_id: StaticMetadata+0x60).
 bool ccm_load_matrices(const Lib& lib, int sensor_id, std::vector<CcmLight>& m7, std::string& err);
 
-// LineFit (ceres replica): lights -> line. cct = the 8 sort keys. false = Google CHECK-fails
+// LineFit (ceres replica): lights -> line. cct = the 8 sort keys. false = RCam CHECK-fails
 // (fewer than 2 fit lights, |a| <= 2^-23, |a| >= FLT_MAX, NaN, unusable solution) or fewer than 3 lights.
 bool ccm_fit_line(const std::vector<CcmLight>& lights, const uint32_t cct[8], CcmLine& line, CcmFitInfo* info,
                   std::string& err);
@@ -73,7 +73,7 @@ bool ccm_init(const Lib& lib, CcmTable& t, std::string& err, int sensor_id = 0);
 // Same with explicit unit points X (n x 2 column-major, as ColorTransform::X), n == 7.
 bool ccm_init_points(const Lib& lib, const std::vector<float>& X, CcmTable& t, std::string& err, int sensor_id = 0);
 
-// CcmInterp: x = (ln r, ln b) -> out (column-major 3x3 as Google stores it); signed_dist (optional):
+// CcmInterp: x = (ln r, ln b) -> out (column-major 3x3 as RCam stores it); signed_dist (optional):
 // +-|p - x| (+ when x[1] > p[1]).
 void ccm_interp(const CcmTable& t, const float x[2], float out[9], float* signed_dist = nullptr);
 

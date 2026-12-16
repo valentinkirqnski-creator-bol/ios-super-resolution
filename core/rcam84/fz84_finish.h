@@ -10,7 +10,7 @@
 // (digital-zoom crops) are not supported: the caller keeps its own JPEG then.
 //
 // Low Light (night = true): RCam's Low Light finishing (its FFCC white balance + night AE), as the replica's
-// default; falls back to the normal finishing when the AWB cannot run. All Google data is read from the user-imported
+// default; falls back to the normal finishing when the AWB cannot run. All RCam data is read from the user-imported
 // libgcastartup.so 8.4.167 at run time.
 #pragma once
 #include <cstdint>

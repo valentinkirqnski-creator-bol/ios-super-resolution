@@ -1084,7 +1084,7 @@ struct Config {
         return (s <= 1) ? raw_tile_size : std::max(8, raw_tile_size / s);
     }
     int  alignment_tile_size = 0; // 0 = SNR auto; otherwise force 8/16/32/64.
-    // Per-frame flow-grid offset for this app's alignment, as Google Camera 8.4 does (core/grid_offset.h): every
+    // Per-frame flow-grid offset for this app's alignment, as RCam 8.4 does (core/grid_offset.h): every
     // comparison frame's tile grid starts at a different place (RCam's offset tables as a fraction of the tile, so 16 px
     // tiles get RCam's exact raw-px offsets and 8 / 32 / 64 the same fraction of their tile), so the steps a
     // tile's motion vector leaves at tile borders average out instead of stacking into a visible break. The reference
@@ -1957,7 +1957,7 @@ struct Config {
     // (weight = min(1 - unblocker, w) = w).
     bool  rcam63_unblocker           = true;
     // RCam robustness: run the 6.3 passes on the EXACT GPU model (every texture fetch, sqrt, divide and exp2 emulated
-    // with the measured tables of mfm63_alu.bin: Google's run bit for bit, slow) instead of the FAST kernels (the same
+    // with the measured tables of mfm63_alu.bin: RCam's run bit for bit, slow) instead of the FAST kernels (the same
     // passes in native GPU math with float filtering, no tables; last-bit differences). Off by default (fast).
     bool  rcam63_rob_exact           = false;
     // Debug (Settings "Debug: RCam Robustness"): run the 6.3 passes on the CPU instead of Metal (same code; for telling a
@@ -2012,6 +2012,20 @@ struct Config {
     // whole guide px, up to half the 8 px flow-grid step) and the merge reads its flow through the same shift, so tile
     // border steps fall in a different place in every frame and average out (ssr::Input::grid_offset).
     bool  ssr_grid_offset_enabled    = false;
+    // "RCam 8.4 MFSR" (tuning "mfsr84", default off; core/rcam84/mfsr84_pipeline.h): the whole burst through the
+    // RCam 8.4.167 MFM engine (core/rcam84/mfm/mfm84_engine.h, the same code as the 8.4 reference program: shot-level
+    // frame selection, alignment, robustness, merge and resolve), in place of this app's alignment, robustness and merge.
+    // Always a 2x DNG: the full frame merged onto the 2x output grid (e.g. 4032 x 3024 -> 8064 x 6048), the first 8
+    // frames. Reads RCam's tuning from the user-imported library (mfsr84_lib_path) and the GPU-model tables
+    // (rcam_rob84_alu_path). A failure fails the burst with the reason (no fallback). Not in Astrophotography.
+    bool  mfsr84_enabled             = false;
+    std::string mfsr84_lib_path;
+    // its tuning (Settings): every value < 0 = RCam's own per-shot value (the exact path). mfsr84_rob in the order of
+    // mfsr84_rob_name() (core/rcam84/mfsr84_pipeline.h): tuning keys "mfsr84_rob_<name>"; k_detail / k_denoise: tuning
+    // keys "mfsr84_k_detail" / "mfsr84_k_denoise" (the merge kernel's base size and its widening in flat areas)
+    float mfsr84_rob[15]             = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    float mfsr84_k_detail            = -1.0f;
+    float mfsr84_k_denoise           = -1.0f;
     // Forward-Backward Check (tuning "align_fb_check", default off; this app's own, RCam has none; with the RCam
     // aligner, 6.3 or 8.4): each frame is also aligned the other way (the reference to the frame, same aligner and
     // layout). A flow tile whose shift, followed by the backward shift where it lands, does not come back within

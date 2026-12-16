@@ -7,7 +7,7 @@
 // piecewise-linear curve (float knots, interpolated in float, rounded half away from zero), converts the result
 // with libjpeg's quality -> percentage scaling (5000/q below 50, 200-2q above) and scales its own base luma /
 // chroma tables with it ((base*scale + 50)/100, clamped to [1, 255]).
-// All Google / libjpeg data (curve knots, base tables, Huffman tables, zig-zag order) are read from
+// All RCam / libjpeg data (curve knots, base tables, Huffman tables, zig-zag order) are read from
 // libgcastartup.so at run time (addresses in f84_jpeg.cpp).
 #pragma once
 #include <cstdint>
