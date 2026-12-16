@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -85,14 +87,36 @@ bool write_mask_pgm(const std::vector<uint8_t>& acc, int qw, int qh, float weigh
     return ok;
 }
 
+// re-reads frame k (input index) with its pixels, for the reference pass (the engine consumes the frames' pixels)
+using ReloadFn = std::function<bool(int, mfm84::RawFrame&, std::string*)>;
+
+std::unique_ptr<mfm84::MfmDevice84> make_device(std::string* err) {
+#if defined(__APPLE__)
+    return mfm84::make_metal_device(err, false);   // the exact GPU model
+#else
+    (void)err;
+    return std::unique_ptr<mfm84::MfmDevice84>(new mfm84::CpuDevice84());
+#endif
+}
+
+// <stem>_reference.dng beside dng_path
+std::string reference_path(const std::string& dng_path) {
+    namespace fs = std::filesystem;
+    const fs::path p(dng_path);
+    return (p.parent_path() / (p.stem().string() + "_reference.dng")).string();
+}
+
 // frames: decoded raw frames in capture order; files: their DNGs (empty for captured frames); tags: IFD0 tags of the
-// output (empty with files: the selected base DNG's own)
+// output (empty with files: the selected base DNG's own); reload: frame k again (Config::mfsr84_save_reference)
 Image run(std::vector<mfm84::RawFrame>& frames, const std::vector<std::string>& files, const std::vector<mfm84::DngTag>& tags,
-          const Config& cfg, const std::string& dng_path, const ProgressFn& progress, std::string* why) {
+          const ReloadFn& reload, const Config& cfg, const std::string& dng_path, const ProgressFn& progress,
+          std::string* why) {
     auto fail = [&](const std::string& m) {
         if (why) *why = m;
         return Image();
     };
+    const std::string ref_dng = reference_path(dng_path);
+    std::remove(ref_dng.c_str());   // never a file of an earlier run beside this output
     mfm84::EngineOptions o;
     o.lib_path = cfg.mfsr84_lib_path;
     o.alu_path = cfg.rcam_rob84_alu_path;
@@ -123,17 +147,14 @@ Image run(std::vector<mfm84::RawFrame>& frames, const std::vector<std::string>& 
         };
     o.progress = [&](const std::string& s, float f) { if (progress) progress("RCam 8.4 MFSR: " + s, 0.05f + 0.93f * f); };
     std::string err;
-#if defined(__APPLE__)
-    std::unique_ptr<mfm84::MfmDevice84> dev = mfm84::make_metal_device(&err, false);   // the exact GPU model
+    std::unique_ptr<mfm84::MfmDevice84> dev = make_device(&err);
     if (!dev) return fail("Metal: " + err);
-#else
-    std::unique_ptr<mfm84::MfmDevice84> dev(new mfm84::CpuDevice84());
-#endif
     mfm84::EngineResult r;
     if (!mfm84::run_mfm84(frames, files, o, *dev, r)) {
         std::printf("RCam 8.4 MFSR failed: %s\n%s\n", r.why.c_str(), r.diag.c_str());
         return fail(r.why.empty() ? std::string("unknown error") : r.why);
     }
+    dev.reset();   // the reference pass below makes its own device (GPU memory of this run released first)
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g_last_k[0] = r.k_rcam[0];
@@ -151,6 +172,33 @@ Image run(std::vector<mfm84::RawFrame>& frames, const std::vector<std::string>& 
     if (progress) progress(line, 0.995f);
     Image preview(r.PH, r.PW, 3);
     for (size_t i = 0; i < preview.data.size() && i < r.preview.size(); ++i) preview.data[i] = (f32)r.preview[i] / 255.0f;
+    if (cfg.mfsr84_save_reference) {
+        // the selected base frame alone through the same engine + settings: fed in twice with frame selection off, the
+        // copy aligns at zero motion and adds only the base frame's own samples
+        const int b = r.base_index;
+        std::string e2;
+        bool ok = b >= 0 && b < (int)frames.size() && reload && reload(b, frames[(size_t)b], &e2);
+        if (!ok && e2.empty()) e2 = "cannot re-read the base frame";
+        if (ok) {
+            std::vector<mfm84::RawFrame> two(2, frames[(size_t)b]);
+            std::vector<mfm84::RawFrame>().swap(frames);   // only the base frame is needed any more
+            std::vector<std::string> files2;
+            if (!files.empty()) files2.assign(2, files[(size_t)b]);
+            mfm84::EngineOptions ro = o;
+            ro.frame_selection = false;
+            ro.dng_path = ref_dng;
+            ro.on_mask = nullptr;
+            ro.on_rgb = nullptr;
+            ro.software = "RCam 8.4 MFSR, 2x, reference frame alone (frame " + std::to_string(b + 1) + ")" + tuning_text(cfg);
+            ro.progress = [&](const std::string& s, float f) { if (progress) progress("Reference frame: " + s, f); };
+            std::unique_ptr<mfm84::MfmDevice84> d2 = make_device(&e2);
+            mfm84::EngineResult r2;
+            ok = d2 && mfm84::run_mfm84(two, files2, ro, *d2, r2);
+            if (d2 && !ok) e2 = r2.why.empty() ? std::string("unknown error") : r2.why;
+        }
+        if (!ok) std::remove(ref_dng.c_str());
+        if (progress) progress(ok ? "Wrote reference frame DNG (frame " + std::to_string(b + 1) + ")" : "Reference frame DNG failed: " + e2, 0.999f);
+    }
     if (progress) progress("Done", 1.f);
     return preview;
 }
@@ -179,7 +227,12 @@ Image process_burst_mfsr84_paths(const std::vector<std::string>& paths, const Co
         if (!mfm84::read_raw_frame(paths[k], frames[k])) { if (why) *why = "cannot read " + paths[k]; return Image(); }
     }
     const std::vector<std::string> used(paths.begin(), paths.begin() + (long)n);
-    return run(frames, used, std::vector<mfm84::DngTag>(), cfg, dng_path, progress, why);
+    const ReloadFn reload = [&used](int k, mfm84::RawFrame& f, std::string* e) {
+        if (mfm84::read_raw_frame(used[(size_t)k], f)) return true;
+        if (e) *e = "cannot read " + used[(size_t)k];
+        return false;
+    };
+    return run(frames, used, std::vector<mfm84::DngTag>(), reload, cfg, dng_path, progress, why);
 }
 
 Image process_burst_mfsr84_loader(int frame_count, const RawFrameLoaderFn& loader, const Config& cfg_in,
@@ -195,22 +248,27 @@ Image process_burst_mfsr84_loader(int frame_count, const RawFrameLoaderFn& loade
     work.burst_frame_count = frame_count;
     std::vector<mfm84::RawFrame> frames((size_t)n);
     int W = 0, H = 0;
-    for (int k = 0; k < n; ++k) {
-        if (progress) progress("RCam 8.4 MFSR: reading frame " + std::to_string(k + 1), 0.04f * (float)k / (float)n);
-        Config c = work;
-        Config& lc = k == 0 ? work : c;   // the first frame fills `work` with the burst's metadata
-        Image im = loader(k, lc, k == 0, H, W);
-        if (im.h <= 0 || im.w <= 0) return fail("frame " + std::to_string(k + 1) + " could not be decoded");
-        if (k == 0) { H = im.h; W = im.w; }
-        if (im.h != H || im.w != W) return fail("frame " + std::to_string(k + 1) + " differs in size from the first");
-        if (!im.dn || im.dn->size() != (size_t)W * H) return fail("frame " + std::to_string(k + 1) + ": its sensor values are missing");
-        if (!(im.shutter_s > 0.0) || !(im.iso > 0.0)) return fail("frame " + std::to_string(k + 1) + " has no exposure time / ISO");
-        mfm84::RawFrame& f = frames[(size_t)k];
+    // frame k's pixels, exposure time and ISO into f (the metadata below is the burst's, set once)
+    auto load_px = [&](int k, Config& lc, bool first, mfm84::RawFrame& f) -> std::string {
+        Image im = loader(k, lc, first, H, W);
+        if (im.h <= 0 || im.w <= 0) return "frame " + std::to_string(k + 1) + " could not be decoded";
+        if (first) { H = im.h; W = im.w; }
+        if (im.h != H || im.w != W) return "frame " + std::to_string(k + 1) + " differs in size from the first";
+        if (!im.dn || im.dn->size() != (size_t)W * H) return "frame " + std::to_string(k + 1) + ": its sensor values are missing";
+        if (!(im.shutter_s > 0.0) || !(im.iso > 0.0)) return "frame " + std::to_string(k + 1) + " has no exposure time / ISO";
         f.w = W;
         f.h = H;
         f.px.assign(im.dn->begin(), im.dn->end());
         f.exp_s = im.shutter_s;
         f.iso = (int)std::lround(im.iso);
+        return std::string();
+    };
+    for (int k = 0; k < n; ++k) {
+        if (progress) progress("RCam 8.4 MFSR: reading frame " + std::to_string(k + 1), 0.04f * (float)k / (float)n);
+        Config c = work;
+        Config& lc = k == 0 ? work : c;   // the first frame fills `work` with the burst's metadata
+        const std::string e = load_px(k, lc, k == 0, frames[(size_t)k]);
+        if (!e.empty()) return fail(e);
     }
     // the reference's metadata (the loader filled `work` with the first frame's): what the reference program reads from
     // the DNG -- per-site black levels, white level, AsShotNeutral, the NoiseProfile's first pair, the CFA
@@ -265,7 +323,15 @@ Image process_burst_mfsr84_loader(int frame_count, const RawFrameLoaderFn& loade
         tags.push_back(mfm84::dng_tag_rational(50728, nn));
     }
     tags.push_back(mfm84::dng_tag_short(50831, {1}));   // ColorimetricReference
-    return run(frames, std::vector<std::string>(), tags, work, dng_path, progress, why);
+    // the reference pass: frame k's pixels again (the engine consumed them; its metadata fields are kept)
+    const ReloadFn reload = [&](int k, mfm84::RawFrame& f, std::string* e) {
+        Config c = work;
+        const std::string m = load_px(k, c, false, f);
+        if (m.empty()) return true;
+        if (e) *e = m;
+        return false;
+    };
+    return run(frames, std::vector<std::string>(), tags, reload, work, dng_path, progress, why);
 }
 
 }  // namespace hhsr

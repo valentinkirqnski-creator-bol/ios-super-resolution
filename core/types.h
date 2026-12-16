@@ -2029,6 +2029,9 @@ struct Config {
     // tuning "mfsr84_resolve" (default true = RCam's resolve, the exact path); false = the merge without the resolve
     // (mfm84::EngineOptions::resolve: the merged colour everywhere, no demosaic blend where few frames merged)
     bool  mfsr84_resolve             = true;
+    // tuning "mfsr84_save_reference" (default off): also <stem>_reference.dng, the selected base frame alone through the
+    // same engine and settings (core/rcam84/mfsr84_pipeline.h)
+    bool  mfsr84_save_reference      = false;
     // Forward-Backward Check (tuning "align_fb_check", default off; this app's own, RCam has none; with the RCam
     // aligner, 6.3 or 8.4): each frame is also aligned the other way (the reference to the frame, same aligner and
     // layout). A flow tile whose shift, followed by the backward shift where it lands, does not come back within

@@ -160,6 +160,9 @@ struct TuningParams: Equatable, Codable {
     /// RCam's resolve after the merge (tuning "mfsr84_resolve", default on = the exact path). Off = the merge without
     /// the resolve: the merged colour everywhere, no demosaic blend where few frames merged.
     var mfsr84_resolve: Bool = true
+    /// Save Reference Frame for RCam 8.4 MFSR (tuning "mfsr84_save_reference"): also <stem>_reference.dng, the base frame
+    /// the engine selected, alone through the same engine and settings; its own Photos asset.
+    var mfsr84_save_reference: Bool = false
     /// "Exact" status of RCam 8.4 MFSR: every value at its default and no kernel override.
     var mfsr84IsDefault: Bool {
         mfsr84_rob == TuningParams.mfsr84RobDefaults && !mfsr84_k_detail_override && !mfsr84_k_denoise_override
@@ -411,7 +414,7 @@ struct TuningParams: Equatable, Codable {
         case rob_cnn
         case ssr_merge, ssr_grid_offset
         case mfsr84, mfsr84_rob, mfsr84_k_detail_override, mfsr84_k_detail, mfsr84_k_denoise_override, mfsr84_k_denoise
-        case mfsr84_resolve
+        case mfsr84_resolve, mfsr84_save_reference
         case align_fb_check, align_fb_tolerance
         case rcam_biquadratic
         case rcam63_rob, rcam84_rob
@@ -492,6 +495,7 @@ struct TuningParams: Equatable, Codable {
         mfsr84_k_denoise_override = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_k_denoise_override) ?? mfsr84_k_denoise_override
         mfsr84_k_denoise = try c.decodeIfPresent(Float.self, forKey: .mfsr84_k_denoise) ?? mfsr84_k_denoise
         mfsr84_resolve = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_resolve) ?? mfsr84_resolve
+        mfsr84_save_reference = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_save_reference) ?? mfsr84_save_reference
         align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
         align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
         rcam_biquadratic = try c.decodeIfPresent(Bool.self, forKey: .rcam_biquadratic) ?? rcam_biquadratic
@@ -3270,6 +3274,7 @@ final class CameraModel: NSObject, ObservableObject {
         d["mfsr84_k_detail"] = NSNumber(value: tuningParams.mfsr84_k_detail_override ? tuningParams.mfsr84_k_detail : Float(-1))
         d["mfsr84_k_denoise"] = NSNumber(value: tuningParams.mfsr84_k_denoise_override ? tuningParams.mfsr84_k_denoise : Float(-1))
         d["mfsr84_resolve"] = NSNumber(value: tuningParams.mfsr84_resolve)
+        d["mfsr84_save_reference"] = NSNumber(value: tuningParams.mfsr84_save_reference)
         return d
     }
 
@@ -3392,9 +3397,10 @@ final class CameraModel: NSObject, ObservableObject {
                 .map { URL(fileURLWithPath: base + $0) }
                 .filter { FileManager.default.fileExists(atPath: $0.path) }
             // Save Reference Frame: the reference alone through the same merge (<stem>_reference.dng, written by
-            // process_burst_loader_to_dng), its own Photos asset.
+            // process_burst_loader_to_dng, or by RCam 8.4 MFSR with its own toggle), its own Photos asset.
             var extraDNGs: [URL] = []
-            if tuningParams.rcam_save_reference && !hdrMode {
+            let saveReference = tuningParams.mfsr84 ? tuningParams.mfsr84_save_reference : tuningParams.rcam_save_reference
+            if saveReference && !hdrMode {
                 let refURL = URL(fileURLWithPath: base + "_reference.dng")
                 if FileManager.default.fileExists(atPath: refURL.path) { extraDNGs.append(refURL) }
             }

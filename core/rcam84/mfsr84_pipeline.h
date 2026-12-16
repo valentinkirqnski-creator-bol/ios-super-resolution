@@ -15,6 +15,12 @@
 //   <stem>_robustness.pgm   with Config::robustness_save_mask: the engine's accumulated robustness mask over all frames
 //                           as the fraction of frames merged (white = every frame merged), nearest-upscaled to the input
 //                           size; the values are the reference program's fraction_of_frames_merged.png.
+//   <stem>_reference.dng    with Config::mfsr84_save_reference: the base frame the engine selected, alone through the
+//                           same engine and settings (same kernels, robustness values, resolve, 2x size, DNG layout).
+//                           A second run after the output, with the base frame re-read and fed in twice (frame
+//                           selection off): the copy aligns at zero motion and adds only the base frame's own samples.
+//                           A stale file from an earlier run is removed first; if this pass fails, the output stays
+//                           and the reason is reported as "Reference frame DNG failed: ...".
 // Needs the user-imported library (Config::mfsr84_lib_path, md5-checked) for RCam's tuning data and
 // Resources/rcam84/mfm84_alu.bin (Config::rcam_rob84_alu_path). Device: Metal on Apple (the exact GPU model, no
 // CPU stand-in), the CPU elsewhere. On failure: an empty Image, the reason in *why (nothing is saved).
