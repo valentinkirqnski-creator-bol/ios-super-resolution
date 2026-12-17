@@ -3727,6 +3727,28 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
         preview = process_burst_ssr_to_dng(frame_count, loader_in, main_cfg, dng_path, progress, maxPreviewDim, &why);
         if (preview.h <= 0 && progress) progress("Handheld MFSR Merge failed: " + why, 1.f);
         if (ref_index_out) *ref_index_out = 0;
+        if (preview.h <= 0 || !cfg.rcam_save_reference) return preview;
+        // Save Reference Frame: the reference (frame 0) alone through the same Handheld MFSR Merge, written to
+        // <stem>_reference.dng. Fed in as both frames, as the standard merge's reference pass below: the copy aligns at
+        // zero motion and is accepted everywhere, so every reference pixel gets the merge's normal kernels and the output
+        // is the reference's own samples. (A one-frame run would not be the same merge: with nothing accepted the
+        // Handheld MFSR gives every reference pixel its wider noise-reduction kernel.) Same Config, so the output size,
+        // grid offset and DNG encoding are the output's; no mask.
+        Config rc = main_cfg;
+        rc.internal_reference_pass = true;
+        rc.robustness_save_mask = false;
+        const RawFrameLoaderFn ref_loader = [&loader_in](int, Config& c, bool is_reference, int crop_h, int crop_w) {
+            return loader_in(0, c, is_reference, crop_h, crop_w);
+        };
+        // statuses prefixed so the app shows them as a second step and never reads them as the output's error
+        const ProgressFn ref_progress = [&progress](const std::string& s, float f) {
+            if (progress) progress("Reference frame: " + s, f);
+        };
+        std::string rwhy;
+        const Image rp = process_burst_ssr_to_dng(2, ref_loader, rc, ref_dng.string(), ref_progress,
+                                                  std::max(1, std::min(maxPreviewDim, 64)), &rwhy);
+        if (rp.h <= 0) fs::remove(ref_dng, ec);
+        if (progress) progress(rp.h > 0 ? "Wrote reference frame DNG" : "Reference frame DNG failed: " + rwhy, 1.f);
         return preview;
     }
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
