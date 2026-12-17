@@ -2043,6 +2043,21 @@ struct Config {
     // tuning "mfsr84_save_reference" (default off): also <stem>_reference.dng, the selected base frame alone through the
     // same engine and settings (core/rcam84/mfsr84_pipeline.h)
     bool  mfsr84_save_reference      = false;
+    // "RCam 9.8 MFSR" (tuning "mfsr98", default off; core/rcam98/mfsr98_pipeline.h): the whole burst through the RCam 9.8
+    // MFM engine (own code, every tuning number embedded: no library import), a 2x DNG; the fast kernels on Metal
+    // (tuning "mfsr98_exact": the exact GPU model, which needs mfm84_alu.bin / rcam_rob84_alu_path). Takes precedence
+    // over mfsr84_enabled. No fallback. Not in Astrophotography. Tuning "mfsr98_resolve" (default true = the exact path); "mfsr98_save_reference" (default off):
+    // also <stem>_reference.dng, the selected base frame alone through the same engine and settings.
+    bool  mfsr98_enabled             = false;
+    bool  mfsr98_resolve             = true;
+    bool  mfsr98_save_reference      = false;
+    bool  mfsr98_exact               = false;
+    // its tuning (Settings): every value < 0 = the reference's own per-shot value. mfsr98_rob in the order of
+    // mfsr98_rob_name() (core/rcam98/mfsr98_pipeline.h): tuning keys "mfsr98_rob_<name>"; k_detail / k_denoise: tuning
+    // keys "mfsr98_k_detail" / "mfsr98_k_denoise" (the merge kernel's base size and its widening in flat areas)
+    float mfsr98_rob[15]             = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    float mfsr98_k_detail            = -1.0f;
+    float mfsr98_k_denoise           = -1.0f;
     // Forward-Backward Check (tuning "align_fb_check", default off; this app's own, RCam has none; with the RCam
     // aligner, 6.3 or 8.4): each frame is also aligned the other way (the reference to the frame, same aligner and
     // layout). A flow tile whose shift, followed by the backward shift where it lands, does not come back within

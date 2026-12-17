@@ -152,6 +152,29 @@ targets:
         includes:
           - "mfsr84_pipeline.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # RCam 9.8 MFSR (Config::mfsr98_enabled, Settings toggle, default off): the whole burst through the RCam 9.8 MFM
+      # engine (core/rcam98/mfm: own code, every tuning number embedded in cpu/tuning98.h, no library), the per-pixel
+      # passes on Metal through mfm98_metal.mm (compiles mfm98_metal_src.h at run time: the fast kernels by default, the
+      # exact GPU model with Config::mfsr98_exact; gpu/Mfm98Kernels.metal is its source, NOT a target file), and its app
+      # glue core/rcam98/mfsr98_pipeline.cpp. Strict FP: the exact path needs no contraction.
+      - path: core/rcam98/mfm
+        includes:
+          - "cpu/unblocker98.cpp"
+          - "cpu/align98.cpp"
+          - "cpu/mopt98.cpp"
+          - "cpu/png98.cpp"
+          - "cpu/rawio.cpp"
+          - "cpu/resolve98.cpp"
+          - "cpu/select98.cpp"
+          - "cpu/shot98.cpp"
+          - "mfm98_engine.cpp"
+          - "mfm98_io.cpp"
+          - "mfm98_metal.mm"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      - path: core/rcam98
+        includes:
+          - "mfsr98_pipeline.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner. Bit-exactness needs IEEE float, no contraction of
       # a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).
       - path: core/rcam63/align

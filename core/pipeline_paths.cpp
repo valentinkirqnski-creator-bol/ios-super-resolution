@@ -30,6 +30,7 @@
 #endif
 #include "ssr/ssr_pipeline.h"
 #include "rcam84/mfsr84_pipeline.h"
+#include "rcam98/mfsr98_pipeline.h"
 #include <cstdlib>
 #include "grid_offset.h"
 #if defined(__APPLE__)
@@ -3800,6 +3801,15 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     Image preview;
     // Config::ssr_merge_enabled: the whole burst through the Handheld MFSR Merge (core/ssr). No fallback: a failure
     // ends the burst with the reason.
+    // Config::mfsr98_enabled: the whole burst through the RCam 9.8 MFSR engine (core/rcam98/mfsr98_pipeline.h), always a
+    // 2x DNG. No fallback: a failure ends the burst with the reason. Before 8.4 (it takes precedence).
+    if (cfg.mfsr98_enabled) {
+        std::string why;
+        preview = process_burst_mfsr98_loader(frame_count, loader_in, main_cfg, dng_path, progress, &why);
+        if (preview.h <= 0 && progress) progress("RCam 9.8 MFSR failed: " + why, 1.f);
+        if (ref_index_out) *ref_index_out = 0;
+        return preview;
+    }
     // Config::mfsr84_enabled: the whole burst through the RCam 8.4 MFSR engine (core/rcam84/mfsr84_pipeline.h), always a
     // 2x DNG. No fallback: a failure ends the burst with the reason.
     if (cfg.mfsr84_enabled) {
@@ -3862,6 +3872,15 @@ Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Co
                                  int maxPreviewDim, int* ref_index_out) {
     // RCam robustness (core/rob63s): RCam's exposure normalisation divides every frame's ISO by the burst's lowest
     // (cpu/shot.cpp setup_shot); the frames are decoded one at a time, so it is read from the files' EXIF up front
+    // Config::mfsr98_enabled: the DNGs straight into the RCam 9.8 MFSR engine (its output DNG copies the selected base
+    // DNG's own camera profile). No fallback. Before 8.4 (it takes precedence).
+    if (cfg_in.mfsr98_enabled) {
+        std::string why;
+        Image preview = process_burst_mfsr98_paths(paths, cfg_in, dng_path, progress, &why);
+        if (preview.h <= 0 && progress) progress("RCam 9.8 MFSR failed: " + why, 1.f);
+        if (ref_index_out) *ref_index_out = 0;
+        return preview;
+    }
     // Config::mfsr84_enabled: the DNGs straight into the RCam 8.4 MFSR engine, read as the 8.4 reference program reads them
     // (its output DNG copies the selected base DNG's own camera profile). No fallback.
     if (cfg_in.mfsr84_enabled) {

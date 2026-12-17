@@ -27,6 +27,7 @@
 #include "core/rob84s/rob84s.h"
 #include "core/night/night_plan.h"
 #include "core/rcam84/mfsr84_pipeline.h"
+#include "core/rcam98/mfsr98_pipeline.h"
 #include "core/ssr/ssr_pipeline.h"
 
 // Application Support/rcam84/libgcastartup.so (the user-imported library; defined below)
@@ -771,6 +772,18 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         NSString *lib = Rcam84LibraryPath(NO);
         if (lib && [NSFileManager.defaultManager fileExistsAtPath:lib]) cfg.mfsr84_lib_path = lib.UTF8String;
     }
+    // RCam 9.8 MFSR: the whole burst through the RCam 9.8 MFM engine (core/rcam98/mfsr98_pipeline.h), a 2x DNG; own
+    // code with its tuning embedded (no library import)
+    if (tuning[@"mfsr98"]) cfg.mfsr98_enabled = tuning[@"mfsr98"].boolValue;
+    if (tuning[@"mfsr98_resolve"]) cfg.mfsr98_resolve = tuning[@"mfsr98_resolve"].boolValue;
+    if (tuning[@"mfsr98_save_reference"]) cfg.mfsr98_save_reference = tuning[@"mfsr98_save_reference"].boolValue;
+    if (tuning[@"mfsr98_exact"]) cfg.mfsr98_exact = tuning[@"mfsr98_exact"].boolValue;
+    for (int i = 0; i < kMfsr98RobCount; ++i) {
+        NSString *k = [NSString stringWithFormat:@"mfsr98_rob_%s", mfsr98_rob_name(i)];
+        if (tuning[k]) cfg.mfsr98_rob[i] = tuning[k].floatValue;
+    }
+    if (tuning[@"mfsr98_k_detail"]) cfg.mfsr98_k_detail = tuning[@"mfsr98_k_detail"].floatValue;
+    if (tuning[@"mfsr98_k_denoise"]) cfg.mfsr98_k_denoise = tuning[@"mfsr98_k_denoise"].floatValue;
     // Forward-Backward Check: flow tiles that do not come back to their start get no shift
     if (tuning[@"align_fb_check"]) cfg.align_fb_check_enabled = tuning[@"align_fb_check"].boolValue;
     if (tuning[@"align_fb_tolerance"]) cfg.align_fb_tolerance = tuning[@"align_fb_tolerance"].floatValue;
@@ -1410,8 +1423,9 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // and ISO: kept beside the decoded plane (the final crop window), attached to the returned Image below
     std::shared_ptr<const std::vector<uint16_t>> keep_dn;
     // (and the Handheld MFSR Merge, core/ssr, which merges the sensor values themselves)
-    // (and RCam 8.4 MFSR, core/rcam84/mfsr84_pipeline.h)
-    if (((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled || cfg.mfsr84_enabled) && out_h > 0 && out_w > 0) {
+    // (and RCam 8.4 / 9.8 MFSR, core/rcam84/mfsr84_pipeline.h, core/rcam98/mfsr98_pipeline.h)
+    if (((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled || cfg.mfsr84_enabled || cfg.mfsr98_enabled) &&
+        out_h > 0 && out_w > 0) {
         auto v = std::make_shared<std::vector<uint16_t>>((size_t)out_h * (size_t)out_w);
         for (int y = 0; y < out_h; ++y)
             std::memcpy(v->data() + (size_t)y * out_w, base + (size_t)(src_y0 + y) * (size_t)bytes_per_row + (size_t)src_x0 * 2u,
@@ -1949,6 +1963,12 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     return [NSString stringWithFormat:@"Library: %s", mfm84::rcam84_library_status(p.UTF8String).c_str()];
 }
 
++ (NSArray<NSNumber *> *)mfsr98LastKernelValues {
+    float k[2];
+    if (!hhsr::mfsr98_last_kernel_values(k)) return @[];
+    return @[ @(k[0]), @(k[1]) ];
+}
+
 + (NSArray<NSNumber *> *)mfsr84LastKernelValues {
     float k[2];
     if (!mfsr84_last_kernel_values(k)) return @[];
@@ -2229,9 +2249,10 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.rcam_rejection_enabled = true;
     // with its own robustness (no CNN Robustness)
     cfg.rob_cnn_enabled = false;
-    // and its own merge (no Handheld MFSR Merge, no RCam 8.4 MFSR)
+    // and its own merge (no Handheld MFSR Merge, no RCam 8.4 / 9.8 MFSR)
     cfg.ssr_merge_enabled = false;
     cfg.mfsr84_enabled = false;
+    cfg.mfsr98_enabled = false;
     // and no forward-backward check (hundreds of frames: it would double the alignment time)
     cfg.align_fb_check_enabled = false;
     // and the bicubic sampling

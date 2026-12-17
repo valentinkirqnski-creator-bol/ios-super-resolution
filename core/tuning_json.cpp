@@ -1,5 +1,6 @@
 #include "tuning_json.h"
 #include "rcam84/mfsr84_pipeline.h"
+#include "rcam98/mfsr98_pipeline.h"
 
 #include <algorithm>
 #include <cmath>
@@ -256,6 +257,16 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("mfsr84_k_denoise")) cfg.mfsr84_k_denoise = fv("mfsr84_k_denoise");
     if (has("mfsr84_resolve")) cfg.mfsr84_resolve = bv("mfsr84_resolve");
     if (has("mfsr84_save_reference")) cfg.mfsr84_save_reference = bv("mfsr84_save_reference");
+    if (has("mfsr98")) cfg.mfsr98_enabled = bv("mfsr98");
+    if (has("mfsr98_resolve")) cfg.mfsr98_resolve = bv("mfsr98_resolve");
+    if (has("mfsr98_save_reference")) cfg.mfsr98_save_reference = bv("mfsr98_save_reference");
+    if (has("mfsr98_exact")) cfg.mfsr98_exact = bv("mfsr98_exact");
+    for (int i = 0; i < kMfsr98RobCount; ++i) {
+        const std::string k = std::string("mfsr98_rob_") + mfsr98_rob_name(i);
+        if (has(k.c_str())) cfg.mfsr98_rob[i] = fv(k.c_str());
+    }
+    if (has("mfsr98_k_detail")) cfg.mfsr98_k_detail = fv("mfsr98_k_detail");
+    if (has("mfsr98_k_denoise")) cfg.mfsr98_k_denoise = fv("mfsr98_k_denoise");
     if (has("ssr_grid_offset")) cfg.ssr_grid_offset_enabled = bv("ssr_grid_offset");
     if (has("ssr_k_detail")) cfg.ssr_k_detail = fv("ssr_k_detail");
     if (has("ssr_k_denoise")) cfg.ssr_k_denoise = fv("ssr_k_denoise");

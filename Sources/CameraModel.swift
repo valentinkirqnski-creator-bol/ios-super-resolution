@@ -172,6 +172,33 @@ struct TuningParams: Equatable, Codable {
         mfsr84_rob == TuningParams.mfsr84RobDefaults && !mfsr84_k_detail_override && !mfsr84_k_denoise_override
             && mfsr84_resolve
     }
+    /// RCam 9.8 MFSR (Config::mfsr98_enabled): the whole burst through the RCam 9.8 MFM engine (core/rcam98/mfsr98_pipeline.h:
+    /// own code, every tuning number built in, no library import) in place of this app's; always a 2x DNG (first 8 frames).
+    /// Takes precedence over RCam 8.4 MFSR. Default off. Not in Astrophotography.
+    var mfsr98: Bool = false
+    /// Its resolve after the merge (tuning "mfsr98_resolve", default on = the exact path)
+    var mfsr98_resolve: Bool = true
+    /// Save Reference Frame for RCam 9.8 MFSR (tuning "mfsr98_save_reference"): also <stem>_reference.dng
+    var mfsr98_save_reference: Bool = false
+    /// Exact GPU model (tuning "mfsr98_exact", default off = the fast kernels: native GPU maths, same algorithm,
+    /// values differ only in the last bits). On = bit-identical to the reference, slower.
+    var mfsr98_exact: Bool = false
+    /// Its 15 robustness values, in mfsr84RobNames order (tuning keys "mfsr98_rob_<name>"). A value equal to its default
+    /// (the 9.8 reference's own) is sent as -1, so untouched values keep the exact path. 9.8 differs from 8.4 only in
+    /// the unblocker scale (1.0, 8.4: 0.2).
+    static let mfsr98RobDefaults: [Float] = [0.07, 0.35, 6.0, 25.0, 0.0001, 0.0001, 1.0, 0.45, 0.211665, 0.0898866,
+                                             3.0, 0.2, 2.0, 1.0, 1.0]
+    var mfsr98_rob: [Float] = TuningParams.mfsr98RobDefaults
+    /// Merge-kernel overrides (tuning "mfsr98_k_detail" / "mfsr98_k_denoise"; off = the reference's per-shot value, -1)
+    var mfsr98_k_detail_override: Bool = false
+    var mfsr98_k_detail: Float = 0.33
+    var mfsr98_k_denoise_override: Bool = false
+    var mfsr98_k_denoise: Float = 4.2
+    /// Every value at its default, no kernel override, resolve on.
+    var mfsr98IsDefault: Bool {
+        mfsr98_rob == TuningParams.mfsr98RobDefaults && !mfsr98_k_detail_override && !mfsr98_k_denoise_override
+            && mfsr98_resolve
+    }
     /// Forward-Backward Check (Config::align_fb_check_enabled, this app's own): each frame is also aligned the other way;
     /// a flow tile whose shift does not come back to its start within align_fb_tolerance raw px gets no shift. Default off.
     var align_fb_check: Bool = false
@@ -424,6 +451,8 @@ struct TuningParams: Equatable, Codable {
         case ssr_k_override, ssr_k_detail, ssr_k_denoise
         case mfsr84, mfsr84_rob, mfsr84_k_detail_override, mfsr84_k_detail, mfsr84_k_denoise_override, mfsr84_k_denoise
         case mfsr84_resolve, mfsr84_save_reference
+        case mfsr98, mfsr98_resolve, mfsr98_save_reference, mfsr98_exact
+        case mfsr98_rob, mfsr98_k_detail_override, mfsr98_k_detail, mfsr98_k_denoise_override, mfsr98_k_denoise
         case align_fb_check, align_fb_tolerance
         case rcam84_lookup_fix
         case rcam_biquadratic
@@ -509,6 +538,17 @@ struct TuningParams: Equatable, Codable {
         mfsr84_k_denoise = try c.decodeIfPresent(Float.self, forKey: .mfsr84_k_denoise) ?? mfsr84_k_denoise
         mfsr84_resolve = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_resolve) ?? mfsr84_resolve
         mfsr84_save_reference = try c.decodeIfPresent(Bool.self, forKey: .mfsr84_save_reference) ?? mfsr84_save_reference
+        mfsr98 = try c.decodeIfPresent(Bool.self, forKey: .mfsr98) ?? mfsr98
+        mfsr98_resolve = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_resolve) ?? mfsr98_resolve
+        mfsr98_save_reference = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_save_reference) ?? mfsr98_save_reference
+        mfsr98_exact = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_exact) ?? mfsr98_exact
+        if let v = try c.decodeIfPresent([Float].self, forKey: .mfsr98_rob), v.count == TuningParams.mfsr98RobDefaults.count {
+            mfsr98_rob = v
+        }
+        mfsr98_k_detail_override = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_k_detail_override) ?? mfsr98_k_detail_override
+        mfsr98_k_detail = try c.decodeIfPresent(Float.self, forKey: .mfsr98_k_detail) ?? mfsr98_k_detail
+        mfsr98_k_denoise_override = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_k_denoise_override) ?? mfsr98_k_denoise_override
+        mfsr98_k_denoise = try c.decodeIfPresent(Float.self, forKey: .mfsr98_k_denoise) ?? mfsr98_k_denoise
         align_fb_check = try c.decodeIfPresent(Bool.self, forKey: .align_fb_check) ?? align_fb_check
         rcam84_lookup_fix = try c.decodeIfPresent(Bool.self, forKey: .rcam84_lookup_fix) ?? rcam84_lookup_fix
         align_fb_tolerance = try c.decodeIfPresent(Float.self, forKey: .align_fb_tolerance) ?? align_fb_tolerance
@@ -3223,6 +3263,7 @@ final class CameraModel: NSObject, ObservableObject {
             "ssr_merge": NSNumber(value: tuningParams.ssr_merge),
             "ssr_grid_offset": NSNumber(value: tuningParams.ssr_grid_offset),
             "mfsr84": NSNumber(value: tuningParams.mfsr84),
+            "mfsr98": NSNumber(value: tuningParams.mfsr98),
             "align_fb_check": NSNumber(value: tuningParams.align_fb_check),
             "rcam84_lookup_fix": NSNumber(value: tuningParams.rcam84_lookup_fix),
             "align_fb_tolerance": NSNumber(value: tuningParams.align_fb_tolerance),
@@ -3292,6 +3333,16 @@ final class CameraModel: NSObject, ObservableObject {
         d["ssr_k_detail"] = NSNumber(value: tuningParams.ssr_k_override ? tuningParams.ssr_k_detail : Float(-1))
         d["ssr_k_denoise"] = NSNumber(value: tuningParams.ssr_k_override ? tuningParams.ssr_k_denoise : Float(-1))
         d["mfsr84_save_reference"] = NSNumber(value: tuningParams.mfsr84_save_reference)
+        d["mfsr98_resolve"] = NSNumber(value: tuningParams.mfsr98_resolve)
+        d["mfsr98_save_reference"] = NSNumber(value: tuningParams.mfsr98_save_reference)
+        d["mfsr98_exact"] = NSNumber(value: tuningParams.mfsr98_exact)
+        // RCam 9.8 MFSR: -1 = the reference's own value for every value left at its default / not overridden
+        let mr98 = tuningParams.mfsr98_rob
+        for (i, n) in TuningParams.mfsr84RobNames.enumerated() where i < mr98.count {
+            d["mfsr98_rob_" + n] = NSNumber(value: mr98[i] == TuningParams.mfsr98RobDefaults[i] ? Float(-1) : mr98[i])
+        }
+        d["mfsr98_k_detail"] = NSNumber(value: tuningParams.mfsr98_k_detail_override ? tuningParams.mfsr98_k_detail : Float(-1))
+        d["mfsr98_k_denoise"] = NSNumber(value: tuningParams.mfsr98_k_denoise_override ? tuningParams.mfsr98_k_denoise : Float(-1))
         return d
     }
 
@@ -3414,9 +3465,10 @@ final class CameraModel: NSObject, ObservableObject {
                 .map { URL(fileURLWithPath: base + $0) }
                 .filter { FileManager.default.fileExists(atPath: $0.path) }
             // Save Reference Frame: the reference alone through the same merge (<stem>_reference.dng, written by
-            // process_burst_loader_to_dng, or by RCam 8.4 MFSR with its own toggle), its own Photos asset.
+            // process_burst_loader_to_dng, or by RCam 9.8 / 8.4 MFSR with its own toggle), its own Photos asset.
             var extraDNGs: [URL] = []
-            let saveReference = tuningParams.mfsr84 ? tuningParams.mfsr84_save_reference : tuningParams.rcam_save_reference
+            let saveReference = tuningParams.mfsr98 ? tuningParams.mfsr98_save_reference
+                : tuningParams.mfsr84 ? tuningParams.mfsr84_save_reference : tuningParams.rcam_save_reference
             if saveReference && !hdrMode {
                 let refURL = URL(fileURLWithPath: base + "_reference.dng")
                 if FileManager.default.fileExists(atPath: refURL.path) { extraDNGs.append(refURL) }
