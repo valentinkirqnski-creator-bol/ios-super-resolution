@@ -36,7 +36,14 @@ jobs:
           echo "Installed Xcodes:"
           ls -d /Applications/Xcode*.app || true
 
-          XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1)
+          # Prefer the newest RELEASED Xcode 27 (Xcode_27.app, Xcode_27.2.app, ...)
+          # over Release Candidates / betas (Xcode_27.3_Release_Candidate.app);
+          # fall back to the newest prerelease only if no release is installed.
+          XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | grep -E '/Xcode_27(\.[0-9]+)*\.app$' | sort -V | tail -1 || true)
+          if [ -z "$XC" ]; then
+            echo "No released Xcode 27 installed; using the newest prerelease."
+            XC=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1 || true)
+          fi
 
           if [ -z "$XC" ]; then
             echo "ERROR: Xcode 27 was not found on this runner."
@@ -78,6 +85,22 @@ jobs:
 
           echo ""
           echo "Xcode $XCODE_MAJOR and iOS SDK $IOS_SDK verified."
+
+      # ---------------------------------------------------------
+      # Metal toolchain: since Xcode 26 the Metal compiler is a separate
+      # component that a runner image may not include; without it every
+      # CompileMetalFile step (core/HHSRKernels.metal) fails.
+      # ---------------------------------------------------------
+      - name: Install Metal toolchain
+        run: |
+          set -e
+          if xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo "Metal toolchain already installed."
+          else
+            echo "Metal toolchain missing; downloading it."
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk iphoneos metal --version
 
       # ---------------------------------------------------------
       # Install XcodeGen
