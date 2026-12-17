@@ -110,7 +110,10 @@ bool run(const Input& in, Dev& dev, const Sink& sink, const Progress& progress, 
     std::vector<float> norm(N);
     normalise(dn[0].as<uint16_t>(), mr, 0, norm.data());
     out.snr = estimate_snr(norm.data(), W, H, m.alpha, m.beta);
-    const Resolved r = resolve(out.snr, n);
+    Resolved r = resolve(out.snr, n);
+    // fixed fusion kernel for every shot (not the per-shot SNR / frame-count values): k_detail 0.17, k_denoise 1.0
+    r.sigma_detail = 0.17;
+    r.k_denoise = 1.0;
     out.params = r;
     Plane gref = grey(norm.data(), W, H);
     Pyramid pref = build_pyramid(gref, r, true);
