@@ -778,6 +778,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"mfsr98_resolve"]) cfg.mfsr98_resolve = tuning[@"mfsr98_resolve"].boolValue;
     if (tuning[@"mfsr98_save_reference"]) cfg.mfsr98_save_reference = tuning[@"mfsr98_save_reference"].boolValue;
     if (tuning[@"mfsr98_exact"]) cfg.mfsr98_exact = tuning[@"mfsr98_exact"].boolValue;
+    if (tuning[@"mfsr98_lookup_fix"]) cfg.mfsr98_lookup_fix = tuning[@"mfsr98_lookup_fix"].boolValue;
     for (int i = 0; i < kMfsr98RobCount; ++i) {
         NSString *k = [NSString stringWithFormat:@"mfsr98_rob_%s", mfsr98_rob_name(i)];
         if (tuning[k]) cfg.mfsr98_rob[i] = tuning[k].floatValue;

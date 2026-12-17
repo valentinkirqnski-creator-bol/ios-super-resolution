@@ -183,6 +183,9 @@ struct TuningParams: Equatable, Codable {
     /// Exact GPU model (tuning "mfsr98_exact", default off = the fast kernels: native GPU maths, same algorithm,
     /// values differ only in the last bits). On = bit-identical to the reference, slower.
     var mfsr98_exact: Bool = false
+    /// Fix 9.8 Flow Lookup (tuning "mfsr98_lookup_fix", default on): each pixel reads the motion of the 9.8 tile whose
+    /// window is centred on it (RCam 9.8 itself reads the tile 8 / 6..12 grey px up-left). Off = RCam 9.8 exactly.
+    var mfsr98_lookup_fix: Bool = true
     /// Its 15 robustness values, in mfsr84RobNames order (tuning keys "mfsr98_rob_<name>"). A value equal to its default
     /// (the 9.8 reference's own) is sent as -1, so untouched values keep the exact path. 9.8 differs from 8.4 only in
     /// the unblocker scale (1.0, 8.4: 0.2).
@@ -451,7 +454,7 @@ struct TuningParams: Equatable, Codable {
         case ssr_k_override, ssr_k_detail, ssr_k_denoise
         case mfsr84, mfsr84_rob, mfsr84_k_detail_override, mfsr84_k_detail, mfsr84_k_denoise_override, mfsr84_k_denoise
         case mfsr84_resolve, mfsr84_save_reference
-        case mfsr98, mfsr98_resolve, mfsr98_save_reference, mfsr98_exact
+        case mfsr98, mfsr98_resolve, mfsr98_save_reference, mfsr98_exact, mfsr98_lookup_fix
         case mfsr98_rob, mfsr98_k_detail_override, mfsr98_k_detail, mfsr98_k_denoise_override, mfsr98_k_denoise
         case align_fb_check, align_fb_tolerance
         case rcam84_lookup_fix
@@ -542,6 +545,7 @@ struct TuningParams: Equatable, Codable {
         mfsr98_resolve = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_resolve) ?? mfsr98_resolve
         mfsr98_save_reference = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_save_reference) ?? mfsr98_save_reference
         mfsr98_exact = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_exact) ?? mfsr98_exact
+        mfsr98_lookup_fix = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_lookup_fix) ?? mfsr98_lookup_fix
         if let v = try c.decodeIfPresent([Float].self, forKey: .mfsr98_rob), v.count == TuningParams.mfsr98RobDefaults.count {
             mfsr98_rob = v
         }
@@ -3336,6 +3340,7 @@ final class CameraModel: NSObject, ObservableObject {
         d["mfsr98_resolve"] = NSNumber(value: tuningParams.mfsr98_resolve)
         d["mfsr98_save_reference"] = NSNumber(value: tuningParams.mfsr98_save_reference)
         d["mfsr98_exact"] = NSNumber(value: tuningParams.mfsr98_exact)
+        d["mfsr98_lookup_fix"] = NSNumber(value: tuningParams.mfsr98_lookup_fix)
         // RCam 9.8 MFSR: -1 = the reference's own value for every value left at its default / not overridden
         let mr98 = tuningParams.mfsr98_rob
         for (i, n) in TuningParams.mfsr84RobNames.enumerated() where i < mr98.count {

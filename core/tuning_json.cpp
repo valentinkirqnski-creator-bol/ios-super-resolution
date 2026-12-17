@@ -261,6 +261,7 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("mfsr98_resolve")) cfg.mfsr98_resolve = bv("mfsr98_resolve");
     if (has("mfsr98_save_reference")) cfg.mfsr98_save_reference = bv("mfsr98_save_reference");
     if (has("mfsr98_exact")) cfg.mfsr98_exact = bv("mfsr98_exact");
+    if (has("mfsr98_lookup_fix")) cfg.mfsr98_lookup_fix = bv("mfsr98_lookup_fix");
     for (int i = 0; i < kMfsr98RobCount; ++i) {
         const std::string k = std::string("mfsr98_rob_") + mfsr98_rob_name(i);
         if (has(k.c_str())) cfg.mfsr98_rob[i] = fv(k.c_str());

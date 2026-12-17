@@ -1057,6 +1057,9 @@ struct CameraView: View {
             Toggle("RCam 9.8 MFSR Resolve", isOn: $cam.tuningParams.mfsr98_resolve)
             Text("On by default. After the merge, the resolve blends every pixel between the merged colour and a demosaic of the merged mosaic: where few frames merged (motion, rejected areas, frame edges) the demosaic takes over, where many merged the merge is kept. Off = the merge without the resolve: the merged colour everywhere (same white balance, black and white level), no demosaic blend and no green-imbalance correction.")
                 .font(.footnote).foregroundColor(.secondary)
+            Toggle("Fix 9.8 Flow Lookup", isOn: $cam.tuningParams.mfsr98_lookup_fix)
+            Text("On by default. RCam 9.8, like 8.4, measures each tile's motion over a window centred on the tile but looks it up without the tile grid's own offset, so every pixel takes the motion of a tile about 8 px left and 6 to 12 px up of it. Where motion changes across the picture (hand rotation, parallax, moving subjects) frames are then placed slightly wrong: softer detail and doubled edges. On = each pixel reads the tile whose window is centred on it. Off = RCam 9.8 exactly.")
+                .font(.footnote).foregroundColor(.secondary)
             Toggle("RCam 9.8 MFSR Exact GPU Model", isOn: $cam.tuningParams.mfsr98_exact)
             Text("Off by default (fast): the GPU passes use the phone's native maths and texture filtering, the same algorithm and order of operations, so the result differs from the exact reproduction only in the last bits (about 1 DN at most for 99% of values). On = every GPU rounding emulated exactly, bit-identical to the reference, several times slower.")
                 .font(.footnote).foregroundColor(.secondary)
@@ -1070,8 +1073,10 @@ struct CameraView: View {
     /// mfsr84RobNames order; same meanings as 8.4). Defaults = the 9.8 reference's own, sent as -1 (its exact values).
     @ViewBuilder private func mfsr98ValueRows() -> some View {
         let values = cam.tuningParams.mfsr98IsDefault && cam.tuningParams.rcam_rejection
-        Text(values ? (cam.tuningParams.mfsr98_exact ? "Exact (RCam 9.8 defaults)" : "RCam 9.8 defaults (fast GPU maths)")
-             : "Modified (not the RCam 9.8 values)")
+        let fixed = cam.tuningParams.mfsr98_lookup_fix
+        Text(!values ? "Modified (not the RCam 9.8 values)"
+             : fixed ? "RCam 9.8 values, flow lookup fixed (Fix 9.8 Flow Lookup off = exact)"
+             : cam.tuningParams.mfsr98_exact ? "Exact (RCam 9.8 defaults)" : "RCam 9.8 defaults (fast GPU maths)")
             .font(.footnote)
             .foregroundColor(values ? .secondary : .orange)
         ForEach(0..<Self.mfsr84ValueInfo.count, id: \.self) { i in

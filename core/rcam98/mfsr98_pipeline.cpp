@@ -54,6 +54,7 @@ std::string tuning_text(const Config& c) {
     if (c.mfsr98_k_denoise > 0.0f) s += std::string(s.empty() ? "" : " ") + "k_denoise " + fmt_g(c.mfsr98_k_denoise);
     if (!c.rcam_rejection_enabled) s += std::string(s.empty() ? "" : " ") + "robustness off";
     if (!c.mfsr98_resolve) s += std::string(s.empty() ? "" : " ") + "no resolve";
+    if (c.mfsr98_lookup_fix) s += std::string(s.empty() ? "" : " ") + "flow lookup fix";
     return s.empty() ? s : ", tuned: " + s;
 }
 
@@ -133,7 +134,7 @@ Image run(std::vector<mfm98::RawFrame>& frames, const std::vector<std::string>& 
     o.frame_selection = true;
     o.resolve = cfg.mfsr98_resolve;
     o.fast = use_fast(cfg);
-    o.flow_lookup_centred = false;   // the exact path (the reference reads the flow this way)
+    o.flow_lookup_centred = cfg.mfsr98_lookup_fix;   // off = the exact path (the reference reads the flow this way)
     o.rob.enabled = cfg.rcam_rejection_enabled;
     float* rv[kMfsr98RobCount] = {&o.rob.mult_rgb,   &o.rob.mult_green, &o.rob.boost,       &o.rob.boost_var,
                                   &o.rob.motion_factor, &o.rob.unb_factor, &o.rob.unb_scale, &o.rob.unb_offset,

@@ -2052,6 +2052,11 @@ struct Config {
     bool  mfsr98_resolve             = true;
     bool  mfsr98_save_reference      = false;
     bool  mfsr98_exact               = false;
+    // "Fix 9.8 Flow Lookup" (tuning "mfsr98_lookup_fix", default on): RCam 9.8, like 8.4, looks each pixel's motion up
+    // through flow_scale_offset = grid jitter / GW only, so every pixel takes the vector of the tile whose window is
+    // centred about (layout origin + half window) grey px up-left of it ((8, 6) for the 2x crop, (8, 12) at 12 MP).
+    // On = mfm98::EngineOptions::flow_lookup_centred (each pixel reads the tile centred on it). Off = RCam 9.8 exactly.
+    bool  mfsr98_lookup_fix          = true;
     // its tuning (Settings): every value < 0 = the reference's own per-shot value. mfsr98_rob in the order of
     // mfsr98_rob_name() (core/rcam98/mfsr98_pipeline.h): tuning keys "mfsr98_rob_<name>"; k_detail / k_denoise: tuning
     // keys "mfsr98_k_detail" / "mfsr98_k_denoise" (the merge kernel's base size and its widening in flat areas)
