@@ -3189,6 +3189,14 @@ final class CameraModel: NSObject, ObservableObject {
         // fixed at 16 gray px (32 raw px) instead of its SNR rule, which switches to 64 / 32 in very dark scenes.
         var tuningDict = makeTuningDict()
         tuningDict["gcam63_align_tile"] = NSNumber(value: 16)
+        // Normal photos (12 MP / 48 MP, any zoom) with HDR mode off: the whole burst goes through the Handheld MFSR
+        // Merge (core/ssr, Config::ssr_merge_enabled) instead of this app's alignment, robustness and merge, with its
+        // per-frame alignment grid offset (ssr_grid_offset) and its own k_detail / k_denoise (no override). Night mode and
+        // Astrophotography (nightTuningDict) and HDR mode keep their algorithms.
+        if !hdrMode {
+            tuningDict["ssr_merge"] = NSNumber(value: true)
+            tuningDict["ssr_grid_offset"] = NSNumber(value: true)
+        }
 
         var preview: UIImage?
         let inputURLs = capturedDNGs

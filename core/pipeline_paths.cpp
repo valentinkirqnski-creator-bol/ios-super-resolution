@@ -27,6 +27,7 @@
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
 #include "rawlens_pipeline.h"
 #endif
+#include "ssr/ssr_pipeline.h"
 #include <cstdlib>
 #include "grid_offset.h"
 #if defined(__APPLE__)
@@ -3719,6 +3720,15 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     main_cfg.internal_reference_pass = false;
     int ref_index = 0;
     Image preview;
+    // Config::ssr_merge_enabled: the whole burst through the Handheld MFSR Merge (core/ssr). No fallback: a failure
+    // ends the burst with the reason. Never in HDR mode (Config::hdr_mode keeps the HDR+ pipeline).
+    if (cfg.ssr_merge_enabled && !cfg.hdr_mode) {
+        std::string why;
+        preview = process_burst_ssr_to_dng(frame_count, loader_in, main_cfg, dng_path, progress, maxPreviewDim, &why);
+        if (preview.h <= 0 && progress) progress("Handheld MFSR Merge failed: " + why, 1.f);
+        if (ref_index_out) *ref_index_out = 0;
+        return preview;
+    }
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
     // Config::rawlens_mfsr_enabled: the whole burst through RawLens's MFSR (core/rawlens, Vulkan via MoltenVK),
     // reference = frame 0. If it cannot run, the standard merge below produces the DNG and the status says why.
