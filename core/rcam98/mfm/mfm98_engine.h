@@ -10,6 +10,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,24 @@ struct RobustnessTuning98 {
                dilate_div < 0 && noise_mult < 0 && wscale_mult < 0;
     }
 };
+// APP (not RCam 9.8): another robustness in place of RCam 9.8's rejection + dilate (EngineOptions::outer_rob; the app:
+// RCam 6.3's, mfsr98_pipeline.cpp). Everything else stays the 9.8 engine's: frame selection, alignment, guide + kernel
+// covariance, accumulated mask, merge, normalise, resolve. The merge and the accumulate pass read the outer mask as they
+// read RCam 9.8's own dilated weight (bilinear, the 9.8 GPU model), only at the outer mask's size.
+struct OuterRobustness98 {
+    virtual ~OuterRobustness98() = default;
+    virtual const char *name() const = 0;
+    // once per run, before the first comparison frame: the base frame (merge order 0) as the engine merges it -- its
+    // metadata (base; its pixels may already be gone) and its sensor values px (W x H, the cropped view) -- and the lowest
+    // ISO of the merged frames
+    virtual bool init(const RawFrame &base, const uint16_t *px, int W, int H, int min_iso, std::string *why) = 0;
+    // comparison frame k (merge order >= 1): its sensor values and the flow texture the merge reads (tw x th RGBA16F
+    // bits, RCam's format: x, y in guide texture units, z = the 3x3 flow extent) through flow_scale_offset fso. Writes the
+    // frame's dilated weight (R8 codes, 255 = merged at full weight) to mask, mw x mh = the guide size (W / 2 x H / 2).
+    virtual bool frame(int k, const RawFrame &f, const uint16_t *px, int W, int H, const uint16_t *flow_tex, int tw,
+                       int th, const float fso[4], uint8_t *mask, int mw, int mh, std::string *why) = 0;
+};
+
 // the values a run used (RCam's or the tuned ones), for the diagnostics / Settings defaults
 struct RobustnessValues98 {
     float mult_rgb = 0, mult_green = 0, boost = 0, boost_var = 0, motion_factor = 0, motion_thresh = 0, unb_factor = 0,
@@ -94,6 +113,9 @@ struct RobustnessValues98 {
 
 struct EngineOptions {
     RobustnessTuning98 rob;
+    // APP: set = this robustness grades the frames instead of RCam 9.8's rejection + dilate (only with rob.enabled; the
+    // 9.8 robustness values then only set the accumulated weight scale). Not with prealign. nullptr = RCam 9.8's.
+    std::shared_ptr<OuterRobustness98> outer_rob;
     KernelTuning98 kern;           // merge-kernel overrides (default: RCam's per-shot values)
     bool prealign = false;         // global pre-alignment (NOT RCam's; off = the exact path)
     int align_tile = 0;            // alignment tile size: 0 = RCam's SNR curve (exact path), else forced 16 / 32 / 64
@@ -140,7 +162,8 @@ struct EngineOptions {
     bool masks_accum_only = false; // with save_masks: only _fraction_of_frames_merged.png (RCam's accumulated mask; the app)
     // called once after frame selection / crop (frames[0] = the selected base frame, pixels still on the host)
     std::function<void(const RawFrame &base, int base_file_index)> on_selected;
-    // taps for the PC tests: masks ("rej" GW x GH / "dil" QW x QH per frame k, "accum" final QW x QH, "count" the
+    // taps for the PC tests: masks ("rej" GW x GH / "dil" QW x QH per frame k (outer_rob: no "rej", "dil" at the outer
+    // mask's size), "accum" final QW x QH, "count" the
     // merge-count map u16 as bytes), normalised RGBA16F rows, output u16 rows (output order), per-frame flow textures
     std::function<void(const char *kind, int k, const uint8_t *px, int w, int h)> on_mask;
     std::function<void(int y0, int rows, const uint16_t *rgba16f)> on_norm;
@@ -153,6 +176,10 @@ struct EngineOptions {
     std::function<void(int k, const std::vector<float> &lut)> on_lut;
     std::function<void(const DebugView98 &)> on_debug;   // every merge input, before the merge
     int band_rows = 256;           // merge band height (output rows, multiple of 4); any value gives the same result
+    // resolve on the device (gpu/sb98_resolve.h, bit-identical to the CPU resolve) when the device has it, with the fast
+    // kernels and the resolve on: each band is merged with 8 extra rows above and below and resolved in the same command
+    // buffer. Off = the CPU resolve (cpu/resolve98.cpp). The exact GPU model always resolves on the CPU.
+    bool gpu_resolve = true;
     // GPU self-check: every verify_stride-th texel of every pass is recomputed on the CPU with the C++ build of the
     // same per-pixel code (gpu/sb98_passes.h) from the GPU's own inputs and compared bit for bit (0 = off)
     int verify_stride = 4099;
@@ -164,6 +191,7 @@ struct EngineOptions {
 // test hook: every input of the merge after the robustness passes (PC diagnosis; device buffers are host-visible)
 struct DebugView98 {
     int NF = 0, W = 0, H = 0, GW = 0, GH = 0, QW = 0, QH = 0, OW = 0, OH = 0;
+    int MW = 0, MH = 0;            // the comparison frames' dilated masks (QW x QH; outer robustness: its size)
     const uint8_t *alu = nullptr;
     std::vector<const uint16_t *> raw, flow;
     std::vector<const uint32_t *> cov;

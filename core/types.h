@@ -536,7 +536,7 @@ struct Config {
     float beta_dng[3]  = {3.1937599182128e-6f, 3.1937599182128e-6f, 3.1937599182128e-6f};
     bool  has_noise_profile = false;
     // The DNG NoiseProfile exactly as stored: (S, O) doubles per plane, noise_profile_pairs planes (0 = none read).
-    // Set beside alpha_dng / beta_dng by both loaders; the Handheld MFSR Merge (core/ssr) uses these exact values.
+    // Set beside alpha_dng / beta_dng by both loaders (the RCam 9.8 MFSR engine reads the noise profile).
     int    noise_profile_pairs = 0;
     double noise_profile_raw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -1991,7 +1991,7 @@ struct Config {
     // 8 t + layout.ox + 7.5 - jitter (12 MP: layout (-12, -16)); every pixel then takes the vector of a tile 8 / 12 grey px
     // up-left (tile-border artifacts, extra misalignment under rotation). On: the lookup adds the layout origin and half
     // window, so each pixel reads the tile whose window is centred on it (default). Off = RCam 8.4 exactly. Used by the 8.4
-    // alignment in this app's merge (rob63s::align_frame) and by RCam 8.4 MFSR (mfm84::EngineOptions::flow_lookup_centred).
+    // alignment in this app's merge (rob63s::align_frame).
     bool  rcam84_lookup_fix          = true;
     // RCam 8.4 merge (tuning "rcam84_merge", default on; needs rob84s_enabled): RCam 8.4.167 MFM's own guide-pass
     // structure tensor + kernel covariance, merge pass, accumulated mask and normalise (rob84s.h) replace this app's
@@ -2008,45 +2008,10 @@ struct Config {
     // expected noise, and its weight replaces the 6.3 / 8.4 robustness mask (written where Robustness off writes 255;
     // the 8.4 mask gets its 2 x 2 mean). Same alignment and merge. Ignored with Robustness off; astro keeps it off.
     bool  rob_cnn_enabled            = false;
-    // "Handheld MFSR Merge" (tuning "ssr_merge", default off; core/ssr, MIT): the whole burst through the 2026
-    // revision of Lafenetre's handheld multi-frame super-resolution (Wronski et al. 2019), reproduced stage for stage
-    // (core/ssr/ssr_engine.h), in place of this app's alignment, robustness and merge. Reference = frame 0; 1x / 2x
-    // (Config::scale). Reads the frames' sensor values (Image::dn: both loaders keep them while this is on) and the
-    // DNG NoiseProfile (noise_profile_raw). A failure fails the burst with the reason. Not in Astrophotography.
-    bool  ssr_merge_enabled          = false;
-    // "Handheld MFSR Grid Offset" (tuning "ssr_grid_offset", default off = the merge exactly as published): with
-    // ssr_merge_enabled, every comparison frame is aligned on a tile grid shifted by its own offset (core/grid_offset.h,
-    // whole guide px, up to half the 8 px flow-grid step) and the merge reads its flow through the same shift, so tile
-    // border steps fall in a different place in every frame and average out (ssr::Input::grid_offset).
-    bool  ssr_grid_offset_enabled    = false;
-    // Handheld MFSR kernel overrides (tuning "ssr_k_detail" / "ssr_k_denoise"; <= 0 = the merge's own per-shot value,
-    // the published behaviour): the fusion kernel's base size and its widening in flat areas (ssr::Input::k_detail)
-    float ssr_k_detail               = -1.0f;
-    float ssr_k_denoise              = -1.0f;
-    // "RCam 8.4 MFSR" (tuning "mfsr84", default off; core/rcam84/mfsr84_pipeline.h): the whole burst through the
-    // RCam 8.4.167 MFM engine (core/rcam84/mfm/mfm84_engine.h, the same code as the 8.4 reference program: shot-level
-    // frame selection, alignment, robustness, merge and resolve), in place of this app's alignment, robustness and merge.
-    // Always a 2x DNG: the full frame merged onto the 2x output grid (e.g. 4032 x 3024 -> 8064 x 6048), the first 8
-    // frames. Reads RCam's tuning from the user-imported library (mfsr84_lib_path) and the GPU-model tables
-    // (rcam_rob84_alu_path). A failure fails the burst with the reason (no fallback). Not in Astrophotography.
-    bool  mfsr84_enabled             = false;
-    std::string mfsr84_lib_path;
-    // its tuning (Settings): every value < 0 = RCam's own per-shot value (the exact path). mfsr84_rob in the order of
-    // mfsr84_rob_name() (core/rcam84/mfsr84_pipeline.h): tuning keys "mfsr84_rob_<name>"; k_detail / k_denoise: tuning
-    // keys "mfsr84_k_detail" / "mfsr84_k_denoise" (the merge kernel's base size and its widening in flat areas)
-    float mfsr84_rob[15]             = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-    float mfsr84_k_detail            = -1.0f;
-    float mfsr84_k_denoise           = -1.0f;
-    // tuning "mfsr84_resolve" (default true = RCam's resolve, the exact path); false = the merge without the resolve
-    // (mfm84::EngineOptions::resolve: the merged colour everywhere, no demosaic blend where few frames merged)
-    bool  mfsr84_resolve             = true;
-    // tuning "mfsr84_save_reference" (default off): also <stem>_reference.dng, the selected base frame alone through the
-    // same engine and settings (core/rcam84/mfsr84_pipeline.h)
-    bool  mfsr84_save_reference      = false;
     // "RCam 9.8 MFSR" (tuning "mfsr98", default off; core/rcam98/mfsr98_pipeline.h): the whole burst through the RCam 9.8
     // MFM engine (own code, every tuning number embedded: no library import), a 2x DNG; the fast kernels on Metal
-    // (tuning "mfsr98_exact": the exact GPU model, which needs mfm84_alu.bin / rcam_rob84_alu_path). Takes precedence
-    // over mfsr84_enabled. No fallback. Not in Astrophotography. Tuning "mfsr98_resolve" (default true = the exact path); "mfsr98_save_reference" (default off):
+    // (tuning "mfsr98_exact": the exact GPU model, which needs mfm84_alu.bin / rcam_rob84_alu_path).
+    // No fallback. Not in Astrophotography. Tuning "mfsr98_resolve" (default true = the exact path); "mfsr98_save_reference" (default off):
     // also <stem>_reference.dng, the selected base frame alone through the same engine and settings.
     bool  mfsr98_enabled             = false;
     bool  mfsr98_resolve             = true;
@@ -2057,6 +2022,17 @@ struct Config {
     // centred about (layout origin + half window) grey px up-left of it ((8, 6) for the 2x crop, (8, 12) at 12 MP).
     // On = mfm98::EngineOptions::flow_lookup_centred (each pixel reads the tile centred on it). Off = RCam 9.8 exactly.
     bool  mfsr98_lookup_fix          = true;
+    // "RCam 9.8 MFSR Robustness" (tuning "mfsr98_robustness", default on): off = RCam 9.8 MFSR merges every frame at full
+    // weight everywhere (mfm98::RobustnessTuning98::enabled false: rejection 0, dilated weight 255; the rest unchanged).
+    // Robustness (rcam_rejection_enabled) off turns it off as well.
+    bool  mfsr98_robustness          = true;
+    // "RCam 9.8 MFSR 6.3 Robustness" (tuning "mfsr98_rob63", default off; needs the 9.8 robustness on): RCam 9.8 MFSR
+    // with only its robustness replaced by RCam 6.3's (core/rob63s: guide, base reference filter, noise LUT, unblocker,
+    // rejection, 5x5 dilate, RCam 6.3's values) on the 9.8 frames and the 9.8 flow texture + flow_scale_offset the 9.8
+    // merge reads (mfm98::EngineOptions::outer_rob). Frame selection, alignment, merge kernels, accumulated mask, merge,
+    // normalise and resolve stay 9.8's; the 9.8 merge reads the guide-size 6.3 mask as it reads its own. The 6.3 passes
+    // run exact or fast with Bit-Exact Robustness (rcam63_rob_exact).
+    bool  mfsr98_rob63               = false;
     // its tuning (Settings): every value < 0 = the reference's own per-shot value. mfsr98_rob in the order of
     // mfsr98_rob_name() (core/rcam98/mfsr98_pipeline.h): tuning keys "mfsr98_rob_<name>"; k_detail / k_denoise: tuning
     // keys "mfsr98_k_detail" / "mfsr98_k_denoise" (the merge kernel's base size and its widening in flat areas)

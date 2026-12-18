@@ -62,14 +62,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// RCam 8.4 finishing for JPEG output: when the tuning has "rcam84_finish_jpeg" = YES, processDNGs / processRawFrames
 /// also write <outPath without .dng>.rcam84.jpg (the RCam 8.4.167 finishing reproduction, as the FuzeFrame MFM
 /// replica; "rcam84_lowlight" = Low Light finishing). RCam's library is imported by the user (never bundled).
-+ (NSString *)importRcam84LibraryFromPath:(NSString *)path;
-+ (NSString *)rcam84LibraryStatus;
-/// RCam 8.4 MFSR: RCam's own per-shot k_detail and k_denoise of the last successful run (empty before any run).
-+ (NSArray<NSNumber *> *)mfsr84LastKernelValues;
 /// RCam 9.8 MFSR: the reference's own k_detail / k_denoise of the last run (empty before any run)
 + (NSArray<NSNumber *> *)mfsr98LastKernelValues;
-/// Handheld MFSR Merge: its own per-shot k_detail and k_denoise of the last successful run (empty before any run).
-+ (NSArray<NSNumber *> *)ssrLastKernelValues;
 /// Why the last requested RCam 8.4 finishing did not run (empty when it ran or was not requested).
 + (NSString *)rcam84LastFinishNote;
 

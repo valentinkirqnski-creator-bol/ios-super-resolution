@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 
+#include "../rob63s/rob63s.h"
 #include "mfm/mfm98_engine.h"
 #if defined(__APPLE__)
 #include "mfm/mfm98_metal.h"
@@ -45,14 +46,98 @@ bool use_fast(const Config& c) {
 #endif
 }
 
+// the 9.8 engine's robustness switch: RCam 9.8 MFSR Robustness and Robustness both on
+bool rob_on(const Config& c) { return c.rcam_rejection_enabled && c.mfsr98_robustness; }
+
+// "RCam 9.8 MFSR 6.3 Robustness" (Config::mfsr98_rob63): RCam 6.3's robustness (core/rob63s) grades the 9.8 engine's
+// comparison frames. rob63s runs on the engine's own view of the frames (its sensor values, black / white levels, CFA,
+// AsShotNeutral, the NoiseProfile's first pair, exposure time and ISO, the merged frames' lowest ISO) and on the flow
+// texture + flow_scale_offset the 9.8 merge reads: that texture already holds the 9.8 aligner's median-filtered flow
+// (RCam 6.3 runs that median in its flow conversion instead), so the 6.3 rejection sees exactly the displacement the
+// merge applies. Given that texture its masks are RCam 6.3's bit for bit (exact passes; Bit-Exact Robustness off = the
+// fast 6.3 kernels). None of this app's additions to the 6.3 robustness: its own values, its unblocker, bicubic
+// sampling, no CNN / high-frequency / 8.4 robustness.
+class Rob63Outer : public mfm98::OuterRobustness98 {
+public:
+    explicit Rob63Outer(const Config& c) : cfg_(c) {}
+    const char* name() const override { return "6.3 robustness"; }
+    bool init(const mfm98::RawFrame& base, const uint16_t* px, int W, int H, int min_iso, std::string* why) override {
+        shot_.reset();
+        Config& c = cfg_;
+        c.bayer_mode = true;
+        c.scale = 1.0f;   // (rob63s builds the app merge's fetch table for W x scale; the 9.8 merge reads none)
+        c.rob84s_enabled = false;
+        c.rob_cnn_enabled = false;
+        c.rcam_hf_reject_enabled = false;
+        c.rcam63_align_enabled = false;
+        c.align_fb_check_enabled = false;
+        c.rcam_biquadratic_enabled = false;
+        c.rcam63_unblocker = true;
+        c.rcam_rejection_enabled = true;
+        c.rcam63_rob = RobValues::defaults63();
+        c.rcam_rob_min_iso = (double)min_iso;
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) c.cfa.p[i][j] = (uint8_t)std::max(0, std::min(2, base.cfa[i][j]));
+        bool seen[3] = {false, false, false};
+        for (int s = 0; s < 4; ++s) {   // per colour: its first CFA site's black level
+            const int col = c.cfa.p[s >> 1][s & 1];
+            if (!seen[col]) { c.black_levels[col] = base.black[s]; seen[col] = true; }
+        }
+        for (int s = 0; s < 4; ++s)
+            if (base.black[s] != c.black_levels[c.cfa.p[s >> 1][s & 1]]) {
+                if (why) *why = "the two green sites have different black levels";
+                return false;
+            }
+        c.has_black_levels = true;
+        c.white_level = (float)base.white;
+        c.has_as_shot_neutral = true;
+        for (int i = 0; i < 3; ++i) c.as_shot_neutral[i] = base.neutral[i];
+        c.alpha_dng[0] = (float)base.noise_s;
+        c.beta_dng[0] = (float)base.noise_o;
+        shot_ = rob63s::init_shot(frame_image(base, px, W, H), c, why);
+        return shot_ != nullptr;
+    }
+    bool frame(int, const mfm98::RawFrame& f, const uint16_t* px, int W, int H, const uint16_t* flow_tex, int tw, int th,
+               const float fso[4], uint8_t* mask, int mw, int mh, std::string* why) override {
+        if (!shot_) { if (why) *why = "not set up"; return false; }
+        FlowField fl;
+        rob63s::flow_from_texture(std::make_shared<const std::vector<uint16_t>>(flow_tex, flow_tex + (size_t)tw * th * 4), tw,
+                                  th, fso, W, H, fl);
+        // (tile size: only checked; the texture's own flow_scale_offset places every texel)
+        const Image q = rob63s::frame_weight(frame_image(f, px, W, H), *shot_, fl, 16, cfg_);
+        if (q.w != mw || q.h != mh || q.data.size() != (size_t)mw * mh) {
+            if (why) *why = q.h > 0 ? std::string("mask size") : rob63s::last_error();
+            return false;
+        }
+        for (size_t i = 0; i < q.data.size(); ++i) mask[i] = (uint8_t)std::lround(q.data[i] * 255.0f);   // code / 255 -> code
+        return true;
+    }
+
+private:
+    static Image frame_image(const mfm98::RawFrame& f, const uint16_t* px, int W, int H) {
+        Image im;
+        im.h = H;
+        im.w = W;
+        im.c = 1;
+        im.dn = std::make_shared<const std::vector<uint16_t>>(px, px + (size_t)W * H);
+        im.shutter_s = f.exp_s;
+        im.iso = (double)f.iso;
+        im.exposure = (f32)(f.exp_s * (double)f.iso);
+        return im;
+    }
+    Config cfg_;
+    std::shared_ptr<rob63s::Shot> shot_;
+};
+
 // ", tuned: ..." for the DNG's Software tag when any value is not the reference's own
 std::string tuning_text(const Config& c) {
     std::string s;
+    if (rob_on(c) && c.mfsr98_rob63) s += "6.3 robustness";
     for (int i = 0; i < kMfsr98RobCount; ++i)
         if (c.mfsr98_rob[i] >= 0.0f) s += std::string(s.empty() ? "" : " ") + kRobNames[i] + " " + fmt_g(c.mfsr98_rob[i]);
     if (c.mfsr98_k_detail > 0.0f) s += std::string(s.empty() ? "" : " ") + "k_detail " + fmt_g(c.mfsr98_k_detail);
     if (c.mfsr98_k_denoise > 0.0f) s += std::string(s.empty() ? "" : " ") + "k_denoise " + fmt_g(c.mfsr98_k_denoise);
-    if (!c.rcam_rejection_enabled) s += std::string(s.empty() ? "" : " ") + "robustness off";
+    if (!rob_on(c)) s += std::string(s.empty() ? "" : " ") + "robustness off";
     if (!c.mfsr98_resolve) s += std::string(s.empty() ? "" : " ") + "no resolve";
     if (c.mfsr98_lookup_fix) s += std::string(s.empty() ? "" : " ") + "flow lookup fix";
     return s.empty() ? s : ", tuned: " + s;
@@ -135,7 +220,8 @@ Image run(std::vector<mfm98::RawFrame>& frames, const std::vector<std::string>& 
     o.resolve = cfg.mfsr98_resolve;
     o.fast = use_fast(cfg);
     o.flow_lookup_centred = cfg.mfsr98_lookup_fix;   // off = the exact path (the reference reads the flow this way)
-    o.rob.enabled = cfg.rcam_rejection_enabled;
+    o.rob.enabled = rob_on(cfg);
+    if (o.rob.enabled && cfg.mfsr98_rob63) o.outer_rob = std::make_shared<Rob63Outer>(cfg);
     float* rv[kMfsr98RobCount] = {&o.rob.mult_rgb,   &o.rob.mult_green, &o.rob.boost,       &o.rob.boost_var,
                                   &o.rob.motion_factor, &o.rob.unb_factor, &o.rob.unb_scale, &o.rob.unb_offset,
                                   &o.rob.fvs_green,  &o.rob.fvs_rgb,    &o.rob.green_ratio, &o.rob.dilate_bias,
@@ -177,9 +263,13 @@ Image run(std::vector<mfm98::RawFrame>& frames, const std::vector<std::string>& 
         progress(write_mask_pgm(acc, qw, qh, r.weight_scale, r.frames, r.W, r.H, dng_path) ? "Wrote robustness mask"
                                                                                           : "Robustness mask could not be written",
                  0.99f);
-    char line[200];
-    std::snprintf(line, sizeof line, "RCam 9.8 MFSR: %d frames %dx%d -> %dx%d, base frame %d, SNR %.2f, k_detail %.3g k_denoise %.3g, %.1f s",
-                  r.frames, r.W, r.H, r.OW, r.OH, r.base_index, (double)r.snr, (double)r.k_used[0], (double)r.k_used[1], r.seconds);
+    char line[320];
+    using ER = mfm98::EngineResult;   // where the time went (merge = waiting for the GPU's merge + resolve bands)
+    std::snprintf(line, sizeof line, "RCam 9.8 MFSR: %d frames %dx%d -> %dx%d, base frame %d, SNR %.2f, k_detail %.3g k_denoise %.3g, %.1f s "
+                  "(setup %.1f, align + robustness %.1f, merge %.1f, CPU resolve %.1f, write %.1f, checks %.1f)",
+                  r.frames, r.W, r.H, r.OW, r.OH, r.base_index, (double)r.snr, (double)r.k_used[0], (double)r.k_used[1], r.seconds,
+                  r.t[ER::kTSelect] + r.t[ER::kTSetup] + r.t[ER::kTGuide0], r.t[ER::kTAlignWait] + r.t[ER::kTFrames],
+                  r.t[ER::kTMerge], r.t[ER::kTResolve], r.t[ER::kTWrite], r.t[ER::kTVerify] + r.t[ER::kTDiag]);
     if (progress) progress(line, 0.995f);
     Image preview(r.PH, r.PW, 3);
     for (size_t i = 0; i < preview.data.size() && i < r.preview.size(); ++i) preview.data[i] = (f32)r.preview[i] / 255.0f;

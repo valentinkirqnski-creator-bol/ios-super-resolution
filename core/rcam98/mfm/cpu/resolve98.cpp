@@ -86,6 +86,11 @@ inline void cfa_offset(int bayer, int& oy, int& ox) {
         default: oy = 0; ox = 0;
     }
 }
+// APP: the offset the resolve uses (ResolveParams::cfa_phase_shift false = none, for 2x grids)
+inline void phase_offset(const ResolveParams& p, int& oy, int& ox) {
+    oy = ox = 0;
+    if (p.cfa_phase_shift) cfa_offset(p.bayer, oy, ox);
+}
 enum { SITE_R = 0, SITE_G = 1, SITE_B = 2 };
 inline int site_of(int y, int x) {
     const bool yo = (y & 1) != 0, xo = (x & 1) != 0;
@@ -301,7 +306,7 @@ Job make_job(const uint16_t* tex, int W, int H, ptrdiff_t ps, ptrdiff_t rs, cons
     k.H = H;
     k.ps = ps;
     k.rs = rs;
-    cfa_offset(p.bayer, k.oy, k.ox);
+    phase_offset(p, k.oy, k.ox);
     k.scale = p.demosaic_scale;
     k.keep = green_weight(p.green_keep);
     return k;
@@ -399,6 +404,14 @@ void resolve98_rows(const uint16_t* tex, int tex_y0, int width, int height, ptrd
                       threads);
 }
 
+void resolve98_device_constants(const ResolveParams& p, int* oy, int* ox, uint32_t* keep, float* inv, float range[3]) {
+    phase_offset(p, *oy, *ox);
+    *keep = green_weight(p.green_keep);
+    *inv = 1.0f / p.demosaic_scale;   // as resolve_rows_impl
+    const float white = (float)(int16_t)(uint16_t)(uint32_t)p.white;
+    for (int c = 0; c < 3; ++c) range[c] = white - p.final_black[c];
+}
+
 // APP (not RCam): the resolve with the demosaic blend weight forced to 0 and no demosaic (so no green-imbalance step):
 // out = to_u16(final_black[c] + ((merged * final_gain[c]) * range[c])), the same texture pixel (CFA phase offset, edge
 // clamp), the same float operations in the same order and the same rounding as resolve_rows_impl with b = 0
@@ -408,7 +421,7 @@ void resolve98_rows_passthrough(const uint16_t* tex, int tex_y0, int width, int 
                                 ptrdiff_t out_px_stride, ptrdiff_t out_row_stride) {
     if (width <= 0 || height <= 0 || ye <= ys) return;
     int oy = 0, ox = 0;
-    cfa_offset(p.bayer, oy, ox);
+    phase_offset(p, oy, ox);
     const float white = (float)(int16_t)(uint16_t)(uint32_t)p.white;
     float range[3];
     for (int c = 0; c < 3; ++c) range[c] = white - p.final_black[c];
@@ -430,7 +443,7 @@ void resolve98_rows_passthrough(const uint16_t* tex, int tex_y0, int width, int 
 
 void resolve98_rows_needed(const ResolveParams& p, int height, int ys, int ye, int* r0, int* r1) {
     int oy = 0, ox = 0;
-    cfa_offset(p.bayer, oy, ox);
+    phase_offset(p, oy, ox);
     *r0 = std::min(std::max(ys - 8 + oy, 0), height - 1);
     *r1 = std::min(std::max(ye + 7 + oy, 0), height - 1) + 1;
 }

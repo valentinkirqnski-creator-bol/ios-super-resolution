@@ -65,7 +65,8 @@ struct Sb98DilateP {
 };
 struct Sb98AccumP {
     float scale;              // accumulated_weight_scale
-    int QW, QH;
+    int QW, QH;               // the accumulated mask (the output grid of this pass)
+    int MW, MH;               // APP: the dilated mask it reads (RCam: QW x QH; the 6.3 robustness: the guide size)
 };
 struct Sb98MergeP {
     float ts[4];              // guide W, H, 1/W, 1/H
@@ -488,7 +489,7 @@ inline sb98_u32 sb98_dilate_pixel(sb98_alu_t alu, Sb98DilateP P, SB98_DEV const 
 // d = texture(dilated) at the quarter-res fragment, src = d * rcp(scale) exported as fp16 (toward zero), added to the
 // R8 accumulated mask with the reference's rule (sb98_accum_rule)
 inline sb98_u32 sb98_accum_pixel(sb98_alu_t alu, Sb98AccumP P, SB98_DEV const sb98_u8 *dil, float tcx, float tcy, sb98_u32 accum) {
-    const float d = sb98_sample_u8(alu, dil, P.QW, P.QH, tcx, tcy);
+    const float d = sb98_sample_u8(alu, dil, P.MW, P.MH, tcx, tcy);
     const float src = sb98_g_div(alu, d, P.scale);
     return sb98_accum_rule(alu, accum, sb98_f2h(src, true));
 }

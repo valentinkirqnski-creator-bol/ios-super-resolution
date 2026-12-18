@@ -21,6 +21,9 @@
 // differ from the exact path only in the last bits, burst2 2x p99 1 DN); Config::mfsr98_exact runs the exact GPU
 // model (bit-identical to the reference), which needs Resources/rcam84/mfm84_alu.bin (Config::rcam_rob84_alu_path,
 // the measured GPU-model tables shared with 8.4). On failure: an empty Image, the reason in *why.
+// Robustness: Config::mfsr98_robustness and rcam_rejection_enabled (both on = the 9.8 rejection + dilate; either off =
+// every frame at full weight). Config::mfsr98_rob63: RCam 6.3's robustness (core/rob63s) in place of 9.8's, on the
+// 9.8 frames and flow texture; everything else stays 9.8 (mfm98::EngineOptions::outer_rob).
 #include "../pipeline.h"
 
 #include <string>

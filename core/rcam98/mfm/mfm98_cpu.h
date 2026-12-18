@@ -13,6 +13,23 @@
 #include "mfm98_device.h"
 
 namespace mfm98 {
+// the device resolve (gpu/sb98_resolve.h) on the CPU: pass 1 (green plane) over all its rows, then pass 2
+template <class Rows>
+inline void cpu_resolve98(const Sb98ResolveP &p, SbBuf98 norm, SbBuf98 g, SbBuf98 out, Rows &&rows) {
+    const sb98_u16 *tex = (const sb98_u16 *)norm.cpu;
+    short *gp = (short *)g.cpu;
+    rows(p.gh, [&](int y) {
+        for (int x = 0; x < p.gw; ++x) gp[(size_t)y * p.gw + x] = (short)sb98r_green(p, tex, p.gy0 + y, p.gx0 + x);
+    });
+    rows(p.rows, [&](int y) {
+        uint16_t *o = (uint16_t *)out.cpu + (size_t)y * p.W * 3;
+        for (int x = 0; x < p.W; ++x) {
+            sb98_u32 o3[3];
+            sb98r_output(p, tex, gp, p.y0 + y, x, o3);
+            for (int c = 0; c < 3; ++c) o[(size_t)x * 3 + c] = (uint16_t)o3[c];
+        }
+    });
+}
 
 class CpuDevice98 : public MfmDevice98 {
 public:
@@ -116,6 +133,8 @@ public:
             }
         });
     }
+    bool has_resolve() const override { return true; }
+    void resolve(const Sb98ResolveP &p, SbBuf98 norm, SbBuf98 g, SbBuf98 out) override { cpu_resolve98(p, norm, g, out, rows); }
     void commit() override {}
     bool wait(std::string *) override { return true; }
     size_t allocated_bytes() const override { return cur_; }

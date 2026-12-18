@@ -1,4 +1,4 @@
-// mfm84_device.h - the GPU device behind the MFM 8.4 engine (mfm84_engine.cpp): host-visible buffers and the
+// mfm84_device.h - the GPU device behind Newer Robustness (8.4) (core/rob84s): host-visible buffers and the
 // seven kernels of gpu/Mfm84Kernels.metal. Two implementations run the SAME kernel source:
 //   * MetalDevice (mfm84_metal.mm): the .metal compiled at run time with fast math off, shared-storage buffers;
 //   * ShimDevice (tools/rcam84_mfm/shim_device.cpp): the .metal compiled as C++ (msl_shim), the PC mirror.

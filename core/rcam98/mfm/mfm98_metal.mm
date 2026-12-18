@@ -104,6 +104,38 @@ public:
             if (why) *why = "9.8 MFSR pipeline creation failed on " + gpu + ": " + pso_err;
             return false;
         }
+        // the resolve kernels (gpu/Mfm98Resolve.metal): their own library, ALWAYS fast math off (bit-identical to the
+        // CPU resolve whichever merge variant runs)
+        {
+            NSMutableString *rsrc = [NSMutableString string];
+            for (int i = 0; kMfm98ResolveSrc[i]; ++i) [rsrc appendString:[NSString stringWithUTF8String:kMfm98ResolveSrc[i]]];
+            MTLCompileOptions *ro = [MTLCompileOptions new];
+            ro.languageVersion = MTLLanguageVersion2_4;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            ro.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+#if (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 180000) || \
+    (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000)
+            if (@available(iOS 18.0, macOS 15.0, *)) {
+                ro.mathMode = MTLMathModeSafe;
+                ro.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+            }
+#endif
+            NSError *rerr = nil;
+            id<MTLLibrary> rlib = [dev_ newLibraryWithSource:rsrc options:ro error:&rerr];
+            if (!rlib) {
+                if (why) *why = "9.8 MFSR resolve kernels did not compile (run-time Metal compile on " + gpu + "):\n" + ns_error_text(rerr);
+                return false;
+            }
+            lib = rlib;   // pso() looks the functions up in `lib`
+            k_res_green_ = pso(@"sb98_k_res_green");
+            k_res_output_ = pso(@"sb98_k_res_output");
+            if (!k_res_green_ || !k_res_output_) {
+                if (why) *why = "9.8 MFSR resolve pipeline creation failed on " + gpu + ": " + pso_err;
+                return false;
+            }
+        }
         return true;
     }
     ~MetalDevice98() override {
@@ -179,6 +211,15 @@ public:
         id<MTLComputeCommandEncoder> e = enc(k_norm_, &p, sizeof p);
         bind(e, {alu, accum, tox, toy, acc, out});
         dispatch(e, k_norm_, p.OW, p.rows);
+    }
+    bool has_resolve() const override { return k_res_green_ != nil && k_res_output_ != nil; }
+    void resolve(const Sb98ResolveP &p, SbBuf98 norm, SbBuf98 g, SbBuf98 out) override {
+        id<MTLComputeCommandEncoder> e = enc(k_res_green_, &p, sizeof p);
+        bind(e, {norm, g});   // tex = buffer(1), g = buffer(2) (no ALU blob)
+        dispatch(e, k_res_green_, p.gw, p.gh);
+        e = enc(k_res_output_, &p, sizeof p);
+        bind(e, {norm, g, out});
+        dispatch(e, k_res_output_, p.W, p.rows);
     }
     void commit() override {
         if (!cb_) return;
@@ -280,7 +321,7 @@ private:
     double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;
     size_t cur_ = 0, peak_ = 0;
     id<MTLComputePipelineState> k_guide_ = nil, k_baseref_ = nil, k_reject_ = nil, k_dilate_ = nil, k_accum_ = nil,
-                                k_merge_ = nil, k_norm_ = nil;
+                                k_merge_ = nil, k_norm_ = nil, k_res_green_ = nil, k_res_output_ = nil;
 };
 
 }  // namespace

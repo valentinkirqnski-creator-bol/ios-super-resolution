@@ -17,9 +17,6 @@ struct CameraView: View {
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
     @State private var showGallery = false
-    // RCam 8.4 MFSR: the library import and RCam's own kernel values of the last shot
-    @State private var showMfsr84LibImporter = false
-    @State private var mfsr84LibStatus = SRBridge.rcam84LibraryStatus()
 
     var body: some View {
         GeometryReader { geo in
@@ -1022,33 +1019,10 @@ struct CameraView: View {
             .font(.footnote).foregroundColor(.secondary)
     }
 
-    /// Settings > Robustness > Handheld MFSR Merge: k_detail / k_denoise overrides (off = the merge's own per-shot values).
-    /// Turning the toggle on starts both sliders at the merge's own values of the last shot when known.
-    @ViewBuilder private func ssrKernelRows() -> some View {
-        let last = SRBridge.ssrLastKernelValues().map { $0.floatValue }
-        let toggle = Binding<Bool>(get: { cam.tuningParams.ssr_k_override }, set: { v in
-            if v && last.count >= 2 {
-                cam.tuningParams.ssr_k_detail = min(1.0, max(0.05, last[0]))
-                cam.tuningParams.ssr_k_denoise = min(8.0, max(0.5, last[1]))
-            }
-            cam.tuningParams.ssr_k_override = v
-        })
-        Toggle("Handheld MFSR k_detail / k_denoise", isOn: toggle)
-        Text("Off by default (the merge's own values, chosen per shot from its noise level and frame count: k_detail 0.33 down to 0.25, k_denoise 4.2 down to 3.0 as the shot gets cleaner). On = these two values instead. k_detail is the merge kernel's base size: larger = smoother and less noisy, smaller = sharper but noisier. k_denoise is how much the kernel widens in flat, noisy areas: higher = stronger smoothing there. Only the merge kernel changes, not alignment or rejection.")
-            .font(.footnote).foregroundColor(.secondary)
-        if cam.tuningParams.ssr_k_override {
-            ispRow("k_detail", $cam.tuningParams.ssr_k_detail, 0.05...1.0, "%.3f")
-            ispRow("k_denoise", $cam.tuningParams.ssr_k_denoise, 0.5...8.0, "%.2f")
-        }
-        Text(last.count >= 2 ? String(format: "The merge's own values in the last shot: k_detail %.3f, k_denoise %.2f", Double(last[0]), Double(last[1]))
-                             : "The merge's own values are shown here after the first shot.")
-            .font(.footnote).foregroundColor(.secondary)
-    }
-
     /// Settings > Robustness > RCam 9.8 MFSR: the toggle and (when on) its Save Reference Frame and Resolve.
     @ViewBuilder private func mfsr98Rows() -> some View {
         Toggle("RCam 9.8 MFSR (2x DNG)", isOn: $cam.tuningParams.mfsr98)
-        Text("Off by default. The whole burst goes through the RCam 9.8 MFM engine instead of this app's alignment, robustness and merge: its own frame selection (base frame and order), the 9.8 tile alignment, noise-aware robustness, steerable-kernel merge and resolve. Our own code with every tuning value built in: nothing to import. Runs on the GPU with fast maths by default (Exact GPU Model below for the bit-identical reproduction). Always a 2x DNG: the full frame on the doubled grid (12 MP in, 48 MP out), from the first 8 frames. Takes precedence over RCam 8.4 MFSR. Save Robustness Mask saves its accumulated mask (white = every frame merged). Needs the DNG noise profile. Not in Astrophotography.")
+        Text("Off by default. The whole burst goes through the RCam 9.8 MFM engine instead of this app's alignment, robustness and merge: its own frame selection (base frame and order), the 9.8 tile alignment, noise-aware robustness, steerable-kernel merge and resolve. Our own code with every tuning value built in: nothing to import. Runs on the GPU with fast maths by default (Exact GPU Model below for the bit-identical reproduction). Always a 2x DNG: the full frame on the doubled grid (12 MP in, 48 MP out), from the first 8 frames. Save Robustness Mask saves its accumulated mask (white = every frame merged). Needs the DNG noise profile. Not in Astrophotography.")
             .font(.footnote).foregroundColor(.secondary)
         if cam.tuningParams.mfsr98 {
             Toggle("RCam 9.8 MFSR Save Reference Frame", isOn: $cam.tuningParams.mfsr98_save_reference)
@@ -1056,6 +1030,13 @@ struct CameraView: View {
                 .font(.footnote).foregroundColor(.secondary)
             Toggle("RCam 9.8 MFSR Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
             Text("Off by default. Saves the 9.8 engine's accumulated robustness mask to Photos as a separate JPEG next to the photo: white = every other frame was merged there, black = only the base frame was used. One value per 4 x 4 block of raw pixels, the map the merge itself uses. Same switch as Settings > Robustness Mask > Save Robustness Mask.")
+                .font(.footnote).foregroundColor(.secondary)
+            Toggle("RCam 9.8 MFSR Robustness", isOn: $cam.tuningParams.mfsr98_robustness)
+            Text("On by default. Off = nothing is rejected: every frame is merged at full weight everywhere, with the same 9.8 alignment, merge and resolve. Moving subjects and badly aligned areas then ghost or double, which shows what the robustness was removing. The Robustness switch at the top of this section also turns it off.")
+                .font(.footnote).foregroundColor(.secondary)
+            Toggle("RCam 9.8 MFSR 6.3 Robustness", isOn: $cam.tuningParams.mfsr98_rob63)
+                .disabled(!cam.tuningParams.mfsr98_robustness || !cam.tuningParams.rcam_rejection)
+            Text("Off by default. Only the robustness is replaced by RCam 6.3's: its guide, noise model, unblocker, rejection and 5 x 5 dilate with 6.3's own values, on the 9.8 frames and the exact 9.8 motion the merge applies. Frame selection, alignment, merge, accumulated mask and resolve stay 9.8's. With Bit-Exact Robustness on (the default) its masks are bit-identical to RCam 6.3 for the same motion; off = the faster 6.3 kernels. The 6.3 mask is finer (one value per 2 x 2 raw pixels, 9.8: 4 x 4). The RCam 9.8 MFSR Values below then only change the merge, not the rejection. Needs RCam 9.8 MFSR Robustness on.")
                 .font(.footnote).foregroundColor(.secondary)
             Toggle("RCam 9.8 MFSR Resolve", isOn: $cam.tuningParams.mfsr98_resolve)
             Text("On by default. After the merge, the resolve blends every pixel between the merged colour and a demosaic of the merged mosaic: where few frames merged (motion, rejected areas, frame edges) the demosaic takes over, where many merged the merge is kept. Off = the merge without the resolve: the merged colour everywhere (same white balance, black and white level), no demosaic blend and no green-imbalance correction.")
@@ -1073,17 +1054,20 @@ struct CameraView: View {
     }
 
     /// The 15 robustness values and the two merge-kernel overrides of RCam 9.8 MFSR (TuningParams.mfsr98_rob in
-    /// mfsr84RobNames order; same meanings as 8.4). Defaults = the 9.8 reference's own, sent as -1 (its exact values).
+    /// mfsr98RobNames order; same meanings as 8.4). Defaults = the 9.8 reference's own, sent as -1 (its exact values).
     @ViewBuilder private func mfsr98ValueRows() -> some View {
-        let values = cam.tuningParams.mfsr98IsDefault && cam.tuningParams.rcam_rejection
+        let robOn = cam.tuningParams.rcam_rejection && cam.tuningParams.mfsr98_robustness
+        let rob63 = robOn && cam.tuningParams.mfsr98_rob63
+        let values = cam.tuningParams.mfsr98IsDefault && robOn && !rob63
         let fixed = cam.tuningParams.mfsr98_lookup_fix
-        Text(!values ? "Modified (not the RCam 9.8 values)"
+        Text(rob63 ? "RCam 6.3 robustness (these values change only the merge)"
+             : !values ? "Modified (not the RCam 9.8 values)"
              : fixed ? "RCam 9.8 values, flow lookup fixed (Fix 9.8 Flow Lookup off = exact)"
              : cam.tuningParams.mfsr98_exact ? "Exact (RCam 9.8 defaults)" : "RCam 9.8 defaults (fast GPU maths)")
             .font(.footnote)
             .foregroundColor(values ? .secondary : .orange)
-        ForEach(0..<Self.mfsr84ValueInfo.count, id: \.self) { i in
-            let info = Self.mfsr84ValueInfo[i]
+        ForEach(0..<Self.mfsr98ValueInfo.count, id: \.self) { i in
+            let info = Self.mfsr98ValueInfo[i]
             ispRow(info.title, robValue($cam.tuningParams.mfsr98_rob, i), info.range, info.fmt)
             Text("Default \(String(format: "%g", TuningParams.mfsr98RobDefaults[i])). \(info.help)")
                 .font(.footnote).foregroundColor(.secondary)
@@ -1120,123 +1104,38 @@ struct CameraView: View {
         }
     }
 
-    /// Settings > Robustness > RCam 8.4 MFSR: the toggle, the library import and (when on) its tuning.
-    @ViewBuilder private func mfsr84Rows() -> some View {
-        Toggle("RCam 8.4 MFSR (2x DNG)", isOn: $cam.tuningParams.mfsr84)
-        Text("Off by default. The whole burst goes through the RCam 8.4 MFM engine instead of this app's alignment, robustness and merge: its own frame selection (base frame and order), tile alignment, noise-aware robustness, steerable-kernel merge and resolve, the same code as the PC reference build (bit-identical DNG there with Fix 8.4 Flow Lookup off). Always a 2x DNG: the full frame on the doubled grid (12 MP in, 48 MP out), from the first 8 frames. Save Robustness Mask saves its accumulated mask (white = every frame merged). Fix 8.4 Flow Lookup (above) applies here too: switch it off for RCam's exact output. Needs the RCam 8.4 library below and the DNG noise profile. Not in Astrophotography.")
-            .font(.footnote).foregroundColor(.secondary)
-        if cam.tuningParams.mfsr84 {
-            Button("Import RCam 8.4 library\u{2026}") { showMfsr84LibImporter = true }
-                .fileImporter(isPresented: $showMfsr84LibImporter,
-                              allowedContentTypes: [.data, .item],
-                              allowsMultipleSelection: false) { result in
-                    guard case .success(let urls) = result, let url = urls.first else { return }
-                    // an .apkm is several hundred MB (its base.apk is inflated in memory): off the main thread
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    mfsr84LibStatus = "Library: importing\u{2026}"
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        let status = SRBridge.importRcam84Library(fromPath: url.path)
-                        if scoped { url.stopAccessingSecurityScopedResource() }
-                        DispatchQueue.main.async { mfsr84LibStatus = status }
-                    }
-                }
-            Text(mfsr84LibStatus)
-                .font(.footnote)
-                .foregroundColor(mfsr84LibStatus.contains("md5 OK") ? .secondary : .orange)
-            Text("The engine reads RCam 8.4's tuning from its library, which is not part of the app: pick libgcastartup.so (arm64, version 8.4.167), its APK, or the .apkm bundle once; it is checked (md5 f5e5c600\u{2026}) and kept on this device only.")
-                .font(.footnote).foregroundColor(.secondary)
-            Toggle("RCam 8.4 MFSR Save Reference Frame", isOn: $cam.tuningParams.mfsr84_save_reference)
-            Text("Off by default. Saves a second DNG to Photos with the output: the base frame the engine selected, on its own, through the same RCam 8.4 MFSR engine with the same settings (kernels, robustness values, resolve) at the same 2x size. Comparing it with the output shows exactly what the other frames added. Runs as a second pass after the output, so the burst takes longer. (The Save Reference Frame toggle above is for the other merges.)")
-                .font(.footnote).foregroundColor(.secondary)
-            Toggle("RCam 8.4 MFSR Resolve", isOn: $cam.tuningParams.mfsr84_resolve)
-            Text("On by default (RCam's exact output). After the merge, RCam's resolve blends every pixel between the merged colour and a demosaic of the merged mosaic: where few frames merged (motion, rejected areas, edges of the frame) the demosaic takes over, where many merged the merge is kept. Off = the merge without the resolve: the merged colour everywhere (same white balance gains, black and white level), no demosaic blend and no green-imbalance correction. Not RCam-exact.")
-                .font(.footnote).foregroundColor(.secondary)
-            DisclosureGroup("RCam 8.4 MFSR Values") {
-                mfsr84ValueRows()
-            }
-        }
-    }
-
-    /// The 15 robustness values and the two merge-kernel overrides of RCam 8.4 MFSR (TuningParams.mfsr84_rob in
-    /// mfsr84RobNames order). Defaults = RCam 8.4's own, sent as "RCam's value" (the exact path).
-    @ViewBuilder private func mfsr84ValueRows() -> some View {
-        let values = cam.tuningParams.mfsr84IsDefault && cam.tuningParams.rcam_rejection
-        let exact = values && !cam.tuningParams.rcam84_lookup_fix
-        Text(exact ? "Exact (RCam 8.4 defaults)"
-             : values ? "RCam 8.4 values, flow lookup fixed (Fix 8.4 Flow Lookup off = exact)"
-             : "Modified (not RCam-exact)")
-            .font(.footnote)
-            .foregroundColor(exact || values ? .secondary : .orange)
-        ForEach(0..<Self.mfsr84ValueInfo.count, id: \.self) { i in
-            let info = Self.mfsr84ValueInfo[i]
-            ispRow(info.title, robValue($cam.tuningParams.mfsr84_rob, i), info.range, info.fmt)
-            Text("Default \(String(format: "%g", TuningParams.mfsr84RobDefaults[i])). \(info.help)")
-                .font(.footnote).foregroundColor(.secondary)
-        }
-        mfsr84KernelRow("k_detail", $cam.tuningParams.mfsr84_k_detail_override, $cam.tuningParams.mfsr84_k_detail, 0, 0.05...1.0,
-                        "Base size of the merge kernel. Larger = wider kernel, smoother and less noisy; smaller = sharper but noisier.")
-        mfsr84KernelRow("k_denoise", $cam.tuningParams.mfsr84_k_denoise_override, $cam.tuningParams.mfsr84_k_denoise, 1, 0.5...8.0,
-                        "How much the kernel widens in flat, noisy areas. Higher = stronger smoothing there.")
-        Button("Reset to RCam 8.4 Defaults") {
-            cam.tuningParams.mfsr84_rob = TuningParams.mfsr84RobDefaults
-            cam.tuningParams.mfsr84_k_detail_override = false
-            cam.tuningParams.mfsr84_k_denoise_override = false
-            cam.tuningParams.mfsr84_resolve = true
-        }
-        .disabled(cam.tuningParams.mfsr84IsDefault)
-    }
-
-    /// One merge-kernel value of RCam 8.4 MFSR: RCam's own per-shot value unless overridden, then a slider. Turning the
-    /// override on starts the slider at RCam's value of the last shot (clamped to the range) when known.
-    private func mfsr84KernelRow(_ title: String, _ on: Binding<Bool>, _ value: Binding<Float>, _ index: Int,
-                                 _ range: ClosedRange<Float>, _ help: String) -> some View {
-        let last = SRBridge.mfsr84LastKernelValues().map { $0.floatValue }
-        let lastText = index < last.count ? String(format: "RCam's own value in the last shot: %.3f", Double(last[index]))
-                                          : "RCam's own value is shown here after the first shot."
-        let toggle = Binding<Bool>(get: { on.wrappedValue }, set: { v in
-            if v && index < last.count { value.wrappedValue = min(range.upperBound, max(range.lowerBound, last[index])) }
-            on.wrappedValue = v
-        })
-        return VStack(alignment: .leading, spacing: 4) {
-            Toggle(title + (on.wrappedValue ? ": override" : ": RCam auto"), isOn: toggle)
-            if on.wrappedValue { ispRow(title, value, range, "%.2f") }
-            Text(lastText).font(.footnote).foregroundColor(.secondary)
-            Text(help).font(.footnote).foregroundColor(.secondary)
-        }
-    }
-
-    /// Title, slider range, format and explanation of each RCam 8.4 MFSR robustness value (mfsr84RobNames order).
-    private struct Mfsr84ValueInfo { let title: String; let range: ClosedRange<Float>; let fmt: String; let help: String }
-    private static let mfsr84ValueInfo: [Mfsr84ValueInfo] = [
-        Mfsr84ValueInfo(title: "Rejection strength (RGB)", range: 0.0...0.5, fmt: "%.3f",
+    /// Title, slider range, format and explanation of each RCam 9.8 MFSR robustness value (mfsr98RobNames order).
+    private struct Mfsr98ValueInfo { let title: String; let range: ClosedRange<Float>; let fmt: String; let help: String }
+    private static let mfsr98ValueInfo: [Mfsr98ValueInfo] = [
+        Mfsr98ValueInfo(title: "Rejection strength (RGB)", range: 0.0...0.5, fmt: "%.3f",
                         help: "Strictness of the colour comparison where all three channels are used. Higher = rejects more (fewer ghosts, more noise)."),
-        Mfsr84ValueInfo(title: "Rejection strength (green-only)", range: 0.0...2.0, fmt: "%.3f",
+        Mfsr98ValueInfo(title: "Rejection strength (green-only)", range: 0.0...2.0, fmt: "%.3f",
                         help: "Strictness of the green comparison used on detailed pixels. Higher = rejects more."),
-        Mfsr84ValueInfo(title: "Motion boost", range: 1.0...20.0, fmt: "%.1f",
+        Mfsr98ValueInfo(title: "Motion boost", range: 1.0...20.0, fmt: "%.1f",
                         help: "Extra strictness where the reference is textured and the local motion vectors disagree. 1 = no boost."),
-        Mfsr84ValueInfo(title: "Boost texture threshold", range: 1.0...100.0, fmt: "%.0f",
+        Mfsr98ValueInfo(title: "Boost texture threshold", range: 1.0...100.0, fmt: "%.0f",
                         help: "The boost applies only where the local variance is above this many times the noise. Lower = boost in more areas."),
-        Mfsr84ValueInfo(title: "Boost motion threshold", range: 0.0...0.01, fmt: "%.5f",
+        Mfsr98ValueInfo(title: "Boost motion threshold", range: 0.0...0.01, fmt: "%.5f",
                         help: "Local flow variation above (2016 / guide width) x this enables the boost. Lower = more areas boosted."),
-        Mfsr84ValueInfo(title: "Unblocker motion threshold", range: 0.0...0.01, fmt: "%.5f",
+        Mfsr98ValueInfo(title: "Unblocker motion threshold", range: 0.0...0.01, fmt: "%.5f",
                         help: "The unblocker acts only where the flow variation exceeds (2016 / guide width) x this."),
-        Mfsr84ValueInfo(title: "Unblocker scale", range: 0.0...1.0, fmt: "%.2f",
+        Mfsr98ValueInfo(title: "Unblocker scale", range: 0.0...1.0, fmt: "%.2f",
                         help: "How strongly lost fine detail caps a frame's weight. Higher = caps more."),
-        Mfsr84ValueInfo(title: "Unblocker offset", range: 0.0...1.0, fmt: "%.2f",
+        Mfsr98ValueInfo(title: "Unblocker offset", range: 0.0...1.0, fmt: "%.2f",
                         help: "Detail-loss ratio at which the unblocker starts. Lower = starts earlier."),
-        Mfsr84ValueInfo(title: "Noise allowance, green-only", range: 0.0...1.0, fmt: "%.4f",
+        Mfsr98ValueInfo(title: "Noise allowance, green-only", range: 0.0...1.0, fmt: "%.4f",
                         help: "Scales the noise and variance terms of the green-only comparison. Higher = tolerates more difference."),
-        Mfsr84ValueInfo(title: "Noise allowance, RGB", range: 0.0...1.0, fmt: "%.4f",
+        Mfsr98ValueInfo(title: "Noise allowance, RGB", range: 0.0...1.0, fmt: "%.4f",
                         help: "Scales the noise and variance terms of the RGB comparison. Higher = tolerates more difference."),
-        Mfsr84ValueInfo(title: "Green-only trigger (x noise)", range: 1.0...10.0, fmt: "%.2f",
+        Mfsr98ValueInfo(title: "Green-only trigger (x noise)", range: 1.0...10.0, fmt: "%.2f",
                         help: "A pixel is compared on green only when its green variance exceeds this many times the noise. Lower = green-only in more areas."),
-        Mfsr84ValueInfo(title: "Dilate bias", range: 0.0...1.0, fmt: "%.2f",
+        Mfsr98ValueInfo(title: "Dilate bias", range: 0.0...1.0, fmt: "%.2f",
                         help: "Dilated weight = 1 - (5 x 5 rejection sum - bias) / divisor. Higher = less spread of the rejection."),
-        Mfsr84ValueInfo(title: "Dilate divisor", range: 1.0...8.0, fmt: "%.2f",
+        Mfsr98ValueInfo(title: "Dilate divisor", range: 1.0...8.0, fmt: "%.2f",
                         help: "A frame is fully rejected where its 5 x 5 rejection sum reaches bias + this. Lower = rejection spreads further."),
-        Mfsr84ValueInfo(title: "Noise model (x)", range: 0.25...4.0, fmt: "%.2f",
+        Mfsr98ValueInfo(title: "Noise model (x)", range: 0.25...4.0, fmt: "%.2f",
                         help: "Scales the noise estimate used by the guide and the rejection. Higher = tolerates more difference (rejects less)."),
-        Mfsr84ValueInfo(title: "Accumulated weight scale (x)", range: 0.5...2.0, fmt: "%.2f",
+        Mfsr98ValueInfo(title: "Accumulated weight scale (x)", range: 0.5...2.0, fmt: "%.2f",
                         help: "Scales the frame-count normalisation of the accumulated mask; changes where the resolve's demosaic fallback blends in."),
     ]
 
@@ -1605,7 +1504,7 @@ struct CameraView: View {
                     Text("Off by default. Experimental. A small learned network looks at each 3 x 3 neighbourhood of the reference and of every aligned frame, removes the expected noise, and decides how much of the frame to merge there. Its weight replaces the 6.3 / 8.4 robustness mask (8.4: averaged to its coarser grid); alignment and merge stay the same, and Save Robustness Mask saves the network's mask. It catches small misalignments better but also rejects some clean edges. Needs Robustness on. Not in Astrophotography.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Fix 8.4 Flow Lookup", isOn: $cam.tuningParams.rcam84_lookup_fix)
-                    Text("On by default. The 8.4 aligner measures each tile's motion over a 16 px window, but RCam 8.4's rejection and merge look the motion up one tile to the left and one and a half tiles up from where it was measured (its lookup leaves out the tile grid's own offset). Where motion changes across the picture (hand rotation, parallax, moving subjects) every pixel then gets the wrong tile's motion: extra misalignment that grows with rotation, and steps at tile borders. On = each pixel reads the tile whose window is centred on it. Off = RCam 8.4 exactly. Also used by RCam 8.4 MFSR.")
+                    Text("On by default. The 8.4 aligner measures each tile's motion over a 16 px window, but RCam 8.4's rejection and merge look the motion up one tile to the left and one and a half tiles up from where it was measured (its lookup leaves out the tile grid's own offset). Where motion changes across the picture (hand rotation, parallax, moving subjects) every pixel then gets the wrong tile's motion: extra misalignment that grows with rotation, and steps at tile borders. On = each pixel reads the tile whose window is centred on it. Off = RCam 8.4 exactly.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Forward-Backward Check", isOn: $cam.tuningParams.align_fb_check)
                     if cam.tuningParams.align_fb_check {
@@ -1629,19 +1528,7 @@ struct CameraView: View {
                         .disabled(!cam.tuningParams.rcam84_robustness)
                     Text("On by default (needs Newer Robustness). The merge itself is 8.4's: the edge direction and strength come from a structure tensor of 16 green gradients per pixel quad, the kernel shape from 8.4's noise-aware rules, and each frame is gathered from the 3x3 raw pixels around its aligned position and accumulated in half precision, bit-identical to the PC reference build. Off = this app's own merge kernels. Outputs above about 55 MP, the Save Reference Frame image and Astrophotography use this app's merge.")
                         .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Handheld MFSR Merge", isOn: $cam.tuningParams.ssr_merge)
-                    Text("Off by default. The whole burst goes through a separate super-resolution merge instead of this app's alignment, robustness and merge: the 2026 revision of the open-source handheld multi-frame super-resolution (Wronski et al. 2019, MIT licence), reproduced stage for stage on the GPU. Its own pyramid alignment, noise-aware rejection with a soft 5 x 5 dilation, and steerable kernels. 1x and 2x; the other merge and robustness options do not apply to it, and Save Robustness Mask saves its accumulated mask. Needs the DNG noise profile. Not in Astrophotography.")
-                        .font(.footnote).foregroundColor(.secondary)
-                    if cam.tuningParams.ssr_merge {
-                        Toggle("Handheld MFSR Grid Offset", isOn: $cam.tuningParams.ssr_grid_offset)
-                        Text("Off by default (= the merge exactly as published). Each comparison frame is aligned on its own tile grid, shifted by up to half a grid step (4 guide pixels), and the merge reads that frame's motion through the same shift. A tile has one motion vector, so where the motion changes across the frame (rotation, depth) its borders leave small steps; with the offset they fall in a different place in every frame and average out instead of stacking into visible lines. Same rejection and kernels.")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                    if cam.tuningParams.ssr_merge {
-                        ssrKernelRows()
-                    }
                     mfsr98Rows()
-                    mfsr84Rows()
                     Toggle("Reject High-Frequency Artifacts", isOn: $cam.tuningParams.rcam_hf_reject)
                     if cam.tuningParams.rcam_hf_reject {
                         HStack {

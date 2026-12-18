@@ -305,7 +305,8 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         std::snprintf(b, sizeof b,
                       "  robustness %s: cdm %.9g/%.9g boost %.9g/%.9g motion %.9g (x %.9g) unblocker thr %.9g (x %.9g) scale %.9g offset %.9g "
                       "fvs %.9g/%.9g green ratio %.9g dilate %.9g/%.9g noise x%.9g\n",
-                      opt.rob.enabled ? (opt.rob.is_default() ? "RCam" : "tuned") : "OFF", (double)res.rob.mult_rgb,
+                      !opt.rob.enabled ? "OFF" : opt.outer_rob ? opt.outer_rob->name() : opt.rob.is_default() ? "RCam" : "tuned",
+                      (double)res.rob.mult_rgb,
                       (double)res.rob.mult_green, (double)res.rob.boost, (double)res.rob.boost_var, (double)res.rob.motion_thresh,
                       (double)res.rob.motion_factor, (double)res.rob.unb_thresh, (double)res.rob.unb_factor, (double)res.rob.unb_scale,
                       (double)res.rob.unb_offset, (double)res.rob.fvs_green, (double)res.rob.fvs_rgb, (double)res.rob.green_ratio,
@@ -491,6 +492,11 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     if (!rcam98::default_resolve_tuning(&rtun)) return fail("resolve tuning is implausible");
     // ------------------------------------------------------------ robustness values (RCam's, or the tuned ones)
     const RobustnessTuning98 &T = opt.rob;
+    // APP: an outer robustness (EngineOptions::outer_rob) grades the comparison frames in place of the 9.8 rejection +
+    // dilate; its masks are guide size (MW x MH), RCam's own are quarter size
+    const bool outer = T.enabled && opt.outer_rob != nullptr;
+    if (outer && opt.prealign) return fail(std::string(opt.outer_rob->name()) + " does not take the global pre-alignment");
+    const int MW = outer ? GW : QW, MH = outer ? GH : QH;
     const float fr2016 = 2016.0f / (float)GW;
     RobustnessValues98 &RV = res.rob;
     RV.mult_rgb = T.mult_rgb >= 0.0f ? T.mult_rgb : s.p[14];
@@ -536,7 +542,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     }
     std::vector<uint8_t> unb;
     int uw = 0, uh = 0;
-    {
+    if (!outer) {   // (only the 9.8 rejection reads the unblocker)
         float S4[4], O4[4];
         for (int c = 0; c < 4; ++c) { S4[c] = site_noise_s(frames[0], c); O4[c] = site_noise_o(frames[0], c); }
         const Unblocker98Params up = unblocker98_params_from_dng((Cfa98)bayer, frames[0].black, frames[0].white, S4, O4, 8,
@@ -553,6 +559,9 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         rs.snr = s.snr;
         rs.safe_gain = 1.0f;
         if (!rcam98::resolve_params_from_shot(rs, rtun, &rp)) return fail("resolve parameters");
+        // APP: on the 2x grid the CFA phase offset would move the whole picture one output pixel (half a raw pixel)
+        // up / left of the frames (BGGR, GRBG, GBRG); 1x keeps RCam's offset
+        rp.cfa_phase_shift = OS == 1;
         if (std::getenv("M98_PRINT"))
             std::printf("resolve green_keep %.9g scale %.9g bias %.9g demosaic_scale %.9g gain %.9g %.9g %.9g black %.9g %.9g %.9g white %d\n",
                         rp.green_keep, rp.blend_scale, rp.blend_bias, rp.demosaic_scale, rp.final_gain[0], rp.final_gain[1],
@@ -590,7 +599,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         b_cov[(size_t)k] = alloc(gpx * 4);
         b_lut[(size_t)k] = alloc(80 * 4);
         if (k > 0) {
-            b_dil[(size_t)k] = alloc(qpx);
+            b_dil[(size_t)k] = alloc((size_t)MW * MH);
             b_flow[(size_t)k] = alloc((size_t)tw * th * 8);
         }
         if (!b_raw[(size_t)k] || !b_cov[(size_t)k] || !b_lut[(size_t)k] || (k > 0 && (!b_dil[(size_t)k] || !b_flow[(size_t)k])))
@@ -682,7 +691,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     for (int i = 0; i < 4; ++i) DP.ts[i] = gts[i];
     DP.bias = RV.dilate_bias; DP.inv_div = inv_div; DP.GW = GW; DP.GH = GH; DP.QW = QW; DP.QH = QH;
     Sb98AccumP AP;
-    AP.scale = RV.weight_scale; AP.QW = QW; AP.QH = QH;
+    AP.scale = RV.weight_scale; AP.QW = QW; AP.QH = QH; AP.MW = MW; AP.MH = MH;
     // ------------------------------------------------------------ guide 0 + base reference filter (GPU)
     progress("MFSR 9.8: guides", 0.05f);
     lap(EngineResult::kTSetup);
@@ -802,7 +811,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
                 sb98_u32 o4[4];
                 sb98_baseref_pixel(alu_c, BP, gk, tgx[(size_t)x], tgy[(size_t)y], o4);
                 for (int c = 0; c < 4; ++c) vcheck("base reference", 0, i, ((const sb98_u16 *)b_baseref.cpu)[i * 4 + c], o4[c]);
-            } else if (T.enabled) {
+            } else if (T.enabled && !outer) {
                 const Sb98RejectP R = reject_params(k);
                 vcheck("rejection", k, i, ((const uint8_t *)b_rej.cpu)[i],
                        sb98_reject_pixel(alu_c, R, (const sb98_u16 *)b_baseref.cpu, gk, (const sb98_u16 *)b_flow[(size_t)k].cpu,
@@ -810,7 +819,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
             }
         }
         if (k == 0) return;
-        for (long long i = (k * 37) % VS; i < (long long)qpx; i += VS) {
+        for (long long i = (k * 37) % VS; !outer && i < (long long)qpx; i += VS) {   // (outer: its own dilate)
             const int x = (int)(i % QW), y = (int)(i / QW);
             vcheck("dilate", k, i, ((const uint8_t *)b_dil[(size_t)k].cpu)[i],
                    sb98_dilate_pixel(alu_c, DP, (const sb98_u8 *)b_rej.cpu, tqx[(size_t)x], tqy[(size_t)y]));
@@ -832,6 +841,14 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     lap(EngineResult::kTGuide0);
     verify_frame(0);
     lap(EngineResult::kTVerify);
+    if (outer) {   // the outer robustness's per-shot setup from the base frame (while the aligner works)
+        int min_iso = frames[0].iso;
+        for (const RawFrame &f : frames) min_iso = std::min(min_iso, f.iso);
+        std::string why;
+        if (!opt.outer_rob->init(frames[0], (const uint16_t *)b_raw[0].cpu, W, H, min_iso, &why))
+            return fail(std::string(opt.outer_rob->name()) + ": " + why);
+        lap(EngineResult::kTSetup);
+    }
     for (int k = 1; k < NF; ++k) {
         progress("MFSR 9.8: frame " + std::to_string(k), 0.06f + 0.5f * (float)(k - 1) / (float)(NF - 1));
         lap(EngineResult::kTFrames);
@@ -849,9 +866,22 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         if (opt.on_flow) opt.on_flow(k, fl.data(), fl.size());
         std::memcpy(b_flow[(size_t)k].cpu, fl.data(), fl.size() * 2);
         dev.guide(guide_params(k), b_alu, b_raw[(size_t)k], b_lut[(size_t)k], b_tgx, b_tgy, b_alt, b_cov[(size_t)k]);
-        if (T.enabled) dev.reject(reject_params(k), b_alu, b_baseref, b_alt, b_flow[(size_t)k], b_unb, b_lut[(size_t)k], b_tgx, b_tgy, b_rej);
-        else std::memset(b_rej.cpu, 0, gpx);   // robustness off: rejection 0 everywhere (nothing on the GPU reads it yet)
-        dev.dilate(DP, b_alu, b_rej, b_tqx, b_tqy, b_dil[(size_t)k]);
+        if (outer) {   // the outer robustness's dilated weight, written to the frame's (host-visible) mask buffer
+            std::string why;
+            float fso[4];
+            fso_of(k, fso);
+            if (!opt.outer_rob->frame(k, frames[(size_t)k], (const uint16_t *)b_raw[(size_t)k].cpu, W, H, fl.data(), tw, th, fso,
+                                      (uint8_t *)b_dil[(size_t)k].cpu, MW, MH, &why)) {
+                dev.commit();
+                std::string w;
+                dev.wait(&w);
+                return fail(std::string(opt.outer_rob->name()) + ", frame " + std::to_string(k) + ": " + why);
+            }
+        } else {
+            if (T.enabled) dev.reject(reject_params(k), b_alu, b_baseref, b_alt, b_flow[(size_t)k], b_unb, b_lut[(size_t)k], b_tgx, b_tgy, b_rej);
+            else std::memset(b_rej.cpu, 0, gpx);   // robustness off: rejection 0 everywhere (nothing on the GPU reads it yet)
+            dev.dilate(DP, b_alu, b_rej, b_tqx, b_tqy, b_dil[(size_t)k]);
+        }
         dev.accum(AP, b_alu, b_dil[(size_t)k], b_tqx, b_tqy, b_accum);
         dev.commit();
         std::string why;
@@ -862,16 +892,18 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         if (want_masks) {
             const uint8_t *rj = (const uint8_t *)b_rej.cpu, *dl = (const uint8_t *)b_dil[(size_t)k].cpu;
             if (opt.on_mask) {
-                opt.on_mask("rej", k, rj, GW, GH);
-                opt.on_mask("dil", k, dl, QW, QH);
+                if (!outer) opt.on_mask("rej", k, rj, GW, GH);   // (outer: only its dilated weight)
+                opt.on_mask("dil", k, dl, MW, MH);
             }
             if (opt.save_masks && !opt.masks_accum_only) {   // post98.py: u8(255 - rejection), u8(dilated)
-                std::vector<uint8_t> w(gpx);
-                for (size_t i = 0; i < gpx; ++i) w[i] = (uint8_t)(255 - rj[i]);
-                const std::string a = mask_name("frame" + std::to_string(k) + "_rejection_weight.png");
+                if (!outer) {
+                    std::vector<uint8_t> w(gpx);
+                    for (size_t i = 0; i < gpx; ++i) w[i] = (uint8_t)(255 - rj[i]);
+                    const std::string a = mask_name("frame" + std::to_string(k) + "_rejection_weight.png");
+                    if (write_png_gray8(a, w.data(), GW, GH)) res.mask_files.push_back(a);
+                }
                 const std::string b = mask_name("frame" + std::to_string(k) + "_dilated_weight.png");
-                if (write_png_gray8(a, w.data(), GW, GH)) res.mask_files.push_back(a);
-                if (write_png_gray8(b, dl, QW, QH)) res.mask_files.push_back(b);
+                if (write_png_gray8(b, dl, MW, MH)) res.mask_files.push_back(b);
             }
         }
     }
@@ -906,7 +938,9 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         P.cov_b[0] = s.p[12]; P.cov_b[1] = s.p[13] - s.p[12];
         P.frame_w = k ? 1.0f : 0.0f;
         P.pre_on = pre_of(k, P.pre) ? 1 : 0;
-        P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.QW = QW; P.QH = QH; P.tw = tw; P.th = th;
+        P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.tw = tw; P.th = th;
+        P.QW = k ? MW : QW;   // the frame weight's mask (outer robustness: guide size); the base frame reads none
+        P.QH = k ? MH : QH;
         P.type_off_x = (bayer == 1 || bayer == 4) ? 1 : 0;
         P.type_off_y = (bayer == 1 || bayer == 3) ? 1 : 0;
         P.OW = OW;
@@ -920,6 +954,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     if (opt.on_debug) {
         DebugView98 v;
         v.NF = NF; v.W = W; v.H = H; v.GW = GW; v.GH = GH; v.QW = QW; v.QH = QH; v.OW = OW; v.OH = OH;
+        v.MW = MW; v.MH = MH;
         v.alu = alu_c;
         for (int k = 0; k < NF; ++k) {
             v.raw.push_back((const uint16_t *)b_raw[(size_t)k].cpu);
@@ -941,10 +976,32 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         dev.release(*b);
     }
     const int BR = std::max(16, std::min(opt.band_rows, OH));
-    // two band buffers: the GPU merges band i + 1 while the CPU resolves and writes band i
-    SbBuf98 b_acc2[2] = {alloc((size_t)OW * BR * 12), alloc((size_t)OW * BR * 12)};
-    SbBuf98 b_norm2[2] = {alloc((size_t)OW * BR * 8), alloc((size_t)OW * BR * 8)};
+    // resolve on the device (EngineOptions::gpu_resolve): every band merged with HB extra rows above and below (the
+    // resolve's reach, gpu/sb98_resolve.h: texture rows +- 5) and resolved on the GPU in the band's command buffer
+    const bool gpu_res = opt.gpu_resolve && opt.fast && opt.resolve && VS <= 0 && dev.has_resolve();
+    const int HB = gpu_res ? 8 : 0;
+    const int MR = std::min(OH, BR + 2 * HB);   // merged rows of a band at most
+    // two band buffers: the GPU merges band i + 1 while the CPU resolves (or, with gpu_res, checks) and writes band i
+    SbBuf98 b_acc2[2] = {alloc((size_t)OW * MR * 12), alloc((size_t)OW * MR * 12)};
+    SbBuf98 b_norm2[2] = {alloc((size_t)OW * MR * 8), alloc((size_t)OW * MR * 8)};
     if (!b_acc2[0] || !b_acc2[1] || !b_norm2[0] || !b_norm2[1]) return fail("out of GPU memory (merge bands)");
+    SbBuf98 b_g2[2], b_out2[2];
+    Sb98ResolveP RP0;
+    std::memset(&RP0, 0, sizeof RP0);
+    if (gpu_res) {
+        for (int i = 0; i < 2; ++i) {
+            b_g2[i] = alloc((size_t)(OW + 2) * (size_t)(BR + 2) * 2);
+            b_out2[i] = alloc((size_t)OW * BR * 6);
+            if (!b_g2[i] || !b_out2[i]) return fail("out of GPU memory (resolve bands)");
+        }
+        RP0.W = OW;
+        RP0.H = OH;
+        rcam98::resolve98_device_constants(rp, &RP0.oy, &RP0.ox, &RP0.keep, &RP0.inv, RP0.range);
+        RP0.scale = rp.demosaic_scale;
+        RP0.blend_scale = rp.blend_scale;
+        RP0.blend_bias = rp.blend_bias;
+        for (int c = 0; c < 3; ++c) { RP0.gain[c] = rp.final_gain[c]; RP0.black[c] = rp.final_black[c]; }
+    }
     int PW = 0, PH = 0;
     dng_preview_size(OW, OH, opt.preview_max_side, PW, PH);
     AdobeDngWriter dng;
@@ -961,7 +1018,37 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     std::vector<uint16_t> nrows;
     int nr_y0 = 0, nr_y1 = 0, done = 0;
     std::vector<uint16_t> out16;
-    auto resolve_until = [&](int y_end) -> bool {
+    // output rows [y_from, y_from + rows) (interleaved RGB uint16): diagnostics + guard, DNG, taps, preview samples
+    auto emit_rows = [&](const uint16_t *o, int y_from, int rows) -> bool {
+        const size_t nv = (size_t)rows * OW * 3;
+        for (size_t i = 0; i < nv; ++i) {   // diagnostics + guard (no value above black = empty)
+            const uint16_t v = o[i];
+            dg_out_min = std::min<unsigned>(dg_out_min, v);
+            dg_out_max = std::max<unsigned>(dg_out_max, v);
+            dg_out_sum += v;
+            dg_out_zero += v == 0;
+            dg_out_black += (int)v <= res.black;
+        }
+        dg_out_n += (long long)nv;
+        lap(EngineResult::kTDiag);
+        if (!opt.dng_path.empty() && !dng.write_rows(o, rows)) return false;
+        lap(EngineResult::kTWrite);
+        if (opt.keep_rgb) std::memcpy(&res.rgb[(size_t)y_from * OW * 3], o, nv * 2);
+        if (opt.on_rgb) opt.on_rgb(y_from, rows, o);
+        for (int py = 0; py < PH; ++py) {   // preview samples (nearest)
+            const int y = std::min(OH - 1, (int)(((double)py + 0.5) * OH / PH));
+            if (y < y_from || y >= y_from + rows) continue;
+            for (int px = 0; px < PW; ++px) {
+                const int x = std::min(OW - 1, (int)(((double)px + 0.5) * OW / PW));
+                const uint16_t *v = &o[((size_t)(y - y_from) * OW + x) * 3];
+                for (int c = 0; c < 3; ++c)
+                    plin[((size_t)py * PW + px) * 3 + c] = std::max(0.0f, ((float)v[c] - (float)res.black) / pv_range);   // camera RGB
+            }
+        }
+        lap(EngineResult::kTDiag);
+        return true;
+    };
+    auto resolve_until = [&](int y_end) -> bool {   // the CPU resolve
         if (done >= y_end) return true;
         const int y1 = y_end, rows = y1 - done;
         lap(EngineResult::kTDiag);
@@ -972,53 +1059,53 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
             rcam98::resolve98_rows_passthrough(nrows.data(), nr_y0, OW, OH, 4, (ptrdiff_t)OW * 4, rp, done, y1, out16.data(), 3,
                                                (ptrdiff_t)OW * 3);
         lap(EngineResult::kTResolve);
-        for (const uint16_t v : out16) {   // diagnostics + guard (no value above black = empty)
-            dg_out_min = std::min<unsigned>(dg_out_min, v);
-            dg_out_max = std::max<unsigned>(dg_out_max, v);
-            dg_out_sum += v;
-            dg_out_zero += v == 0;
-            dg_out_black += (int)v <= res.black;
-        }
-        dg_out_n += (long long)out16.size();
-        lap(EngineResult::kTDiag);
-        if (!opt.dng_path.empty() && !dng.write_rows(out16.data(), rows)) return false;
-        lap(EngineResult::kTWrite);
-        if (opt.keep_rgb) std::memcpy(&res.rgb[(size_t)done * OW * 3], out16.data(), out16.size() * 2);
-        if (opt.on_rgb) opt.on_rgb(done, rows, out16.data());
-        for (int py = 0; py < PH; ++py) {   // preview samples (nearest)
-            const int y = std::min(OH - 1, (int)(((double)py + 0.5) * OH / PH));
-            if (y < done || y >= y1) continue;
-            for (int px = 0; px < PW; ++px) {
-                const int x = std::min(OW - 1, (int)(((double)px + 0.5) * OW / PW));
-                const uint16_t *v = &out16[((size_t)(y - done) * OW + x) * 3];
-                for (int c = 0; c < 3; ++c)
-                    plin[((size_t)py * PW + px) * 3 + c] = std::max(0.0f, ((float)v[c] - (float)res.black) / pv_range);   // camera RGB
-            }
-        }
+        if (!emit_rows(out16.data(), done, rows)) return false;
         done = y1;
         return true;
     };
     const int nbands = (OH + BR - 1) / BR;
-    auto enqueue_band = [&](int bi) {   // merge of every frame + normalise of band bi into buffer set bi & 1, submitted
-        const int y0 = bi * BR, rows = std::min(BR, OH - y0);
+    // band bi: output rows [y0, y0 + rows), merged + normalised rows [my0, my1) (= the band, +- HB with gpu_res)
+    auto band_rows_of = [&](int bi, int &y0, int &rows, int &my0, int &my1) {
+        y0 = bi * BR;
+        rows = std::min(BR, OH - y0);
+        my0 = std::max(0, y0 - HB);
+        my1 = std::min(OH, y0 + rows + HB);
+    };
+    auto enqueue_band = [&](int bi) {   // merge of every frame + normalise (+ resolve) of band bi into buffer set bi & 1, submitted
+        int y0, rows, my0, my1;
+        band_rows_of(bi, y0, rows, my0, my1);
+        const int mrows = my1 - my0;
         SbBuf98 &acc = b_acc2[bi & 1];
-        std::memset(acc.cpu, 0, (size_t)OW * rows * 12);   // set bi & 1 was last used by band bi - 2: finished and read
+        std::memset(acc.cpu, 0, (size_t)OW * mrows * 12);   // set bi & 1 was last used by band bi - 2: finished and read
         for (int k = 0; k < NF; ++k) {
             Sb98MergeP P = MP[(size_t)k];
-            P.y0 = y0;
-            P.rows = rows;
+            P.y0 = my0;
+            P.rows = mrows;
             dev.merge(P, b_alu, b_raw[(size_t)k], b_cov[(size_t)k], k ? b_dil[(size_t)k] : b_accum, k ? b_flow[(size_t)k] : b_lut[0],
                       b_tox, b_toy, acc);
         }
         Sb98NormP N = NP;
-        N.y0 = y0;
-        N.rows = rows;
+        N.y0 = my0;
+        N.rows = mrows;
         dev.norm(N, b_alu, b_accum, b_tox, b_toy, acc, b_norm2[bi & 1]);
+        if (gpu_res) {   // green plane rows y0 - 1 .. y0 + rows, columns -1 .. OW (sb98_resolve.h), then the output rows
+            Sb98ResolveP R = RP0;
+            R.ty0 = my0;
+            R.y0 = y0;
+            R.rows = rows;
+            R.gy0 = y0 - 1;
+            R.gx0 = -1;
+            R.gw = OW + 2;
+            R.gh = rows + 2;
+            dev.resolve(R, b_norm2[bi & 1], b_g2[bi & 1], b_out2[bi & 1]);
+        }
         dev.commit();
     };
     enqueue_band(0);
     for (int bi = 0; bi < nbands; ++bi) {
-        const int y0 = bi * BR, rows = std::min(BR, OH - y0);
+        int y0, rows, my0, my1;
+        band_rows_of(bi, y0, rows, my0, my1);
+        (void)my1;
         progress("MFSR 9.8: merge", 0.6f + 0.36f * (float)y0 / (float)OH);
         if (bi + 1 < nbands) enqueue_band(bi + 1);
         lap(EngineResult::kTDiag);
@@ -1026,9 +1113,10 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         if (!dev.wait_oldest(&why)) { dev.wait(&why); dng.abort(); return fail("GPU: " + why); }   // band bi
         lap(EngineResult::kTMerge);
         const SbBuf98 &b_acc = b_acc2[bi & 1], &b_norm = b_norm2[bi & 1];
-        const uint16_t *nb = (const uint16_t *)b_norm.cpu;
+        const size_t off = (size_t)(y0 - my0) * OW;   // the band's first row in the merged rows (0 without gpu_res)
+        const uint16_t *nb = (const uint16_t *)b_norm.cpu + off * 4;
         {   // empty-output guard + diagnostics
-            const uint16_t *ac = (const uint16_t *)b_acc.cpu;
+            const uint16_t *ac = (const uint16_t *)b_acc.cpu + off * 6;
             const size_t np = (size_t)OW * rows;
             long long zn = 0;
             for (size_t i = 0; i < np; ++i) {
@@ -1068,6 +1156,19 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         }
         lap(EngineResult::kTVerify);
         if (opt.on_norm) opt.on_norm(y0, rows, nb);
+        if (gpu_res) {   // merge-count rows of this band (rows 4 i, 4 i + 2 are inside the merged rows), then the GPU's output
+            int i1 = mc_done;
+            const int yend = y0 + rows;
+            while (i1 < MCH && (4 * i1 + 2 < yend || yend >= OH)) ++i1;
+            if (i1 > mc_done) {
+                rcam98::decimate_merge_count98_rows((const uint16_t *)b_norm.cpu, my0, OW, OH, 4, (ptrdiff_t)OW * 4,
+                                                    &merge_count[(size_t)mc_done * MCW], MCW, mc_done, i1, MCW);
+                mc_done = i1;
+            }
+            lap(EngineResult::kTDiag);
+            if (!emit_rows((const uint16_t *)b_out2[bi & 1].cpu, y0, rows)) { std::string w; dev.wait(&w); dng.abort(); return fail("cannot write the DNG"); }
+            continue;
+        }
         nrows.insert(nrows.end(), nb, nb + (size_t)OW * rows * 4);
         nr_y1 = y0 + rows;
         {   // merge-count rows whose source rows (4 i, 4 i + 2) are here

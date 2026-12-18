@@ -68,10 +68,9 @@ targets:
           - "preset_lut.cpp"
           - "render_isp.cpp"
           - "finish_hdr.cpp"
-          # RCam 8.4.167 finishing for JPG output (core/rcam84: the FuzeFrame MFM replica's finishing + library import)
+          # RCam 8.4.167 finishing for JPG output (core/rcam84: the FuzeFrame MFM replica's finishing)
           - "rcam84/finish/*.cpp"
           - "rcam84/fz84_finish.cpp"
-          - "rcam84/mfm/mfm84_libimport.cpp"
           - "metal_gpu.mm"
           - "mps_fft.mm"
           - "debug_utils.mm"
@@ -117,40 +116,12 @@ targets:
         includes:
           - "rob_cnn.cpp"
           - "rob_cnn_metal.mm"
-      # Handheld MFSR Merge (Config::ssr_merge_enabled, Settings toggle, default off; MIT, core/ssr/LICENSE): the CPU
-      # stages (value for value the reference program's) and the device kernels (ssr_kernels.inc, compiled at run time
-      # as Metal by ssr_metal.mm; the PC runs the same text as C++). Strict float: the results must not depend on
-      # contraction.
-      - path: core/ssr
-        includes:
-          - "ssr_cpu.cpp"
-          - "ssr_align.cpp"
-          - "ssr_rng.cpp"
-          - "ssr_engine.cpp"
-          - "ssr_metal.mm"
-          - "ssr_pipeline.cpp"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # RCam 8.4 MFSR (Config::mfsr84_enabled, Settings toggle, default off): the whole burst through the RCam 8.4.167 MFM
-      # engine (mfm84_engine.cpp: the 8.4 reference program's frame selection, MergeOptions, shot setup, alignment,
-      # resolve, DNG writer; the per-pixel passes on Metal through mfm84_metal.mm, exact GPU model) and its app glue
-      # core/rcam84/mfsr84_pipeline.cpp (a 2x DNG + the robustness mask). Strict FP: bit-exact needs no contraction.
+      # core/rcam84/mfm: the 8.4 replica's device files Newer Robustness (8.4) runs on (core/rob84s above): the unblocker
+      # and the Metal device (mfm84_metal.mm compiles mfm84_metal_src.h at run time). Strict FP.
       - path: core/rcam84/mfm
         includes:
           - "cpu/unblocker84.cpp"
-          - "cpu/align84.cpp"
-          - "cpu/mopt84.cpp"
-          - "cpu/png84.cpp"
-          - "cpu/rawio.cpp"
-          - "cpu/resolve84.cpp"
-          - "cpu/select84.cpp"
-          - "cpu/shot84.cpp"
-          - "mfm84_engine.cpp"
-          - "mfm84_io.cpp"
           - "mfm84_metal.mm"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      - path: core/rcam84
-        includes:
-          - "mfsr84_pipeline.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # RCam 9.8 MFSR (Config::mfsr98_enabled, Settings toggle, default off): the whole burst through the RCam 9.8 MFM
       # engine (core/rcam98/mfm: own code, every tuning number embedded in cpu/tuning98.h, no library), the per-pixel

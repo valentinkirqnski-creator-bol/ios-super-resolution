@@ -1,5 +1,6 @@
 // GENERATED from core/rcam98/mfm/gpu/ -- do not edit.
-// Mfm98Kernels.metal with sb98_base.h, sb98_gpu_model.h and sb98_passes.h inlined (run-time Metal compilation).
+// Mfm98Kernels.metal with sb98_base.h, sb98_gpu_model.h and sb98_passes.h inlined, and Mfm98Resolve.metal with
+// sb98_base.h and sb98_resolve.h inlined (run-time Metal compilation).
 #pragma once
 
 static const char *const kMfm98MetalSrc[] = {
@@ -835,7 +836,8 @@ struct Sb98DilateP {
 };
 struct Sb98AccumP {
     float scale;              // accumulated_weight_scale
-    int QW, QH;
+    int QW, QH;               // the accumulated mask (the output grid of this pass)
+    int MW, MH;               // APP: the dilated mask it reads (RCam: QW x QH; the 6.3 robustness: the guide size)
 };
 struct Sb98MergeP {
     float ts[4];              // guide W, H, 1/W, 1/H
@@ -885,10 +887,10 @@ inline sb98_u32 sb98_cov_px(SB98_DEV const sb98_u32 *t, int w, int h, int x, int
     return t[(sb98_i64)sb98_clampi(y, 0, h - 1) * w + sb98_clampi(x, 0, w - 1)];
 }
 // gpu::gather (component 0) of an R8 texture, values as the reference stores them (code / 255.0f):
-// (x0,y1), (x1,y1), (x1,y0), (x0,y0)
+// (x0,y1), (x1,y1), )SB98",
+R"SB98((x1,y0), (x0,y0)
 inline void sb98_gather_u8(sb98_alu_t alu, SB98_DEV const sb98_u8 *t, int w, int h, float u, float v, SB98_THREAD float *out) {
-    const Sb98Fix fx = sb98_fixcoord(u, )SB98",
-R"SB98(w), fy = sb98_fixcoord(v, h);
+    const Sb98Fix fx = sb98_fixcoord(u, w), fy = sb98_fixcoord(v, h);
 #ifdef SB98_FAST_TEX
     (void)alu;
     out[0] = sb98_fast_divc((float)sb98_u8_px(t, w, h, fx.i0, fy.i0 + 1), 255.0f, 1.0f / 255.0f);
@@ -1099,10 +1101,10 @@ inline void sb98_guide_pixel(sb98_alu_t alu, Sb98GuideP P, SB98_DEV const sb98_u
             const float g20 = g0v[(y + 1) * 3 + x], g21 = g0v[(y + 1) * 3 + x + 1];
             const float g30 = g1v[(y + 1) * 3 + x], g31 = g1v[(y + 1) * 3 + x + 1];
             float dx[4], dy[4];
-            dx[0] = 0.5f * ((g11 - g00) + (g20 - g10)); dy[0] = 0.5f * ((g00 - g10) + (g11 - g20));
+            dx[0] = 0.5f * ((g11 - g00) + (g20 - g10)); dy[0] = 0.5f)SB98",
+R"SB98( * ((g00 - g10) + (g11 - g20));
             dx[1] = 0.5f * ((g21 - g11) + (g31 - g20)); dy[1] = 0.5f * ((g21 - g31) + (g11 - g20));
-            dx[2] = 0.5f * (g21 - g00); dy[2] = 0.5f )SB98",
-R"SB98(* (g01 - g20);
+            dx[2] = 0.5f * (g21 - g00); dy[2] = 0.5f * (g01 - g20);
             dx[3] = 0.5f * (g31 - g10); dy[3] = 0.5f * (g11 - g30);
             for (int i = 0; i < 4; ++i) {
                 st0 = sb98_mad(dx[i], dx[i], st0);
@@ -1260,7 +1262,7 @@ inline sb98_u32 sb98_dilate_pixel(sb98_alu_t alu, Sb98DilateP P, SB98_DEV const 
 // d = texture(dilated) at the quarter-res fragment, src = d * rcp(scale) exported as fp16 (toward zero), added to the
 // R8 accumulated mask with the reference's rule (sb98_accum_rule)
 inline sb98_u32 sb98_accum_pixel(sb98_alu_t alu, Sb98AccumP P, SB98_DEV const sb98_u8 *dil, float tcx, float tcy, sb98_u32 accum) {
-    const float d = sb98_sample_u8(alu, dil, P.QW, P.QH, tcx, tcy);
+    const float d = sb98_sample_u8(alu, dil, P.MW, P.MH, tcx, tcy);
     const float src = sb98_g_div(alu, d, P.scale);
     return sb98_accum_rule(alu, accum, sb98_f2h(src, true));
 }
@@ -1313,10 +1315,10 @@ inline void sb98_merge_pixel(sb98_alu_t alu, Sb98MergeP P, SB98_DEV const sb98_u
     // component by the pixel's position in its quad)
     float m[3][3], w[3][3];
     for (int j = 0; j < 3; ++j)
-        for (int i = 0; i < 3; ++i) {
+     )SB98",
+R"SB98(   for (int i = 0; i < 3; ++i) {
             const int X = px + i - 1, Y = py + j - 1;
-            m[i][j] = sb98_ext_px(raw, P.W, P.GW, P.GH, X >> 1, Y >> 1, ((Y & 1) << 1) | (X & 1));)SB98",
-R"SB98(
+            m[i][j] = sb98_ext_px(raw, P.W, P.GW, P.GH, X >> 1, Y >> 1, ((Y & 1) << 1) | (X & 1));
         }
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j) w[i][j] = sb98_kernel_weight(alu, i, j, subx, suby, cx, cy, cz);
@@ -1458,6 +1460,405 @@ kernel void sb98_k_norm(constant Sb98NormP &p [[buffer(0)]], device const uchar 
     for (int c = 0; c < 6; ++c) a6[c] = (uint)acc[i * 6 + c];
     sb98_norm_pixel(alu, p, accum, tcx[gid.x], tcy[p.y0 + (int)gid.y], a6, o4);
     for (int c = 0; c < 4; ++c) norm[i * 4 + c] = (ushort)o4[c];
+}
+)SB98",
+nullptr};
+
+static const char *const kMfm98ResolveSrc[] = {
+R"SB98(// Metal compute kernels of the RCam 9.8 resolve (sb98_resolve.h), the GPU twin of cpu/resolve98.cpp's resolve98_rows:
+// bit-identical output (integer demosaic on 16-bit lanes + the blend's float operations each rounded on its own).
+// Compiled at run time from mfm98_metal_src.h (kMfm98ResolveSrc) ALWAYS with fast math off -- also when the merge
+// kernels use the fast variant -- so the resolve never depends on the compiler's fast-math choices.
+// Binding: buffer(0) = parameters (setBytes), then the data buffers in argument order. 2-D grids (x = column, y = row).
+#if !defined(SB98_SHIM)
+#include <metal_stdlib>
+using namespace metal;
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 320
+#pragma METAL fp math_mode(safe)
+#pragma METAL fp contract(off)
+#endif
+#pragma clang fp contract(off)
+#endif
+
+// sb98_resolve.h - the RCam 9.8 resolve (cpu/resolve98.cpp: integer demosaic of the merged mosaic + blend with the
+// merged colour) as per-pixel functions, written once for Metal (Mfm98Resolve.metal) and C++ (the CPU device, the PC
+// proof). Same integer operations on the same 16-bit lanes and the same float operations in the same order as
+// resolve98.cpp, so the output equals resolve98_rows bit for bit (Mfm98Resolve.metal is compiled with fast math OFF).
+//
+// Every value of resolve98's strip planes is a pure function of the normalised texture within 4 pixels (mosaic M:
+// one texel; greens at G sites: M within 1; greens at R / B sites: M within 3; R / B: G and M within 1, i.e. M within
+// 4), so a band of output rows needs the texture rows of the band +- 5 (+ the CFA offset): the engine merges every
+// band with 8 extra rows above and below. Pass 1 (sb98r_green) writes the green plane of the band +- 1 row / column,
+// pass 2 (sb98r_output) the output pixels.
+// sb98_base.h - dual-language (Metal / C++) basics of the RCam 9.8 MFM GPU port (core/rcam98/mfm).
+//
+// The per-pixel code in sb98_gpu_model.h / sb98_passes.h is written ONCE and compiled three ways:
+//   * Metal: Mfm98Kernels.metal, compiled at run time with fast math OFF (mfm98_metal.mm);
+//   * C++ through the msl_shim: Mfm98Kernels.metal itself compiled as C++, the PC mirror that
+//     proves bit-identity with the reference program;
+//   * plain C++ (the engine's GPU self-check, make_alu_blob98's proofs against the reference's gpu.h).
+// Every name carries the sb98_ / Sb98 prefix: the app links the RCam 6.3 port (sb_*) at the same time, and two
+// different inline functions of one name in two TUs would be an ODR violation.
+// Rules that keep the result identical on every target:
+//   * only IEEE single-precision +, -, * on floats, each rounded on its own (no contraction: every a*b+c of the
+//     reference is two statements through sb98_mad, and the Metal source sets fp contract off);
+//   * fused multiply-add only where the reference GPU compiler fuses (sb98_fma, exact single rounding);
+//   * no float division, sqrt, exp2 or texture hardware: they are the reference's measured GPU functions, computed
+//     exactly in integers + deviation tables (sb98_gpu_model.h);
+//   * min / max follow std::min / std::max (argument order and NaN behaviour), never metal::min / fmax;
+//   * 64-bit integers (Metal long / ulong) for the exact texture-filter sums.
+
+#if defined(__METAL_VERSION__)
+#ifndef SB98_SHIM
+#include <metal_stdlib>
+using namespace metal;
+typedef long sb98_i64;
+typedef ulong sb98_u64;
+#else
+typedef long long sb98_i64;
+typedef unsigned long long sb98_u64;
+#endif
+typedef int sb98_i32;
+typedef uint sb98_u32;
+typedef ushort sb98_u16;
+typedef uchar sb98_u8;
+#define SB98_DEV device
+#define SB98_THREAD thread
+// as_type is a Metal built-in operator and must be unqualified (Apple: metal::as_type -> "expected unqualified-id")
+inline sb98_u32 sb98_fbits(float f) { return as_type<uint>(f); }
+inline float sb98_bitsf(sb98_u32 u) { return as_type<float>(u); }
+inline float sb98_floor(float x) { return metal::floor(x); }
+inline float sb98_fabs(float x) { return metal::fabs(x); }
+inline float sb98_sqrt_estimate(float x) { return metal::precise::sqrt(x); }
+inline float sb98_fma(float a, float b, float c) { return metal::fma(a, b, c); }   // exact (single rounding)
+// SB98_FAST (sb98_gpu_model.h): native operations
+inline float sb98_fast_sqrt(float x) { return metal::sqrt(x); }
+inline float sb98_fast_rsqrt(float x) { return metal::rsqrt(x); }
+inline float sb98_fast_exp2(float x) { return metal::exp2(x); }
+#else
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+typedef int64_t sb98_i64;
+typedef uint64_t sb98_u64;
+typedef int32_t sb98_i32;
+typedef uint32_t sb98_u32;
+typedef uint16_t sb98_u16;
+typedef uint8_t sb98_u8;
+#define SB98_DEV
+#define SB98_THREAD
+inline sb98_u32 sb98_fbits(float f) { sb98_u32 u; std::memcpy(&u, &f, 4); return u; }
+inline float sb98_bitsf(sb98_u32 u) { float f; std::memcpy(&f, &u, 4); return f; }
+inline float sb98_floor(float x) { return std::floor(x); }
+inline float sb98_fabs(float x) { return std::fabs(x); }
+inline float sb98_sqrt_estimate(float x) { return std::sqrt(x); }
+inline float sb98_fma(float a, float b, float c) { return std::fma(a, b, c); }     // exact (single rounding)
+// SB98_FAST (sb98_gpu_model.h): native operations (the PC twin of the fast Metal kernels)
+inline float sb98_fast_sqrt(float x) { return std::sqrt(x); }
+inline float sb98_fast_rsqrt(float x) { return 1.0f / std::sqrt(x); }
+inline float sb98_fast_exp2(float x) { return std::exp2(x); }
+#endif
+
+// ------------------------------------------------------------------ IEEE helpers (no contraction, no libm)
+// a*b+c as the reference's mad() (GLSL a*b+c, not contracted): the product is rounded, then the sum.
+inline float sb98_mad(float a, float b, float c) {
+    const float p = a * b;
+    return p + c;
+}
+// std::max / std::min (first argument returned on ties and when the comparison is false, e.g. NaN)
+inline float sb98_max(float a, float b) { return (a < b) ? b : a; }
+inline float sb98_min(float a, float b) { return (b < a) ? b : a; }
+inline int sb98_clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+inline float sb98_clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+// v * 2^k for a normal result (k may be negative); v == 0 returns v
+inline float sb98_ldexp_exact(float v, int k) {
+    const sb98_u32 u = sb98_fbits(v);
+    if ((u & 0x7fffffffu) == 0u) return v;
+    return sb98_bitsf((sb98_u32)((sb98_i32)u + k * (1 << 23)));
+}
+// number of significant bits of a positive 64-bit integer (0 for 0)
+inline int sb98_bitlen64(sb98_u64 v) {
+    int n = 0;
+    if (v >> 32) { n += 32; v >>= 32; }
+    if (v >> 16) { n += 16; v >>= 16; }
+    if (v >> 8) { n += 8; v >>= 8; }
+    if (v >> 4) { n += 4; v >>= 4; }
+    if (v >> 2) { n += 2; v >>= 2; }
+    if (v >> 1) { n += 1; v >>= 1; }
+    return n + (int)v;
+}
+// 64 x 64 -> 128-bit unsigned product (hi, lo) from 32-bit limbs (no 128-bit type on Metal)
+inline void sb98_mul128(sb98_u64 a, sb98_u64 b, SB98_THREAD sb98_u64 &hi, SB98_THREAD sb98_u64 &lo) {
+    const sb98_u64 a0 = a & 0xffffffffull, a1 = a >> 32, b0 = b & 0xffffffffull, b1 = b >> 32;
+    const sb98_u64 p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    const sb98_u64 mid = (p00 >> 32) + (p01 & 0xffffffffull) + (p10 & 0xffffffffull);
+    lo = (p00 & 0xffffffffull) | (mid << 32);
+    hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+
+// parameters of both passes (one struct, constant buffer 0). Texture: RGBA16F bits (4 ushort per pixel), rows
+// [ty0, ty0 + rows held) of the W x H normalised texture, row stride 4 W.
+struct Sb98ResolveP {
+    int W, H;          // texture = output size
+    int ty0;           // first texture row in the buffer
+    int oy, ox;        // CFA phase offset (resolve98 cfa_offset)
+    int y0, rows;      // output rows [y0, y0 + rows)
+    int gy0, gx0;      // green plane origin: (y0 - 1, -1)
+    int gw, gh;        // green plane size: (W + 2, rows + 2)
+    sb98_u32 keep;     // 16-bit green weight (resolve98 green_weight)
+    float scale;       // demosaic_scale
+    float inv;         // 1 / demosaic_scale
+    float blend_scale, blend_bias;
+    float gain[3], range[3], black[3];
+};
+
+// ------------------------------------------------------------------ 16-bit lane helpers (resolve98.cpp)
+inline int sb98r_wrap16(int v) { return ((v & 0xffff) ^ 0x8000) - 0x8000; }
+inline int sb98r_sat16(int v) { return v < -32768 ? -32768 : (v > 32767 ? 32767 : v); }
+inline int sb98r_avg_up(int a, int b) { return (a + b + 1) >> 1; }
+inline int sb98r_avg_dn(int a, int b) { return (a + b) >> 1; }
+inline sb98_u32 sb98r_absdiff16(int a, int b) { const int d = a - b; return (sb98_u32)(d < 0 ? -d : d) & 0xffffu; }
+inline int sb98r_clz32(sb98_u32 v) {
+#if defined(__METAL_VERSION__)
+    return (int)metal::clz(v);   // 32 for 0
+#else
+    return v ? __builtin_clz(v) : 32;
+#endif
+}
+inline int sb98r_clz16(sb98_u32 v) { v &= 0xffffu; return v ? sb98r_clz32(v) - 16 : 16; }
+inline int sb98r_max(int a, int b) { return a < b ? b : a; }
+inline int sb98r_min(int a, int b) { return b < a ? b : a; }
+inline sb98_u32 sb98r_umax(sb98_u32 a, sb98_u32 b) { return a < b ? b : a; }
+inline sb98_u32 sb98r_umin(sb98_u32 a, sb98_u32 b) { return b < a ? b : a; }
+// shift of a 16-bit lane by the signed low byte of amount (left if positive, arithmetic right if negative)
+inline int sb98r_shift16(int x, int amount) {
+    x = sb98r_wrap16(x);
+    int s = ((amount & 0xff) ^ 0x80) - 0x80;
+    if (s >= 0) return s >= 16 ? 0 : sb98r_wrap16((int)((sb98_u32)(x & 0xffff) << (sb98_u32)s));
+    s = -s;
+    return s >= 16 ? (x < 0 ? -1 : 0) : (x >> s);
+}
+inline bool sb98r_isnan(float f) { return f != f; }
+// ARM float min / max (a NaN operand gives NaN)
+inline float sb98r_arm_min(float a, float b) {
+    if (sb98r_isnan(a) || sb98r_isnan(b)) return sb98_bitsf(0x7fc00000u);
+    return a < b ? a : b;
+}
+inline float sb98r_arm_max(float a, float b) {
+    if (sb98r_isnan(a) || sb98r_isnan(b)) return sb98_bitsf(0x7fc00000u);
+    return a > b ? a : b;
+}
+// RCam's half -> float: bits moved into place, exponent rebiased by +112, no special cases
+inline float sb98r_h2f(sb98_u32 h) {
+    sb98_u32 bits = ((h << 16) & 0x80000000u) | ((h << 13) & 0x0fffe000u);
+    bits += 0x38000000u;
+    return sb98_bitsf(bits);
+}
+inline float sb98r_rint(float f) {
+#if defined(__METAL_VERSION__)
+    return metal::rint(f);
+#else
+    return std::nearbyint(f);
+#endif
+}
+// float -> int16 mosaic value (round to nearest even, clamp as std::min / std::max, NaN -> 0)
+inline int sb98r_to_dn16(float f) {
+    float r = sb98r_rint(f);
+    if (sb98r_isnan(r)) return 0;
+    r = (32767.0f < r) ? 32767.0f : r;
+    r = (r < -32768.0f) ? -32768.0f : r;
+    return (int)r;
+}
+// float -> uint16 output (round to nearest even, ARM clamp to [0, 65535], NaN -> 0)
+inline sb98_u32 sb98r_to_u16(float f) {
+    float r = sb98r_rint(f);
+    r = sb98r_arm_min(r, 65535.0f);
+    r = sb98r_arm_max(r, 0.0f);
+    if (sb98r_isnan(r)) return 0u;
+    return (sb98_u32)r;
+}
+inline int sb98r_half_log2(int v) {
+    const int c = sb98r_clz16((sb98_u32)v);
+    const int next = sb98r_shift16(v, c - 14) & 1;
+    return 30 - 2 * c + next;
+}
+inline int sb98r_residual_correct(int est, int ref_est, int ref) {
+    const int top = sb98r_max(sb98r_max(sb98r_max(ref_est, ref), est), 0);
+    const int d = sb98r_wrap16(sb98r_half_log2(sb98r_max(est, 0)) - sb98r_half_log2(top));
+    const int k = sb98r_max(d >> 1, -15);
+    int t = sb98r_shift16(sb98r_sat16(ref - ref_est), k);
+    t = sb98r_wrap16(t + (sb98r_wrap16((d & 1) * t) >> 1));
+    return sb98r_sat16(est + t);
+}
+inline int sb98r_side_weight_shift(sb98_u32 d1, sb98_u32 d2) {
+    return sb98r_clz16(sb98r_umax((d1 + d2) & 0xffffu, 1u)) - sb98r_clz16(sb98r_umin(d1, d2));
+}
+inline int sb98r_toward(int nearv, int farv, int shift) {
+    return sb98r_wrap16(nearv + sb98r_shift16(sb98r_wrap16(farv - nearv), shift));
+}
+inline int sb98r_pair_estimate(int ref, int c1, int c2, int g1, int g2) {
+    const sb98_u32 d1 = sb98r_absdiff16(ref, g1) >> 1, d2 = sb98r_a)SB98",
+R"SB98(bsdiff16(ref, g2) >> 1;
+    const bool second_closer = d1 > d2;
+    const int cn = second_closer ? c2 : c1, cf = second_closer ? c1 : c2;
+    const int gn = second_closer ? g2 : g1, gf = second_closer ? g1 : g2;
+    const int s = sb98r_side_weight_shift(d1, d2);
+    return sb98r_residual_correct(sb98r_toward(cn, cf, s), sb98r_toward(gn, gf, s), ref);
+}
+inline int sb98r_gradient_mix(int est1, sb98_u32 grad1, int est2, sb98_u32 grad2) {
+    const sb98_u32 q1 = (grad1 * grad1) >> 1, q2 = (grad2 * grad2) >> 1;
+    const bool two_rougher = q2 > q1;
+    const int base = two_rougher ? est1 : est2, other = two_rougher ? est2 : est1;
+    int s = sb98r_wrap16(sb98r_clz32(sb98r_umax(q1 + q2, 1u)) - sb98r_clz32(sb98r_umin(q1, q2)));
+    s = sb98r_max(sb98r_min(s, 15), -15);
+    return sb98r_wrap16(base + sb98r_shift16(sb98r_wrap16(other - base), s));
+}
+
+// ------------------------------------------------------------------ planes as functions
+enum { SB98R_R = 0, SB98R_G = 1, SB98R_B = 2 };
+inline int sb98r_site(int y, int x) {
+    const bool yo = (y & 1) != 0, xo = (x & 1) != 0;
+    return (!yo && !xo) ? SB98R_R : ((yo && xo) ? SB98R_B : SB98R_G);
+}
+// texture pixel of output / plane position (y, x): CFA offset, clamped to the image, then to the buffer's rows
+inline SB98_DEV const sb98_u16 *sb98r_tex(Sb98ResolveP P, SB98_DEV const sb98_u16 *tex, int y, int x) {
+    const int yi = sb98r_min(sb98r_max(y + P.oy, 0), P.H - 1);
+    const int xi = sb98r_min(sb98r_max(x + P.ox, 0), P.W - 1);
+    return tex + ((sb98_i64)(yi - P.ty0) * P.W + xi) * 4;
+}
+// mosaic: the pixel's own CFA colour of the texture, as an int16 DN
+inline int sb98r_M(Sb98ResolveP P, SB98_DEV const sb98_u16 *tex, int y, int x) {
+    const sb98_u32 h = sb98r_tex(P, tex, y, x)[sb98r_site(y, x)];
+    return sb98r_to_dn16(sb98r_h2f(h) * P.scale);
+}
+// green at a G site: own value blended with avg(own, 4 diagonal greens) by the 16-bit weight (9.8: / 65536, rounded)
+inline int sb98r_green_gsite(Sb98ResolveP P, SB98_DEV const sb98_u16 *tex, int y, int x) {
+    const int c = sb98r_M(P, tex, y, x);
+    const int sum = 4 * c + sb98r_M(P, tex, y - 1, x - 1) + sb98r_M(P, tex, y - 1, x + 1) + sb98r_M(P, tex, y + 1, x - 1) +
+                    sb98r_M(P, tex, y + 1, x + 1);
+    const sb98_u32 avg_u = ((sb98_u32)sb98r_wrap16((sum + 4) >> 3) & 0xffffu) ^ 0x8000u;
+    const sb98_u32 own_u = ((sb98_u32)c & 0xffffu) ^ 0x8000u;
+    // keep <= 65535: keep * own + (65536 - keep) * avg + 32768 <= 65536 * 65535 + 32768 < 2^32 (exact in 32 bits)
+    const sb98_u32 t = P.keep * own_u + (65536u - P.keep) * avg_u + 32768u;
+    return sb98r_wrap16((int)((t >> 16) ^ 0x8000u));
+}
+// green at an R / B site (resolve98 demosaic_strip step 3)
+inline int sb98r_green_rb(Sb98ResolveP P, SB98_DEV const sb98_u16 *tex, int y, int x) {
+#define SB98R_M(yy, xx) sb98r_M(P, tex, (yy), (xx))
+#define SB98R_G(yy, xx) sb98r_green_gsite(P, tex, (yy), (xx))
+    const int C = SB98R_M(y, x);
+    const int Cw = SB98R_M(y, x - 2), Ce = SB98R_M(y, x + 2), Cn = SB98R_M(y - 2, x), Cs = SB98R_M(y + 2, x);
+    const int Wg = SB98R_G(y, x - 1), Eg = SB98R_G(y, x + 1), Ng = SB98R_G(y - 1, x), Sg = SB98R_G(y + 1, x);
+    const int Xnw = SB98R_M(y - 1, x - 1), Xne = SB98R_M(y - 1, x + 1), Xsw = SB98R_M(y + 1, x - 1), Xse = SB98R_M(y + 1, x + 1);
+    const int Gl_n = SB98R_G(y - 1, x - 2), Gr_n = SB98R_G(y - 1, x + 2), Gl_s = SB98R_G(y + 1, x - 2), Gr_s = SB98R_G(y + 1, x + 2);
+    const int Gt_w = SB98R_G(y - 2, x - 1), Gt_e = SB98R_G(y - 2, x + 1), Gb_w = SB98R_G(y + 2, x - 1), Gb_e = SB98R_G(y + 2, x + 1);
+#undef SB98R_M
+#undef SB98R_G
+    const int mid_h = sb98r_avg_up(sb98r_avg_dn(Wg, Eg), C);
+    const int east = sb98r_avg_up(sb98r_avg_dn(C, Ce), Eg), west = sb98r_avg_up(sb98r_avg_dn(Cw, C), Wg);
+    const sb98_u32 dE = sb98r_absdiff16(mid_h, east) >> 1, dW = sb98r_absdiff16(mid_h, west) >> 1;
+    const bool h_east = dW > dE;
+    const int sh_h = sb98r_side_weight_shift(dW, dE);
+    const int g_h = sb98r_toward(h_east ? Eg : Wg, h_east ? Wg : Eg, sh_h);
+    const int r_h = sb98r_toward(h_east ? east : west, h_east ? west : east, sh_h);
+    const int mid_v = sb98r_avg_up(sb98r_avg_dn(Ng, Sg), C);
+    const int south = sb98r_avg_up(sb98r_avg_dn(C, Cs), Sg), north = sb98r_avg_up(sb98r_avg_dn(Cn, C), Ng);
+    const sb98_u32 dS = sb98r_absdiff16(mid_v, south) >> 1, dN = sb98r_absdiff16(mid_v, north) >> 1;
+    const bool v_south = dN > dS;
+    const int sh_v = sb98r_side_weight_shift(dN, dS);
+    const int g_v = sb98r_toward(v_south ? Sg : Ng, v_south ? Ng : Sg, sh_v);
+    const int r_v = sb98r_toward(v_south ? south : north, v_south ? north : south, sh_v);
+    const int H_est = sb98r_residual_correct(g_h, r_h, mid_h);
+    const int V_est = sb98r_residual_correct(g_v, r_v, mid_v);
+    const int cen_h = sb98r_avg_dn(sb98r_avg_up(Wg, Eg), C);
+    const int cen_v = sb98r_avg_dn(sb98r_avg_up(Ng, Sg), C);
+    const int top = sb98r_avg_dn(sb98r_avg_up(Xnw, Xne), Ng), bot = sb98r_avg_dn(sb98r_avg_up(Xsw, Xse), Sg);
+    const int top2 = sb98r_avg_dn(sb98r_avg_up(Gt_w, Gt_e), Cn), bot2 = sb98r_avg_dn(sb98r_avg_up(Gb_w, Gb_e), Cs);
+    const int left = sb98r_avg_dn(sb98r_avg_up(Xnw, Xsw), Wg), right = sb98r_avg_dn(sb98r_avg_up(Xne, Xse), Eg);
+    const int left2 = sb98r_avg_dn(sb98r_avg_up(Gl_n, Gl_s), Cw), right2 = sb98r_avg_dn(sb98r_avg_up(Gr_n, Gr_s), Ce);
+    const int outer_tb = sb98r_avg_up(top2, bot2);
+    const int outer_lr = sb98r_avg_up(left2, right2);
+    const sb98_u32 o_tb = sb98r_absdiff16(cen_h, outer_tb), o_lr = sb98r_absdiff16(cen_v, outer_lr);
+    sb98_u32 grad_tb = ((sb98r_absdiff16(top, bot) >> 1) + (((((o_tb >> 2) * 9u) & 0xffffu)) >> 3)) & 0xffffu;
+    sb98_u32 grad_lr = ((sb98r_absdiff16(left, right) >> 1) + (((((o_lr >> 2) * 9u) & 0xffffu)) >> 3)) & 0xffffu;
+    const sb98_u32 fine_tb = sb98r_absdiff16(cen_h, sb98r_avg_up(top, bot));
+    const sb98_u32 fine_lr = sb98r_absdiff16(cen_v, sb98r_avg_up(left, right));
+    grad_tb = (grad_tb + (fine_tb >> 3)) & 0xffffu;
+    grad_lr = (grad_lr + (fine_lr >> 3)) & 0xffffu;
+    return sb98r_gradient_mix(V_est, grad_tb, H_est, grad_lr);
+}
+// pass 1: the green plane value at (y, x)
+inline int sb98r_green(Sb98ResolveP P, SB98_DEV const sb98_u16 *tex, int y, int x) {
+    return sb98r_site(y, x) == SB98R_G ? sb98r_green_gsite(P, tex, y, x) : sb98r_green_rb(P, tex, y, x);
+}
+// pass 2: output pixel (y, x) (rows [y0, y0 + rows)) from the green plane g (gw x gh at (gy0, gx0)); out3 = R, G, B
+inline void sb98r_output(Sb98ResolveP P, SB98_DEV const sb98_u16 *tex, SB98_DEV const short *g, int y, int x,
+                         SB98_THREAD sb98_u32 *out3) {
+#define SB98R_GP(yy, xx) ((int)g[(sb98_i64)((yy) - P.gy0) * P.gw + ((xx) - P.gx0)])
+#define SB98R_M(yy, xx) sb98r_M(P, tex, (yy), (xx))
+    const int st = sb98r_site(y, x);
+    const int gc = SB98R_GP(y, x);
+    int rb[2];
+    for (int ch = 0; ch < 2; ++ch) {   // 0: R, 1: B
+        const int own = ch == 0 ? SB98R_R : SB98R_B;
+        if (st == own) {
+            rb[ch] = SB98R_M(y, x);
+        } else if (st == SB98R_G) {
+            const bool own_row = ch == 0 ? ((y & 1) == 0) : ((y & 1) != 0);
+            if (own_row)
+                rb[ch] = sb98r_pair_estimate(gc, SB98R_M(y, x - 1), SB98R_M(y, x + 1), SB98R_GP(y, x - 1), SB98R_GP(y, x + 1));
+            else
+                rb[ch] = sb98r_pair_estimate(gc, SB98R_M(y - 1, x), SB98R_M(y + 1, x), SB98R_GP(y - 1, x), SB98R_GP(y + 1, x));
+        } else {
+            const int c0 = SB98R_M(y, x);
+            const int cnw = SB98R_M(y - 1, x - 1), cse = SB98R_M(y + 1, x + 1), csw = SB98R_M(y + 1, x - 1), cne = SB98R_M(y - 1, x + 1);
+            const int e1 = sb98r_pair_estimate(gc, cnw, cse, SB98R_GP(y - 1, x - 1), SB98R_GP(y + 1, x + 1));
+            const int e2 = sb98r_pair_estimate(gc, csw, cne, SB98R_GP(y + 1, x - 1), SB98R_GP(y - 1, x + 1));
+            const sb98_u32 g1 = (sb98r_absdiff16(c0, cnw) + sb98r_absdiff16(c0, cse) + 1u) >> 1;
+            const sb98_u32 g2 = (sb98r_absdiff16(c0, csw) + sb98r_absdiff16(c0, cne) + 1u) >> 1;
+            rb[ch] = sb98r_gradient_mix(e1, g1, e2, g2);
+        }
+    }
+#undef SB98R_GP
+#undef SB98R_M
+    const int dem[3] = {rb[0], gc, rb[1]};
+    // blend (resolve98 resolve_rows_impl): the same float operations in the same order, each rounded on its own
+    SB98_DEV const sb98_u16 *px = sb98r_tex(P, tex, y, x);
+    float b = P.blend_scale * sb98r_h2f(px[3]);
+    b = b + P.blend_bias;
+    b = sb98r_arm_max(sb98r_arm_min(b, 1.0f), 0.0f);
+    const float nb = 1.0f - b;
+    for (int c = 0; c < 3; ++c) {
+        const float merged = sb98r_h2f(px[c]);
+        const float dm = P.inv * (float)dem[c];
+        const float m1 = nb * merged;
+        const float m2 = b * dm;
+        float v = m1 + m2;
+        v = v * P.gain[c];
+        v = v * P.range[c];
+        v = P.black[c] + v;
+        out3[c] = sb98r_to_u16(v);
+    }
+}
+
+
+// pass 1: green plane of the band, gw x gh at (gy0, gx0) = rows y0 - 1 .. y0 + rows, columns -1 .. W
+kernel void sb98_k_res_green(constant Sb98ResolveP &p [[buffer(0)]], device const ushort *tex [[buffer(1)]],
+                             device short *g [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.gw || (int)gid.y >= p.gh) return;
+    g[(sb98_i64)gid.y * p.gw + gid.x] = (short)sb98r_green(p, tex, p.gy0 + (int)gid.y, p.gx0 + (int)gid.x);
+}
+
+// pass 2: output rows [y0, y0 + rows), RGB uint16, row stride 3 W
+kernel void sb98_k_res_output(constant Sb98ResolveP &p [[buffer(0)]], device const ushort *tex [[buffer(1)]],
+                              device const short *g [[buffer(2)]], device ushort *out [[buffer(3)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.W || (int)gid.y >= p.rows) return;
+    uint o3[3];
+    sb98r_output(p, tex, g, p.y0 + (int)gid.y, (int)gid.x, o3);
+    const sb98_i64 i = ((sb98_i64)gid.y * p.W + gid.x) * 3;
+    for (int c = 0; c < 3; ++c) out[i + c] = (ushort)o3[c];
 }
 )SB98",
 nullptr};

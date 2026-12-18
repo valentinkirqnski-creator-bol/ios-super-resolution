@@ -24,6 +24,10 @@ struct ResolveParams {
     // Any other value behaves like 1. Output pixel (x, y) is centred on texture pixel (x + ox, y + oy):
     // (ox, oy) = (1, 1) for 2, (1, 0) for 3, (0, 1) for 4, (0, 0) otherwise.
     int bayer = 2;
+    // APP (not RCam): false = no (ox, oy) offset, output pixel (x, y) is texture pixel (x, y). For merges on a 2x grid:
+    // there the offset is one OUTPUT pixel, i.e. the whole picture half a raw pixel up / left of the frames (every
+    // texture pixel is a full-colour estimate, so the demosaic needs no particular phase). true = RCam (1x).
+    bool cfa_phase_shift = true;
     // Per output channel (R, G, B): multiplier applied to the blended normalised value, and the black level
     // added at the end (both float). RCam: gain = 1 / AWB gain, black = gray_scale * frame-0 black level.
     float final_gain[3] = {1, 1, 1};
@@ -97,6 +101,9 @@ void resolve98_rows_passthrough(const uint16_t* tex, int tex_y0, int width, int 
 void decimate_merge_count98_rows(const uint16_t* tex, int tex_y0, int width, int height, ptrdiff_t tex_px_stride,
                                  ptrdiff_t tex_row_stride, uint16_t* out, int out_width, int i0, int i1,
                                  ptrdiff_t out_row_stride);
+// APP: the constants resolve98_rows derives from p, for the device resolve (gpu/sb98_resolve.h): CFA offset, the 16-bit
+// green weight, 1 / demosaic_scale and the per-channel range (white as int16 - final black)
+void resolve98_device_constants(const ResolveParams& p, int* oy, int* ox, uint32_t* keep, float* inv, float range[3]);
 // ------------------------------------------------------------------------------------------------ parameters
 // Tuning the parameters depend on (embedded values, tuning98.h).
 struct ResolveTuning {

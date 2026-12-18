@@ -10,6 +10,7 @@
 #include <string>
 
 #include "gpu/sb98_passes.h"
+#include "gpu/sb98_resolve.h"
 
 namespace mfm98 {
 
@@ -38,6 +39,11 @@ public:
     virtual void merge(const Sb98MergeP &p, SbBuf98 alu, SbBuf98 raw, SbBuf98 cov, SbBuf98 dil, SbBuf98 flow, SbBuf98 tox,
                        SbBuf98 toy, SbBuf98 acc) = 0;
     virtual void norm(const Sb98NormP &p, SbBuf98 alu, SbBuf98 accum, SbBuf98 tox, SbBuf98 toy, SbBuf98 acc, SbBuf98 out) = 0;
+    // the resolve of one band on the device (gpu/sb98_resolve.h; bit-identical to cpu/resolve98.cpp resolve98_rows):
+    // green plane g (p.gw x p.gh shorts), then the band's RGB uint16 rows into out. Devices without it return false
+    // from has_resolve() and the engine resolves on the CPU.
+    virtual bool has_resolve() const { return false; }
+    virtual void resolve(const Sb98ResolveP &p, SbBuf98 norm, SbBuf98 g, SbBuf98 out) { (void)p; (void)norm; (void)g; (void)out; }
     // submit the enqueued work (non-blocking) / wait for all submitted work; false if the GPU reported an error
     virtual void commit() = 0;
     virtual bool wait(std::string *why) = 0;
