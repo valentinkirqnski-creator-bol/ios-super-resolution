@@ -144,9 +144,9 @@ struct TuningParams: Equatable, Codable {
     /// Exact GPU model (tuning "mfsr98_exact", default off = the fast kernels: native GPU maths, same algorithm,
     /// values differ only in the last bits). On = bit-identical to the reference, slower.
     var mfsr98_exact: Bool = false
-    /// Fix 9.8 Flow Lookup (tuning "mfsr98_lookup_fix", default on): each pixel reads the motion of the 9.8 tile whose
+    /// Fix 9.8 Flow Lookup (tuning "mfsr98_lookup_fix", default off): each pixel reads the motion of the 9.8 tile whose
     /// window is centred on it (RCam 9.8 itself reads the tile 8 / 6..12 grey px up-left). Off = RCam 9.8 exactly.
-    var mfsr98_lookup_fix: Bool = true
+    var mfsr98_lookup_fix: Bool = false
     /// RCam 9.8 MFSR Robustness (tuning "mfsr98_robustness", default on). Off = every frame merged at full weight
     /// everywhere, same alignment and merge. Robustness (rcam_rejection) off turns it off too.
     var mfsr98_robustness: Bool = true
@@ -799,6 +799,7 @@ final class CameraModel: NSObject, ObservableObject {
             // A fresh preset already has Save Robustness Mask off: the one-time switch-off below must not undo a
             // choice made from here on.
             UserDefaults.standard.set(true, forKey: "TuningParamsSaveMaskOffOnce")
+            UserDefaults.standard.set(true, forKey: "TuningParams98LookupOffOnce")
             let params = TuningParams.appDefaults
             if let data = try? JSONEncoder().encode(params) {
                 UserDefaults.standard.set(data, forKey: "TuningParams")
@@ -834,6 +835,19 @@ final class CameraModel: NSObject, ObservableObject {
                 UserDefaults.standard.set(true, forKey: maskOffKey)
                 if params.robustness_save_mask {
                     params.robustness_save_mask = false
+                    if let repaired = try? JSONEncoder().encode(params) {
+                        UserDefaults.standard.set(repaired, forKey: "TuningParams")
+                    }
+                }
+            }
+            // Fix 9.8 Flow Lookup was on by default (df0425c); it is off by default now (stair-stepped edges at 2x).
+            // A preset saved with it on keeps loading it on: switch it off once, and only it; turning it on
+            // afterwards sticks.
+            let lookupOffKey = "TuningParams98LookupOffOnce"
+            if !UserDefaults.standard.bool(forKey: lookupOffKey) {
+                UserDefaults.standard.set(true, forKey: lookupOffKey)
+                if params.mfsr98_lookup_fix {
+                    params.mfsr98_lookup_fix = false
                     if let repaired = try? JSONEncoder().encode(params) {
                         UserDefaults.standard.set(repaired, forKey: "TuningParams")
                     }

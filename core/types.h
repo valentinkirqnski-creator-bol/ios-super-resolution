@@ -2017,11 +2017,13 @@ struct Config {
     bool  mfsr98_resolve             = true;
     bool  mfsr98_save_reference      = false;
     bool  mfsr98_exact               = false;
-    // "Fix 9.8 Flow Lookup" (tuning "mfsr98_lookup_fix", default on): RCam 9.8, like 8.4, looks each pixel's motion up
+    // "Fix 9.8 Flow Lookup" (tuning "mfsr98_lookup_fix", default off): RCam 9.8, like 8.4, looks each pixel's motion up
     // through flow_scale_offset = grid jitter / GW only, so every pixel takes the vector of the tile whose window is
     // centred about (layout origin + half window) grey px up-left of it ((8, 6) for the 2x crop, (8, 12) at 12 MP).
     // On = mfm98::EngineOptions::flow_lookup_centred (each pixel reads the tile centred on it). Off = RCam 9.8 exactly.
-    bool  mfsr98_lookup_fix          = true;
+    // Off by default: the up-left lookup also makes rejection drop tiles whose flow is wrong; centred, those tiles pass
+    // while still ~1 px off and edges step at tile borders (burst2 2x).
+    bool  mfsr98_lookup_fix          = false;
     // "RCam 9.8 MFSR Robustness" (tuning "mfsr98_robustness", default on): off = RCam 9.8 MFSR merges every frame at full
     // weight everywhere (mfm98::RobustnessTuning98::enabled false: rejection 0, dilated weight 255; the rest unchanged).
     // Robustness (rcam_rejection_enabled) off turns it off as well.
