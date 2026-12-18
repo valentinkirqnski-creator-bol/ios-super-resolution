@@ -2025,10 +2025,10 @@ struct Config {
     // while still ~1 px off and edges step at tile borders (burst2 2x).
     bool  mfsr98_lookup_fix          = false;
     // "External Flow Model" (tuning "mfsr98_ext_flow", default off; research option): RCam 9.8 MFSR with its tile aligner
-    // replaced by a per-guide-pixel flow from a compiled Core ML model (.mlmodelc folder) the user copies into the app's
-    // Documents; nothing of the model is part of the app (core/rcam98/mfm/extflow98.h: the model contract). Everything
-    // else stays 9.8's. mfsr98_ext_flow_path: that folder (SRBridge.mm: the one *.mlmodelc in Documents; empty = none or
-    // several, the run then fails with the reason in mfsr98_ext_flow_error). No fallback to the 9.8 aligner.
+    // replaced by a per-guide-pixel flow from the compiled Core ML flow model the user imports in Settings (md5-checked,
+    // core/rcam98/mfm/extflow98_import.h); nothing of the model is part of the app. Everything else stays 9.8's.
+    // mfsr98_ext_flow_path: the imported model (SRBridge.mm, md5-checked again per photo; empty = none or it fails the
+    // check, the run then fails with the reason in mfsr98_ext_flow_error). No fallback to the 9.8 aligner.
     bool  mfsr98_ext_flow            = false;
     std::string mfsr98_ext_flow_path;
     std::string mfsr98_ext_flow_error;

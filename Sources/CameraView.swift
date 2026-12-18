@@ -1049,10 +1049,7 @@ struct CameraView: View {
                 .disabled(cam.tuningParams.mfsr98_ext_flow)
             Text("Off by default. RCam 9.8, like 8.4, measures each tile's motion over a window centred on the tile but looks it up without the tile grid's own offset, so every pixel takes the motion of a tile about 8 px left and 6 to 12 px up of it. Where motion changes across the picture (hand rotation, parallax, moving subjects) frames are then placed slightly wrong: softer detail and doubled edges. On = each pixel reads the tile whose window is centred on it. Off = RCam 9.8 exactly. Off is the default because the offset lookup also makes the robustness reject tiles whose motion is wrong; with the fix on, those tiles are merged while still about a pixel off, and straight edges can show steps at tile borders at 2x.")
                 .font(.footnote).foregroundColor(.secondary)
-            Toggle("External Flow Model", isOn: $cam.tuningParams.mfsr98_ext_flow)
-            Text("Off by default. Research option: the 9.8 tile alignment is replaced by one motion vector per pixel from a compiled Core ML flow model that you import below. Nothing of the model is part of the app. Everything else stays RCam 9.8's: frame selection, robustness, merge and resolve. The model must take two inputs \"image_base\" and \"image\" of shape [1, 1, 4, T, T] (the R, G, G, B planes of a tile, black to white = 0 to 1) and give \"offsets\" [1, 1, 2, C, C] (the centred C x C core, in plane pixels). If there is no model or it does not fit, the photo fails with the reason; it never falls back to the 9.8 alignment. Fix 9.8 Flow Lookup has no effect while this is on.")
-                .font(.footnote).foregroundColor(.secondary)
-            Button(flowImportBusy ? "Importing..." : "Import Flow Model...") { showFlowImporter = true }
+            Button(flowImportBusy ? "Importing..." : "Import Flow Model") { showFlowImporter = true }
                 .disabled(flowImportBusy)
                 .fileImporter(isPresented: $showFlowImporter, allowedContentTypes: [.folder, .zip, .item],
                               allowsMultipleSelection: false) { result in
@@ -1067,16 +1064,21 @@ struct CameraView: View {
                         DispatchQueue.main.async {
                             flowImportNote = msg
                             flowImportBusy = false
+                            if msg.hasPrefix("Flow model imported") { cam.tuningParams.mfsr98_ext_flow = true }
                         }
                     }
                 }
-            Text("Pick the model in Files: its .mlmodelc folder, a .zip containing it, or an app package (.ipa) that contains it. From an archive or folder with several models, the first one that fits the flow-model contract above is imported. The app keeps its own copy (one model; importing again replaces it), so the file can be deleted afterwards.")
-                .font(.footnote).foregroundColor(.secondary)
-            Text((flowImportNote.isEmpty ? "" : flowImportNote + ". ") + SRBridge.externalFlowModelStatus())
+            Text(flowImportNote.isEmpty ? SRBridge.externalFlowModelStatus() : flowImportNote)
                 .font(.footnote)
+            Text("Pick the app package (.ipa) or the model itself in Files. The flow model is found inside, checked by md5 (only the exact expected model is accepted) and copied into this app, then External Flow Model is turned on. The picked file can be deleted afterwards.")
+                .font(.footnote).foregroundColor(.secondary)
+            Toggle("External Flow Model", isOn: $cam.tuningParams.mfsr98_ext_flow)
+            Text("Off by default (on after an import). Research option: the 9.8 tile alignment is replaced by one motion vector per pixel from the imported flow model. Nothing of the model is part of the app. Everything else stays RCam 9.8's: frame selection, robustness, merge and resolve. Its md5 is checked again for every photo; if it is missing or changed, the photo fails with the reason and never falls back to the 9.8 alignment. Needs iOS 16. Fix 9.8 Flow Lookup has no effect while this is on.")
+                .font(.footnote).foregroundColor(.secondary)
             Button("Remove Imported Flow Model", role: .destructive) {
                 SRBridge.removeExternalFlowModel()
-                flowImportNote = "Removed"
+                cam.tuningParams.mfsr98_ext_flow = false
+                flowImportNote = ""
             }
             .disabled(flowImportBusy)
             Toggle("RCam 9.8 MFSR Exact GPU Model", isOn: $cam.tuningParams.mfsr98_exact)

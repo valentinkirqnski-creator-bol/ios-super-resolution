@@ -148,8 +148,8 @@ struct TuningParams: Equatable, Codable {
     /// window is centred on it (RCam 9.8 itself reads the tile 8 / 6..12 grey px up-left). Off = RCam 9.8 exactly.
     var mfsr98_lookup_fix: Bool = false
     /// External Flow Model (tuning "mfsr98_ext_flow", default off; research): the 9.8 tile alignment replaced by a
-    /// per-pixel flow from a compiled Core ML model (.mlmodelc folder) the user copies into the app's Documents
-    /// (core/rcam98/mfm/extflow98.h: the model contract). Nothing of the model is part of the app. No fallback.
+    /// per-pixel flow from the compiled Core ML flow model the user imports in Settings (md5-checked,
+    /// core/rcam98/mfm/extflow98_import.h). Nothing of the model is part of the app. No fallback.
     var mfsr98_ext_flow: Bool = false
     /// RCam 9.8 MFSR Robustness (tuning "mfsr98_robustness", default on). Off = every frame merged at full weight
     /// everywhere, same alignment and merge. Robustness (rcam_rejection) off turns it off too.

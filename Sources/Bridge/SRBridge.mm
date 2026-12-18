@@ -42,31 +42,21 @@ static NSString *SRExtFlowDir(void) {
     return dir.path;
 }
 
-// The model to use: the imported one (Application Support/extflow), else the one compiled Core ML model folder
-// (*.mlmodelc) directly in the app's Documents. nil + *why when there is none (or several in Documents).
-static NSString *SRFindExternalFlowModel(NSString **why, BOOL *imported) {
+// The model to use: the one imported in Settings (Application Support/extflow). verify: md5-check every file again (each
+// photo; ~20 MB). nil + *why when there is none or it does not verify.
+static NSString *SRFindExternalFlowModel(NSString **why, BOOL verify) {
     const std::string mine = mfm98::find_flow_model98(SRExtFlowDir().UTF8String);
-    if (!mine.empty()) {
-        if (imported) *imported = YES;
-        return [NSString stringWithUTF8String:mine.c_str()];
+    if (mine.empty()) {
+        if (why) *why = @"External Flow Model: no flow model imported (Settings > RCam 9.8 MFSR > Import Flow Model)";
+        return nil;
     }
-    if (imported) *imported = NO;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
-    NSArray<NSURL *> *items = docs ? [fm contentsOfDirectoryAtURL:docs includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-                                                          options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] : nil;
-    NSMutableArray<NSURL *> *found = [NSMutableArray array];
-    for (NSURL *u in items) {
-        NSNumber *dir = nil;
-        [u getResourceValue:&dir forKey:NSURLIsDirectoryKey error:nil];
-        if (dir.boolValue && [u.pathExtension.lowercaseString isEqualToString:@"mlmodelc"]) [found addObject:u];
+    std::string w;
+    if (verify && !mfm98::verify_flow_model98(mine, &w)) {
+        if (why) *why = [@"External Flow Model: the imported model fails its md5 check, import it again: "
+                            stringByAppendingString:[NSString stringWithUTF8String:w.c_str()]];
+        return nil;
     }
-    if (found.count == 1) return found.firstObject.path;
-    if (why) *why = found.count == 0
-        ? @"External Flow Model: no flow model. Use Import Flow Model in Settings."
-        : [NSString stringWithFormat:@"External Flow Model: %lu .mlmodelc folders in the app's Documents, keep exactly one",
-                                     (unsigned long)found.count];
-    return nil;
+    return [NSString stringWithUTF8String:mine.c_str()];
 }
 
 using namespace hhsr;
@@ -795,11 +785,11 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"mfsr98_save_reference"]) cfg.mfsr98_save_reference = tuning[@"mfsr98_save_reference"].boolValue;
     if (tuning[@"mfsr98_exact"]) cfg.mfsr98_exact = tuning[@"mfsr98_exact"].boolValue;
     if (tuning[@"mfsr98_lookup_fix"]) cfg.mfsr98_lookup_fix = tuning[@"mfsr98_lookup_fix"].boolValue;
-    // External Flow Model (research): the one compiled Core ML model folder (*.mlmodelc) the user put in Documents
+    // External Flow Model (research): the flow model imported in Settings, md5-checked again for this photo
     if (tuning[@"mfsr98_ext_flow"]) cfg.mfsr98_ext_flow = tuning[@"mfsr98_ext_flow"].boolValue;
     if (cfg.mfsr98_ext_flow) {
         NSString *err = nil;
-        NSString *path = SRFindExternalFlowModel(&err, nullptr);
+        NSString *path = SRFindExternalFlowModel(&err, YES);
         if (path) cfg.mfsr98_ext_flow_path = path.UTF8String;
         else cfg.mfsr98_ext_flow_error = err.UTF8String;
     }
@@ -1973,10 +1963,8 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
 
 + (NSString *)externalFlowModelStatus {
     NSString *err = nil;
-    BOOL imported = NO;
-    NSString *path = SRFindExternalFlowModel(&err, &imported);
-    if (!path) return err;
-    return [(imported ? @"Imported model: " : @"Model in Documents: ") stringByAppendingString:path.lastPathComponent];
+    NSString *path = SRFindExternalFlowModel(&err, NO);
+    return path ? @"Flow model imported (md5 verified)." : @"No flow model imported.";
 }
 
 + (NSString *)importExternalFlowModel:(NSString *)path {
@@ -1991,7 +1979,7 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
         mfm98::remove_flow_models98(dir.UTF8String);
         return [@"Import failed: " stringByAppendingString:[NSString stringWithUTF8String:e.c_str()]];
     }
-    return [@"Imported " stringByAppendingString:[NSString stringWithUTF8String:name.c_str()]];
+    return @"Flow model imported, md5 OK.";
 }
 
 + (void)removeExternalFlowModel {

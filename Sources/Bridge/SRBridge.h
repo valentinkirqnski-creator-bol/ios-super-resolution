@@ -64,13 +64,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// replica; "rcam84_lowlight" = Low Light finishing). RCam's library is imported by the user (never bundled).
 /// RCam 9.8 MFSR: the reference's own k_detail / k_denoise of the last run (empty before any run)
 + (NSArray<NSNumber *> *)mfsr98LastKernelValues;
-/// External Flow Model (research option): "Model: <name>.mlmodelc" when exactly one compiled Core ML model folder is in
-/// the app's Documents, else why it cannot be used
+/// External Flow Model (research option): whether the flow model is imported
 + (NSString *)externalFlowModelStatus;
-/// Import Flow Model: copies a compiled Core ML flow model into the app (Application Support/extflow) from a picked
-/// .mlmodelc folder, a folder containing one, or a .zip / .ipa archive containing one (the first that fits the flow-model
-/// contract), then loads it once to check it. Returns "Imported <name>" or "Import failed: <why>". Slow (archive): call it
-/// off the main thread.
+/// Import Flow Model: finds the flow model in what the user picked (its .mlmodelc folder, a folder containing it, or a
+/// .zip / .ipa archive containing it), accepts it only if every file matches its expected md5, copies it into the app
+/// (Application Support/extflow) and loads it once with Core ML. Returns "Flow model imported, md5 OK." or
+/// "Import failed: <why>". Slow (archive): call it off the main thread.
 + (NSString *)importExternalFlowModel:(NSString *)path;
 /// Removes the imported flow model
 + (void)removeExternalFlowModel;

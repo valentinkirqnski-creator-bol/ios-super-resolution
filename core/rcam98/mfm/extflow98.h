@@ -1,6 +1,6 @@
 // extflow98.h - APP (not RCam 9.8): an external per-pixel flow network in place of RCam 9.8's tile aligner
-// (EngineOptions::dense_flow, mfm98_engine.h). Research option "External Flow Model": the user copies a compiled Core ML
-// flow model (a .mlmodelc folder) into the app's Documents; nothing of it is part of the app or its sources.
+// (EngineOptions::dense_flow, mfm98_engine.h). Research option "External Flow Model": the user imports a compiled Core ML
+// flow model in Settings (md5-checked, extflow98_import.h); nothing of it is part of the app or its sources.
 //
 // The model contract (checked when it loads; anything else is refused, there is no fallback):
 //   inputs  "image_base", "image": [1, 1, 4, T, T] (float16 or float32) -- the four Bayer planes R, G1, G2, B (G1 = the
