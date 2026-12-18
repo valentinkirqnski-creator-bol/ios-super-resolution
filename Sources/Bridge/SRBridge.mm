@@ -26,13 +26,31 @@
 #include "core/rob84s/rob84s.h"
 #include "core/night/night_plan.h"
 #include "core/rcam98/mfsr98_pipeline.h"
+#include "core/rcam98/mfm/extflow98.h"
+#include "core/rcam98/mfm/extflow98_import.h"
 
 // Application Support/rcam84/libgcastartup.so (the user-imported library; defined below)
 static NSString *Rcam84LibraryPath(BOOL create_dir);
 
-// External Flow Model (research option, Config::mfsr98_ext_flow): the one compiled Core ML model folder (*.mlmodelc)
-// directly in the app's Documents (Files app: On My iPhone > the app). nil + *why when there is none or more than one.
-static NSString *SRFindExternalFlowModel(NSString **why) {
+// External Flow Model (research option, Config::mfsr98_ext_flow): Application Support/extflow holds the model imported in
+// Settings (Import Flow Model; excluded from backup). Never bundled.
+static NSString *SRExtFlowDir(void) {
+    NSURL *base = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *dir = [base URLByAppendingPathComponent:@"extflow" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    [dir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    return dir.path;
+}
+
+// The model to use: the imported one (Application Support/extflow), else the one compiled Core ML model folder
+// (*.mlmodelc) directly in the app's Documents. nil + *why when there is none (or several in Documents).
+static NSString *SRFindExternalFlowModel(NSString **why, BOOL *imported) {
+    const std::string mine = mfm98::find_flow_model98(SRExtFlowDir().UTF8String);
+    if (!mine.empty()) {
+        if (imported) *imported = YES;
+        return [NSString stringWithUTF8String:mine.c_str()];
+    }
+    if (imported) *imported = NO;
     NSFileManager *fm = [NSFileManager defaultManager];
     NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
     NSArray<NSURL *> *items = docs ? [fm contentsOfDirectoryAtURL:docs includingPropertiesForKeys:@[NSURLIsDirectoryKey]
@@ -45,7 +63,7 @@ static NSString *SRFindExternalFlowModel(NSString **why) {
     }
     if (found.count == 1) return found.firstObject.path;
     if (why) *why = found.count == 0
-        ? @"External Flow Model: no compiled Core ML model (a .mlmodelc folder) in the app's Documents"
+        ? @"External Flow Model: no flow model. Use Import Flow Model in Settings."
         : [NSString stringWithFormat:@"External Flow Model: %lu .mlmodelc folders in the app's Documents, keep exactly one",
                                      (unsigned long)found.count];
     return nil;
@@ -781,7 +799,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"mfsr98_ext_flow"]) cfg.mfsr98_ext_flow = tuning[@"mfsr98_ext_flow"].boolValue;
     if (cfg.mfsr98_ext_flow) {
         NSString *err = nil;
-        NSString *path = SRFindExternalFlowModel(&err);
+        NSString *path = SRFindExternalFlowModel(&err, nullptr);
         if (path) cfg.mfsr98_ext_flow_path = path.UTF8String;
         else cfg.mfsr98_ext_flow_error = err.UTF8String;
     }
@@ -1955,8 +1973,29 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
 
 + (NSString *)externalFlowModelStatus {
     NSString *err = nil;
-    NSString *path = SRFindExternalFlowModel(&err);
-    return path ? [@"Model: " stringByAppendingString:path.lastPathComponent] : err;
+    BOOL imported = NO;
+    NSString *path = SRFindExternalFlowModel(&err, &imported);
+    if (!path) return err;
+    return [(imported ? @"Imported model: " : @"Model in Documents: ") stringByAppendingString:path.lastPathComponent];
+}
+
++ (NSString *)importExternalFlowModel:(NSString *)path {
+    std::string name, why;
+    NSString *dir = SRExtFlowDir();
+    if (!mfm98::import_flow_model98(path.UTF8String, dir.UTF8String, &name, &why))
+        return [@"Import failed: " stringByAppendingString:[NSString stringWithUTF8String:why.c_str()]];
+    // load it once with Core ML: the shapes must fit too (a model that does not is removed again)
+    const std::string full = std::string(dir.UTF8String) + "/" + name;
+    std::string e;
+    if (!mfm98::make_coreml_flow_runner98(full, &e)) {
+        mfm98::remove_flow_models98(dir.UTF8String);
+        return [@"Import failed: " stringByAppendingString:[NSString stringWithUTF8String:e.c_str()]];
+    }
+    return [@"Imported " stringByAppendingString:[NSString stringWithUTF8String:name.c_str()]];
+}
+
++ (void)removeExternalFlowModel {
+    mfm98::remove_flow_models98(SRExtFlowDir().UTF8String);
 }
 
 + (NSArray<NSNumber *> *)mfsr98LastKernelValues {

@@ -67,6 +67,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// External Flow Model (research option): "Model: <name>.mlmodelc" when exactly one compiled Core ML model folder is in
 /// the app's Documents, else why it cannot be used
 + (NSString *)externalFlowModelStatus;
+/// Import Flow Model: copies a compiled Core ML flow model into the app (Application Support/extflow) from a picked
+/// .mlmodelc folder, a folder containing one, or a .zip / .ipa archive containing one (the first that fits the flow-model
+/// contract), then loads it once to check it. Returns "Imported <name>" or "Import failed: <why>". Slow (archive): call it
+/// off the main thread.
++ (NSString *)importExternalFlowModel:(NSString *)path;
+/// Removes the imported flow model
++ (void)removeExternalFlowModel;
 /// Why the last requested RCam 8.4 finishing did not run (empty when it ran or was not requested).
 + (NSString *)rcam84LastFinishNote;
 
