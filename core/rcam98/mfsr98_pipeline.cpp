@@ -12,6 +12,7 @@
 
 #include "../rob63s/rob63s.h"
 #include "mfm/mfm98_engine.h"
+#include "mfm/extflow98.h"
 #if defined(__APPLE__)
 #include "mfm/mfm98_metal.h"
 #else
@@ -139,7 +140,8 @@ std::string tuning_text(const Config& c) {
     if (c.mfsr98_k_denoise > 0.0f) s += std::string(s.empty() ? "" : " ") + "k_denoise " + fmt_g(c.mfsr98_k_denoise);
     if (!rob_on(c)) s += std::string(s.empty() ? "" : " ") + "robustness off";
     if (!c.mfsr98_resolve) s += std::string(s.empty() ? "" : " ") + "no resolve";
-    if (c.mfsr98_lookup_fix) s += std::string(s.empty() ? "" : " ") + "flow lookup fix";
+    if (c.mfsr98_lookup_fix && !c.mfsr98_ext_flow) s += std::string(s.empty() ? "" : " ") + "flow lookup fix";
+    if (c.mfsr98_ext_flow) s += std::string(s.empty() ? "" : " ") + "external flow model";
     return s.empty() ? s : ", tuned: " + s;
 }
 
@@ -220,6 +222,19 @@ Image run(std::vector<mfm98::RawFrame>& frames, const std::vector<std::string>& 
     o.resolve = cfg.mfsr98_resolve;
     o.fast = use_fast(cfg);
     o.flow_lookup_centred = cfg.mfsr98_lookup_fix;   // off = the exact path (the reference reads the flow this way)
+    if (cfg.mfsr98_ext_flow) {   // External Flow Model: the user's Core ML model in place of the 9.8 aligner (no fallback)
+#if defined(__APPLE__)
+        if (cfg.mfsr98_ext_flow_path.empty())
+            return fail(cfg.mfsr98_ext_flow_error.empty() ? std::string("External Flow Model: no model found") : cfg.mfsr98_ext_flow_error);
+        if (progress) progress("RCam 9.8 MFSR: loading the external flow model", 0.045f);
+        std::string e;
+        std::shared_ptr<mfm98::FlowTileRunner98> runner = mfm98::make_coreml_flow_runner98(cfg.mfsr98_ext_flow_path, &e);
+        if (!runner) return fail("External Flow Model: " + e);
+        o.dense_flow = mfm98::make_tiled_plane_flow98(runner, "External Flow Model");
+#else
+        return fail("External Flow Model needs Core ML (Apple devices only)");
+#endif
+    }
     o.rob.enabled = rob_on(cfg);
     if (o.rob.enabled && cfg.mfsr98_rob63) o.outer_rob = std::make_shared<Rob63Outer>(cfg);
     float* rv[kMfsr98RobCount] = {&o.rob.mult_rgb,   &o.rob.mult_green, &o.rob.boost,       &o.rob.boost_var,
@@ -287,6 +302,7 @@ Image run(std::vector<mfm98::RawFrame>& frames, const std::vector<std::string>& 
             if (!files.empty()) files2.assign(2, files[(size_t)b]);
             mfm98::EngineOptions ro = o;
             ro.frame_selection = false;
+            ro.dense_flow = nullptr;   // the base frame against its own copy: the 9.8 aligner (zero motion), no model run
             ro.dng_path = ref_dng;
             ro.on_mask = nullptr;
             ro.on_rgb = nullptr;

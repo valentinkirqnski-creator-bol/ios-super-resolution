@@ -147,6 +147,10 @@ struct TuningParams: Equatable, Codable {
     /// Fix 9.8 Flow Lookup (tuning "mfsr98_lookup_fix", default off): each pixel reads the motion of the 9.8 tile whose
     /// window is centred on it (RCam 9.8 itself reads the tile 8 / 6..12 grey px up-left). Off = RCam 9.8 exactly.
     var mfsr98_lookup_fix: Bool = false
+    /// External Flow Model (tuning "mfsr98_ext_flow", default off; research): the 9.8 tile alignment replaced by a
+    /// per-pixel flow from a compiled Core ML model (.mlmodelc folder) the user copies into the app's Documents
+    /// (core/rcam98/mfm/extflow98.h: the model contract). Nothing of the model is part of the app. No fallback.
+    var mfsr98_ext_flow: Bool = false
     /// RCam 9.8 MFSR Robustness (tuning "mfsr98_robustness", default on). Off = every frame merged at full weight
     /// everywhere, same alignment and merge. Robustness (rcam_rejection) off turns it off too.
     var mfsr98_robustness: Bool = true
@@ -421,7 +425,7 @@ struct TuningParams: Equatable, Codable {
         case rcam_hf_reject, rcam_hf_loss_threshold, rcam_hf_texture_snr
         case rcam_rejection
         case rob_cnn
-        case mfsr98, mfsr98_resolve, mfsr98_save_reference, mfsr98_exact, mfsr98_lookup_fix
+        case mfsr98, mfsr98_resolve, mfsr98_save_reference, mfsr98_exact, mfsr98_lookup_fix, mfsr98_ext_flow
         case mfsr98_robustness, mfsr98_rob63
         case mfsr98_rob, mfsr98_k_detail_override, mfsr98_k_detail, mfsr98_k_denoise_override, mfsr98_k_denoise
         case align_fb_check, align_fb_tolerance
@@ -499,6 +503,7 @@ struct TuningParams: Equatable, Codable {
         mfsr98_save_reference = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_save_reference) ?? mfsr98_save_reference
         mfsr98_exact = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_exact) ?? mfsr98_exact
         mfsr98_lookup_fix = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_lookup_fix) ?? mfsr98_lookup_fix
+        mfsr98_ext_flow = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_ext_flow) ?? mfsr98_ext_flow
         mfsr98_robustness = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_robustness) ?? mfsr98_robustness
         mfsr98_rob63 = try c.decodeIfPresent(Bool.self, forKey: .mfsr98_rob63) ?? mfsr98_rob63
         if let v = try c.decodeIfPresent([Float].self, forKey: .mfsr98_rob), v.count == TuningParams.mfsr98RobDefaults.count {
@@ -3296,6 +3301,7 @@ final class CameraModel: NSObject, ObservableObject {
         d["mfsr98_save_reference"] = NSNumber(value: tuningParams.mfsr98_save_reference)
         d["mfsr98_exact"] = NSNumber(value: tuningParams.mfsr98_exact)
         d["mfsr98_lookup_fix"] = NSNumber(value: tuningParams.mfsr98_lookup_fix)
+        d["mfsr98_ext_flow"] = NSNumber(value: tuningParams.mfsr98_ext_flow)
         d["mfsr98_robustness"] = NSNumber(value: tuningParams.mfsr98_robustness)
         d["mfsr98_rob63"] = NSNumber(value: tuningParams.mfsr98_rob63)
         // RCam 9.8 MFSR: -1 = the reference's own value for every value left at its default / not overridden

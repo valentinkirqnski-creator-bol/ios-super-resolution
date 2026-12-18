@@ -141,6 +141,9 @@ targets:
           - "mfm98_engine.cpp"
           - "mfm98_io.cpp"
           - "mfm98_metal.mm"
+          # External Flow Model (research option): per-pixel flow from a Core ML model the user copies into Documents
+          - "extflow98.cpp"
+          - "extflow98_coreml.mm"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       - path: core/rcam98
         includes:

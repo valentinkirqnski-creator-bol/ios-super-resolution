@@ -22,6 +22,7 @@
 #include "cpu/select98.h"
 #include "cpu/shot98.h"
 #include "cpu/unblocker98.h"
+#include "extflow98.h"
 #include "mfm98_alu.h"
 // Bit-exactness: IEEE float / double, no contraction of a*b+c (PC: -ffp-contract=off; Xcode: these pragmas).
 #if defined(__clang__)
@@ -464,6 +465,9 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     const int W = s.W, H = s.H, GW = s.GW, GH = s.GH, QW = GW / 2, QH = GH / 2;
     const int OW = s.OW, OH = s.OH;   // merge framebuffer = rect A in output pixels
     const int tw = s.layout.tw, th = s.layout.th;
+    // APP: EngineOptions::dense_flow = one flow vector per guide pixel in place of the aligner's tile texture
+    const bool dense = opt.dense_flow != nullptr;
+    const int ftw = dense ? GW : tw, fth = dense ? GH : th;   // the flow texture the rejection / merge read
     res.W = W; res.H = H; res.GW = GW; res.GH = GH; res.QW = QW; res.QH = QH; res.OW = OW; res.OH = OH; res.frames = NF;
     res.sensor_w = SW; res.sensor_h = SH; res.crop_x0 = cx0; res.crop_y0 = cy0; res.bayer = bayer;
     // alignment tile size: RCam's SNR curve (auto), or forced 16 / 32 / 64 (the aligner's whole schedule and the final regrid
@@ -496,6 +500,8 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     // dilate; its masks are guide size (MW x MH), RCam's own are quarter size
     const bool outer = T.enabled && opt.outer_rob != nullptr;
     if (outer && opt.prealign) return fail(std::string(opt.outer_rob->name()) + " does not take the global pre-alignment");
+    if (dense && opt.prealign) return fail(std::string(opt.dense_flow->name()) + " does not take the global pre-alignment");
+    if (dense) dg_notes += std::string("alignment: ") + opt.dense_flow->name() + " (per guide pixel, NOT RCam's aligner); ";
     const int MW = outer ? GW : QW, MH = outer ? GH : QH;
     const float fr2016 = 2016.0f / (float)GW;
     RobustnessValues98 &RV = res.rob;
@@ -600,7 +606,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         b_lut[(size_t)k] = alloc(80 * 4);
         if (k > 0) {
             b_dil[(size_t)k] = alloc((size_t)MW * MH);
-            b_flow[(size_t)k] = alloc((size_t)tw * th * 8);
+            b_flow[(size_t)k] = alloc((size_t)ftw * fth * 8);
         }
         if (!b_raw[(size_t)k] || !b_cov[(size_t)k] || !b_lut[(size_t)k] || (k > 0 && (!b_dil[(size_t)k] || !b_flow[(size_t)k])))
             return fail("out of GPU memory");
@@ -643,6 +649,10 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         return P;
     };
     auto fso_of = [&](int k, float *fso) {
+        if (dense) {   // EngineOptions::dense_flow: texel = guide pixel (index floor(u * GW) = the pixel itself)
+            fso[0] = 1.0f; fso[1] = 1.0f; fso[2] = 0.0f; fso[3] = 0.0f;
+            return;
+        }
         fso[0] = (float)GW / (L_ * (float)tw);
         fso[1] = (float)GH / (L_ * (float)th);
         fso[2] = (float)s.jx[(size_t)k] * (1.0f / (float)GW);
@@ -679,7 +689,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         R.boost = RV.boost; R.boost_var = RV.boost_var; R.motion_thresh = RV.motion_thresh;
         R.cdm[0] = RV.mult_rgb; R.cdm[1] = RV.mult_green;
         R.k_green = RV.fvs_green; R.k_rgb = RV.fvs_rgb;
-        R.W = W; R.H = H; R.GW = GW; R.GH = GH; R.tw = tw; R.th = th; R.uw = uw; R.uh = uh;
+        R.W = W; R.H = H; R.GW = GW; R.GH = GH; R.tw = ftw; R.th = fth; R.uw = uw; R.uh = uh;
         return R;
     };
     Sb98BaseRefP BP;
@@ -712,7 +722,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         r.grid_offset_x = s.jx[(size_t)i]; r.grid_offset_y = s.jy[(size_t)i];
     }
     rcam98::BasePyramid bp;
-    try {
+    if (!dense) try {   // (dense flow: the aligner does not run)
         bp = rcam98::build_base(araw[0], prm);
     } catch (const std::exception &e) {
         return fail(std::string("alignment (base pyramid): ") + e.what());
@@ -726,7 +736,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     std::mutex amu;
     std::condition_variable acv;
     std::atomic<int> anext{1};
-    {
+    if (!dense) {
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         const int nthreads = std::max(1, std::min(NF - 1, opt.align_threads > 0 ? opt.align_threads : (int)std::min(hw, 6u)));
         for (int t = 0; t < nthreads; ++t)
@@ -841,6 +851,12 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     lap(EngineResult::kTGuide0);
     verify_frame(0);
     lap(EngineResult::kTVerify);
+    if (dense) {   // the per-pixel flow source's per-shot setup from the base frame
+        std::string why;
+        if (!opt.dense_flow->init(frames[0], (const uint16_t *)b_raw[0].cpu, W, H, cx0, cy0, &why))
+            return fail(std::string(opt.dense_flow->name()) + ": " + why);
+        lap(EngineResult::kTSetup);
+    }
     if (outer) {   // the outer robustness's per-shot setup from the base frame (while the aligner works)
         int min_iso = frames[0].iso;
         for (const RawFrame &f : frames) min_iso = std::min(min_iso, f.iso);
@@ -852,16 +868,27 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
     for (int k = 1; k < NF; ++k) {
         progress("MFSR 9.8: frame " + std::to_string(k), 0.06f + 0.5f * (float)(k - 1) / (float)(NF - 1));
         lap(EngineResult::kTFrames);
-        {   // the frame's flow from the alignment workers
+        std::vector<uint16_t> fl;
+        if (dense) {   // the frame's per-pixel flow (dx, dy guide px) -> RCam's texture format, one texel per guide pixel
+            std::vector<float> dxdy((size_t)GW * GH * 2, 0.0f);
+            std::string why;
+            const double ta = now_s();
+            if (!opt.dense_flow->flow(k, frames[(size_t)k], (const uint16_t *)b_raw[(size_t)k].cpu, W, H, dxdy.data(), GW, GH, &why))
+                return fail(std::string(opt.dense_flow->name()) + ", frame " + std::to_string(k) + ": " + why);
+            for (float v : dxdy)
+                if (!std::isfinite(v)) return fail(std::string(opt.dense_flow->name()) + ", frame " + std::to_string(k) + ": flow is not finite");
+            fl = dense_flow_texture98(dxdy.data(), GW, GH, s.flow_stride);
+            res.align_cpu += now_s() - ta;
+            lap(EngineResult::kTAlignWait);
+        } else {   // the frame's flow from the alignment workers
             std::unique_lock<std::mutex> lk(amu);
             acv.wait(lk, [&] { return aout[(size_t)k].done; });
             lap(EngineResult::kTAlignWait);
             if (!aout[(size_t)k].err.empty()) { const std::string e = aout[(size_t)k].err; lk.unlock(); return fail(e); }
             if (opt.prealign) res.prealign[(size_t)k] = aout[(size_t)k].pre;
+            fl.swap(aout[(size_t)k].tex);
         }
-        std::vector<uint16_t> fl;
-        fl.swap(aout[(size_t)k].tex);
-        if (fl.size() != (size_t)tw * th * 4) return fail("alignment output size");
+        if (fl.size() != (size_t)ftw * fth * 4) return fail("alignment output size");
         if (opt.flow_override) opt.flow_override(k, fl.data(), fl.size());
         if (opt.on_flow) opt.on_flow(k, fl.data(), fl.size());
         std::memcpy(b_flow[(size_t)k].cpu, fl.data(), fl.size() * 2);
@@ -870,7 +897,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
             std::string why;
             float fso[4];
             fso_of(k, fso);
-            if (!opt.outer_rob->frame(k, frames[(size_t)k], (const uint16_t *)b_raw[(size_t)k].cpu, W, H, fl.data(), tw, th, fso,
+            if (!opt.outer_rob->frame(k, frames[(size_t)k], (const uint16_t *)b_raw[(size_t)k].cpu, W, H, fl.data(), ftw, fth, fso,
                                       (uint8_t *)b_dil[(size_t)k].cpu, MW, MH, &why)) {
                 dev.commit();
                 std::string w;
@@ -938,7 +965,7 @@ bool run_mfm98(std::vector<RawFrame> &frames_in, const std::vector<std::string> 
         P.cov_b[0] = s.p[12]; P.cov_b[1] = s.p[13] - s.p[12];
         P.frame_w = k ? 1.0f : 0.0f;
         P.pre_on = pre_of(k, P.pre) ? 1 : 0;
-        P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.tw = tw; P.th = th;
+        P.W = W; P.H = H; P.GW = GW; P.GH = GH; P.tw = ftw; P.th = fth;
         P.QW = k ? MW : QW;   // the frame weight's mask (outer robustness: guide size); the base frame reads none
         P.QH = k ? MH : QH;
         P.type_off_x = (bayer == 1 || bayer == 4) ? 1 : 0;

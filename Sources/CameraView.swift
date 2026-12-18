@@ -1042,8 +1042,16 @@ struct CameraView: View {
             Text("On by default. After the merge, the resolve blends every pixel between the merged colour and a demosaic of the merged mosaic: where few frames merged (motion, rejected areas, frame edges) the demosaic takes over, where many merged the merge is kept. Off = the merge without the resolve: the merged colour everywhere (same white balance, black and white level), no demosaic blend and no green-imbalance correction.")
                 .font(.footnote).foregroundColor(.secondary)
             Toggle("Fix 9.8 Flow Lookup", isOn: $cam.tuningParams.mfsr98_lookup_fix)
+                .disabled(cam.tuningParams.mfsr98_ext_flow)
             Text("Off by default. RCam 9.8, like 8.4, measures each tile's motion over a window centred on the tile but looks it up without the tile grid's own offset, so every pixel takes the motion of a tile about 8 px left and 6 to 12 px up of it. Where motion changes across the picture (hand rotation, parallax, moving subjects) frames are then placed slightly wrong: softer detail and doubled edges. On = each pixel reads the tile whose window is centred on it. Off = RCam 9.8 exactly. Off is the default because the offset lookup also makes the robustness reject tiles whose motion is wrong; with the fix on, those tiles are merged while still about a pixel off, and straight edges can show steps at tile borders at 2x.")
                 .font(.footnote).foregroundColor(.secondary)
+            Toggle("External Flow Model", isOn: $cam.tuningParams.mfsr98_ext_flow)
+            Text("Off by default. Research option: the 9.8 tile alignment is replaced by one motion vector per pixel from a compiled Core ML flow model that you copy into this app's Documents yourself (Files app > On My iPhone > this app: one .mlmodelc folder). Nothing of the model is part of the app. Everything else stays RCam 9.8's: frame selection, robustness, merge and resolve. The model must take two inputs \"image_base\" and \"image\" of shape [1, 1, 4, T, T] (the R, G, G, B planes of a tile, black to white = 0 to 1) and give \"offsets\" [1, 1, 2, C, C] (the centred C x C core, in plane pixels). If the model is missing or does not fit, the photo fails with the reason; it never falls back to the 9.8 alignment. Fix 9.8 Flow Lookup has no effect while this is on.")
+                .font(.footnote).foregroundColor(.secondary)
+            if cam.tuningParams.mfsr98_ext_flow {
+                Text(SRBridge.externalFlowModelStatus())
+                    .font(.footnote)
+            }
             Toggle("RCam 9.8 MFSR Exact GPU Model", isOn: $cam.tuningParams.mfsr98_exact)
             Text("Off by default (fast): the GPU passes use the phone's native maths and texture filtering, the same algorithm and order of operations, so the result differs from the exact reproduction only in the last bits (about 1 DN at most for 99% of values). On = every GPU rounding emulated exactly, bit-identical to the reference, several times slower.")
                 .font(.footnote).foregroundColor(.secondary)

@@ -30,6 +30,27 @@
 // Application Support/rcam84/libgcastartup.so (the user-imported library; defined below)
 static NSString *Rcam84LibraryPath(BOOL create_dir);
 
+// External Flow Model (research option, Config::mfsr98_ext_flow): the one compiled Core ML model folder (*.mlmodelc)
+// directly in the app's Documents (Files app: On My iPhone > the app). nil + *why when there is none or more than one.
+static NSString *SRFindExternalFlowModel(NSString **why) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *docs = [fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+    NSArray<NSURL *> *items = docs ? [fm contentsOfDirectoryAtURL:docs includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                                          options:NSDirectoryEnumerationSkipsHiddenFiles error:nil] : nil;
+    NSMutableArray<NSURL *> *found = [NSMutableArray array];
+    for (NSURL *u in items) {
+        NSNumber *dir = nil;
+        [u getResourceValue:&dir forKey:NSURLIsDirectoryKey error:nil];
+        if (dir.boolValue && [u.pathExtension.lowercaseString isEqualToString:@"mlmodelc"]) [found addObject:u];
+    }
+    if (found.count == 1) return found.firstObject.path;
+    if (why) *why = found.count == 0
+        ? @"External Flow Model: no compiled Core ML model (a .mlmodelc folder) in the app's Documents"
+        : [NSString stringWithFormat:@"External Flow Model: %lu .mlmodelc folders in the app's Documents, keep exactly one",
+                                     (unsigned long)found.count];
+    return nil;
+}
+
 using namespace hhsr;
 
 static UIImage* UIImageFromPreview(const Image& preview) {
@@ -756,6 +777,14 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"mfsr98_save_reference"]) cfg.mfsr98_save_reference = tuning[@"mfsr98_save_reference"].boolValue;
     if (tuning[@"mfsr98_exact"]) cfg.mfsr98_exact = tuning[@"mfsr98_exact"].boolValue;
     if (tuning[@"mfsr98_lookup_fix"]) cfg.mfsr98_lookup_fix = tuning[@"mfsr98_lookup_fix"].boolValue;
+    // External Flow Model (research): the one compiled Core ML model folder (*.mlmodelc) the user put in Documents
+    if (tuning[@"mfsr98_ext_flow"]) cfg.mfsr98_ext_flow = tuning[@"mfsr98_ext_flow"].boolValue;
+    if (cfg.mfsr98_ext_flow) {
+        NSString *err = nil;
+        NSString *path = SRFindExternalFlowModel(&err);
+        if (path) cfg.mfsr98_ext_flow_path = path.UTF8String;
+        else cfg.mfsr98_ext_flow_error = err.UTF8String;
+    }
     if (tuning[@"mfsr98_robustness"]) cfg.mfsr98_robustness = tuning[@"mfsr98_robustness"].boolValue;
     if (tuning[@"mfsr98_rob63"]) cfg.mfsr98_rob63 = tuning[@"mfsr98_rob63"].boolValue;
     for (int i = 0; i < kMfsr98RobCount; ++i) {
@@ -1923,6 +1952,12 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
 }
 
 @implementation SRBridge
+
++ (NSString *)externalFlowModelStatus {
+    NSString *err = nil;
+    NSString *path = SRFindExternalFlowModel(&err);
+    return path ? [@"Model: " stringByAppendingString:path.lastPathComponent] : err;
+}
 
 + (NSArray<NSNumber *> *)mfsr98LastKernelValues {
     float k[2];

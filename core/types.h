@@ -2024,6 +2024,14 @@ struct Config {
     // Off by default: the up-left lookup also makes rejection drop tiles whose flow is wrong; centred, those tiles pass
     // while still ~1 px off and edges step at tile borders (burst2 2x).
     bool  mfsr98_lookup_fix          = false;
+    // "External Flow Model" (tuning "mfsr98_ext_flow", default off; research option): RCam 9.8 MFSR with its tile aligner
+    // replaced by a per-guide-pixel flow from a compiled Core ML model (.mlmodelc folder) the user copies into the app's
+    // Documents; nothing of the model is part of the app (core/rcam98/mfm/extflow98.h: the model contract). Everything
+    // else stays 9.8's. mfsr98_ext_flow_path: that folder (SRBridge.mm: the one *.mlmodelc in Documents; empty = none or
+    // several, the run then fails with the reason in mfsr98_ext_flow_error). No fallback to the 9.8 aligner.
+    bool  mfsr98_ext_flow            = false;
+    std::string mfsr98_ext_flow_path;
+    std::string mfsr98_ext_flow_error;
     // "RCam 9.8 MFSR Robustness" (tuning "mfsr98_robustness", default on): off = RCam 9.8 MFSR merges every frame at full
     // weight everywhere (mfm98::RobustnessTuning98::enabled false: rejection 0, dilated weight 255; the rest unchanged).
     // Robustness (rcam_rejection_enabled) off turns it off as well.

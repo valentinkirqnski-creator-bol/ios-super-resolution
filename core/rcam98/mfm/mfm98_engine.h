@@ -104,6 +104,24 @@ struct OuterRobustness98 {
                        int th, const float fso[4], uint8_t *mask, int mw, int mh, std::string *why) = 0;
 };
 
+// APP (not RCam 9.8): a per-pixel flow in place of RCam 9.8's tile aligner (EngineOptions::dense_flow; the app: an
+// external Core ML flow model, extflow98.h). The engine then skips its aligner and hands the rejection, the outer
+// robustness and the merge one flow vector per guide pixel: the flow texture is GW x GH (RGBA16F, RCam's format: x, y in
+// guide texture units, z = the extent of the flow over the 3 x 3 neighbourhood at +-flow_stride guide px, the same
+// spatial scale as RCam's tile texture) read through flow_scale_offset (1, 1, 0, 0), so guide pixel q reads its own
+// vector. Everything else stays the 9.8 engine's.
+struct DenseFlowSource98 {
+    virtual ~DenseFlowSource98() = default;
+    virtual const char *name() const = 0;
+    // once per run, before the first comparison frame: the base frame (merge order 0) -- its metadata (CFA, black and
+    // white levels) and its sensor values px (W x H, the merged view; the view starts at sensor (x0, y0) for the CFA phase)
+    virtual bool init(const RawFrame &base, const uint16_t *px, int W, int H, int x0, int y0, std::string *why) = 0;
+    // comparison frame k (merge order >= 1): writes dxdy (GW x GH x 2 floats, interleaved dx, dy, guide px): base guide
+    // pixel q shows the scene the frame shows at q + d (the gather flow the merge applies). GW = W / 2, GH = H / 2.
+    virtual bool flow(int k, const RawFrame &f, const uint16_t *px, int W, int H, float *dxdy, int GW, int GH,
+                      std::string *why) = 0;
+};
+
 // the values a run used (RCam's or the tuned ones), for the diagnostics / Settings defaults
 struct RobustnessValues98 {
     float mult_rgb = 0, mult_green = 0, boost = 0, boost_var = 0, motion_factor = 0, motion_thresh = 0, unb_factor = 0,
@@ -116,6 +134,9 @@ struct EngineOptions {
     // APP: set = this robustness grades the frames instead of RCam 9.8's rejection + dilate (only with rob.enabled; the
     // 9.8 robustness values then only set the accumulated weight scale). Not with prealign. nullptr = RCam 9.8's.
     std::shared_ptr<OuterRobustness98> outer_rob;
+    // APP: set = this per-pixel flow replaces RCam 9.8's alignment (the aligner does not run; flow_lookup_centred,
+    // align_tile and flow_hook have no effect). Not with prealign. nullptr = RCam 9.8's aligner.
+    std::shared_ptr<DenseFlowSource98> dense_flow;
     KernelTuning98 kern;           // merge-kernel overrides (default: RCam's per-shot values)
     bool prealign = false;         // global pre-alignment (NOT RCam's; off = the exact path)
     int align_tile = 0;            // alignment tile size: 0 = RCam's SNR curve (exact path), else forced 16 / 32 / 64

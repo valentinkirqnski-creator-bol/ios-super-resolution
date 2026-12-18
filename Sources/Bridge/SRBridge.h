@@ -64,6 +64,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// replica; "rcam84_lowlight" = Low Light finishing). RCam's library is imported by the user (never bundled).
 /// RCam 9.8 MFSR: the reference's own k_detail / k_denoise of the last run (empty before any run)
 + (NSArray<NSNumber *> *)mfsr98LastKernelValues;
+/// External Flow Model (research option): "Model: <name>.mlmodelc" when exactly one compiled Core ML model folder is in
+/// the app's Documents, else why it cannot be used
++ (NSString *)externalFlowModelStatus;
 /// Why the last requested RCam 8.4 finishing did not run (empty when it ran or was not requested).
 + (NSString *)rcam84LastFinishNote;
 
