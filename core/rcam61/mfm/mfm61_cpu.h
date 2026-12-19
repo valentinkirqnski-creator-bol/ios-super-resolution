@@ -146,6 +146,44 @@ public:
             }
         });
     }
+    void hh_precision(const Sb61HhP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 lut, SbBuf61 prec) override {
+        rows(p.prows, [&](int ly) {
+            for (int x = 0; x < p.gw; ++x)
+                sb61_hh_precision_pixel(p, (const sb61_u16 *)dn.cpu, (const float *)dnl.cpu, (const float *)lut.cpu, x, ly,
+                                        (float *)prec.cpu);
+        });
+    }
+    void hh_fusion(const Sb61HhP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 prec, SbBuf61 tox,
+                   SbBuf61 toy, SbBuf61 num, SbBuf61 den) override {
+        const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
+        const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
+        float *N = (float *)num.cpu, *D = (float *)den.cpu;
+        rows(p.rows, [&](int y) {
+            const int vy = p.y0 + y;
+            for (int x = 0; x < p.ow; ++x) {
+                float nd[6];
+                if (!sb61_hh_fusion_pixel(A, p, (const sb61_u16 *)dn.cpu, (const float *)dnl.cpu, (const sb61_u16 *)flow.cpu,
+                                          (const sb61_u8 *)mask.cpu, (const float *)prec.cpu, tx[x], ty[vy], x, vy, nd))
+                    continue;
+                const size_t o = ((size_t)y * p.ow + x) * 3;
+                for (int c = 0; c < 3; ++c) {
+                    N[o + c] = N[o + c] + nd[c];
+                    D[o + c] = D[o + c] + nd[3 + c];
+                }
+            }
+        });
+    }
+    void hh_resolve(const Sb61HhP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) override {
+        uint16_t *O = (uint16_t *)out.cpu;
+        rows(p.rows, [&](int y) {
+            for (int x = 0; x < p.ow; ++x) {
+                const size_t i = ((size_t)y * p.ow + x) * 3;
+                sb61_u32 v[3];
+                sb61_hh_resolve_pixel(p, (const float *)num.cpu, (const float *)den.cpu, (sb61_i64)i, v);
+                for (int c = 0; c < 3; ++c) O[i + c] = (uint16_t)v[c];
+            }
+        });
+    }
     void commit() override {}
     bool wait(std::string *) override { return true; }
     size_t allocated_bytes() const override { return cur_; }

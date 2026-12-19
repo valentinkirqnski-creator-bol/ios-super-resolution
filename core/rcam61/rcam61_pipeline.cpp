@@ -39,12 +39,14 @@ bool resources_ok(const Config& c, std::string* why) {
     return true;
 }
 
-std::unique_ptr<mfm61::MfmDevice61> make_device(bool fast, std::string* err) {
+// hhsr: the Metal device also compiles the Handheld MFSR merge kernels (Config::rcam61_hhsr_merge)
+std::unique_ptr<mfm61::MfmDevice61> make_device(bool fast, bool hhsr, std::string* err) {
 #if defined(__APPLE__)
-    if (fast) return mfm61::make_metal_device61(err);
+    if (fast) return mfm61::make_metal_device61(err, hhsr);
 #else
     (void)err;
     (void)fast;
+    (void)hhsr;
 #endif
     return std::unique_ptr<mfm61::MfmDevice61>(new mfm61::CpuDevice61());
 }
@@ -57,6 +59,7 @@ std::string with_suffix(const std::string& dng_path, const std::string& suffix) 
 
 std::string software_text(const Config& c, bool reference_alone) {
     std::string s = std::string("RCam 6.1 MFM, ") + (out_scale(c) == 2 ? "2x" : "1x");
+    if (c.rcam61_hhsr_merge) s += ", Handheld MFSR merge";
     if (!use_fast(c)) s += ", exact";
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
     if (reference_alone) s += ", reference frame alone";
@@ -83,6 +86,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.fast = use_fast(cfg);
     o.alu_path = cfg.rcam61_alu_path;
     o.grid_offset = cfg.rcam61_grid_offset;
+    o.hhsr_merge = cfg.rcam61_hhsr_merge;
     o.max_frames = cfg.rcam61_enabled ? kRcam61MaxFrames : 1;   // off: the base frame alone through the engine
     o.dng_path = dng_path;
     o.dng_tags = tags;
@@ -90,7 +94,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     if (cfg.robustness_save_mask && cfg.rcam61_enabled) o.mask_prefix = with_suffix(dng_path, "_robustness");
     o.progress = [&](const std::string& s, float f) { if (progress) progress("RCam 6.1 MFM: " + s, 0.05f + 0.9f * f); };
     std::string err;
-    std::unique_ptr<mfm61::MfmDevice61> dev = make_device(o.fast, &err);
+    std::unique_ptr<mfm61::MfmDevice61> dev = make_device(o.fast, o.hhsr_merge, &err);
     if (!dev) return fail("Metal: " + err);
     mfm61::EngineResult r;
     if (!mfm61::run_mfm61(frames, files, o, *dev, r)) {
@@ -107,9 +111,10 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     using ER = mfm61::EngineResult;
     std::snprintf(line, sizeof line,
                   "RCam 6.1 MFM: %d of %d frames %dx%d -> %dx%d, SNR %.2f, %.1f s (setup %.1f, align %.1f + frame passes %.1f "
-                  "(overlapped), merge + denoise %.1f, write %.1f)%s",
+                  "(overlapped), %s %.1f, write %.1f)%s",
                   r.frames, r.frames_in, r.W, r.H, r.OW, r.OH, (double)r.snr, r.seconds, r.t[ER::kTSetup], r.t[ER::kTAlign],
-                  r.t[ER::kTFrames], r.t[ER::kTMerge], r.t[ER::kTWrite], o.fast ? "" : ", exact");
+                  r.t[ER::kTFrames], o.hhsr_merge ? "Handheld MFSR merge" : "merge + denoise", r.t[ER::kTMerge],
+                  r.t[ER::kTWrite], o.fast ? "" : ", exact");
     if (progress) progress(line, 0.97f);
     Image preview(r.PH, r.PW, 3);
     for (size_t i = 0; i < preview.data.size() && i < r.preview.size(); ++i) preview.data[i] = (f32)r.preview[i] / 255.0f;
@@ -134,7 +139,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
                 ro.progress = [&](const std::string& s, float f) { if (progress) progress("Reference frame: " + s, f); };
                 std::vector<std::string> files1;
                 if (!files.empty()) files1.push_back(files[0]);
-                std::unique_ptr<mfm61::MfmDevice61> d2 = make_device(ro.fast, &e2);
+                std::unique_ptr<mfm61::MfmDevice61> d2 = make_device(ro.fast, ro.hhsr_merge, &e2);
                 mfm61::EngineResult r2;
                 ok = d2 && mfm61::run_mfm61(one, files1, ro, *d2, r2);
                 if (d2 && !ok) e2 = r2.why.empty() ? std::string("unknown error") : r2.why;

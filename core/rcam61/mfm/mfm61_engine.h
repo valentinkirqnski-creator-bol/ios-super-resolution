@@ -7,6 +7,10 @@
 //   Device (MfmDevice61): per comparison frame guide + kernel covariance, rejection, dilate, accumulated weights; then
 //        per band of output rows the per-frame merge of every comparison frame, the base-frame merge, two bilateral
 //        denoise passes and the final pass (gpu/Mfm61Kernels.metal = gpu/mfm61_passes.h).
+//   Handheld MFSR merge option (EngineOptions::hhsr_merge, gpu/mfm61_hhsr.h + cpu/hhsr61.h): the per-frame merge, the
+//        base-frame merge and the denoise passes are replaced by the Handheld MFSR merge (per band and frame its
+//        precision matrices, then its fusion; num / den goes straight to the final encoding). It reads the 6.1 flow and
+//        robustness (dilated weights, accumulated weights) and the frames' sensor values (u16 view, kept per frame).
 //
 // Geometry: the frames' view (a centred crop for digital zoom; GRBG / GBRG mosaics start one column in, so every view is
 // RGGB or BGGR -- the two layouts the reference's shaders have) is merged onto an output grid of S x its size (S = 1 or 2:
@@ -29,6 +33,9 @@ struct EngineOptions {
     bool fast = false;             // the device runs the fast kernels (no ALU tables); false = exact (needs alu_path)
     std::string alu_path;          // mfm61_alu.bin (exact path only)
     bool grid_offset = false;      // per-frame tile-grid offset of the aligner (off = the reference)
+    // the Handheld MFSR merge replaces the per-frame merge, base merge and denoise passes (alignment and robustness stay
+    // the 6.1 passes'); k_detail 0.17 / k_denoise 1.0 fixed. The device must provide its kernels (Metal: made with them)
+    bool hhsr_merge = false;
     int max_frames = 15;           // the first frames of the burst (frame 0 = the base frame)
     // memory guard: comparison frames are dropped (from the end) until the per-frame device storage fits this many bytes
     size_t frame_budget_bytes = (size_t)1200 << 20;
@@ -47,6 +54,8 @@ struct EngineOptions {
     std::function<void(int y0, int rows, const uint16_t *rgb)> on_rgb;
     std::function<void(int k, const uint16_t *tex, int tw, int th, const float fso[4])> on_flow;
     std::function<void(const char *kind, int k, const uint8_t *px, int w, int h)> on_mask;
+    // test tap (hhsr_merge): each band's num / den (viewport rows y0 .., 3 floats per pixel each), before the encoding
+    std::function<void(int y0, int rows, const float *num, const float *den)> on_hhsr;
 };
 
 struct EngineResult {
@@ -56,6 +65,9 @@ struct EngineResult {
     int W = 0, H = 0, GW = 0, GH = 0, OW = 0, OH = 0, S = 1, frames = 0, frames_in = 0;
     int bayer = 2;                 // of the view: 1 RGGB, 2 BGGR
     float msl = 0, snr = 0;
+    // hhsr_merge: the merge's own SNR and parameters (k_detail, k_denoise fixed), merge-domain flip (1 = BGGR view)
+    double hh_snr = 0, hh_k_detail = 0, hh_k_denoise = 0, hh_D_th = 0, hh_D_tr = 0;
+    int hh_flip = 0, hh_window_rows = 0;
     int layout[6] = {0, 0, 0, 0, 0, 0};   // tw, th, tile, stride, ox, oy
     // seconds per stage: 0 read / view / pack / setup (LUT, unblocker), 1 alignment (wall, overlapped with 2),
     // 2 per-frame device passes (wait), 3 merge + denoise + final (bands), 4 DNG + preview + masks

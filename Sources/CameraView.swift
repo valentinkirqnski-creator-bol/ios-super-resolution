@@ -1045,6 +1045,9 @@ struct CameraView: View {
                     Toggle("Tile Grid Offset", isOn: $cam.tuningParams.rcam61_grid_offset)
                     Text("Off by default. Shifts each frame's alignment tile grid by its own offset, so tile borders fall in different places in each frame. Off = the reference behaviour.")
                         .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Handheld MFSR Merge", isOn: $cam.tuningParams.rcam61_hhsr_merge)
+                    Text("Off by default. Only the merge is switched to the Handheld MFSR merge (k_detail 0.17, k_denoise 1.0); RCam 6.1 alignment and robustness stay, its base merge and denoise are skipped.")
+                        .font(.footnote).foregroundColor(.secondary)
                 }
 
                 Section(header: Text("Viewfinder")) {

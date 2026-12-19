@@ -10,6 +10,7 @@ namespace mfm61 {
 // Compiles the MFM kernels (mfm61_metal_src.h) at run time with SB61_FAST (native math, float filtering, no ALU
 // tables); nullptr + why on failure (no Metal, compile error, Apple GPU older than family 4). The exact path is the CPU
 // device (mfm61_cpu.h): it needs double precision in the base merge's blend rule, which Metal has not.
-std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why);
+// hhsr: also compile the Handheld MFSR merge kernels (EngineOptions::hhsr_merge); off = the 6.1 kernels alone.
+std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why, bool hhsr = false);
 
 }  // namespace mfm61

@@ -79,6 +79,10 @@ struct Config {
     // "Tile Grid Offset" (tuning "rcam61_grid_offset", default off = the reference behaviour): each comparison frame's
     // alignment tile grid is shifted by its own entry of the engine's 10-entry offset table, and its flow lookup with it.
     bool  rcam61_grid_offset         = false;
+    // "Handheld MFSR Merge" (tuning "rcam61_hhsr_merge", default off): the merge alone is switched to the Handheld MFSR
+    // merge (fixed k_detail 0.17, k_denoise 1.0); alignment and robustness stay RCam 6.1's, its base merge and denoise
+    // passes are skipped. Off = the RCam 6.1 merge.
+    bool  rcam61_hhsr_merge          = false;
     // Resources/rcam61/mfm61_alu.bin (the exact path's GPU-model tables; set by the bridge, not a setting)
     std::string rcam61_alu_path;
     // "Save Robustness Mask" (tuning "robustness_save_mask", default off): the engine also writes its robustness PNGs

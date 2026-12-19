@@ -2,7 +2,9 @@
 //
 // Kernels: gpu/Mfm61Kernels.metal + its headers, embedded as mfm61_metal_src.h (generated from core/rcam61/mfm/gpu/)
 // and compiled HERE at run time with "#define SB61_FAST 1" prepended (native sqrt / rsqrt / exp2 / division, hardware
-// fp16 conversions, float texture filtering with the reference's 8-bit sub-texel weights) and fast math on.
+// fp16 conversions, float texture filtering with the reference's 8-bit sub-texel weights) and fast math on. The Handheld
+// MFSR merge kernels (gpu/mfm61_hhsr.h) are compiled only for a device made with them (hhsr); otherwise
+// "#define SB61_NO_HHSR 1" leaves the source the 6.1 kernels alone.
 // Buffers: shared storage (unified memory: the CPU writes inputs and reads outputs in place), default hazard tracking.
 // All dispatches go to one serial compute encoder per command buffer, so each dispatch sees the previous one's writes;
 // command buffers of the one queue run in commit order. commit() ends and commits the command buffer; wait() waits for
@@ -47,7 +49,7 @@ std::string ns_text(NSString *s) {
 
 class MetalDevice61 : public MfmDevice61 {
 public:
-    bool init(std::string *why) {
+    bool init(std::string *why, bool hhsr) {
         dev_ = MTLCreateSystemDefaultDevice();
         if (!dev_) { if (why) *why = "no Metal device (MTLCreateSystemDefaultDevice returned nil)"; return false; }
         const std::string gpu = ns_text(dev_.name);
@@ -56,6 +58,7 @@ public:
         if (!queue_) { if (why) *why = "no Metal command queue on " + gpu; return false; }
         NSMutableString *src = [NSMutableString string];
         [src appendString:@"#define SB61_FAST 1\n"];
+        if (!hhsr) [src appendString:@"#define SB61_NO_HHSR 1\n"];
         for (int i = 0; kMfm61MetalSrc[i]; ++i) [src appendString:[NSString stringWithUTF8String:kMfm61MetalSrc[i]]];
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.languageVersion = MTLLanguageVersion2_4;
@@ -88,7 +91,12 @@ public:
         k_[4] = pso(@"sb61_k_merge");
         k_[5] = pso(@"sb61_k_basemerge");
         k_[6] = pso(@"sb61_k_denoise");
-        for (int i = 0; i < 7; ++i)
+        if (hhsr) {
+            k_[7] = pso(@"sb61_k_hh_precision");
+            k_[8] = pso(@"sb61_k_hh_fusion");
+            k_[9] = pso(@"sb61_k_hh_resolve");
+        }
+        for (int i = 0; i < (hhsr ? 10 : 7); ++i)
             if (!k_[i]) {
                 if (why) *why = "6.1 MFM pipeline creation failed on " + gpu + ": " + pso_err;
                 return false;
@@ -170,6 +178,25 @@ public:
         bind(e, {alu, in, accw, tox, toy, out});
         dispatch(e, k_[6], p.VW, p.rows);
     }
+    void hh_precision(const Sb61HhP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 lut, SbBuf61 prec) override {
+        if (!hh_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(k_[7], &p, sizeof p);
+        bind(e, {dn, dn, dnl, lut, prec});   // buffer(1) = the ALU slot, unused by the fast kernels
+        dispatch(e, k_[7], p.gw, p.prows);
+    }
+    void hh_fusion(const Sb61HhP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 prec, SbBuf61 tox,
+                   SbBuf61 toy, SbBuf61 num, SbBuf61 den) override {
+        if (!hh_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(k_[8], &p, sizeof p);
+        bind(e, {alu, dn, dnl, flow, mask, prec, tox, toy, num, den});
+        dispatch(e, k_[8], p.ow, p.rows);
+    }
+    void hh_resolve(const Sb61HhP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) override {
+        if (!hh_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(k_[9], &p, sizeof p);
+        bind(e, {num, num, den, out});   // buffer(1) = the ALU slot, unused
+        dispatch(e, k_[9], p.ow, p.rows);
+    }
     void commit() override {
         if (!cb_) return;
         if (ce_) [ce_ endEncoding];
@@ -183,14 +210,20 @@ public:
         bool ok = true;
         for (id<MTLCommandBuffer> c : inflight_) ok = finish(c, why) && ok;
         inflight_.clear();
-        return ok;
+        return hh_ok(why) && ok;
     }
     bool wait_oldest(std::string *why) override {
         commit();
-        if (inflight_.empty()) return true;
+        if (inflight_.empty()) return hh_ok(why);
         id<MTLCommandBuffer> c = inflight_.front();
         inflight_.erase(inflight_.begin());
-        return finish(c, why);
+        const bool ok = finish(c, why);
+        return hh_ok(why) && ok;
+    }
+    bool hh_ok(std::string *why) {
+        if (hh_err_.empty()) return true;
+        if (why) *why = hh_err_;
+        return false;
     }
     bool finish(id<MTLCommandBuffer> c, std::string *why) {
         [c waitUntilCompleted];
@@ -223,6 +256,12 @@ public:
     }
 
 private:
+    // the Handheld MFSR merge kernels exist only on a device made with them: a dispatch without fails the run
+    bool hh_ready() {
+        if (k_[7] && k_[8] && k_[9]) return true;
+        if (hh_err_.empty()) hh_err_ = "the Handheld MFSR merge kernels were not compiled for this Metal device";
+        return false;
+    }
     id<MTLComputeCommandEncoder> enc(id<MTLComputePipelineState> k, const void *params, size_t n) {
         if (!cb_) cb_ = [queue_ commandBuffer];
         if (!ce_) ce_ = [cb_ computeCommandEncoder];   // serial dispatch type: each dispatch sees the previous ones
@@ -257,14 +296,15 @@ private:
     long dispatches_ = 0, cbs_ = 0;
     double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;
     size_t cur_ = 0, peak_ = 0;
-    id<MTLComputePipelineState> k_[7] = {nil, nil, nil, nil, nil, nil, nil};
+    id<MTLComputePipelineState> k_[10] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    std::string hh_err_;
 };
 
 }  // namespace
 
-std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why) {
+std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why, bool hhsr) {
     std::unique_ptr<MetalDevice61> d(new MetalDevice61());
-    if (!d->init(why)) return nullptr;
+    if (!d->init(why, hhsr)) return nullptr;
     return std::unique_ptr<MfmDevice61>(d.release());
 }
 
