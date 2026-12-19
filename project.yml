@@ -72,6 +72,11 @@ targets:
           - "rcam84/finish/*.cpp"
           - "rcam84/fz84_finish.cpp"
           - "rcam84/mfm/mfm84_libimport.cpp"
+          # External Flow Model (Config::ext_flow_enabled): the user-imported Core ML flow model (never bundled) as the
+          # alignment of every merge path: dense flow + global pre-alignment, Core ML runner, md5-pinned import
+          - "extflow/extflow.cpp"
+          - "extflow/extflow_coreml.mm"
+          - "extflow/extflow_import.cpp"
           - "metal_gpu.mm"
           - "mps_fft.mm"
           - "debug_utils.mm"

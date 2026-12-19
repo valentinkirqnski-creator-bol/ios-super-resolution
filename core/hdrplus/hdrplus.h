@@ -98,5 +98,17 @@ bool process(const std::vector<const uint16_t*>& frames, int w, int h,
              std::vector<uint8_t>& rgb_out,
              bool allow_gpu = true);
 
+// "External Flow Model" (Config::ext_flow_enabled): align_and_merge's temporal + spatial merge with its tile
+// alignment replaced by a per-pixel flow. flows[n] (n >= 1; flows[0] unused): (w / 2) x (h / 2) x 2 floats, the
+// gather flow on the Bayer-plane grid in plane px (reference plane pixel q shows what frame n shows at q + d). Each
+// comparison sample is frame n's same-CFA-site plane read bilinearly at q + d; each tile's temporal weight is the L1
+// over the half-res layer read at the same flow. CPU only (the Metal path has the tile alignment built in).
+void merge_dense(const std::vector<const uint16_t*>& frames, int w, int h,
+                 const std::vector<const float*>& flows, std::vector<uint16_t>& merged_out);
+// merge_dense then finish (the CPU path of process()).
+bool process_dense(const std::vector<const uint16_t*>& frames, int w, int h, const Params& p,
+                   const std::vector<const float*>& flows, std::vector<uint16_t>& merged_out,
+                   std::vector<uint8_t>& rgb_out);
+
 } // namespace hdrplus
 } // namespace hhsr

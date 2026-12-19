@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "../types.h"
+#include "../extflow/extflow.h"
 
 namespace rob63s {
 
@@ -83,6 +84,26 @@ void flow_from_texture(std::shared_ptr<const std::vector<uint16_t>> tex, int tw,
 // flow_scale_offset[4]), in place of align_frame's: the same flow_from_texture. Its grid and flow_scale_offset must be
 // the shot's 6.3 layout (the merge's texel tables). False (+ why) when the files are missing, malformed or differ.
 bool inject_flow(const std::string &dir, int k, const Shot &shot, hhsr::FlowField &out, std::string *why = nullptr);
+// "External Flow Model" (Config::ext_flow_enabled, extflow.h): the imported flow model's per-pixel flow in place of
+// align_frame's, in the same FlowField form so the rejection and the merge take it unchanged -- a "flow texture" of
+// GW x GH texels (one per guide pixel = one per half-resolution Bayer-plane pixel) with flow_scale_offset (1, 1, 0, 0),
+// so the rejection reads guide pixel g's own vector and the merge's texel rule gives output pixel x the plane pixel
+// under it. x / y = the vector in texture units (guide px / GW, GH; IEEE half, round to nearest), z = the local extent
+// (max - min per axis over the pixel and its neighbours 8 guide px away -- the 6.3 texture's spacing -- clamped, then
+// sqrt(ex^2 + ey^2)), w = 0; dx / dy = the model's vector x 2 in raw px, exact (not via the half).
+// ext_flow_base: the shot's base frame as the model's base (once per burst). ext_align_frame: one comparison frame (its
+// exposure normalisation gain as align_frame's). False (+ why) when it cannot run: the pipeline then fails the burst.
+bool ext_flow_base(const hhsr::Image &ref, const Shot &shot, const hhsr::Config &cfg, extflow::DenseFlow &df,
+                   std::string *why = nullptr);
+bool ext_align_frame(const hhsr::Image &comp, const Shot &shot, const hhsr::Config &cfg, extflow::DenseFlow &df,
+                     hhsr::FlowField &out, std::string *why = nullptr, double *ms = nullptr,
+                     extflow::FlowInfo *info = nullptr);
+// The same FlowField with every vector 0 (Save Reference Frame's pass: the reference against its own copy).
+void ext_zero_flow(const Shot &shot, hhsr::FlowField &out);
+// After the frame's rejection ran (frame_weight): the texture's texels are no longer read (the merge reads dx / dy and
+// the texture's size), so they are freed; the size stays.
+void ext_drop_texels(hhsr::FlowField &flow);
+
 // RCam 6.3's flow-texture texel of output pixel x of n (sb_merge_pixel: sb_nearest_index(sb_mad(frag_tc(x, n), s, o), nt))
 int rcam_texel(int x, int n, float s, float o, int nt);
 // The merge's per-frame tail for a RCam 6.3 flow texture (FlowField::rcam_tex; Config::rcam63_align_enabled): the fetch

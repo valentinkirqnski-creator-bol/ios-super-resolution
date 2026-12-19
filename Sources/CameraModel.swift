@@ -285,6 +285,11 @@ struct TuningParams: Equatable, Codable {
     // exactly; they were tuned against real DNG/reference pairs, so changing one
     // here without changing the other silently splits the two.
     var jpeg_match_python14: Bool = false
+    /// External Flow Model (tuning "ext_flow", default off; research): the alignment of whichever merge runs (the burst
+    /// merge, Night mode, Astrophotography, HDR) replaced by one motion vector per Bayer-plane pixel from the compiled
+    /// Core ML flow model the user imports in Settings (md5-checked, core/extflow/extflow_import.h). Nothing of the model
+    /// is part of the app. No fallback: a missing or failing model fails the photo with the reason.
+    var ext_flow: Bool = false
     /// JPG output through the RCam 8.4.167 finishing (as the FuzeFrame MFM replica) instead of this app's finish.
     /// Needs the imported Google Camera 8.4 library; falls back to the app's finish (with a note) when it cannot run.
     var rcam84_finish: Bool = true
@@ -343,6 +348,7 @@ struct TuningParams: Equatable, Codable {
         case hdr_black_percentile, hdr_vibrance
         case hdrplus_gain, hdrplus_compression
         case jpeg_match_python14
+        case ext_flow
         case rcam84_finish = "gcam84_finish", rcam84_lowlight = "gcam84_nightsight"
         case isp_enabled, isp_exposure_ev, isp_local_strength, isp_highlight
         case isp_shadow, isp_black_point, isp_warmth, isp_contrast
@@ -401,6 +407,7 @@ struct TuningParams: Equatable, Codable {
         dng_store_unwhitened = try c.decodeIfPresent(Bool.self, forKey: .dng_store_unwhitened) ?? dng_store_unwhitened
         merge_arch = try c.decodeIfPresent(Int32.self, forKey: .merge_arch) ?? merge_arch
         jpeg_match_python14 = try c.decodeIfPresent(Bool.self, forKey: .jpeg_match_python14) ?? jpeg_match_python14
+        ext_flow = try c.decodeIfPresent(Bool.self, forKey: .ext_flow) ?? ext_flow
         rcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam84_finish) ?? rcam84_finish
         rcam84_lowlight = try c.decodeIfPresent(Bool.self, forKey: .rcam84_lowlight) ?? rcam84_lowlight
         isp_enabled = try c.decodeIfPresent(Bool.self, forKey: .isp_enabled) ?? isp_enabled
@@ -3079,6 +3086,7 @@ final class CameraModel: NSObject, ObservableObject {
             "dng_store_unwhitened": NSNumber(value: tuningParams.dng_store_unwhitened),
             "merge_arch": NSNumber(value: tuningParams.merge_arch),
             "jpeg_match_python14": NSNumber(value: tuningParams.jpeg_match_python14),
+            "ext_flow": NSNumber(value: tuningParams.ext_flow),
             "isp_enabled": NSNumber(value: tuningParams.isp_enabled),
             "isp_exposure_ev": NSNumber(value: tuningParams.isp_exposure_ev),
             "isp_highlight_knee": NSNumber(value: tuningParams.isp_highlight_knee),

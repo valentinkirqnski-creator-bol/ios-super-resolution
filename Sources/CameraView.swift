@@ -16,6 +16,10 @@ struct CameraView: View {
     /// Manual capture controls (burst length, shutter) shown above the
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
+    // Settings > Flow Model > Import Flow Model (External Flow Model)
+    @State private var showFlowImporter = false
+    @State private var flowImportBusy = false
+    @State private var flowImportNote = ""
     @State private var showGallery = false
 
     var body: some View {
@@ -1206,6 +1210,45 @@ struct CameraView: View {
     }
 
 
+    /// Settings > Flow Model: Import Flow Model, its status, the External Flow Model toggle and Remove.
+    @ViewBuilder
+    private var flowModelSection: some View {
+        Section(header: Text("Flow Model")) {
+            Button(flowImportBusy ? "Importing..." : "Import Flow Model") { showFlowImporter = true }
+                .disabled(flowImportBusy)
+                .fileImporter(isPresented: $showFlowImporter, allowedContentTypes: [.folder, .zip, .item],
+                              allowsMultipleSelection: false) { result in
+                    guard case .success(let urls) = result, let url = urls.first else { return }
+                    // the picked item sits outside the sandbox: keep its security scope open until the copy is done
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    flowImportBusy = true
+                    flowImportNote = ""
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let msg = SRBridge.importExternalFlowModel(url.path)
+                        if scoped { url.stopAccessingSecurityScopedResource() }
+                        DispatchQueue.main.async {
+                            flowImportNote = msg
+                            flowImportBusy = false
+                            if msg.hasPrefix("Flow model imported") { cam.tuningParams.ext_flow = true }
+                        }
+                    }
+                }
+            Text(flowImportNote.isEmpty ? SRBridge.externalFlowModelStatus() : flowImportNote)
+                .font(.footnote)
+            Text("Pick the app package (.ipa) or the model itself in Files. The flow model is found inside, checked by md5 (only the exact expected model is accepted) and copied into this app, then External Flow Model is turned on. The picked file can be deleted afterwards.")
+                .font(.footnote).foregroundColor(.secondary)
+            Toggle("External Flow Model", isOn: $cam.tuningParams.ext_flow)
+            Text("Off by default (on after an import). Research option: whichever merge runs (photos, 2x, Night mode, Astrophotography, HDR), its alignment is replaced by one motion vector per Bayer-plane pixel from the imported flow model, after a global homography pre-alignment of each frame. Everything else stays the same: robustness, merge and output. Its md5 is checked again for every photo; if it is missing or changed, or cannot run, the photo fails with the reason and never falls back to the built-in alignment. Needs iOS 16. HDR merges on the CPU while this is on (slower).")
+                .font(.footnote).foregroundColor(.secondary)
+            Button("Remove Imported Flow Model", role: .destructive) {
+                SRBridge.removeExternalFlowModel()
+                cam.tuningParams.ext_flow = false
+                flowImportNote = ""
+            }
+            .disabled(flowImportBusy)
+        }
+    }
+
     private var tuningSettingsView: some View {
         NavigationView {
             Form {
@@ -1296,6 +1339,8 @@ struct CameraView: View {
                     .pickerStyle(.segmented)
                 }
 
+
+                flowModelSection
 
                 Section(header: Text("Robustness Mask")) {
                     Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)

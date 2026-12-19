@@ -66,6 +66,15 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)rcam84LibraryStatus;
 /// Why the last requested RCam 8.4 finishing did not run (empty when it ran or was not requested).
 + (NSString *)rcam84LastFinishNote;
+/// External Flow Model (research option): whether the flow model is imported
++ (NSString *)externalFlowModelStatus;
+/// Import Flow Model: finds the flow model in what the user picked (its .mlmodelc folder, a folder containing it, or a
+/// .zip / .ipa archive containing it), accepts it only if every file matches its expected md5, copies it into the app
+/// (Application Support/extflow) and loads it once with Core ML. Returns "Flow model imported, md5 OK." or
+/// "Import failed: <why>". Slow (archive): call it off the main thread.
++ (NSString *)importExternalFlowModel:(NSString *)path;
+/// Removes the imported flow model
++ (void)removeExternalFlowModel;
 
 + (BOOL)exportJPEGFromLinearDNG:(NSString *)dngPath
                          toPath:(NSString *)jpgPath;

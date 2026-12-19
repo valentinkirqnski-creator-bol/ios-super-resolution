@@ -24,6 +24,7 @@
 #include "burst_consensus.h"
 #include "cref.h"
 #include "rob63s/rob63s.h"
+#include "extflow/extflow.h"
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
 #include "rawlens_pipeline.h"
 #endif
@@ -1400,6 +1401,10 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     // in place of the aligner's output (rob63s::inject_flow)
     if (work.rob63s_mask_uv && std::getenv("ROB63S_INJECT_DIR")) work.rcam63_align_enabled = true;
 #endif
+    // "External Flow Model" (Config::ext_flow_enabled, core/extflow): the imported model's per-pixel flow replaces the
+    // comparison frames' alignment on this path, through the 6.3 aligner's slot (rob63s::ext_align_frame), so the path
+    // is the same one with everything that reads this app's tile flow pinned off (below)
+    if (work.ext_flow_enabled && work.rob63s_mask_uv && work.bayer_mode) work.rcam63_align_enabled = true;
     if (!work.rob63s_mask_uv || !work.bayer_mode) work.rcam63_align_enabled = false;
     if (work.rcam63_align_enabled) {
         work.align_grid_offset_enabled = false;
@@ -1472,6 +1477,29 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     } prof_on_exit{&prof_written, &work, t_burst, frame_count};
 
     auto report = [&](const std::string& s, float f) { if (progress) progress(s, f); };
+    // External Flow Model: the model is loaded before anything else runs, and every reason it cannot be used fails the
+    // burst (no other aligner stands in). Save Reference Frame's pass (the reference against its own copy) takes the
+    // exact zero flow and does not run the model.
+    std::shared_ptr<extflow::TileRunner> xrun;
+    const bool ext_zero = work.ext_flow_enabled && work.internal_reference_pass;
+    if (work.ext_flow_enabled) {
+        std::string w;
+        if (!work.rcam63_align_enabled)
+            w = "External Flow Model: this burst's merge path cannot take a per-pixel flow (it needs Bayer RAW frames "
+                "and the RCam robustness)";
+        else if (!ext_zero) {
+            if (work.ext_flow_path.empty())
+                w = work.ext_flow_error.empty() ? std::string("External Flow Model: no flow model imported")
+                                                : work.ext_flow_error;
+            else if (!(xrun = extflow::make_runner(work.ext_flow_path, &w)))
+                w = "External Flow Model: the flow model cannot be loaded: " + (w.empty() ? std::string("unknown reason") : w);
+        }
+        if (!w.empty()) {
+            std::fprintf(stderr, "[extflow] %s\n", w.c_str());
+            report("Error: " + w, 1.f);
+            return Image();
+        }
+    }
     const bool debug = debug_dumps_enabled();
     std::ostringstream debug_summary;
     if (debug) debug_summary << "cpp_debug_summary\n";
@@ -1875,6 +1903,16 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         report("Error: RCam MFM Robustness (RCam 6.3) cannot run: " + (why.empty() ? std::string("unknown reason") : why), 1.f);
         return Image();
     }
+    // External Flow Model: the reference is the model's base frame (once per burst)
+    std::shared_ptr<extflow::DenseFlow> xflow;
+    if (xrun) {
+        xflow = std::make_shared<extflow::DenseFlow>(xrun, work.ext_flow_prealign);
+        std::string w;
+        if (!ref_stats.rob63s || !rob63s::ext_flow_base(ref, *ref_stats.rob63s, work, *xflow, &w)) {
+            report("Error: External Flow Model: " + (w.empty() ? std::string("no base frame") : w), 1.f);
+            return Image();
+        }
+    }
     prof_add_cpu("ref:robustness+kernels", prof_now_ms() - t_ref_analyze);
     prof_mark_memory("ref:analyzed");
     if (debug) append_cov_summary(debug_summary, "cov_ref", ref_covs);
@@ -2077,6 +2115,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
         FlowField flow;
         std::string why;
         double ms = 0.0;
+        extflow::FlowInfo xinfo;   // External Flow Model: what the model run did
     };
     std::shared_ptr<PreAlign63> pre63_next, pre63_cur;
     // pref_k / pref_fut are declared above: the first comparison decode is
@@ -2215,11 +2254,20 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                 pa->k = nk;
             }
             pre63_next = pa;
-            pref_fut = std::async(std::launch::async, [&, nk, pa, njit]() {
+            // (xf, shot: the External Flow Model's and the shot's state by value, so a burst that fails while this runs --
+            // the function returns before the future, declared earlier, is waited for -- cannot free them under the thread)
+            pref_fut = std::async(std::launch::async, [&, nk, pa, njit, xf = xflow, shot = ref_stats.rob63s]() {
                 worker_qos();
                 Image im = loader(nk, work, false, ref_h, ref_w);
                 if (pa && im.h > 0 && im.dn && im.dn->size() == (size_t)im.h * (size_t)im.w) {
-                    pa->ok = rob63s::align_frame(im, *ref_stats.rob63s, work, pa->flow, &pa->why, &pa->ms, njit);
+                    if (xf)   // External Flow Model in the aligner's place
+                        pa->ok = rob63s::ext_align_frame(im, *shot, work, *xf, pa->flow, &pa->why,
+                                                         &pa->ms, &pa->xinfo);
+                    else if (ext_zero) {
+                        rob63s::ext_zero_flow(*shot, pa->flow);
+                        pa->ok = true;
+                    } else
+                        pa->ok = rob63s::align_frame(im, *shot, work, pa->flow, &pa->why, &pa->ms, njit);
                     pa->done = true;
                 }
                 return im;
@@ -2414,10 +2462,12 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             std::string awhy;
             double a_ms = 0.0;
             bool a_ok = false;
+            const bool ext = xflow || ext_zero;   // External Flow Model in the aligner's place
+            extflow::FlowInfo xinfo;
 #if !defined(__APPLE__)
             // PC verification only (environment variable ROB63S_INJECT_DIR): the 6.3 engine's own exported flow texture
             // for this frame in place of the aligner's output, through the same flow_from_texture
-            if (const char* idir = std::getenv("ROB63S_INJECT_DIR"))
+            if (const char* idir = ext ? nullptr : std::getenv("ROB63S_INJECT_DIR"))
                 a_ok = rob63s::inject_flow(idir, k, *ref_stats.rob63s, flow, &awhy);
             else
 #endif
@@ -2447,19 +2497,35 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
                     flow = std::move(pre63_cur->flow);
                     awhy = pre63_cur->why;
                     a_ms = pre63_cur->ms;
+                    xinfo = pre63_cur->xinfo;
                     prof_add_cpu("comp:align63(prefetched)", 1.0);
+                } else if (xflow) {
+                    a_ok = rob63s::ext_align_frame(*asrc, *ref_stats.rob63s, work, *xflow, flow, &awhy, &a_ms, &xinfo);
+                } else if (ext_zero) {
+                    rob63s::ext_zero_flow(*ref_stats.rob63s, flow);
+                    a_ok = true;
                 } else {
                     a_ok = rob63s::align_frame(*asrc, *ref_stats.rob63s, work, flow, &awhy, &a_ms, jitter_index);
                 }
                 pre63_cur.reset();
             }
             if (!a_ok) {
-                report("Error: RCam 6.3 Alignment failed on frame " + std::to_string(k + 1) + ": " +
-                           (awhy.empty() ? std::string("unknown reason") : awhy), 1.f);
+                report(std::string(ext ? "Error: External Flow Model failed on frame " : "Error: RCam 6.3 Alignment failed on frame ") +
+                           std::to_string(k + 1) + ": " + (awhy.empty() ? std::string("unknown reason") : awhy), 1.f);
                 if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
                 return Image();
             }
             prof_add_cpu("comp:align63", a_ms);
+            if (ext) {
+                prof_add_cpu("comp:extflow-model", xinfo.ms_model);
+                prof_add_cpu("comp:extflow-prealign", xinfo.ms_prealign);
+                std::fprintf(stderr, "[extflow] frame %d: %s %.1f ms (model %.1f ms, %d tiles; pre-align %.1f ms, %s; "
+                             "H %.6g %.6g %.6g / %.6g %.6g %.6g / %.6g %.6g)\n",
+                             k + 1, ext_zero ? "zero flow" : "flow model", a_ms, xinfo.ms_model, xinfo.tiles,
+                             xinfo.ms_prealign, xinfo.prealigned ? "warped" : "none", (double)xinfo.H[0],
+                             (double)xinfo.H[1], (double)xinfo.H[2], (double)xinfo.H[3], (double)xinfo.H[4],
+                             (double)xinfo.H[5], (double)xinfo.H[6], (double)xinfo.H[7]);
+            } else
             std::fprintf(stderr, "[rob63s] frame %d: RCam 6.3 alignment %.1f ms (flow texture %dx%d, fso.zw %.9g %.9g)\n",
                          k + 1, a_ms, flow.rcam_tw, flow.rcam_th, (double)flow.rcam_fso[2], (double)flow.rcam_fso[3]);
         } else if (ao_x != 0 || ao_y != 0) {
@@ -2757,6 +2823,8 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
             if (cache_streamed_comp_raw) fs::remove_all(cache, ec);
             return Image();
         }
+        // External Flow Model: the rejection has read the per-pixel texture; the merge reads only dx / dy (rob63s.h)
+        if (work.ext_flow_enabled) rob63s::ext_drop_texels(flow);
         // Consensus refiner (Config::cref_enabled): refine the finished host mask from
         // this frame's warped grey vs the reference and the leave-one-out consensus.
         // It can RAISE the mask, so the row activity is recomputed afterwards (the merge

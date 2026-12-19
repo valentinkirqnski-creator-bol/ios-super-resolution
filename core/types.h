@@ -1950,6 +1950,19 @@ struct Config {
     // The 6.3 aligner's tile size (tuning key "rcam63_align_tile"; NOT RCam): 0 = RCam 6.3's SNR rule
     // (mfm_align_tile_size), else forced 16 / 32 / 64. The app sets 64 for Night mode and Astrophotography.
     int   rcam63_align_tile          = 0;
+    // "External Flow Model" (tuning key "ext_flow", default off; research option): the alignment of every merge path is
+    // replaced by one flow vector per half-resolution Bayer-plane pixel from the compiled Core ML flow model the user
+    // imports in Settings (core/extflow: md5-checked import, Core ML tile runner, global homography pre-alignment). The
+    // burst merge (pipeline_paths.cpp, rob63s::ext_align_frame: 1x / 2x, banded and streamed) takes it in place of RCam
+    // 6.3's aligner, and the RCam robustness and the merge both read it per pixel; HDR mode (hdrplus::merge_dense) takes
+    // it in place of its tile alignment. Nothing of the model is part of the app. ext_flow_path: the imported model
+    // folder (SRBridge.mm, md5-checked again for every photo); empty = none or it fails the check, and the burst then
+    // fails with ext_flow_error. Never falls back to another aligner. ext_flow_prealign (not a user setting; PC tests):
+    // the global homography pre-alignment before the network (extflow.h DenseFlow).
+    bool  ext_flow_enabled           = false;
+    std::string ext_flow_path;
+    std::string ext_flow_error;
+    bool  ext_flow_prealign          = true;
     // Resources/rcam63/mfm63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
     std::string rcam_rob63_alu_path;
     // The burst's lowest ISO (RCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's

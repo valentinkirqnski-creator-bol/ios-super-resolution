@@ -929,6 +929,137 @@ bool inject_flow(const std::string &dir, int k, const Shot &shot, FlowField &out
     return true;
 }
 
+// ---------------------------------------------------------------- External Flow Model (Config::ext_flow_enabled)
+namespace {
+
+extflow::Mosaic ext_mosaic(const Shot &s, const Config &cfg, const uint16_t *px, float gain) {
+    extflow::Mosaic m;
+    m.px = px;
+    m.W = s.W;
+    m.H = s.H;
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) m.cfa[i][j] = std::max(0, std::min(2, (int)cfg.cfa.p[i][j]));
+    for (int i = 0; i < 4; ++i) m.black[i] = s.black_site[i];
+    m.white = (float)s.white;
+    m.gain = gain;
+    return m;
+}
+
+// the FlowField of a dense plane flow (dxdy: GW x GH x 2 plane px; nullptr = all 0)
+void ext_flow_field(const Shot &s, const std::vector<float> *dxdy, FlowField &out) {
+    const int GW = s.GW, GH = s.GH;
+    const size_t np = (size_t)GW * GH;
+    FlowField F(GH, GW);
+    // the per-tile match flags are not measured here (every reader treats an empty list as all clear): not held per pixel
+    std::vector<uint32_t>().swap(F.aperture_limited);
+    std::vector<uint32_t>().swap(F.match_ambiguous);
+    auto tex = std::make_shared<std::vector<uint16_t>>(np * 4, (uint16_t)0);
+    if (dxdy) {
+        const float *d = dxdy->data();
+        hhsr::parallel_rows(GH, 0, [&](int y) {
+            for (int x = 0; x < GW; ++x) {
+                const size_t i = (size_t)y * GW + x;
+                F.flow[i * 2 + 0] = 2.0f * d[i * 2 + 0];   // plane px -> raw px (exact)
+                F.flow[i * 2 + 1] = 2.0f * d[i * 2 + 1];
+            }
+        });
+        // texture units, and their extent over the pixel's 8-px neighbours (separable: per row, then per column)
+        const float scx = 1.0f / (float)GW, scy = 1.0f / (float)GH;
+        std::vector<float> ux(np), uy(np), rx0(np), rx1(np), ry0(np), ry1(np);
+        hhsr::parallel_rows(GH, 0, [&](int y) {
+            for (int x = 0; x < GW; ++x) {
+                const size_t i = (size_t)y * GW + x;
+                ux[i] = d[i * 2 + 0] * scx;
+                uy[i] = d[i * 2 + 1] * scy;
+            }
+        });
+        const int R = 8;
+        hhsr::parallel_rows(GH, 0, [&](int y) {
+            const size_t row = (size_t)y * GW;
+            for (int x = 0; x < GW; ++x) {
+                const size_t a = row + (size_t)std::max(0, x - R), b = row + x, c = row + (size_t)std::min(GW - 1, x + R);
+                rx0[b] = std::min(ux[a], std::min(ux[b], ux[c]));
+                rx1[b] = std::max(ux[a], std::max(ux[b], ux[c]));
+                ry0[b] = std::min(uy[a], std::min(uy[b], uy[c]));
+                ry1[b] = std::max(uy[a], std::max(uy[b], uy[c]));
+            }
+        });
+        uint16_t *t = tex->data();
+        hhsr::parallel_rows(GH, 0, [&](int y) {
+            const size_t ra = (size_t)std::max(0, y - R) * GW, rb = (size_t)y * GW, rc = (size_t)std::min(GH - 1, y + R) * GW;
+            for (int x = 0; x < GW; ++x) {
+                const float lox = std::min(rx0[ra + x], std::min(rx0[rb + x], rx0[rc + x]));
+                const float hix = std::max(rx1[ra + x], std::max(rx1[rb + x], rx1[rc + x]));
+                const float loy = std::min(ry0[ra + x], std::min(ry0[rb + x], ry0[rc + x]));
+                const float hiy = std::max(ry1[ra + x], std::max(ry1[rb + x], ry1[rc + x]));
+                const float ex = hix - lox, ey = hiy - loy;
+                const float z = std::sqrt(std::fma(ex, ex, ey * ey));
+                uint16_t *o = &t[(rb + x) * 4];
+                o[0] = extflow::float_to_half(ux[rb + x]);
+                o[1] = extflow::float_to_half(uy[rb + x]);
+                o[2] = extflow::float_to_half(z);
+                o[3] = 0;
+            }
+        });
+    }
+    F.rcam_tex = std::move(tex);
+    F.rcam_tw = GW;
+    F.rcam_th = GH;
+    F.rcam_fso[0] = 1.0f;
+    F.rcam_fso[1] = 1.0f;
+    F.rcam_fso[2] = 0.0f;
+    F.rcam_fso[3] = 0.0f;
+    out = std::move(F);
+}
+
+}  // namespace
+
+bool ext_flow_base(const Image &ref, const Shot &s, const Config &cfg, extflow::DenseFlow &df, std::string *why) {
+    auto fail = [&](const std::string &w) {
+        if (why) *why = w;
+        return false;
+    };
+    if (ref.w != s.W || ref.h != s.H) return fail("reference size differs from the shot");
+    std::vector<uint16_t> px;
+    if (!sensor_values(ref, cfg, px) || px.size() != (size_t)s.W * s.H) return fail("no reference pixels");
+    return df.set_base(ext_mosaic(s, cfg, px.data(), 1.0f), why);
+}
+
+bool ext_align_frame(const Image &comp, const Shot &s, const Config &cfg, extflow::DenseFlow &df, FlowField &out,
+                     std::string *why, double *ms, extflow::FlowInfo *info) {
+    auto fail = [&](const std::string &w) {
+        if (why) *why = w;
+        std::fprintf(stderr, "[extflow] %s\n", w.c_str());
+        return false;
+    };
+    const auto t0 = std::chrono::steady_clock::now();
+    if (comp.w != s.W || comp.h != s.H) return fail("frame size differs from the reference");
+    if (df.plane_w() != s.GW || df.plane_h() != s.GH) return fail("the flow model's base frame is not this shot's");
+    const size_t n = (size_t)s.W * s.H;
+    std::vector<uint16_t> rec;
+    const uint16_t *px = nullptr;
+    if (comp.dn && comp.dn->size() == n) px = comp.dn->data();
+    else {
+        if (!sensor_values(comp, cfg, rec) || rec.size() != n) return fail("no sensor values for the frame");
+        px = rec.data();
+    }
+    float x0 = 1.0f, xk = 1.0f;
+    exposure_pair(s, comp, x0, xk);
+    std::vector<float> dxdy;
+    std::string w;
+    if (!df.flow(ext_mosaic(s, cfg, px, align_gain(x0, xk)), dxdy, &w, info)) return fail(w);
+    if (dxdy.size() != (size_t)s.GW * s.GH * 2) return fail("flow size");
+    ext_flow_field(s, &dxdy, out);
+    if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+void ext_zero_flow(const Shot &s, FlowField &out) { ext_flow_field(s, nullptr, out); }
+
+void ext_drop_texels(FlowField &flow) {
+    if (flow.rcam_tex && !flow.rcam_tex->empty()) flow.rcam_tex = std::make_shared<const std::vector<uint16_t>>();
+}
+
 bool texel_tail(const FlowField &flow, int gw, int gh, std::vector<float> &out) {
     out.clear();
     if (!flow.rcam_tex || flow.rcam_tw <= 0 || flow.rcam_th <= 0) return false;

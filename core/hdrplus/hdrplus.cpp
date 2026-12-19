@@ -335,6 +335,123 @@ void align_and_merge(const std::vector<const uint16_t*>& frames, int w, int h,
     });
 }
 
+// ---- External Flow Model (merge_dense) ----------------------------------------
+namespace {
+// bilinear read of a float position (x, y) in a w x h plane given by get(ix, iy), edge pixels repeated
+template <class G>
+inline double bilin(G get, int w, int h, double x, double y) {
+    x = std::min((double)(w - 1), std::max(0.0, x));
+    y = std::min((double)(h - 1), std::max(0.0, y));
+    const int x0 = (int)x, y0 = (int)y;
+    const int x1 = std::min(w - 1, x0 + 1), y1 = std::min(h - 1, y0 + 1);
+    const double fx = x - x0, fy = y - y0;
+    const double t = get(x0, y0) + (get(x1, y0) - (double)get(x0, y0)) * fx;
+    const double b = get(x0, y1) + (get(x1, y1) - (double)get(x0, y1)) * fx;
+    return t + (b - t) * fy;
+}
+} // namespace
+
+void merge_dense(const std::vector<const uint16_t*>& frames, int w, int h,
+                 const std::vector<const float*>& flows, std::vector<uint16_t>& merged_out) {
+    const int N = (int)frames.size();
+    merged_out.assign((size_t)w * h, 0);
+    if (N == 0) return;
+    std::vector<U16Plane> raw(N);
+    for (int n = 0; n < N; ++n) {
+        raw[n] = U16Plane(w, h);
+        std::memcpy(raw[n].d.data(), frames[n], (size_t)w * h * sizeof(uint16_t));
+    }
+    if (N == 1) { merged_out = raw[0].d; return; }
+    const int num_tx = w / T_SIZE_2 - 1;
+    const int num_ty = h / T_SIZE_2 - 1;
+    if (num_tx <= 0 || num_ty <= 0 || (int)flows.size() < N) { merged_out = raw[0].d; return; }
+    const int PW = w / 2, PH = h / 2;   // the flows' plane grid (= the half-res layer box_down2 makes)
+
+    double cosw[32];
+    for (int v = 0; v < 32; ++v) cosw[v] = 0.5 - 0.5 * std::cos(2.0 * 3.141592 * (v + 0.5) / 32.0);
+    const int TX0 = -1, TY0 = -1;
+    const int TNX = num_tx - TX0 + 1;
+    const int TNY = num_ty - TY0 + 1;
+    auto tIdx = [&](int tx, int ty) { return (size_t)(ty - TY0) * TNX + (tx - TX0); };
+    std::vector<float> total_w((size_t)TNX * TNY, 1.0f);
+    std::vector<std::vector<float>> comp_w(N);
+    const U16Plane lref = box_down2(raw[0]);
+
+    // Pass 1: per comparison frame, the per-tile temporal weight (merge.cpp:46-71), its L1 over the half-res layer
+    // read at the frame's own per-pixel flow (bilinear) instead of one tile offset
+    parallel_for(1, N, [&](int n) {
+        const U16Plane lay = box_down2(raw[n]);
+        const float* F = flows[n];
+        const int dwL = lref.w, dhL = lref.h;
+        auto lget = [&](int x, int y) { return (double)lay.d[(size_t)y * dwL + x]; };
+        comp_w[n].assign((size_t)TNX * TNY, 0.0f);
+        for (int ty = TY0; ty <= num_ty; ++ty)
+            for (int tx = TX0; tx <= num_tx; ++tx) {
+                double sumL1 = 0.0;
+                for (int ry = 0; ry < 16; ++ry) {
+                    const int ly = mir(idx_layer(ty, ry), dhL);
+                    for (int rx = 0; rx < 16; ++rx) {
+                        const int lx = mir(idx_layer(tx, rx), dwL);
+                        const int qx = std::min(PW - 1, lx), qy = std::min(PH - 1, ly);
+                        const float* d = &F[((size_t)qy * PW + qx) * 2];
+                        const double rv = lref.d[(size_t)ly * dwL + lx];
+                        const double av = bilin(lget, dwL, dhL, lx + (double)d[0], ly + (double)d[1]);
+                        sumL1 += std::abs(rv - av);
+                    }
+                }
+                const int dist = (int)(sumL1 / 256.0);
+                const double norm_dist = std::max(1.0, dist / 8.0 - 10.0 / 8.0);
+                comp_w[n][tIdx(tx, ty)] = (norm_dist > (300.0 - 10.0)) ? 0.0f : (float)(1.0 / norm_dist);
+            }
+    });
+    for (int n = 1; n < N; ++n)
+        for (size_t t = 0; t < total_w.size(); ++t) total_w[t] += comp_w[n][t];
+
+    // Pass 2: the spatial merge as align_and_merge's; each comparison sample is the frame's same-CFA-site plane read
+    // bilinearly at the plane pixel's position + its flow
+    parallel_for(0, h, [&](int y) {
+        for (int x = 0; x < w; ++x) {
+            int tx0 = fdiv(x, 16) - 1, tx1 = fdiv(x, 16);
+            int ty0 = fdiv(y, 16) - 1, ty1 = fdiv(y, 16);
+            int ix0 = fmod_(x, 16) + 16, ix1 = fmod_(x, 16);
+            int iy0 = fmod_(y, 16) + 16, iy1 = fmod_(y, 16);
+            struct TT { int tx, ty, ix, iy; } tts[4] = {
+                {tx0, ty0, ix0, iy0}, {tx1, ty0, ix1, iy0},
+                {tx0, ty1, ix0, iy1}, {tx1, ty1, ix1, iy1}};
+            double out = 0.0;
+            for (const TT& t : tts) {
+                double wgt = cosw[t.ix] * cosw[t.iy];
+                if (wgt == 0.0) continue;
+                float tot = total_w[tIdx(t.tx, t.ty)];
+                int rxi = idx_im(t.tx, t.ix), ryi = idx_im(t.ty, t.iy);
+                double tv = (double)raw[0].mget(rxi, ryi) / tot;
+                // the reference pixel this sample is (mirror_interior keeps the CFA site), its plane pixel and site
+                const int mx = mir(rxi, w), my = mir(ryi, h);
+                const int sx = mx & 1, sy = my & 1;
+                const int qx = std::min(PW - 1, mx >> 1), qy = std::min(PH - 1, my >> 1);
+                for (int n = 1; n < N; ++n) {
+                    const float* d = &flows[n][((size_t)qy * PW + qx) * 2];
+                    const U16Plane& R = raw[n];
+                    auto pget = [&](int px, int py) { return (double)R.d[(size_t)(2 * py + sy) * w + (2 * px + sx)]; };
+                    const double av = bilin(pget, PW, PH, qx + (double)d[0], qy + (double)d[1]);
+                    tv += (double)comp_w[n][tIdx(t.tx, t.ty)] * av / tot;
+                }
+                out += wgt * tv;
+            }
+            merged_out[(size_t)y * w + x] = u16c(out);
+        }
+    });
+}
+
+bool process_dense(const std::vector<const uint16_t*>& frames, int w, int h, const Params& p,
+                   const std::vector<const float*>& flows, std::vector<uint16_t>& merged_out,
+                   std::vector<uint8_t>& rgb_out) {
+    if (frames.empty() || w <= 0 || h <= 0 || flows.size() < frames.size()) return false;
+    merge_dense(frames, w, h, flows, merged_out);
+    finish(merged_out.data(), w, h, p, rgb_out);
+    return true;
+}
+
 // ============================ finish ========================================
 namespace {
 

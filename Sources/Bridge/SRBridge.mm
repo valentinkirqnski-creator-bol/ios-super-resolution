@@ -25,6 +25,38 @@
 #include "core/rcam84/mfm/mfm84_libimport.h"
 #include "core/rob63s/rob63s.h"
 #include "core/night/night_plan.h"
+#include "core/extflow/extflow.h"
+#include "core/extflow/extflow_import.h"
+
+// External Flow Model (Config::ext_flow_enabled): Application Support/extflow holds the model imported in Settings
+// (Import Flow Model; excluded from backup). Never bundled.
+static NSString *SRExtFlowDir(void) {
+    NSURL *base = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *dir = [base URLByAppendingPathComponent:@"extflow" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    [dir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    return dir.path;
+}
+
+// The model to use: the one imported in Settings (Application Support/extflow). verify: md5-check every file again (each
+// photo; ~20 MB). nil + *why when there is none or it does not verify.
+static NSString *SRFindExternalFlowModel(NSString **why, BOOL verify) {
+    const std::string mine = extflow::find_flow_model(SRExtFlowDir().UTF8String);
+    if (mine.empty()) {
+        if (why) *why = @"External Flow Model: no flow model imported (Settings > Flow Model > Import Flow Model)";
+        return nil;
+    }
+    std::string w;
+    if (verify && !extflow::verify_flow_model(mine, &w)) {
+        if (why) *why = [@"External Flow Model: the imported model fails its md5 check, import it again: "
+                            stringByAppendingString:[NSString stringWithUTF8String:w.c_str()]];
+        return nil;
+    }
+    return [NSString stringWithUTF8String:mine.c_str()];
+}
+
+// Why the last HDR merge failed ("" after a success), for the app's error message
+static std::string g_hdrplus_error;
 
 using namespace hhsr;
 
@@ -735,6 +767,19 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_align_tile"]) {
         const int t = tuning[@"gcam63_align_tile"].intValue;
         cfg.rcam63_align_tile = (t == 16 || t == 32 || t == 64) ? t : 0;
+    }
+    // External Flow Model: the flow model imported in Settings replaces the alignment of whichever merge runs;
+    // md5-checked again for this photo. Missing / failing = the photo fails with the reason (no other aligner).
+    if (tuning[@"ext_flow"]) {
+        cfg.ext_flow_enabled = tuning[@"ext_flow"].boolValue;
+        cfg.ext_flow_path.clear();
+        cfg.ext_flow_error.clear();
+        if (cfg.ext_flow_enabled) {
+            NSString *err = nil;
+            NSString *path = SRFindExternalFlowModel(&err, YES);
+            if (path) cfg.ext_flow_path = path.UTF8String;
+            else cfg.ext_flow_error = err ? err.UTF8String : "External Flow Model: no flow model imported";
+        }
     }
     if (tuning[@"gcam_unblocker_scale"]) cfg.rcam_unblocker_scale = tuning[@"gcam_unblocker_scale"].floatValue;
     if (tuning[@"gcam_unblocker_offset"]) cfg.rcam_unblocker_offset = tuning[@"gcam_unblocker_offset"].floatValue;
@@ -1581,7 +1626,48 @@ static Image FinishHdrPlusMerge(const std::vector<const uint16_t*>& ptrs,
 
     std::vector<uint16_t> merged;
     std::vector<uint8_t> finished;
-    if (!hhsr::hdrplus::process(ptrs, OW, OH, p, merged, finished)) return Image();
+    g_hdrplus_error.clear();
+    if (cfg.ext_flow_enabled) {
+        // External Flow Model: the imported model's per-pixel flow of every frame against frames[0] replaces HDR+'s tile
+        // alignment (hdrplus::merge_dense, CPU; the Metal HDR+ path has its tile alignment built in, so it is not used).
+        // No fallback: any failure fails the photo with the reason.
+        auto fail = [&](const std::string &w) {
+            g_hdrplus_error = "Error: " + w;
+            NSLog(@"[extflow] HDR: %s", w.c_str());
+            return Image();
+        };
+        if (cfg.ext_flow_path.empty())
+            return fail(cfg.ext_flow_error.empty() ? std::string("External Flow Model: no flow model imported")
+                                                   : cfg.ext_flow_error);
+        if ((OW & 1) || (OH & 1)) return fail("External Flow Model: odd frame size");
+        std::string w;
+        std::shared_ptr<extflow::TileRunner> run = extflow::make_runner(cfg.ext_flow_path, &w);
+        if (!run) return fail("External Flow Model: the flow model cannot be loaded: " + w);
+        extflow::DenseFlow df(run, cfg.ext_flow_prealign);
+        auto mosaic = [&](const uint16_t *px) {
+            extflow::Mosaic m;
+            m.px = px; m.W = OW; m.H = OH;
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j) m.cfa[i][j] = std::max(0, std::min(2, (int)cfg.cfa.p[i][j]));
+            for (int i = 0; i < 4; ++i) m.black[i] = black4[i];
+            m.white = (float)cfg.white_level;
+            return m;
+        };
+        if (!df.set_base(mosaic(ptrs[0]), &w)) return fail("External Flow Model: " + w);
+        std::vector<std::vector<float>> fl(ptrs.size());
+        std::vector<const float *> fp(ptrs.size(), nullptr);
+        for (size_t n = 1; n < ptrs.size(); ++n) {
+            extflow::FlowInfo fi;
+            if (!df.flow(mosaic(ptrs[n]), fl[n], &w, &fi))
+                return fail("External Flow Model failed on frame " + std::to_string(n + 1) + ": " + w);
+            fp[n] = fl[n].data();
+            NSLog(@"[extflow] HDR frame %d: model %.1f ms (%d tiles), pre-align %.1f ms (%s)", (int)n + 1, fi.ms_model,
+                  fi.tiles, fi.ms_prealign, fi.prealigned ? "warped" : "none");
+        }
+        if (!hhsr::hdrplus::process_dense(ptrs, OW, OH, p, fp, merged, finished)) return fail("External Flow Model: HDR merge failed");
+    } else if (!hhsr::hdrplus::process(ptrs, OW, OH, p, merged, finished)) {
+        return Image();
+    }
 
     // Write the merged Bayer DNG (native scale, original CFA).
     uint8_t cfa4[4] = { cfg.cfa.p[0][0], cfg.cfa.p[0][1], cfg.cfa.p[1][0], cfg.cfa.p[1][1] };
@@ -1844,6 +1930,33 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
 
 @implementation SRBridge
 
++ (NSString *)externalFlowModelStatus {
+    NSString *err = nil;
+    NSString *path = SRFindExternalFlowModel(&err, NO);
+    return path ? @"Flow model imported (md5 verified)." : @"No flow model imported.";
+}
+
++ (NSString *)importExternalFlowModel:(NSString *)path {
+    std::string name, why;
+    NSString *dir = SRExtFlowDir();
+    extflow::release_runners();
+    if (!extflow::import_flow_model(path.UTF8String, dir.UTF8String, &name, &why))
+        return [@"Import failed: " stringByAppendingString:[NSString stringWithUTF8String:why.c_str()]];
+    // load it once with Core ML: the shapes must fit too (a model that does not is removed again)
+    const std::string full = std::string(dir.UTF8String) + "/" + name;
+    std::string e;
+    if (!extflow::make_coreml_runner(full, &e)) {
+        extflow::remove_flow_models(dir.UTF8String);
+        return [@"Import failed: " stringByAppendingString:[NSString stringWithUTF8String:e.c_str()]];
+    }
+    return @"Flow model imported, md5 OK.";
+}
+
++ (void)removeExternalFlowModel {
+    extflow::release_runners();
+    extflow::remove_flow_models(SRExtFlowDir().UTF8String);
+}
+
 + (NSString *)importRcam84LibraryFromPath:(NSString *)path {
     NSString *dst = Rcam84LibraryPath(YES);
     if (!dst || path.length == 0) return @"Library: not installed";
@@ -1920,8 +2033,12 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
         cfg.scale = 1.f;
         if (progress) progress(@"HDR+ merge", 0.2f);
         Image hp;
+        g_hdrplus_error.clear();
         @autoreleasepool { hp = RunHdrPlusFromDNGPaths(vpaths, cfg, std::string(outPath.UTF8String)); }
-        if (hp.w <= 0) return NO;
+        if (hp.w <= 0) {
+            if (progress && !g_hdrplus_error.empty()) progress([NSString stringWithUTF8String:g_hdrplus_error.c_str()], 1.0f);
+            return NO;
+        }
         g_capture_meta_path = outPath.UTF8String;
         if (progress) progress(@"HDR+ done", 1.0f);
         if (previewOut) *previewOut = UIImageFromPreview(hp);
@@ -2008,8 +2125,12 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
         cfg.scale = 1.f;
         if (progress) progress(@"HDR+ merge", 0.2f);
         Image hp;
+        g_hdrplus_error.clear();
         @autoreleasepool { hp = RunHdrPlusFromRawFrames(frames, cfg, std::string(outPath.UTF8String)); }
-        if (hp.w <= 0) return NO;
+        if (hp.w <= 0) {
+            if (progress && !g_hdrplus_error.empty()) progress([NSString stringWithUTF8String:g_hdrplus_error.c_str()], 1.0f);
+            return NO;
+        }
         g_capture_meta_path = outPath.UTF8String;
         if (progress) progress(@"HDR+ done", 1.0f);
         if (previewOut) *previewOut = UIImageFromPreview(hp);

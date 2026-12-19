@@ -283,6 +283,7 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
     if (has("gcam63_rob_exact")) cfg.rcam63_rob_exact = bv("gcam63_rob_exact");
     if (has("gcam63_rob_cpu")) cfg.rcam63_rob_cpu = bv("gcam63_rob_cpu");
     if (has("gcam63_align")) cfg.rcam63_align_enabled = bv("gcam63_align");
+    if (has("ext_flow")) cfg.ext_flow_enabled = bv("ext_flow");
     if (has("rawlens_mfsr")) cfg.rawlens_mfsr_enabled = bv("rawlens_mfsr");
     if (has("gcam_unblocker_scale")) cfg.rcam_unblocker_scale = fv("gcam_unblocker_scale");
     if (has("gcam_unblocker_offset")) cfg.rcam_unblocker_offset = fv("gcam_unblocker_offset");
