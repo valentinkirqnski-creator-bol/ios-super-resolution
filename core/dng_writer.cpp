@@ -407,7 +407,7 @@ static std::vector<uint8_t> build_dng_prefix(int W, int H,
     ifd.longv(256, (uint32_t)W);
     ifd.longv(257, (uint32_t)H);
     ifd.shorts(258, {16, 16, 16});
-    // 7 = lossless JPEG (SOF3), 8 = Adobe Deflate (ZIP), 1 = uncompressed.
+    // 7 = lossless JPEG (SOF3), 8 = Deflate (ZIP), 1 = uncompressed.
     // All three decode to the same uint16 samples.
     ifd.shortv(259, codec == Config::DNG_CODEC_LJPEG    ? 7 :
                     codec == Config::DNG_CODEC_DEFLATE  ? 8 : 1);

@@ -36,133 +36,30 @@ targets:
       # App (Swift) + Objective-C++ bridge.
       - path: Sources
       - path: Resources
-      # Portable pipeline (vendored copy of the desktop/Android core).
+      # Portable core: the burst entry points (pipeline_paths.cpp -> RCam 6.1 MFM), raw loading (LibRaw), DNG
+      # reading / writing and the JPG finish (finish_hdr.cpp: the JPG export and the DNG's Photos preview).
       - path: core
         includes:
-          - "grey_pyramid.cpp"
-          - "align.cpp"
-          - "robustness.cpp"
-          - "kernels.cpp"
-          - "merge.cpp"
-          - "hdrplus/hdrplus.cpp"
-          - "hdrplus/hdrplus_metal.mm"
-          - "pipeline.cpp"
           - "pipeline_paths.cpp"
-          - "structure_map.cpp"
-          - "frame_gate.cpp"
-          - "blur_gate.cpp"
-          - "cref.cpp"
-          - "ref_demosaic.cpp"
-          - "hfnn.cpp"
-          - "mann.cpp"
-          - "fb_confidence.cpp"
-          - "burst_consensus.cpp"
-          - "feat_metric.cpp"
-          - "global_homography.cpp"
-          - "flow_consensus.cpp"
-          - "isa_prealign.cpp"
           - "raw_io.cpp"
           - "dng_writer.cpp"
           - "ljpeg.cpp"
-          - "snr_tuning.cpp"
-          - "preset_lut.cpp"
-          - "render_isp.cpp"
           - "finish_hdr.cpp"
-          # RCam 8.4.167 finishing for JPG output (core/rcam84: the FuzeFrame MFM replica's finishing)
-          - "rcam84/finish/*.cpp"
-          - "rcam84/fz84_finish.cpp"
-          - "metal_gpu.mm"
-          - "mps_fft.mm"
-          - "debug_utils.mm"
-          - "prof.mm"
-          - "neural_flow.mm"
-          - "robustness_nn.mm"
-          - "HHSRKernels.metal"
-          # RawLens MFSR Merge glue (Config::rawlens_mfsr_enabled, never set in this app): core/rawlens is not vendored
-          # here, so it builds as the stub that reports "MFSR engine not built"; pipeline_paths.cpp links to it.
-          - "rawlens_pipeline.cpp"
-      # The burst algorithm (commit 81860f1, FuzeFrame fuzeframe-c78-rcam-options): RCam MFM Robustness (core/rob63s =
-      # RCam 6.3.017 MFM's exact robustness passes, native fast Metal kernels), RCam 6.3's unblocker, RCam 6.3 Alignment
-      # (exact) with RCam 8.4's per-frame grid offsets. Settings fixed in SRBridge.mm MfmProfile().
-      # core/rcam63/mfm = the RCam 6.3 MFM engine's own files: gpu/sb_passes.h over the GPU model gpu/sb_gpu_model.h +
-      # Resources/rcam63/mfm63_alu.bin (deflate-compressed; only the exact path reads it), cpu/unblocker, cpu/noise_unb,
-      # cpu/preproc; RCam's scalars compiled in (mfm63_consts.h). The Metal kernels are NOT a target source:
-      # mfm63_metal.mm compiles mfm63_metal_src.h at run time. Strict FP (no contraction) so the CPU code rounds
-      # like the reference.
-      - path: core/rob63s
+      # RCam 6.1 MFM (core/rcam61/rcam61_pipeline.h): the app's only merge engine. Every capture (normal photos, night
+      # mode, astrophotography; 12 / 48 MP; all CFAs; DNG imports) goes through it. The Metal kernels
+      # (mfm/gpu/*.metal) are NOT target sources: the Metal device (mfm/*.mm) compiles them at run time from a
+      # generated header. The exact path reads Resources/rcam61/mfm61_alu.bin (bundled with Resources above). Strict
+      # FP: the exact path needs IEEE float without contraction of a*b+c.
+      - path: core/rcam61
         includes:
-          - "rob63s.cpp"
+          - "rcam61_pipeline.cpp"
+          - "mfm/*.cpp"
+          - "mfm/*.mm"
+          - "mfm/cpu/*.cpp"
+        excludes:
+          - "mfm/gpu/**"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      - path: core/rcam63/mfm
-        includes:
-          - "cpu/unblocker.cpp"
-          - "cpu/noise_unb.cpp"
-          - "cpu/preproc.cpp"
-          - "mfm63_metal.mm"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # Newer Robustness (8.4) (Config::rob84s_enabled, Settings toggle, default on): core/rob84s = RCam 8.4.167 MFM's
-      # robustness passes on the 6.3 path's flow texture; core/rcam84/mfm = the 8.4 replica's files (gpu/sb84_passes.h over
-      # gpu/sb84_gpu_model.h + Resources/rcam84/mfm84_alu.bin, cpu/unblocker84). Fast kernels (SB84_FAST, fast math, no
-      # tables) by default; the exact GPU model with Config::rcam63_rob_exact. The Metal kernels are NOT a target source:
-      # mfm84_metal.mm compiles mfm84_metal_src.h at run time. rob84s_fastcpu.cpp is the PC's CPU twin (not built). Strict FP.
-      - path: core/rob84s
-        includes:
-          - "rob84s.cpp"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # CNN Robustness (Config::rob_cnn_enabled, Settings toggle, default off): the learned network's weight in place of
-      # the 6.3 / 8.4 mask. rob_cnn.cpp builds its inputs on the CPU; rob_cnn_metal.mm runs the network (rob_cnn_net.inc,
-      # the text the PC compiles as C++) compiled at run time. The weights are compiled in (rob_cnn_weights.h).
-      - path: core/rob_cnn
-        includes:
-          - "rob_cnn.cpp"
-          - "rob_cnn_metal.mm"
-      # core/rcam84/mfm: the 8.4 replica's device files Newer Robustness (8.4) runs on (core/rob84s above): the unblocker
-      # and the Metal device (mfm84_metal.mm compiles mfm84_metal_src.h at run time). Strict FP.
-      - path: core/rcam84/mfm
-        includes:
-          - "cpu/unblocker84.cpp"
-          - "mfm84_metal.mm"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # RCam 9.8 MFSR (Config::mfsr98_enabled, Settings toggle, default off): the whole burst through the RCam 9.8 MFM
-      # engine (core/rcam98/mfm: own code, every tuning number embedded in cpu/tuning98.h, no library), the per-pixel
-      # passes on Metal through mfm98_metal.mm (compiles mfm98_metal_src.h at run time: the fast kernels by default, the
-      # exact GPU model with Config::mfsr98_exact; gpu/Mfm98Kernels.metal is its source, NOT a target file), and its app
-      # glue core/rcam98/mfsr98_pipeline.cpp. Strict FP: the exact path needs no contraction.
-      - path: core/rcam98/mfm
-        includes:
-          - "cpu/unblocker98.cpp"
-          - "cpu/align98.cpp"
-          - "cpu/mopt98.cpp"
-          - "cpu/png98.cpp"
-          - "cpu/rawio.cpp"
-          - "cpu/resolve98.cpp"
-          - "cpu/select98.cpp"
-          - "cpu/shot98.cpp"
-          - "mfm98_engine.cpp"
-          - "mfm98_io.cpp"
-          - "mfm98_metal.mm"
-          # External Flow Model (research option): per-pixel flow from a Core ML model the user copies into Documents
-          - "extflow98.cpp"
-          - "extflow98_coreml.mm"
-          - "extflow98_import.cpp"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      - path: core/rcam98
-        includes:
-          - "mfsr98_pipeline.cpp"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner. Bit-exactness needs IEEE float, no contraction of
-      # a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).
-      - path: core/rcam63/align
-        includes:
-          - "rcam63_align.cpp"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # RCam 8.4 Alignment (exact) (Config::rcam84_align_enabled, default on): RCam 8.4.167's aligner in place of 6.3's
-      # (the 8.4 replica's, bit-exact: flow textures 0 differing texels). Same strict FP as above; CPU, as RCam.
-      - path: core/rcam84/align
-        includes:
-          - "rcam84_align.cpp"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # Night mode's shot planner (RCam's Low Light planner algorithm, our code and written-down tuning).
+      # Night mode's shot planner (the lowlight planner algorithm, our code and written-down tuning).
       # Strict FP so it rounds like the reference it was checked against.
       - path: core/night
         includes:
@@ -217,5 +114,4 @@ targets:
       - sdk: libz.tbd
       - sdk: CoreImage.framework
       - sdk: ImageIO.framework
-      - sdk: CoreML.framework
       - sdk: StoreKit.framework

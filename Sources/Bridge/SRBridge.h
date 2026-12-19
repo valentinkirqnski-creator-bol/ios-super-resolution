@@ -4,12 +4,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-// Thin Objective-C facade over the portable C++ Handheld MFSR core.
+// Thin Objective-C facade over the portable C++ core. Every burst is merged by the app's one engine, RCam 6.1 MFM
+// (core/rcam61/rcam61_pipeline.h), into a linear DNG.
 @interface SRBridge : NSObject
 
-// Decodes the given DNG burst paths from disk (first == reference), runs the
-// low-memory pipeline and writes a 2x (e.g. 48 MP) DNG to `outPath`.
-// `progress` is invoked on an arbitrary thread with (stageName, 0..1).
+// The most frames the merge engine merges (the first ones of a burst); captures need not take more.
++ (NSInteger)maxMergeFrames;
+
+// Merges the given DNG burst (capture order; the first = the base frame) and writes the linear DNG to `outPath`
+// (scale >= 1.5: the 2x grid; cropZoom > 1: the centred digital-zoom crop). `progress` is invoked on an arbitrary
+// thread with (stageName, 0..1); a failure ends with the stage "RCam 6.1 MFM failed: <why>".
 // On success, optionally returns a small sRGB preview UIImage (not the full DNG).
 + (BOOL)processDNGs:(NSArray<NSString *> *)paths
              toPath:(NSString *)outPath
@@ -19,9 +23,9 @@ NS_ASSUME_NONNULL_BEGIN
            progress:(nullable void (^)(NSString *stage, float fraction))progress
         previewImage:(UIImage * _Nullable * _Nullable)previewOut;
 
-// Same pipeline/output as processDNGs, but frames are already captured RAW Bayer
-// buffers. Each frame dictionary contains: data or path, width, height,
-// bytesPerRow, cfa ([R,G,G,B] color indices), and metadata.
+// Same engine and output as processDNGs, but frames are already captured RAW Bayer buffers (normal photos, night
+// mode, astrophotography). Each frame dictionary contains: data or path, width, height, bytesPerRow, cfa
+// ([R,G,G,B] color indices), and metadata.
 + (BOOL)processRawFrames:(NSArray<NSDictionary<NSString *, id> *> *)frames
                   toPath:(NSString *)outPath
                    scale:(float)scale
@@ -37,83 +41,24 @@ NS_ASSUME_NONNULL_BEGIN
                                             settings:(AVCapturePhotoSettings *)settings
                                             delegate:(id<AVCapturePhotoCaptureDelegate>)delegate;
 
-// Night mode: how many frames to take and at which exposure time / ISO (RCam's Low Light planner,
+// Night mode: how many frames to take and at which exposure time / ISO (the lowlight shot planner,
 // core/night/night_plan.h). Input keys: exposure_s, iso, target_offset_ev (the camera's auto exposure),
 // min_exposure_s, max_exposure_s, min_iso, max_iso, focal_px (a 4032-wide frame), gyro_rad_s (< 0 = unknown).
 // Returns frames (NSNumber int), exposure_s, iso, tet_ms, clamped (BOOL), note (NSString); nil + *why on failure.
 + (nullable NSDictionary<NSString *, id> *)planNightShot:(NSDictionary<NSString *, NSNumber *> *)input
                                                      why:(NSString * _Nullable * _Nullable)why;
 
-// Astrophotography: the processRawFrames algorithm, merging while the capture runs. `provider(index)` is called on
-// worker threads, in increasing index order (frame 0 first, on the calling thread); it blocks until that frame
-// dictionary exists and returns nil once the capture has ended without it (those frames are skipped). Runs until
-// every planned index has been asked for, so return nil promptly once the capture is over.
-+ (BOOL)processRawFrameStream:(NSInteger)plannedFrames
-                     provider:(NSDictionary<NSString *, id> * _Nullable (^)(NSInteger index))provider
-                       toPath:(NSString *)outPath
-                        scale:(float)scale
-                     cropZoom:(float)cropZoom
-                 tuningParams:(NSDictionary<NSString *, NSNumber *> *)tuning
-                     progress:(nullable void (^)(NSString *stage, float fraction))progress
-                 previewImage:(UIImage * _Nullable * _Nullable)previewOut;
-
-/// Decode our LinearRaw Deflate DNG and write a calibrated sRGB JPEG.
-/// Uses the same renderer as the embedded DNG preview. No CI sharpen or NR.
-/// RCam 8.4 finishing for JPEG output: when the tuning has "rcam84_finish_jpeg" = YES, processDNGs / processRawFrames
-/// also write <outPath without .dng>.rcam84.jpg (the RCam 8.4.167 finishing reproduction, as the FuzeFrame MFM
-/// replica; "rcam84_lowlight" = Low Light finishing). RCam's library is imported by the user (never bundled).
-/// RCam 9.8 MFSR: the reference's own k_detail / k_denoise of the last run (empty before any run)
-+ (NSArray<NSNumber *> *)mfsr98LastKernelValues;
-/// External Flow Model (research option): whether the flow model is imported
-+ (NSString *)externalFlowModelStatus;
-/// Import Flow Model: finds the flow model in what the user picked (its .mlmodelc folder, a folder containing it, or a
-/// .zip / .ipa archive containing it), accepts it only if every file matches its expected md5, copies it into the app
-/// (Application Support/extflow) and loads it once with Core ML. Returns "Flow model imported, md5 OK." or
-/// "Import failed: <why>". Slow (archive): call it off the main thread.
-+ (NSString *)importExternalFlowModel:(NSString *)path;
-/// Removes the imported flow model
-+ (void)removeExternalFlowModel;
-/// Why the last requested RCam 8.4 finishing did not run (empty when it ran or was not requested).
-+ (NSString *)rcam84LastFinishNote;
-
-+ (BOOL)exportJPEGFromLinearDNG:(NSString *)dngPath
-                         toPath:(NSString *)jpgPath;
-
-/// HDR finish (core/finish_hdr): decode the LinearRaw DNG in its own camera
-/// space and write a tone-mapped sRGB JPEG -- shadows lifted, highlights
-/// compressed, sensor-clipped highlights rendered neutral rather than pink, and
-/// no sharpening of any kind. Independent of exportJPEGFromLinearDNG, which
-/// keeps the older calibrated look. The JPEG is tagged with the DNG's own
-/// orientation.
+/// JPG finish (core/finish_hdr): decode the LinearRaw DNG in its own camera space and write a tone-mapped sRGB JPEG
+/// -- shadows lifted, highlights compressed, sensor-clipped highlights rendered neutral rather than pink, and no
+/// sharpening of any kind. The JPEG is tagged with the DNG's own orientation.
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
                             toPath:(NSString *)jpgPath;
 
-/// Render the LinearRaw DNG (same look as export JPEG), encode a JPEG preview
-/// (longest side ≤ maxSide), and embed it as a DNG SubIFD so Photos can thumbnail
-/// a DNG-only asset. Lightroom still reads the LinearRaw IFD0.
-// Build the MPSGraph FFT plan for this sensor size ahead of the shutter.
-// MPSGraph compiles on first use (~1100ms at 12MP) and that would otherwise land
-// on the reference frame of the first burst. Safe to call repeatedly.
-+ (void)prewarmFFTWidth:(NSInteger)width height:(NSInteger)height;
-
-/// Create the Metal device, library and every compute pipeline state ahead of
-/// the first capture. Idempotent; safe from any thread.
-+ (void)prewarmGPU;
-
-// Renders the tone-mapped (ISP) preview and embeds it as the DNG's JPEG SubIFD
-// so Apple Photos can thumbnail. Returns the rendered preview as a UIImage (nil
-// on failure) so the app can show the EXACT same tone-mapped image in-app that
-// Photos and the exported JPEG use -- the three then always match.
-+ (UIImage *)embedJPEGPreviewInDNG:(NSString *)dngPath
+// Renders the same JPG finish (downscaled, longest side <= maxSide) and embeds it as the DNG's JPEG SubIFD so Apple
+// Photos can thumbnail a DNG-only asset; raw editors still read the LinearRaw IFD0. Returns the rendered preview as a
+// UIImage (nil on failure) so the app shows the EXACT same image in-app that Photos and the exported JPEG use.
++ (nullable UIImage *)embedJPEGPreviewInDNG:(NSString *)dngPath
                            maxSide:(NSInteger)maxSide;
-
-// Gyro-seeded global pre-alignment (IMU sensor fusion). Set the per-frame
-// image-plane rigid seed before the next processDNGs/processRawFrames call; it is
-// consumed by that call and then cleared. The array is 4 floats per burst frame
-// -- {dx, dy, rot_radians, valid(0|1)} -- indexed by the absolute frame index, in
-// reference-grey pixels. Pass nil or an empty array to clear. Only used when
-// tuningParams["gyro_prealign_enabled"] is true; see Config::gyro_seed.
-+ (void)setGyroSeed:(nullable NSArray<NSNumber *> *)seed;
 
 @end
 

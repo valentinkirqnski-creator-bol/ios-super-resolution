@@ -1,0 +1,56 @@
+// mfm61_device.h - the device behind the RCam 6.1 MFM engine (mfm61_engine.cpp): host-visible buffers and the seven
+// kernels of gpu/Mfm61Kernels.metal. Implementations:
+//   * CpuDevice61 (mfm61_cpu.h): the per-pixel functions of gpu/mfm61_passes.h as plain C++ over threads -- the EXACT
+//     path (bit-identical to the reference; needs the ALU blob);
+//   * MetalDevice61 (mfm61_metal.mm): the same kernel source compiled at run time with SB61_FAST (native math and
+//     filtering) -- the FAST path of the phone;
+//   * the PC mirror of the Metal path (scratchpad shim): the .metal source compiled as C++ with SB61_FAST.
+// The engine's dispatch order is the reference's pass order; within a pass every output texel is independent, so the
+// result does not depend on the device's thread scheduling.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+#include "gpu/mfm61_passes.h"
+
+namespace mfm61 {
+
+struct SbBuf61 {
+    void *handle = nullptr;   // device object (id<MTLBuffer> bridged, or the host allocation)
+    void *cpu = nullptr;      // host-visible contents
+    size_t bytes = 0;
+    explicit operator bool() const { return cpu != nullptr; }
+};
+
+class MfmDevice61 {
+public:
+    virtual ~MfmDevice61() {}
+    virtual const char *name() const = 0;
+    // host-visible buffer (zero-filled); an empty SbBuf61 when out of memory
+    virtual SbBuf61 alloc(size_t bytes) = 0;
+    virtual void release(SbBuf61 &b) = 0;
+    // kernels, enqueued in order; buffers written by one kernel are visible to the kernels after it
+    virtual void guide(const Sb61GuideP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 lut, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 guide,
+                       SbBuf61 cov) = 0;
+    virtual void reject(const Sb61RejectP &p, SbBuf61 alu, SbBuf61 bg, SbBuf61 ag, SbBuf61 flow, SbBuf61 unb, SbBuf61 lut,
+                        SbBuf61 tcx, SbBuf61 tcy, SbBuf61 rej) = 0;
+    virtual void dilate(const Sb61DilateP &p, SbBuf61 alu, SbBuf61 rej, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 dil) = 0;
+    virtual void accum(const Sb61AccumP &p, SbBuf61 alu, SbBuf61 dil, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 accw) = 0;
+    virtual void merge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov, SbBuf61 dil, SbBuf61 flow, SbBuf61 tox,
+                       SbBuf61 toy, SbBuf61 acc) = 0;
+    virtual void basemerge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov0, SbBuf61 accw, SbBuf61 tox, SbBuf61 toy,
+                           SbBuf61 acc, SbBuf61 pl) = 0;
+    virtual void denoise(const Sb61DenoiseP &p, SbBuf61 alu, SbBuf61 in, SbBuf61 accw, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) = 0;
+    // submit the enqueued work (non-blocking) / wait for all submitted work; false if the GPU reported an error
+    virtual void commit() = 0;
+    virtual bool wait(std::string *why) = 0;
+    // wait for the OLDEST submitted command buffer only (double-buffered bands); synchronous devices: wait()
+    virtual bool wait_oldest(std::string *why) { return wait(why); }
+    // one-line description for the diagnostics; "" = nothing
+    virtual std::string info() { return std::string(); }
+    virtual size_t allocated_bytes() const { return 0; }
+    virtual size_t peak_bytes() const { return 0; }
+};
+
+}  // namespace mfm61

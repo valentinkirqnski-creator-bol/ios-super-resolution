@@ -45,7 +45,7 @@ bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb,
                            int& W, int& H);
 
 // Embed a complete JPEG bitstream as DNG SubIFD preview (NewSubfileType=1,
-// Compression=7). Keeps IFD0 LinearRaw for Lightroom; Photos/ImageIO use the
+// Compression=7). Keeps IFD0 LinearRaw for raw editors; Photos/ImageIO use the
 // preview for thumbnail / display when they cannot decode Deflate LinearRaw.
 bool embed_dng_jpeg_preview(const std::string& path,
                             const uint8_t* jpeg, size_t jpeg_len,
@@ -165,8 +165,8 @@ public:
     // differ only in whether the layout is described by StripOffsets/RowsPerStrip
     // /StripByteCounts or by TileWidth/TileLength/TileOffsets/TileByteCounts --
     // the tiled one renders in Photos, the striped one goes black. Every
-    // Compression=7 DNG in the wild that Apple reads (ProRAW, Adobe DNG
-    // Converter) is tiled; ours was the only striped one.
+    // Compression=7 DNG in the wild that Apple reads (ProRAW, the reference DNG
+    // converter) is tiled; ours was the only striped one.
     //
     // A strip of full width IS a tile of full width, so this costs nothing in
     // size or encode time. TIFF requires both tile dimensions to be multiples of

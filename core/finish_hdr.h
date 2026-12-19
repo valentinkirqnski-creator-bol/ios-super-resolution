@@ -192,7 +192,7 @@ bool finish_hdr_from_dng(const std::string& dng_path, const FinishHdrParams& p,
 
 // Render an already-demosaiced, camera-native linear RGB buffer through the same
 // path as finish_hdr_from_dng, for callers that hold the pixels in memory (e.g.
-// the HDR+ merge) rather than in a LinearRaw DNG. `rgb` is interleaved RGB16,
+// an in-memory merge) rather than in a LinearRaw DNG. `rgb` is interleaved RGB16,
 // black-subtracted and white-normalized to [0,65535], PRE white balance; `info`
 // supplies the WB / colour matrix the renderer applies (build it the way
 // load_linear_dng_rgb16_info would for the equivalent DNG). Returns interleaved

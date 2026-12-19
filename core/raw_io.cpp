@@ -20,8 +20,7 @@
 
 namespace hhsr {
 
-// RCam robustness (core/rob63s): the DNG tags RCam 6.3 MFM takes from a frame, as the 6.3 engine's reader
-// (core/rcam63/mfm/cpu/rawio.cpp) reads them: EXIF ExposureTime (0x829A, RATIONAL) as num / den in double, EXIF
+// The DNG tags the merge engine takes from a frame, read exactly: EXIF ExposureTime (0x829A, RATIONAL) as num / den in double, EXIF
 // ISOSpeedRatings (0x8827, SHORT) and AsShotNeutral (0xC628, 3 RATIONALs) as num / den. LibRaw keeps only floats.
 // Walks IFD0, its SubIFDs (330), the EXIF IFD (34665) and the IFD chain, IFD0 first; II and MM.
 struct DngRcamTags {
@@ -519,11 +518,10 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
     });
     cfg.raw_prewhitened = true;
 
-    // RCam robustness (core/rob63s = RCam 6.3 MFM's robustness passes) reads the frame's own sensor values: kept
-    // beside the normalised plane (same geometry, cropped with it below)
+    // The merge engine (RCam 6.1 MFM) reads the frame's own sensor values: kept beside the normalised plane (same
+    // geometry, cropped with it below)
     std::vector<uint16_t> dn;
-    // (and RCam 9.8 MFSR, core/rcam98/mfsr98_pipeline.h)
-    const bool keep_dn = (cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.mfsr98_enabled;
+    const bool keep_dn = true;
     int dn_w = img.w;
     if (keep_dn) {
         dn.resize((size_t)img.h * img.w);
@@ -590,9 +588,9 @@ Image load_raw_frame(const std::string& path, Config& cfg, bool is_reference,
     // exposure metadata for brightness matching within a burst (0 = unknown)
     const double shutter = raw->imgdata.other.shutter, iso = raw->imgdata.other.iso_speed;
     if (shutter > 0.0 && iso > 0.0) img.exposure = (f32)(shutter * iso);
-    // RCam robustness (core/rob63s): exposure time and ISO as RCam 6.3's reader takes them (EXIF rational / SHORT), and
-    // the reference's AsShotNeutral rationals (RCam's white-balance gains are f32(1 / neutral))
-    if ((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.mfsr98_enabled) {
+    // The merge engine: exposure time and ISO as the DNG stores them (EXIF rational / SHORT), and the reference's
+    // AsShotNeutral rationals (white-balance gains = 1 / neutral)
+    {
         DngRcamTags t;
         read_dng_rcam_tags(path, t);
         img.shutter_s = t.has_exp ? t.exp_s : shutter;

@@ -89,7 +89,7 @@ jobs:
       # ---------------------------------------------------------
       # Metal toolchain: since Xcode 26 the Metal compiler is a separate
       # component that a runner image may not include; without it every
-      # CompileMetalFile step (core/HHSRKernels.metal) fails.
+      # CompileMetalFile step (any .metal target source) fails.
       # ---------------------------------------------------------
       - name: Install Metal toolchain
         run: |

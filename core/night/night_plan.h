@@ -6,7 +6,7 @@
 // motion), the TET factorisation (longest exposure first, log-interpolated between the schedule's waypoints), the
 // frame count (11 frames, at least 6) and the fit of the frames into the maximum capture time (6 s).
 //
-// The planner's tuning values are written down in night_plan.cpp (Pixel 3 "blueline" tuning; no library is read at
+// The planner's tuning values are written down in night_plan.cpp (one fixed device tuning; no library is read at
 // run time). What is NOT RCam's: the metering. RCam meters with its own AE / AWB on a viewfinder frame; here the
 // total exposure the camera's auto exposure wants (exposure x ISO, corrected by its exposure target offset) is the
 // planner's TET, and the scene motion comes from the gyro.
@@ -51,7 +51,7 @@ struct PlanInput {
     float short_tet = 0, long_tet = 0;   // total exposure time (ms x gain, gain 1 = the sensor's lowest ISO)
     float md94 = 0, md98 = 0;            // frame-rate snapping inputs (0 = off)
     float md_exposure_ms = 0;            // the metering frame's exposure time
-    float night_factor = -1;             // no viewfinder HDR+ night factor
+    float night_factor = -1;             // no viewfinder night factor
     float motion_speed = -1;             // px / ms at the 64 x 48 motion resolution; < 0 = unknown
     int ux_mode = 4;
     bool motion_ef_enabled = true, tripod = false;

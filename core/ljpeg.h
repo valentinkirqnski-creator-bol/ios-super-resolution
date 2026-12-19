@@ -1,7 +1,7 @@
 #pragma once
 //
 // Lossless JPEG (ITU-T T.81 Annex H, SOF3) -- the entropy coder DNG selects
-// with Compression=7, and the one Adobe's own "Compressed (lossless)" DNGs use.
+// with Compression=7, and the one "Compressed (lossless)" DNGs from DNG converters use.
 //
 // Despite the name it shares nothing with the lossy JPEG in the preview SubIFD:
 // no DCT, no 8x8 blocks, no quantization table, no quality setting. Each sample

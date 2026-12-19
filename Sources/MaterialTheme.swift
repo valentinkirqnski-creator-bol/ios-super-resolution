@@ -7,7 +7,7 @@ import UIKit
 // dark-scheme tonal palette with MD3 color roles, shape, and components.
 enum MD3 {
     // Color roles (dark scheme).
-    static let primary          = Color(red: 0.66, green: 0.78, blue: 1.00) // indigo-ish
+    static let primary          = Color(red: 0.66, green: 0.78, blue: 1.00) // blue-violet
     static let onPrimary        = Color(red: 0.06, green: 0.12, blue: 0.28)
     static let primaryContainer = Color(red: 0.18, green: 0.26, blue: 0.45)
     static let onPrimaryContainer = Color(red: 0.84, green: 0.89, blue: 1.00)
