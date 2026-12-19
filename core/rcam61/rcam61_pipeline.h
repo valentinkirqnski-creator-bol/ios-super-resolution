@@ -11,12 +11,10 @@
 //   <dng_path>                    linear DNG (LinearRaw, 3 x 16 bit): the merged camera RGB. DNG input: the base DNG's
 //                                 own camera / colour tags; captured frames: Make / Model / Orientation / ColorMatrix1 /
 //                                 AsShotNeutral from the capture.
-//   <stem>_robustness_fraction_of_frames_merged.png, <stem>_robustness_frame<k>_rejection_weight.png,
-//   <stem>_robustness_frame<k>_dilated_weight.png
-//                                 with Config::robustness_save_mask (8-bit grey PNGs at the guide size = half the merged
-//                                 raw size): the accumulated weights as the fraction of the other frames merged (white =
-//                                 every frame merged), and per comparison frame k (1 .. N-1) its rejection weight and its
-//                                 dilated (merged) weight.
+//   <stem>_robustness_fraction_of_frames_merged.png
+//                                 with Config::robustness_save_mask (one 8-bit grey PNG at the guide size = half the
+//                                 merged raw size): the accumulated weights as the fraction of the other frames merged
+//                                 (white = every frame merged, black = reference only).
 //   <stem>_reference.dng          with Config::rcam61_save_reference: the base frame alone through the same engine and
 //                                 settings (no other frame merged). A stale file from an earlier run is removed first.
 // Config::rcam61_enabled off: the output itself is the base frame alone through the engine (as the reference DNG).

@@ -101,7 +101,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     std::printf("%s", r.diag.c_str());
     if (cfg.robustness_save_mask && cfg.rcam61_enabled && progress)
         progress(r.frames < 2 ? std::string("Robustness mask: only one frame was merged")
-                              : "Wrote robustness masks (" + std::to_string(r.mask_files.size()) + " files)",
+                              : "Wrote robustness mask (" + std::to_string(r.mask_files.size()) + " file)",
                  0.96f);
     char line[400];
     using ER = mfm61::EngineResult;

@@ -398,12 +398,6 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             const uint8_t *r = (const uint8_t *)b_rej[(size_t)k].cpu, *d = (const uint8_t *)b_dil[(size_t)k].cpu;
             emit("rej", k, r);
             emit("dil", k, d);
-            if (opt.mask_prefix.empty()) continue;
-            for (size_t i = 0; i < gpx; ++i) m[i] = (uint8_t)(255 - r[i]);
-            std::string f = opt.mask_prefix + "_frame" + std::to_string(k) + "_rejection_weight.png";
-            if (write_png_gray8(f, m.data(), GW, GH)) res.mask_files.push_back(f);
-            f = opt.mask_prefix + "_frame" + std::to_string(k) + "_dilated_weight.png";
-            if (write_png_gray8(f, d, GW, GH)) res.mask_files.push_back(f);
         }
         const uint8_t *a = (const uint8_t *)b_accw.cpu;
         emit("accw", 0, a);

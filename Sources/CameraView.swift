@@ -1037,7 +1037,7 @@ struct CameraView: View {
                     Text("Off by default. On = the bit-exact CPU path, slower. Off = the fast GPU kernels.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
-                    Text("Off by default. Also saves the merge's robustness images to Photos next to the photo: the fraction of frames merged at each pixel, and each frame's rejection and dilated weights (white = merged, black = rejected).")
+                    Text("Off by default. Also saves the merge's robustness images to Photos next to the photo: the accumulated mask, i.e. the fraction of the other frames merged at each pixel (white = all merged, black = reference only).")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Save Reference Frame", isOn: $cam.tuningParams.rcam61_save_reference)
                     Text("Off by default. Also saves the reference frame on its own, at the same output size, to Photos (DNG or JPG, like the photo). Comparing it with the photo shows what the other frames added.")

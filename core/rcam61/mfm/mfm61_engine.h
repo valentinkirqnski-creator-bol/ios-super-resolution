@@ -38,8 +38,8 @@ struct EngineOptions {
     std::string dng_path;          // empty: no DNG
     std::vector<DngTag> dng_tags;  // IFD0 camera / colour tags; empty + files given: those of the base DNG
     std::string software = "RCam 6.1 MFM";
-    std::string mask_prefix;       // non-empty: <prefix>_fraction_of_frames_merged.png, <prefix>_frame<k>_rejection_weight.png,
-                                   //   <prefix>_frame<k>_dilated_weight.png (8-bit grey, guide size)
+    std::string mask_prefix;       // non-empty: <prefix>_fraction_of_frames_merged.png only -- the accumulated weight of all
+                                   //   comparison frames as a fraction of N - 1 (8-bit grey, guide size)
     int preview_max_side = 1024;
     std::function<void(const std::string &, float)> progress;
     // test taps: the final pass's rows (white-balanced u16 RGB, black 1024 / white 16383, viewport rows y0 ..), per-frame
