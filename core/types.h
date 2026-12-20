@@ -87,6 +87,9 @@ struct Config {
     // (rejection, the 6.1 merge, the Wronski merge) takes the alignment tile whose centre is nearest the pixel; the
     // reference lookup drifts up to 4 alignment pixels toward the frame edges.
     bool  rcam61_centred_lookup      = false;
+    // "Robustness Off" (tuning "rcam61_robustness_off", default off): no rejection; every comparison frame is merged
+    // with weight 1 wherever it covers the output (both merges), as if its rejection mask were empty.
+    bool  rcam61_robustness_off      = false;
     // "Wronski Merge" (tuning "rcam61_hhsr_merge", default off): the merge alone is switched to the Wronski kernel merge
     // (fixed k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1); alignment and robustness stay RCam 6.1's, its base
     // merge and denoise passes are skipped. Off = the RCam 6.1 merge.

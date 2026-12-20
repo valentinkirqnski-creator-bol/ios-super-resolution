@@ -476,8 +476,17 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             dev.guide(guide_params61(s, k, 0), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_lut);
         else
             dev.guide(guide_params61(s, k, 1), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_cov[(size_t)k]);
-        dev.reject(reject_params61(s, gx, gy, uw, uh), b_alu, b_g0, ga, b_flow[(size_t)k], b_unb, b_lut, b_tcx, b_tcy, rej);
-        dev.dilate(dilate_params61(s), b_alu, rej, b_tcx, b_tcy, b_dil[(size_t)k]);
+        if (opt.robustness_off) {
+            // Robustness off: nothing rejected. The frame weight is what the dilation writes for an all-zero rejection
+            // (1 - 0 / 3 = 1, stored 255), so accumulation and both merges see every frame fully kept. Host-visible
+            // buffers, written before this frame's passes are committed.
+            std::memset(rej.cpu, 0, gpx);
+            std::memset(b_dil[(size_t)k].cpu, 255, gpx);
+        } else {
+            dev.reject(reject_params61(s, gx, gy, uw, uh), b_alu, b_g0, ga, b_flow[(size_t)k], b_unb, b_lut, b_tcx, b_tcy,
+                       rej);
+            dev.dilate(dilate_params61(s), b_alu, rej, b_tcx, b_tcy, b_dil[(size_t)k]);
+        }
         dev.accum(accum_params61(s), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
         dev.commit();
     }

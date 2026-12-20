@@ -106,6 +106,9 @@ struct TuningParams: Equatable, Codable {
     /// tile whose centre is nearest the pixel; off = the reference lookup, which drifts up to 4 alignment pixels toward
     /// the frame edges. Default off.
     var rcam61_centred_lookup: Bool = false
+    /// Robustness Off (tuning "rcam61_robustness_off"): no rejection, every comparison frame merged with full weight
+    /// wherever it covers the output, whichever merge runs. Default off.
+    var rcam61_robustness_off: Bool = false
     /// Wronski Merge (tuning "rcam61_hhsr_merge"): the merge alone becomes the Wronski kernel merge (k_detail 0.17,
     /// k_denoise 1.0, k_stretch 3, k_shrink 1); alignment and robustness stay RCam 6.1's, its base merge and denoise passes
     /// are skipped. Default off.
@@ -120,7 +123,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_hhsr_merge
+        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_robustness_off, rcam61_hhsr_merge
         case robustness_save_mask
         case hdr_black_percentile, hdr_vibrance
     }
@@ -135,6 +138,7 @@ struct TuningParams: Equatable, Codable {
         rcam61_grid_offset = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset) ?? rcam61_grid_offset
         rcam61_grid_offset_fix3 = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset_fix3) ?? rcam61_grid_offset_fix3
         rcam61_centred_lookup = try c.decodeIfPresent(Bool.self, forKey: .rcam61_centred_lookup) ?? rcam61_centred_lookup
+        rcam61_robustness_off = try c.decodeIfPresent(Bool.self, forKey: .rcam61_robustness_off) ?? rcam61_robustness_off
         rcam61_hhsr_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam61_hhsr_merge) ?? rcam61_hhsr_merge
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         hdr_black_percentile = try c.decodeIfPresent(Float.self, forKey: .hdr_black_percentile) ?? hdr_black_percentile
@@ -2664,6 +2668,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_grid_offset": NSNumber(value: tuningParams.rcam61_grid_offset),
             "rcam61_grid_offset_fix3": NSNumber(value: tuningParams.rcam61_grid_offset_fix3),
             "rcam61_centred_lookup": NSNumber(value: tuningParams.rcam61_centred_lookup),
+            "rcam61_robustness_off": NSNumber(value: tuningParams.rcam61_robustness_off),
             "rcam61_hhsr_merge": NSNumber(value: tuningParams.rcam61_hhsr_merge),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "hdr_black_percentile": NSNumber(value: tuningParams.hdr_black_percentile),
