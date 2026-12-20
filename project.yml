@@ -66,6 +66,17 @@ targets:
         includes:
           - "night_plan.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # RCam 8.4 Finishing (core/rcam84_jpeg.h, Settings > RCam 8.4 Finishing): JPG export through our reproduction of
+      # the 8.4 finishing (core/rcam84/finish), which reads its tables at run time from the 8.4 library the user imports
+      # (core/rcam84/rcam84_libimport.cpp; never bundled). Strict FP: the finishing is byte-exact only without
+      # contraction of a*b+c, and so is the adapter's DNG -> merge mapping.
+      - path: core/rcam84_jpeg.cpp
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      - path: core/rcam84
+        includes:
+          - "rcam84_libimport.cpp"
+          - "finish/*.cpp"
+        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

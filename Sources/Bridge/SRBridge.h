@@ -54,6 +54,27 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
                             toPath:(NSString *)jpgPath;
 
+// ---- RCam 8.4 Finishing (core/rcam84_jpeg.h): JPG export through our reproduction of the 8.4 finishing, its
+// denoisers off, reading its tables from the user-imported 8.4 library (never bundled).
+// Imports the library from a .so, the 8.4.167 APK or an .apkm bundle (md5-checked; kept in Application Support,
+// excluded from backup). Returns the status line ("Library: installed (md5 OK)" / "Library: wrong file ..." / ...).
++ (NSString *)importRcam84LibraryFromPath:(NSString *)path;
+// "Library: installed (md5 OK)" / "Library: not installed" / "Library: wrong file (md5 ...)" (reads the whole file).
++ (NSString *)rcam84LibraryStatus;
+// The library file is present (no md5 check).
++ (BOOL)rcam84LibraryInstalled;
+// Set right before processDNGs / processRawFrames: keep that burst's base frame (frame 0) for
+// exportRcam84JPEGFromLinearDNG. Consumed by the next process call.
++ (void)setRcam84JPEGRequested:(BOOL)requested;
+// The JPEG of the merged DNG (or its <stem>_reference.dng) through the 8.4 finishing. NO = not written:
+// rcam84LastJPEGNote says why (the caller then uses its own JPG render and shows the reason). On success the note
+// describes what ran.
++ (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath
+                               toPath:(NSString *)jpgPath;
++ (NSString *)rcam84LastJPEGNote;
+// Frees the kept base frame (once the shot's JPEGs are written).
++ (void)releaseRcam84BaseFrame;
+
 // Renders the same JPG finish (downscaled, longest side <= maxSide) and embeds it as the DNG's JPEG SubIFD so Apple
 // Photos can thumbnail a DNG-only asset; raw editors still read the LinearRaw IFD0. Returns the rendered preview as a
 // UIImage (nil on failure) so the app shows the EXACT same image in-app that Photos and the exported JPEG use.

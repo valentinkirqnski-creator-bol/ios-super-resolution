@@ -10,6 +10,7 @@
 #include <cstring>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 
 #include "core/types.h"
 #include "core/pipeline.h"
@@ -18,6 +19,8 @@
 #include "core/parallel.h"
 #include "core/night/night_plan.h"
 #include "core/rcam61/rcam61_pipeline.h"
+#include "core/rcam84/rcam84_libimport.h"
+#include "core/rcam84_jpeg.h"
 
 using namespace hhsr;
 
@@ -441,6 +444,149 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     return img;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// RCam 8.4 Finishing for JPG export (core/rcam84_jpeg.h): our clean-room reproduction of the 8.4 finishing
+// (core/rcam84/finish) applied to this app's merged DNG, its two denoisers off. The 8.4 library is never bundled: the
+// user imports it once in Settings (the .so, the 8.4.167 APK or an .apkm bundle; core/rcam84/rcam84_libimport.h), it is
+// md5-checked and kept in Application Support/rcam84/ (excluded from backup). The base frame (frame 0 of the burst: its
+// metadata + raw) is taken right after the merge returns -- while its DNG file / capture buffer still exists -- when
+// +setRcam84JPEGRequested: asked for it, and kept until the JPEGs are written (+releaseRcam84BaseFrame).
+
+static NSString *Rcam84LibraryPath(BOOL create_dir) {
+    NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
+                     .firstObject URLByAppendingPathComponent:@"rcam84" isDirectory:YES];
+    if (!dir) return nil;
+    if (create_dir) {
+        [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        [dir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [dir URLByAppendingPathComponent:@"rcam84_library.so"].path;
+}
+
+static std::mutex g_rcam84_mu;
+static bool g_rcam84_requested = false;        // +setRcam84JPEGRequested:, consumed by the next process call
+static hhsr::RcamBaseFrame g_rcam84_base;      // the last burst's base frame (empty unless requested and kept)
+static std::string g_rcam84_base_dng;          // the merged DNG that base frame belongs to
+static std::string g_rcam84_base_why;          // why there is no base frame for the last burst
+static std::string g_rcam84_note;              // +rcam84LastJPEGNote
+
+static double FirstDouble(id obj, double fallback) {
+    std::vector<double> vals;
+    CollectNumbers(obj, vals);
+    if (vals.empty() || !std::isfinite(vals[0])) return fallback;
+    return vals[0];
+}
+
+// Start of a process call: frees the previous burst's base frame and consumes +setRcam84JPEGRequested:.
+static bool Rcam84TakeRequest() {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_base.clear();
+    g_rcam84_base_dng.clear();
+    g_rcam84_base_why.clear();
+    const bool r = g_rcam84_requested;
+    g_rcam84_requested = false;
+    return r;
+}
+
+static void Rcam84StoreBase(hhsr::RcamBaseFrame &base, bool ok, const std::string &why, const std::string &out_dng) {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_base.clear();
+    if (ok) g_rcam84_base = std::move(base);
+    g_rcam84_base_dng = out_dng;
+    g_rcam84_base_why = ok ? std::string() : (why.empty() ? std::string("no base frame") : why);
+}
+
+// "<stem>_reference.dng" beside the output (Save Reference Frame): the same merge geometry and base frame.
+static std::string Rcam84ReferenceSibling(const std::string &dng) {
+    if (dng.size() < 4) return std::string();
+    return dng.substr(0, dng.size() - 4) + "_reference.dng";
+}
+
+// The fields the finishing's DNG reader takes, from a captured frame's metadata.
+static bool Rcam84RawMetaFromFrame(NSDictionary *frame, hhsr::RcamRawMeta &md, std::string &why) {
+    NSDictionary *metadata = DictValue(frame, @"metadata");
+    NSDictionary *dng = DNGMetadata(metadata);
+    NSDictionary *exif = EXIFMetadata(metadata);
+    if (!dng) { why = "the capture has no DNG metadata"; return false; }
+    md.exposure_time_s = FirstDouble(FirstValueForKeys(exif, @[
+        (__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), 0.0);
+    md.iso = (int)FirstDouble(FirstValueForKeys(exif, @[
+        (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.0);
+    std::vector<double> v;
+    CollectNumbers(FirstValueForKeys(dng, @[@"AsShotNeutral"]), v);
+    if (v.size() < 3) { why = "no AsShotNeutral"; return false; }
+    for (int i = 0; i < 3; ++i) md.as_shot_neutral[i] = v[(size_t)i];
+    v.clear();
+    CollectNumbers(FirstValueForKeys(dng, @[@"NoiseProfile"]), v);
+    if (v.size() < 2) { why = "no NoiseProfile"; return false; }
+    md.noise_profile[0] = v[0];
+    md.noise_profile[1] = v[1];
+    v.clear();
+    // the finishing's DNG reader: ColorMatrix2, else ColorMatrix1 (and the same for ForwardMatrix)
+    CollectNumbers(FirstValueForKeys(dng, @[@"ColorMatrix2", @"ColorMatrix1"]), v);
+    if (v.size() < 9) { why = "no ColorMatrix"; return false; }
+    for (int i = 0; i < 9; ++i) md.color_matrix[i] = v[(size_t)i];
+    v.clear();
+    CollectNumbers(FirstValueForKeys(dng, @[@"ForwardMatrix2", @"ForwardMatrix1"]), v);
+    if (v.size() >= 9)
+        for (int i = 0; i < 9; ++i) md.forward_matrix[i] = v[(size_t)i];
+    v.clear();
+    CollectNumbers(FirstValueForKeys(dng, @[@"BlackLevel"]), v);
+    if (v.empty()) { why = "no BlackLevel"; return false; }
+    for (int i = 0; i < 4; ++i) md.black_level[i] = (float)(v.size() >= 4 ? v[(size_t)i] : v[0]);
+    md.white_level = (int)FirstDouble(FirstValueForKeys(dng, @[@"WhiteLevel"]), 0.0);
+    NSArray *cfa = frame[@"cfa"];
+    if (![cfa isKindOfClass:NSArray.class] || cfa.count < 4) { why = "no CFA pattern"; return false; }
+    for (int i = 0; i < 4; ++i) md.cfa[i] = [cfa[(NSUInteger)i] intValue];
+    return true;
+}
+
+// Base frame of a captured burst: frame 0 (the merge's base frame) from its pixel buffer copy + metadata. A frame
+// cropped at capture (2x mode, "captureCrop" > 1) carries its place on the sensor ("sensorWidth" / "sensorHeight" /
+// "cropX0" / "cropY0"); pre_crop: the bridge's own crop of it before the merge (processRawFrames' cropZoom).
+static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_crop, const std::string &out_dng) {
+    hhsr::RcamBaseFrame base;
+    std::string why;
+    bool ok = false;
+    @autoreleasepool {
+        NSData *data = [frame isKindOfClass:NSDictionary.class] ? frame[@"data"] : nil;
+        if (![data isKindOfClass:NSData.class]) {
+            NSString *path = [frame isKindOfClass:NSDictionary.class] ? frame[@"path"] : nil;
+            if ([path isKindOfClass:NSString.class])
+                data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+        }
+        NSNumber *wn = frame[@"width"], *hn = frame[@"height"], *bn = frame[@"bytesPerRow"];
+        hhsr::RcamRawMeta md;
+        if (![data isKindOfClass:NSData.class] || ![wn isKindOfClass:NSNumber.class] ||
+            ![hn isKindOfClass:NSNumber.class] || ![bn isKindOfClass:NSNumber.class]) {
+            why = "the base frame's pixels are gone";
+        } else if (Rcam84RawMetaFromFrame(frame, md, why)) {
+            const int w = wn.intValue, h = hn.intValue, bpr = bn.intValue;
+            const int crop = std::max(1, [frame[@"captureCrop"] isKindOfClass:NSNumber.class] ? [frame[@"captureCrop"] intValue] : 1);
+            int sw = w, sh = h, x0 = 0, y0 = 0;
+            if (crop > 1) {
+                NSNumber *swn = frame[@"sensorWidth"], *shn = frame[@"sensorHeight"], *xn = frame[@"cropX0"], *yn = frame[@"cropY0"];
+                if ([swn isKindOfClass:NSNumber.class] && [shn isKindOfClass:NSNumber.class] &&
+                    [xn isKindOfClass:NSNumber.class] && [yn isKindOfClass:NSNumber.class]) {
+                    sw = swn.intValue; sh = shn.intValue; x0 = xn.intValue; y0 = yn.intValue;
+                } else {
+                    why = "the capture crop's place on the sensor is unknown";
+                }
+            }
+            hhsr::RcamMergeView v;
+            if (!why.empty()) {
+            } else if (w <= 0 || h <= 0 || bpr < w * 2 || (bpr & 1) ||
+                       data.length < (NSUInteger)((size_t)bpr * (size_t)h)) {
+                why = "unexpected raw buffer layout";
+            } else if (hhsr::rcam_merge_view(sw, sh, x0, y0, w, h, md.cfa, (float)crop, pre_crop, 1.f, scale, v, &why)) {
+                ok = hhsr::rcam_base_from_raw((const uint16_t *)data.bytes, (size_t)bpr / 2, md, v, "captured frame 1", base,
+                                              &why);
+            }
+        }
+    }
+    Rcam84StoreBase(base, ok, why, out_dng);
+}
+
 @implementation SRBridge
 
 + (NSInteger)maxMergeFrames {
@@ -464,6 +610,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     std::vector<std::string> vpaths;
     vpaths.reserve(paths.count);
     for (NSString *p in paths) vpaths.emplace_back(p.UTF8String);
+    const bool want_rcam84 = Rcam84TakeRequest();
 
     const Config cfg = BurstConfig(scale, cropZoom, tuning);
     const ProgressFn cb = BurstProgress(progress);
@@ -472,6 +619,13 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         preview = process_burst_paths_to_dng(vpaths, cfg, std::string(outPath.UTF8String), cb);
     }
     if (preview.w <= 0) return NO;
+    if (want_rcam84) {
+        // the base frame (frame 0's DNG) for the RCam 8.4 JPEG, while the file is still there
+        hhsr::RcamBaseFrame base;
+        std::string why;
+        const bool ok = hhsr::rcam_base_from_dng(vpaths[0], cfg.scale, cfg.input_crop_zoom, base, &why);
+        Rcam84StoreBase(base, ok, why, std::string(outPath.UTF8String));
+    }
 
     g_capture_meta_path = outPath.UTF8String;
     if (previewOut) *previewOut = UIImageFromPreview(preview);
@@ -490,6 +644,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
 
     const Config cfg = BurstConfig(scale, cropZoom, tuning);
     const ProgressFn cb = BurstProgress(progress);
+    const bool want_rcam84 = Rcam84TakeRequest();
 
     NSArray<NSDictionary<NSString *, id> *> *heldFrames = frames;
     RawFrameLoaderFn loader =
@@ -508,6 +663,10 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
                                               std::string(outPath.UTF8String), cb);
     }
     if (preview.w <= 0) return NO;
+    if (want_rcam84) {
+        // the base frame (frame 0's pixels + metadata) for the RCam 8.4 JPEG, while the capture still exists
+        Rcam84KeepBaseFromFrame(frames[0], cfg.scale, cfg.input_crop_zoom, std::string(outPath.UTF8String));
+    }
 
     // The capture succeeded and wrote `outPath`; let the JPEG exporter attach this shot's EXIF (matched by path in
     // BuildJpegExportOpts).
@@ -656,6 +815,103 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
     CFRelease(dest);
     CGImageRelease(cgOut);
     return ok;
+}
+
++ (NSString *)importRcam84LibraryFromPath:(NSString *)path {
+    NSString *dst = Rcam84LibraryPath(YES);
+    if (!dst || path.length == 0) return @"Library: not installed";
+    std::string status;
+    const auto r = rcam84::import_library(path.UTF8String, dst.UTF8String, &status);
+    if (r == rcam84::LibImportResult::Installed) {
+        NSURL *u = [NSURL fileURLWithPath:dst];
+        [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [NSString stringWithFormat:@"Library: %s", status.c_str()];
+}
+
++ (NSString *)rcam84LibraryStatus {
+    NSString *p = Rcam84LibraryPath(NO);
+    if (!p) return @"Library: not installed";
+    return [NSString stringWithFormat:@"Library: %s", rcam84::library_status(p.UTF8String).c_str()];
+}
+
++ (BOOL)rcam84LibraryInstalled {
+    NSString *p = Rcam84LibraryPath(NO);
+    return p && [NSFileManager.defaultManager fileExistsAtPath:p];
+}
+
++ (void)setRcam84JPEGRequested:(BOOL)requested {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_requested = requested;
+}
+
++ (void)releaseRcam84BaseFrame {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_base.clear();
+    g_rcam84_base_dng.clear();
+    g_rcam84_base_why.clear();
+}
+
++ (NSString *)rcam84LastJPEGNote {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    return [NSString stringWithUTF8String:g_rcam84_note.c_str()] ?: @"";
+}
+
++ (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_note.clear();
+    if (dngPath.length == 0 || jpgPath.length == 0) { g_rcam84_note = "no file"; return NO; }
+    NSString *lib = Rcam84LibraryPath(NO);
+    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
+        g_rcam84_note = "the 8.4 library is not imported (Settings > RCam 8.4 Finishing)";
+        return NO;
+    }
+    const std::string dng = dngPath.UTF8String;
+    if (!g_rcam84_base.valid() || (dng != g_rcam84_base_dng && dng != Rcam84ReferenceSibling(g_rcam84_base_dng))) {
+        g_rcam84_note = (g_rcam84_base_dng == dng && !g_rcam84_base_why.empty()) ? g_rcam84_base_why
+                                                                                 : std::string("no base frame for this shot");
+        return NO;
+    }
+    hhsr::RcamJpegOptions opt;   // LumaDenoise / ChromaDenoise off (nr 0), quality 95, no RAISR
+    // Exif: ISO / shutter of the base frame itself; for a captured burst also the capture's camera, lens and date
+    // (g_capture_meta is filled only from captured frames, so it is not used for DNG input).
+    opt.exif_fields.iso = (float)g_rcam84_base.meta.iso;
+    opt.exif_fields.exposure_s = (float)g_rcam84_base.meta.exposure_time_s;
+    const bool captured = g_rcam84_base.source.rfind("DNG ", 0) != 0;
+    if (captured && !g_capture_meta_path.empty() &&
+        (g_capture_meta_path == dng || Rcam84ReferenceSibling(g_capture_meta_path) == dng)) {
+        const CaptureMetaCache &m = g_capture_meta;
+        opt.exif_fields.make = m.make;
+        opt.exif_fields.model = m.model;
+        opt.exif_fields.datetime = m.datetime;
+        opt.exif_fields.lens_model = m.lens_model;
+        opt.exif_fields.f_number = m.f_number;
+        opt.exif_fields.focal_mm = m.focal_length_mm;
+    }
+    std::vector<uint8_t> jpeg;
+    f84::FinishStats st;
+    std::string why;
+    bool ok = false;
+    try {
+        ok = hhsr::rcam_finish_linear_dng(lib.UTF8String, g_rcam84_base, dng, opt, jpeg, &st, &why);
+    } catch (const std::exception &e) {
+        ok = false;
+        why = std::string("8.4 finishing: ") + e.what();
+    }
+    if (!ok || jpeg.empty()) {
+        g_rcam84_note = why.empty() ? std::string("the 8.4 finishing failed") : why;
+        return NO;
+    }
+    NSData *d = [NSData dataWithBytes:jpeg.data() length:jpeg.size()];
+    std::vector<uint8_t>().swap(jpeg);
+    if (![d writeToFile:jpgPath atomically:YES]) {
+        g_rcam84_note = "cannot write the JPEG";
+        return NO;
+    }
+    char b[200];
+    std::snprintf(b, sizeof b, "RCam 8.4 finishing, denoise off (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
+    g_rcam84_note = b;
+    return YES;
 }
 
 + (nullable UIImage *)embedJPEGPreviewInDNG:(NSString *)dngPath maxSide:(NSInteger)maxSide {

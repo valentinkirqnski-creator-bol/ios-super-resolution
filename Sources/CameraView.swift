@@ -16,6 +16,7 @@ struct CameraView: View {
     /// Manual capture controls (burst length, shutter) shown above the
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
+    @State private var showLibraryImporter = false   // Settings > RCam 8.4 Finishing > Import
     @State private var showGallery = false
 
     var body: some View {
@@ -1061,6 +1062,19 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
+                Section(header: Text("RCam 8.4 Finishing")) {
+                    Button("Import 8.4 Library…") { showLibraryImporter = true }
+                    Text(cam.rcam84LibraryStatus.isEmpty
+                         ? (cam.rcam84LibraryInstalled ? "Library: checking…" : "Library: not installed")
+                         : cam.rcam84LibraryStatus)
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("RCam 8.4 Finishing", isOn: $cam.tuningParams.rcam84_finish)
+                        .disabled(!cam.rcam84LibraryInstalled)
+                    Text("On by default once the 8.4 library is imported (version 8.4.167: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only). JPG export only: every JPEG (normal photos, Night mode, Astrophotography, imported DNGs, the reference frame) is finished from the merged DNG by our reproduction of the 8.4 finishing, its denoise off. DNG export is unchanged. When it cannot run on a shot, the standard JPG render is saved and the status line says why.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+                .onAppear { cam.refreshRcam84LibraryStatus() }
+
                 Section(header: Text("Viewfinder")) {
                     Toggle(isOn: $cam.gridEnabled) {
                         settingsRowLabel("Viewfinder Grid") {
@@ -1077,6 +1091,13 @@ struct CameraView: View {
                                 .foregroundColor(.secondary)
                         }
                     }
+                }
+            }
+            .fileImporter(isPresented: $showLibraryImporter,
+                          allowedContentTypes: [.item],
+                          allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    cam.importRcam84Library(from: url)
                 }
             }
             .navigationTitle("Settings")
