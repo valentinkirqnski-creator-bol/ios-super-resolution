@@ -1250,15 +1250,18 @@ bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, 
     fclose(f);
 
     if (file[0] != 'I' || file[1] != 'I' || r16(file.data() + 2) != 42) return false;
-    uint32_t ifd = r32(file.data() + 4);
-    if (ifd + 2 > file.size()) return false;
-    uint16_t nent = r16(file.data() + ifd);
-    if (ifd + 2u + (uint32_t)nent * 12u + 4u > file.size()) return false;
+    const uint32_t ifd0 = r32(file.data() + 4);
 
     uint32_t width = 0, height = 0, strip_off = 0, strip_bc = 0, rows_per_strip = 0;
     uint16_t compression = 1, predictor = 1, spp = 0;
     uint32_t tile_w = 0, tile_h = 0;
     std::vector<uint32_t> strip_offs, strip_bcs;
+    // The image's IFD. Our LinearRaw writer puts the full image in IFD0. The RCam 6.1 writer
+    // (core/rcam61/mfm/mfm61_io.cpp) puts an 8-bit reduced-resolution preview in IFD0
+    // (NewSubfileType 1) and the full 16-bit image in its SubIFD, with BlackLevel / WhiteLevel
+    // of its own: those are found below and the samples rescaled to [0, 65535], black 0.
+    uint32_t subfile_type = 0, bits = 16;
+    std::vector<uint32_t> sub_ifds, black_lv, white_lv;
     // Pull a LONG/SHORT array out of an entry, inline or from the heap. A
     // lossless-JPEG DNG carries one entry per strip, so StripOffsets and
     // StripByteCounts are no longer single values.
@@ -1277,6 +1280,14 @@ bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, 
         for (uint32_t k = 0; k < count; ++k)
             dst.push_back(esz == 4 ? r32(p + 4 * k) : (uint32_t)r16(p + 2 * k));
     };
+    // Reads one IFD's image fields into the variables above (reset first); false if it is not a valid IFD.
+    auto parse_ifd = [&](uint32_t ifd) -> bool {
+    width = height = rows_per_strip = tile_w = tile_h = 0;
+    compression = 1; predictor = 1; spp = 0; subfile_type = 0; bits = 16;
+    strip_offs.clear(); strip_bcs.clear(); sub_ifds.clear(); black_lv.clear(); white_lv.clear();
+    if ((size_t)ifd + 2 > file.size()) return false;
+    const uint16_t nent = r16(file.data() + ifd);
+    if ((size_t)ifd + 2u + (size_t)nent * 12u + 4u > file.size()) return false;
     for (uint16_t i = 0; i < nent; ++i) {
         const uint8_t* e = file.data() + ifd + 2 + i * 12;
         uint16_t tag = r16(e), type = r16(e + 2);
@@ -1287,6 +1298,11 @@ bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, 
             return fallback;
         };
         switch (tag) {
+            case 254: subfile_type = as_long(subfile_type); break;
+            case 258: { std::vector<uint32_t> b; read_array(type, count, val, b); if (!b.empty()) bits = b[0]; break; }
+            case 330: read_array(type, count, val, sub_ifds); break;
+            case 50714: read_array(type, count, val, black_lv); break;   // BlackLevel (SHORT / LONG)
+            case 50717: read_array(type, count, val, white_lv); break;   // WhiteLevel
             case 256: width = as_long(width); break;
             case 257: height = as_long(height); break;
             case 259: compression = (uint16_t)as_long(compression); break;
@@ -1306,6 +1322,21 @@ bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, 
             default: break;
         }
     }
+    return true;
+    };
+    if (!parse_ifd(ifd0)) return false;
+    // IFD0 is a reduced-resolution / 8-bit preview (the RCam 6.1 layout): the full image is the SubIFD with
+    // NewSubfileType 0, 16 bits, 3 samples
+    if ((subfile_type & 1u) != 0 || bits != 16) {
+        const std::vector<uint32_t> subs = sub_ifds;
+        bool found = false;
+        for (uint32_t s : subs) {
+            if (s == 0 || !parse_ifd(s)) continue;
+            if ((subfile_type & 1u) == 0 && bits == 16 && spp == 3) { found = true; break; }
+        }
+        if (!found) return false;
+    }
+    if (bits != 16) return false;
     if (width == 0 || height == 0 || spp != 3) return false;
     if (strip_offs.empty()) return false;
     // Tiles win when present: TileLength is the band height and TileWidth the
@@ -1381,6 +1412,34 @@ bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, 
             undo_hdiff_rgb16(rgb.data() + (size_t)y * width * 3, (int)width);
     }
 
+    // BlackLevel / WhiteLevel other than 0 / 65535 (the RCam 6.1 writer: 1024 / 16383): the samples are rescaled to
+    // [0, 65535] with black 0, the range the readers of this function expect. One value or one per sample.
+    {
+        float b[3] = {0.f, 0.f, 0.f}, w[3] = {65535.f, 65535.f, 65535.f};
+        for (int c = 0; c < 3; ++c) {
+            if (!black_lv.empty()) b[c] = (float)black_lv[black_lv.size() >= 3 ? (size_t)c : 0];
+            if (!white_lv.empty()) w[c] = (float)white_lv[white_lv.size() >= 3 ? (size_t)c : 0];
+        }
+        bool identity = true, valid = true;
+        for (int c = 0; c < 3; ++c) {
+            if (b[c] != 0.f || w[c] != 65535.f) identity = false;
+            if (!(w[c] > b[c])) valid = false;
+        }
+        if (!valid) { rgb.clear(); return false; }
+        if (!identity) {
+            float sc[3];
+            for (int c = 0; c < 3; ++c) sc[c] = 65535.f / (w[c] - b[c]);
+            parallel_rows((int)height, 0, [&](int y) {
+                uint16_t* p = rgb.data() + (size_t)y * width * 3;
+                for (uint32_t x = 0; x < width * 3; ++x) {
+                    const int c = (int)(x % 3);
+                    const float v = ((float)p[x] - b[c]) * sc[c];
+                    p[x] = (uint16_t)std::lround(std::min(65535.f, std::max(0.f, v)));
+                }
+            });
+        }
+    }
+
     W = (int)width;
     H = (int)height;
     return true;
@@ -1406,6 +1465,13 @@ bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& 
     uint32_t ifd = r32(file.data() + 4);
     if (ifd + 2 > file.size()) return true;
     uint16_t nent = r16(file.data() + ifd);
+    // ColorMatrix1 / 2 and their illuminants. Our writers store one matrix (ColorMatrix1). A DNG carrying the
+    // capture's own dual-illuminant profile (the RCam 6.1 writer copies it: ColorMatrix1 = Standard A, ColorMatrix2 =
+    // D65) gives this renderer the D65 one, the matrix LibRaw settles on for the same camera; neither D65: the
+    // second, as LibRaw (the last one read wins).
+    float cm[2][9] = {{0}, {0}};
+    bool has_cm[2] = {false, false};
+    uint16_t illum[2] = {0, 0};
     for (uint16_t i = 0; i < nent; ++i) {
         const uint8_t* e = file.data() + ifd + 2 + i * 12;
         uint16_t tag = r16(e), type = r16(e + 2);
@@ -1436,7 +1502,10 @@ bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& 
             }
             continue;
         }
-        if (tag == 50721 && (type == T_SRATIONAL || type == T_RATIONAL) && count >= 9) {
+        if (tag == 50778 && type == T_SHORT && count >= 1) { illum[0] = r16(e + 8); continue; }   // CalibrationIlluminant1
+        if (tag == 50779 && type == T_SHORT && count >= 1) { illum[1] = r16(e + 8); continue; }   // CalibrationIlluminant2
+        if ((tag == 50721 || tag == 50722) && (type == T_SRATIONAL || type == T_RATIONAL) && count >= 9) {
+            const int slot = tag == 50721 ? 0 : 1;   // ColorMatrix1 / ColorMatrix2
             const uint32_t bytes = count * type_size(type);
             uint32_t off = (bytes <= 4) ? (uint32_t)(e + 8 - file.data()) : val;
             if (off + 9u * 8u <= file.size()) {
@@ -1447,10 +1516,10 @@ bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& 
                         ? (int32_t)r32(p) : (int32_t)(uint32_t)r32(p);
                     const int32_t den = (int32_t)r32(p + 4);
                     if (den == 0) { ok = false; break; }
-                    info.color_matrix[k] = (float)num / (float)den;
-                    ok = ok && std::isfinite(info.color_matrix[k]);
+                    cm[slot][k] = (float)num / (float)den;
+                    ok = ok && std::isfinite(cm[slot][k]);
                 }
-                info.has_color_matrix = ok;
+                has_cm[slot] = ok;
             }
         }
         if (tag == 50728 && (type == T_RATIONAL || type == T_SRATIONAL) && count >= 3) {
@@ -1489,6 +1558,16 @@ bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& 
                 }
                 info.has_analog_balance = ok;
             }
+        }
+    }
+    {
+        int pick = -1;
+        if (has_cm[0] && has_cm[1]) pick = (illum[0] == 21 && illum[1] != 21) ? 0 : 1;   // 21 = D65
+        else if (has_cm[0]) pick = 0;
+        else if (has_cm[1]) pick = 1;
+        if (pick >= 0) {
+            for (int k = 0; k < 9; ++k) info.color_matrix[k] = cm[pick][k];
+            info.has_color_matrix = true;
         }
     }
     return true;
