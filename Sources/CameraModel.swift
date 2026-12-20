@@ -90,8 +90,8 @@ struct TuningParams: Equatable, Codable {
     var rcam61: Bool = true
     /// Exact (tuning "rcam61_exact"): the bit-exact CPU path, slower; off = the fast GPU kernels. Default off.
     var rcam61_exact: Bool = false
-    /// Save Robustness Mask: the engine's robustness PNGs (<stem>_robustness_*.png) are saved to Photos as JPEGs next to
-    /// the photo. Default off.
+    /// Save Robustness Mask: the engine's accumulated robustness mask (<stem>_robustness_fraction_of_frames_merged.png,
+    /// whichever merge ran) is saved to Photos as a JPEG next to the photo. Default off.
     var robustness_save_mask: Bool = false
     /// Save Reference Frame (tuning "rcam61_save_reference"): also <stem>_reference.dng, the base frame alone through
     /// the same engine and settings, saved as its own Photos asset. Default off.
@@ -2671,14 +2671,13 @@ final class CameraModel: NSObject, ObservableObject {
         ]
     }
 
-    /// The robustness images the merge wrote next to `outURL` (<stem>_robustness*.png; Save Robustness Mask), sorted.
+    /// The robustness image the merge wrote next to `outURL` (Save Robustness Mask): only the accumulated mask,
+    /// <stem>_robustness_fraction_of_frames_merged.png, whichever merge ran. Matched by its exact name, so no other
+    /// PNG in the folder (e.g. per-frame masks an older build left there) is ever saved with this shot.
     private static func robustnessImageURLs(for outURL: URL) -> [URL] {
-        let dir = outURL.deletingLastPathComponent()
-        let prefix = outURL.deletingPathExtension().lastPathComponent + "_robustness"
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-        return names.filter { $0.hasPrefix(prefix) && $0.lowercased().hasSuffix(".png") }
-            .sorted()
-            .map { dir.appendingPathComponent($0) }
+        let url = outURL.deletingLastPathComponent().appendingPathComponent(
+            outURL.deletingPathExtension().lastPathComponent + "_robustness_fraction_of_frames_merged.png")
+        return FileManager.default.fileExists(atPath: url.path) ? [url] : []
     }
 
     /// The reference frame alone through the merge (<stem>_reference.dng; Save Reference Frame), when written.

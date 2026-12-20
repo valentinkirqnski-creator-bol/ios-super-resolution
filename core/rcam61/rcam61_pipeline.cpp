@@ -58,6 +58,26 @@ std::string with_suffix(const std::string& dng_path, const std::string& suffix) 
     return (p.parent_path() / (p.stem().string() + suffix)).string();
 }
 
+// Every <stem>_robustness*.png beside the output, from any earlier run: imports reuse one output name in a shared
+// folder, and builds before the accumulated-mask-only change wrote one PNG per frame there. The app saves the PNGs it
+// finds next to the output, so without this an old run's per-frame masks went to Photos again with every new shot.
+void remove_old_masks(const std::string& dng_path) {
+    namespace fs = std::filesystem;
+    const fs::path p(dng_path);
+    const std::string prefix = p.stem().string() + "_robustness";
+    std::error_code ec;
+    fs::directory_iterator it(p.parent_path().empty() ? fs::path(".") : p.parent_path(), ec);
+    if (ec) return;
+    std::vector<fs::path> old;
+    for (const fs::directory_entry& e : it) {
+        const std::string n = e.path().filename().string();
+        if (n.size() >= prefix.size() + 4 && n.compare(0, prefix.size(), prefix) == 0 &&
+            n.compare(n.size() - 4, 4, ".png") == 0)
+            old.push_back(e.path());
+    }
+    for (const fs::path& f : old) fs::remove(f, ec);
+}
+
 std::string software_text(const Config& c, bool reference_alone) {
     std::string s = std::string("RCam 6.1 MFM, ") + (out_scale(c) == 2 ? "2x" : "1x");
     if (c.rcam61_hhsr_merge) s += ", Wronski merge";
@@ -147,6 +167,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     };
     const std::string ref_dng = with_suffix(dng_path, "_reference.dng");
     std::remove(ref_dng.c_str());   // never a file of an earlier run beside this output
+    remove_old_masks(dng_path);
     mfm61::EngineOptions o;
     o.scale = out_scale(cfg);
     o.crop_zoom = crop_zoom;
