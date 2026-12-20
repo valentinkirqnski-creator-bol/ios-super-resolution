@@ -1057,6 +1057,11 @@ struct CameraView: View {
                     Toggle("Robustness Off", isOn: $cam.tuningParams.rcam61_robustness_off)
                     Text("Off by default. Turns robustness off: nothing is rejected, every frame is merged with full weight wherever it covers the photo, with either merge. Misaligned or moving areas will ghost.")
                         .font(.footnote).foregroundColor(.secondary)
+                    lookSliderRow("Green Difference Impact", $cam.tuningParams.rcam61_green_impact, 0...20, "%.1f")
+                    Button("Reset to 10") { cam.tuningParams.rcam61_green_impact = 10 }
+                        .disabled(cam.tuningParams.rcam61_green_impact == 10)
+                    Text("Default 10 (the reference value). Robustness compares frames on a guide image that blends from full colour toward green-only brightness where the two greens of each Bayer quad differ (fine detail, moiré), by min(value × green difference, 1). 0 = always full colour; higher = switches to green-only sooner, so colour moiré is rejected less.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Toggle("Wronski Merge", isOn: $cam.tuningParams.rcam61_hhsr_merge)
                     Text("Off by default. Only the merge is switched to the Wronski kernel merge (k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1); RCam 6.1 alignment and robustness stay, its base merge and denoise are skipped.")
                         .font(.footnote).foregroundColor(.secondary)

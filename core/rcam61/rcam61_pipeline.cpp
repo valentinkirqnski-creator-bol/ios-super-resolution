@@ -86,6 +86,11 @@ std::string software_text(const Config& c, bool reference_alone) {
     if (c.rcam61_grid_offset && c.rcam61_grid_offset_fix3 && !reference_alone) s += ", frame 3 grid separated";
     if (c.rcam61_centred_lookup && !reference_alone) s += ", centred flow lookup";
     if (c.rcam61_robustness_off && !reference_alone) s += ", robustness off";
+    if (c.rcam61_green_impact != 10.0f && !reference_alone) {
+        char b[64];
+        std::snprintf(b, sizeof b, ", green difference impact %.1f", (double)c.rcam61_green_impact);
+        s += b;
+    }
     if (reference_alone) s += ", reference frame alone";
     return s;
 }
@@ -178,6 +183,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.grid_offset_fix3 = cfg.rcam61_grid_offset_fix3;
     o.centred_lookup = cfg.rcam61_centred_lookup;
     o.robustness_off = cfg.rcam61_robustness_off;
+    o.green_impact = cfg.rcam61_green_impact;
     o.wronski_merge = cfg.rcam61_hhsr_merge;
     o.max_frames = cfg.rcam61_enabled ? kRcam61MaxFrames : 1;   // off: the base frame alone through the engine
     o.dng_path = dng_path;

@@ -37,6 +37,7 @@ struct EngineOptions {
     bool grid_offset_fix3 = false; // with grid_offset: frame 3's vertical offset -0.375 stride (off = the table's +0.46)
     bool centred_lookup = false;   // every flow lookup takes the tile whose centre is nearest (fso61); off = the reference
     bool robustness_off = false;   // no rejection: every comparison frame's weight 1 (the outside-the-frame test stays)
+    float green_impact = 10.0f;    // guide's green-difference impact (merge parameter 10; 10 = the reference), 0 .. 20
     // the Wronski merge replaces the per-frame merge, base merge and denoise passes (alignment and robustness stay the
     // 6.1 passes'); k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1, D_th 0.76, D_tr 1.12 fixed. The device must
     // provide its kernels (Metal: made with them). Its GAT noise model: the mean over R, G, B of the base frame's DNG

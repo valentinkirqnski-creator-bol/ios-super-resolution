@@ -210,6 +210,8 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     // ------------------------------------------------------------ shot setup, noise LUT, unblocker
     Shot61 s = setup_shot61(fm, v10.data(), W, H, vb, S);
     s.centred = opt.centred_lookup;   // Centred Flow Lookup: every flow_scale_offset (fso61)
+    // Green Difference Impact: the guide blends toward green-only luma by min(impact * green differences, 1)
+    s.p[10] = std::min(20.0f, std::max(0.0f, opt.green_impact));
     const Layout61 &L = s.lay;
     res.msl = s.msl;
     res.snr = s.snr;
