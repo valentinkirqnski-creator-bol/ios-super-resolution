@@ -112,6 +112,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     int N = std::min<int>((int)frames.size(), std::max(1, opt.max_frames));
     const RawFrame &f0 = frames[0];
     const int SW = f0.w, SH = f0.h;
+    const int orient0 = f0.orientation;   // the output DNG's Orientation; the saved mask is turned to match it
     for (int k = 0; k < N; ++k) {
         const RawFrame &f = frames[(size_t)k];
         if (f.w != SW || f.h != SH || f.px.size() != (size_t)SW * SH)
@@ -525,8 +526,30 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                 const float frac = (((float)a[i] / 255.0f) * 25.0f) / (float)(N - 1);
                 m[i] = u8r(std::min(1.0f, std::max(0.0f, frac)) * 255.0f);
             }
+            // the PNG carries no orientation tag: store it upright, as the photo is shown (TIFF Orientation 1 .. 8;
+            // display pixel (x, y) of the W' x H' image reads stored pixel (sx, sy) of the GW x GH mask)
+            const int o = (orient0 >= 1 && orient0 <= 8) ? orient0 : 1;
+            const bool swap = o >= 5;
+            const int DW = swap ? GH : GW, DH = swap ? GW : GH;
+            std::vector<uint8_t> up(o == 1 ? 0 : gpx);
+            if (o != 1)
+                for (int y = 0; y < DH; ++y)
+                    for (int x = 0; x < DW; ++x) {
+                        int sx = x, sy = y;
+                        switch (o) {
+                        case 2: sx = GW - 1 - x; break;
+                        case 3: sx = GW - 1 - x; sy = GH - 1 - y; break;
+                        case 4: sy = GH - 1 - y; break;
+                        case 5: sx = y; sy = x; break;
+                        case 6: sx = y; sy = GH - 1 - x; break;
+                        case 7: sx = GW - 1 - y; sy = GH - 1 - x; break;
+                        case 8: sx = GW - 1 - y; sy = x; break;
+                        default: break;
+                        }
+                        up[(size_t)y * DW + x] = m[(size_t)sy * GW + sx];
+                    }
             const std::string f = opt.mask_prefix + "_fraction_of_frames_merged.png";
-            if (write_png_gray8(f, m.data(), GW, GH)) res.mask_files.push_back(f);
+            if (write_png_gray8(f, o == 1 ? m.data() : up.data(), DW, DH)) res.mask_files.push_back(f);
         }
         for (int k = 1; k < N && k < (int)b_rej.size(); ++k) free_buf(b_rej[(size_t)k]);
         lap(EngineResult::kTWrite);
