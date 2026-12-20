@@ -20,7 +20,18 @@ struct RawFrame {
     int iso = 0;
     double neutral[3] = {1, 1, 1};   // AsShotNeutral
     double noise_s = 0, noise_o = 0; // NoiseProfile (first plane)
+    int noise_pairs = 0;             // NoiseProfile: planes stored (the first 3 kept in noise_prof as S, O pairs)
+    double noise_prof[6] = {0, 0, 0, 0, 0, 0};
     int cfa[2][2] = {{0, 0}, {0, 0}};// 0 R, 1 G, 2 B
+    // the camera metadata the Wronski merge's DNG carries, as LibRaw reports it (core/raw_io.cpp decode_raw_file takes
+    // the same fields): make / model, cam_mul (the white balance it merges and stores with), cam_xyz (ColorMatrix),
+    // rgb_cam, orientation (flip 3 / 5 / 6 -> 3 / 8 / 6, else 1)
+    std::string make, model;
+    float cam_mul[3] = {0, 0, 0};
+    float cam_xyz[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    float rgb_cam[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    bool has_cam_xyz = false, has_rgb_cam = false;
+    int orientation = 1;
 };
 
 // the noise model (S, O) of CFA site k (row-major 2x2), as float: the DNG NoiseProfile's first pair for every site

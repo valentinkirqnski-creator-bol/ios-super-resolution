@@ -99,8 +99,16 @@ struct TuningParams: Equatable, Codable {
     /// Tile Grid Offset (tuning "rcam61_grid_offset"): each frame's alignment tile grid is shifted by its own offset;
     /// off = the reference behaviour. Default off.
     var rcam61_grid_offset: Bool = false
-    /// Handheld MFSR Merge (tuning "rcam61_hhsr_merge"): the merge alone becomes the Handheld MFSR merge (k_detail 0.17,
-    /// k_denoise 1.0); alignment and robustness stay RCam 6.1's, its base merge and denoise passes are skipped. Default off.
+    /// Separate Frame 1 and 3 Grids (tuning "rcam61_grid_offset_fix3"): with Tile Grid Offset on, frame 3's tile grid
+    /// moves from +4 to -3 alignment pixels vertically so it no longer shares frame 1's grid rows. Default off.
+    var rcam61_grid_offset_fix3: Bool = false
+    /// Centred Flow Lookup (tuning "rcam61_centred_lookup"): every flow lookup (rejection and merge) takes the alignment
+    /// tile whose centre is nearest the pixel; off = the reference lookup, which drifts up to 4 alignment pixels toward
+    /// the frame edges. Default off.
+    var rcam61_centred_lookup: Bool = false
+    /// Wronski Merge (tuning "rcam61_hhsr_merge"): the merge alone becomes the Wronski kernel merge (k_detail 0.17,
+    /// k_denoise 1.0, k_stretch 3, k_shrink 1); alignment and robustness stay RCam 6.1's, its base merge and denoise passes
+    /// are skipped. Default off.
     var rcam61_hhsr_merge: Bool = false
     // JPG finish (core/finish_hdr.cpp), the render behind the JPG export and the DNG's Photos preview (Settings > JPG
     // Look). Fraction of sampled pixels the render puts on pure black -- the black level.
@@ -112,7 +120,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_hhsr_merge
+        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_hhsr_merge
         case robustness_save_mask
         case hdr_black_percentile, hdr_vibrance
     }
@@ -125,6 +133,8 @@ struct TuningParams: Equatable, Codable {
         rcam61_exact = try c.decodeIfPresent(Bool.self, forKey: .rcam61_exact) ?? rcam61_exact
         rcam61_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam61_save_reference) ?? rcam61_save_reference
         rcam61_grid_offset = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset) ?? rcam61_grid_offset
+        rcam61_grid_offset_fix3 = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset_fix3) ?? rcam61_grid_offset_fix3
+        rcam61_centred_lookup = try c.decodeIfPresent(Bool.self, forKey: .rcam61_centred_lookup) ?? rcam61_centred_lookup
         rcam61_hhsr_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam61_hhsr_merge) ?? rcam61_hhsr_merge
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         hdr_black_percentile = try c.decodeIfPresent(Float.self, forKey: .hdr_black_percentile) ?? hdr_black_percentile
@@ -2652,6 +2662,8 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_exact": NSNumber(value: tuningParams.rcam61_exact),
             "rcam61_save_reference": NSNumber(value: tuningParams.rcam61_save_reference),
             "rcam61_grid_offset": NSNumber(value: tuningParams.rcam61_grid_offset),
+            "rcam61_grid_offset_fix3": NSNumber(value: tuningParams.rcam61_grid_offset_fix3),
+            "rcam61_centred_lookup": NSNumber(value: tuningParams.rcam61_centred_lookup),
             "rcam61_hhsr_merge": NSNumber(value: tuningParams.rcam61_hhsr_merge),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "hdr_black_percentile": NSNumber(value: tuningParams.hdr_black_percentile),

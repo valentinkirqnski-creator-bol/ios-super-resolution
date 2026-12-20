@@ -79,9 +79,17 @@ struct Config {
     // "Tile Grid Offset" (tuning "rcam61_grid_offset", default off = the reference behaviour): each comparison frame's
     // alignment tile grid is shifted by its own entry of the engine's 10-entry offset table, and its flow lookup with it.
     bool  rcam61_grid_offset         = false;
-    // "Handheld MFSR Merge" (tuning "rcam61_hhsr_merge", default off): the merge alone is switched to the Handheld MFSR
-    // merge (fixed k_detail 0.17, k_denoise 1.0); alignment and robustness stay RCam 6.1's, its base merge and denoise
-    // passes are skipped. Off = the RCam 6.1 merge.
+    // "Separate Frame 1 and 3 Grids" (tuning "rcam61_grid_offset_fix3", default off = the table): with Tile Grid
+    // Offset, frame 3's vertical grid offset is -0.375 alignment stride (-3 px at stride 8) instead of +0.46 (+4), which
+    // falls on frame 1's grid rows (-4); frames 1 .. 8 then all have different grid rows and columns.
+    bool  rcam61_grid_offset_fix3    = false;
+    // "Centred Flow Lookup" (tuning "rcam61_centred_lookup", default off = the reference lookup): every flow lookup
+    // (rejection, the 6.1 merge, the Wronski merge) takes the alignment tile whose centre is nearest the pixel; the
+    // reference lookup drifts up to 4 alignment pixels toward the frame edges.
+    bool  rcam61_centred_lookup      = false;
+    // "Wronski Merge" (tuning "rcam61_hhsr_merge", default off): the merge alone is switched to the Wronski kernel merge
+    // (fixed k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1); alignment and robustness stay RCam 6.1's, its base
+    // merge and denoise passes are skipped. Off = the RCam 6.1 merge.
     bool  rcam61_hhsr_merge          = false;
     // Resources/rcam61/mfm61_alu.bin (the exact path's GPU-model tables; set by the bridge, not a setting)
     std::string rcam61_alu_path;

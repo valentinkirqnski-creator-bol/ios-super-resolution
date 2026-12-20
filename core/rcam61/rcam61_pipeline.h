@@ -21,9 +21,10 @@
 // Device: Metal on Apple, the CPU elsewhere. Config::rcam61_exact: the exact path (the CPU, bit-identical to the
 // reference implementation; needs Resources/rcam61/mfm61_alu.bin = Config::rcam61_alu_path); off = the fast GPU kernels.
 // Config::rcam61_grid_offset: per-frame tile-grid offset of the aligner (off = the reference behaviour).
-// Config::rcam61_hhsr_merge: the Handheld MFSR merge (k_detail 0.17, k_denoise 1.0) replaces the per-frame merge, base
-// merge and denoise passes; alignment and robustness stay the engine's (mfm/gpu/mfm61_hhsr.h). Also for the reference
-// pass. Its kernels are compiled into the Metal device only when it is on.
+// Config::rcam61_centred_lookup: every flow lookup takes the tile whose centre is nearest (off = the reference lookup).
+// Config::rcam61_hhsr_merge: the Wronski kernel merge (k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1) replaces
+// the per-frame merge, base merge and denoise passes; alignment and robustness stay the engine's (mfm/gpu/mfm61_wronski.h).
+// Also for the reference pass. Its kernels are compiled into the Metal device only when it is on.
 // No fallback: on failure an empty Image, the reason in *why.
 #include "../pipeline.h"
 

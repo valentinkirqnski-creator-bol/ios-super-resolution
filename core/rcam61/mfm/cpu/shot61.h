@@ -140,6 +140,7 @@ struct Shot61 {
     float S4[4] = {0, 0, 0, 0}, O4[4] = {0, 0, 0, 0};
     std::vector<std::array<float, 4>> gains, blt;
     float yuv[4] = {0};
+    bool centred = false;                 // Centred Flow Lookup (fso61): the nearest tile centre
 };
 
 inline float x_exposure61(const Frame61 &f, int min_iso) {
@@ -218,10 +219,24 @@ inline void nsb61(float *d) { set4(d, (10.0f + -1.0f) / 10.0f, (2.0f + -1.0f) / 
 inline void fpbis61(const Shot61 &s, float *d) { set4(d, (float)s.WB, (float)s.H, (1.0f / (float)s.W) * 0.8f, 1.0f / (float)s.H); }
 // flow_scale_offset; (gx, gy): the frame's tile-grid offset in guide px (0 = the reference). The aligner measures flow
 // texel i over guide x in [stride i - gx, ...) (align61.h align_frame), so the lookup moves by + gx with it: the
-// reference's own lookup relative to its tile windows, for every offset
+// reference's own lookup relative to its tile windows, for every offset.
+// Every lookup is texel floor((tc x fso.x + fso.z) x tw) (y: fso.y, fso.w, th), tc the normalised guide-grid coordinate
+// (guide px g + 0.5 = tc x GW, the same tc for the guide-grid and output-grid passes at any scale / crop zoom). Texel i
+// is measured over guide x in [stride i + ox - gx, + tile): centre stride i + tile / 2 + ox - gx. The reference's
+// lookup (scale GW / (stride (tw + 1))) drifts against those centres, up to +-4 guide px toward the frame edges.
+// Shot61::centred (Settings "Centred Flow Lookup"): the texel whose centre is nearest, round((tc GW - ox + gx -
+// tile / 2) / stride) = floor((tc GW + gx - ox - tile / 2 + stride / 2) / stride), i.e. fso.x = GW / (stride tw), fso.z =
+// (gx - ox - tile / 2 + stride / 2) / (stride tw); the same formula so every lookup (rejection, 6.1 merge, Wronski
+// merge, the engine's band windows) moves with it.
 inline void fso61(const Shot61 &s, int gx, int gy, float *d) {
     const float GW = (float)s.GW, GH = (float)s.GH;
     const Layout61 &L = s.lay;
+    if (s.centred) {
+        const double sx = (double)L.stride * L.tw, sy = (double)L.stride * L.th;
+        set4(d, (float)(s.GW / sx), (float)(s.GH / sy), (float)((gx - L.ox - L.tile / 2 + L.stride / 2) / sx),
+             (float)((gy - L.oy - L.tile / 2 + L.stride / 2) / sy));
+        return;
+    }
     set4(d, GW / (float)(L.stride * (L.tw + 1)), GH / (float)(L.stride * (L.th + 1)), (float)(-(L.ox - gx)) * (1.0f / GW),
          (float)(-(L.oy - gy)) * (1.0f / GH));
 }

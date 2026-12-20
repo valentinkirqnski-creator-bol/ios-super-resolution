@@ -63,6 +63,20 @@ bool read_raw_frame(const std::string &path, RawFrame &f) {
                 f.black[i * 2 + j] = (float)(C.black + C.cblack[c]);
             }
         f.white = (int)C.maximum;
+        const libraw_colordata_t &M = lr.imgdata.color;
+        f.make = lr.imgdata.idata.make;
+        f.model = lr.imgdata.idata.model;
+        for (int c = 0; c < 3; ++c) f.cam_mul[c] = M.cam_mul[c];
+        f.has_cam_xyz = f.has_rgb_cam = false;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) {
+                f.cam_xyz[i * 3 + j] = M.cam_xyz[i][j];
+                f.rgb_cam[i * 3 + j] = M.rgb_cam[i][j];
+                f.has_cam_xyz = f.has_cam_xyz || M.cam_xyz[i][j] != 0.0f;
+                f.has_rgb_cam = f.has_rgb_cam || M.rgb_cam[i][j] != 0.0f;
+            }
+        const int fl = lr.imgdata.sizes.flip;
+        f.orientation = fl == 3 ? 3 : (fl == 5 ? 8 : (fl == 6 ? 6 : 1));
     }
     FILE *fp = std::fopen(path.c_str(), "rb");
     if (!fp) return false;
@@ -79,6 +93,8 @@ bool read_raw_frame(const std::string &path, RawFrame &f) {
     if (size_t e = t.find(ifd0, 0xC761)) {
         size_t o = t.u32(e + 8);
         f.noise_s = t.f64(o); f.noise_o = t.f64(o + 8);
+        f.noise_pairs = (int)(t.u32(e + 4) / 2);
+        for (int i = 0; i < 6 && i < 2 * f.noise_pairs; ++i) f.noise_prof[i] = t.f64(o + 8 * (size_t)i);
     }
     if (size_t e = t.find(ifd0, 0x8769)) {
         uint32_t ex = t.u32(e + 8);

@@ -1,5 +1,5 @@
 // mfm61_device.h - the device behind the RCam 6.1 MFM engine (mfm61_engine.cpp): host-visible buffers and the seven
-// kernels of gpu/Mfm61Kernels.metal, plus the three of the Handheld MFSR merge option (gpu/mfm61_hhsr.h). Implementations:
+// kernels of gpu/Mfm61Kernels.metal, plus the three of the Wronski merge option (gpu/mfm61_wronski.h). Implementations:
 //   * CpuDevice61 (mfm61_cpu.h): the per-pixel functions of gpu/mfm61_passes.h as plain C++ over threads -- the EXACT
 //     path (bit-identical to the reference; needs the ALU blob);
 //   * MetalDevice61 (mfm61_metal.mm): the same kernel source compiled at run time with SB61_FAST (native math and
@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <string>
 
-#include "gpu/mfm61_hhsr.h"
+#include "gpu/mfm61_wronski.h"
 
 namespace mfm61 {
 
@@ -42,13 +42,13 @@ public:
     virtual void basemerge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov0, SbBuf61 accw, SbBuf61 tox, SbBuf61 toy,
                            SbBuf61 acc, SbBuf61 pl) = 0;
     virtual void denoise(const Sb61DenoiseP &p, SbBuf61 alu, SbBuf61 in, SbBuf61 accw, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) = 0;
-    // Handheld MFSR merge (EngineOptions::hhsr_merge): precision matrices of a guide-row window (gw x prows), one frame's
-    // fusion into a band's num / den (ow x rows; mask = the frame's dilated weight, or the accumulated weights for the
-    // base frame), the band's num / den -> merged u16 rows
-    virtual void hh_precision(const Sb61HhP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 lut, SbBuf61 prec) = 0;
-    virtual void hh_fusion(const Sb61HhP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 prec,
+    // Wronski merge (EngineOptions::wronski_merge): kernel covariance of a quad-row window (gw x prows), one frame's
+    // fusion into a band's num / den (ow x rows; mask = the frame's dilated weight, unread for the base frame), the
+    // band's num / den -> merged u16 rows
+    virtual void wr_cov(const Sb61WrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 cov) = 0;
+    virtual void wr_fusion(const Sb61WrP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 cov,
                            SbBuf61 tox, SbBuf61 toy, SbBuf61 num, SbBuf61 den) = 0;
-    virtual void hh_resolve(const Sb61HhP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) = 0;
+    virtual void wr_resolve(const Sb61WrP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) = 0;
     // submit the enqueued work (non-blocking) / wait for all submitted work; false if the GPU reported an error
     virtual void commit() = 0;
     virtual bool wait(std::string *why) = 0;

@@ -9,6 +9,7 @@
 #include <memory>
 #include <system_error>
 
+#include "../dng_writer.h"
 #include "mfm/mfm61_cpu.h"
 #include "mfm/mfm61_engine.h"
 #if defined(__APPLE__)
@@ -39,14 +40,14 @@ bool resources_ok(const Config& c, std::string* why) {
     return true;
 }
 
-// hhsr: the Metal device also compiles the Handheld MFSR merge kernels (Config::rcam61_hhsr_merge)
-std::unique_ptr<mfm61::MfmDevice61> make_device(bool fast, bool hhsr, std::string* err) {
+// wronski: the Metal device also compiles the Wronski merge kernels (Config::rcam61_hhsr_merge)
+std::unique_ptr<mfm61::MfmDevice61> make_device(bool fast, bool wronski, std::string* err) {
 #if defined(__APPLE__)
-    if (fast) return mfm61::make_metal_device61(err, hhsr);
+    if (fast) return mfm61::make_metal_device61(err, wronski);
 #else
     (void)err;
     (void)fast;
-    (void)hhsr;
+    (void)wronski;
 #endif
     return std::unique_ptr<mfm61::MfmDevice61>(new mfm61::CpuDevice61());
 }
@@ -59,11 +60,77 @@ std::string with_suffix(const std::string& dng_path, const std::string& suffix) 
 
 std::string software_text(const Config& c, bool reference_alone) {
     std::string s = std::string("RCam 6.1 MFM, ") + (out_scale(c) == 2 ? "2x" : "1x");
-    if (c.rcam61_hhsr_merge) s += ", Handheld MFSR merge";
+    if (c.rcam61_hhsr_merge) s += ", Wronski merge";
     if (!use_fast(c)) s += ", exact";
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
+    if (c.rcam61_grid_offset && c.rcam61_grid_offset_fix3 && !reference_alone) s += ", frame 3 grid separated";
+    if (c.rcam61_centred_lookup && !reference_alone) s += ", centred flow lookup";
     if (reference_alone) s += ", reference frame alone";
     return s;
+}
+
+// The Wronski merge's DNG (Config::rcam61_hhsr_merge, the output and the Save Reference Frame file): written the way that
+// pipeline wrote its merge, pipeline_paths.cpp's DngStreamWriter::open: LinearRaw RGB16 in IFD0, black 0 / white 65535,
+// the engine's rows as they are (camera RGB, un-white-balanced: highlight headroom on), AsShotNeutral = 1 / cam_mul,
+// ColorMatrix1 = LibRaw's cam_xyz (D65), the cam_mul + rgb_cam private tag, make / model / orientation as LibRaw reports
+// them, Exif from the capture fields, Config::dng_codec. No camera profile (forward matrices, hue / sat or look tables,
+// baseline exposure): that pipeline wrote none. The engine itself writes no DNG then (EngineOptions::on_rgb feeds this).
+struct WrDng {
+    Config m;
+    DngStreamWriter w;
+    bool opened = false, failed = false;
+    std::string path;
+};
+Config wr_meta(const Config& cfg, const mfm61::RawFrame& f) {
+    Config m = cfg;
+    m.camera_make = f.make;
+    m.camera_model = f.model;
+    m.orientation = f.orientation;
+    m.has_color_matrix = f.has_cam_xyz;
+    m.has_cam_to_srgb = f.has_rgb_cam;
+    for (int i = 0; i < 9; ++i) {
+        m.color_matrix[i] = f.cam_xyz[i];
+        m.cam_to_srgb[i] = f.rgb_cam[i];
+    }
+    bool wb_ok = true;   // core/raw_io.cpp: impossible white balance -> 1, 1, 1
+    for (int c = 0; c < 3; ++c) wb_ok = wb_ok && std::isfinite(f.cam_mul[c]) && f.cam_mul[c] > 0.f;
+    for (int c = 0; c < 3; ++c) m.white_balance[c] = wb_ok ? f.cam_mul[c] : 1.f;
+    m.raw_prewhitened = true;
+    m.bake_srgb = false;
+    m.dng_store_unwhitened = true;   // the engine stores the rows un-white-balanced
+    return m;
+}
+// the engine's rows (EngineOptions::on_rgb) into d's file; r: the run's result (its output size, set before the rows)
+void wr_attach(mfm61::EngineOptions& eo, WrDng& d, const std::string& path, const mfm61::EngineResult& r) {
+    d.path = path;
+    eo.dng_path.clear();
+    eo.on_rgb = [&d, &r](int, int rows, const uint16_t* rgb) {
+        if (d.failed) return;
+        if (!d.opened) {
+            const Config& m = d.m;
+            const CaptureExif ex = DngStreamWriter::exif_from_config(m);
+            const std::string model = m.camera_model.empty() ? std::string("HandheldSR-x2") : m.camera_model;
+            const std::string make = m.camera_make.empty() ? std::string("HandheldSR") : m.camera_make;
+            if (!d.w.open(d.path, r.OW, r.OH, model, m.orientation, m.has_color_matrix ? m.color_matrix : nullptr, m.white_balance,
+                          m.bake_srgb, make, m.has_cam_to_srgb ? m.cam_to_srgb : nullptr,
+                          m.raw_prewhitened && !dng_unwhiten_active(m, 3), m.dng_codec, &ex, m.num_threads)) {
+                d.failed = true;
+                return;
+            }
+            d.opened = true;
+        }
+        if (!d.w.write_rows(rgb, rows)) d.failed = true;
+    };
+}
+// after the run: the file finished, or removed (false) when anything failed
+bool wr_finish(WrDng& d, bool run_ok, std::string* why) {
+    bool ok = run_ok && d.opened && !d.failed;
+    if (d.opened) ok = d.w.close() && ok;
+    if (!ok) {
+        std::remove(d.path.c_str());
+        if (run_ok && why) *why = "cannot write the DNG " + d.path;
+    }
+    return ok;
 }
 
 // frame 0 again with its pixels (the engine consumed them): the Save Reference Frame pass
@@ -86,7 +153,9 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.fast = use_fast(cfg);
     o.alu_path = cfg.rcam61_alu_path;
     o.grid_offset = cfg.rcam61_grid_offset;
-    o.hhsr_merge = cfg.rcam61_hhsr_merge;
+    o.grid_offset_fix3 = cfg.rcam61_grid_offset_fix3;
+    o.centred_lookup = cfg.rcam61_centred_lookup;
+    o.wronski_merge = cfg.rcam61_hhsr_merge;
     o.max_frames = cfg.rcam61_enabled ? kRcam61MaxFrames : 1;   // off: the base frame alone through the engine
     o.dng_path = dng_path;
     o.dng_tags = tags;
@@ -94,10 +163,22 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     if (cfg.robustness_save_mask && cfg.rcam61_enabled) o.mask_prefix = with_suffix(dng_path, "_robustness");
     o.progress = [&](const std::string& s, float f) { if (progress) progress("RCam 6.1 MFM: " + s, 0.05f + 0.9f * f); };
     std::string err;
-    std::unique_ptr<mfm61::MfmDevice61> dev = make_device(o.fast, o.hhsr_merge, &err);
+    std::unique_ptr<mfm61::MfmDevice61> dev = make_device(o.fast, o.wronski_merge, &err);
     if (!dev) return fail("Metal: " + err);
     mfm61::EngineResult r;
-    if (!mfm61::run_mfm61(frames, files, o, *dev, r)) {
+    const bool wr_dng = cfg.rcam61_hhsr_merge;
+    WrDng wd;
+    if (wr_dng) {
+        wd.m = wr_meta(cfg, frames[0]);
+        wr_attach(o, wd, dng_path, r);
+    }
+    const Config wr_m = wd.m;   // the Save Reference Frame pass writes with the same metadata
+    const bool run_ok = mfm61::run_mfm61(frames, files, o, *dev, r);
+    std::string werr;
+    if (wr_dng && !wr_finish(wd, run_ok, &werr)) {
+        if (run_ok) return fail(werr);
+    }
+    if (!run_ok) {
         std::printf("RCam 6.1 MFM failed: %s\n", r.why.c_str());
         return fail(r.why.empty() ? std::string("unknown error") : r.why);
     }
@@ -113,7 +194,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
                   "RCam 6.1 MFM: %d of %d frames %dx%d -> %dx%d, SNR %.2f, %.1f s (setup %.1f, align %.1f + frame passes %.1f "
                   "(overlapped), %s %.1f, write %.1f)%s",
                   r.frames, r.frames_in, r.W, r.H, r.OW, r.OH, (double)r.snr, r.seconds, r.t[ER::kTSetup], r.t[ER::kTAlign],
-                  r.t[ER::kTFrames], o.hhsr_merge ? "Handheld MFSR merge" : "merge + denoise", r.t[ER::kTMerge],
+                  r.t[ER::kTFrames], o.wronski_merge ? "Wronski merge" : "merge + denoise", r.t[ER::kTMerge],
                   r.t[ER::kTWrite], o.fast ? "" : ", exact");
     if (progress) progress(line, 0.97f);
     Image preview(r.PH, r.PW, 3);
@@ -139,10 +220,16 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
                 ro.progress = [&](const std::string& s, float f) { if (progress) progress("Reference frame: " + s, f); };
                 std::vector<std::string> files1;
                 if (!files.empty()) files1.push_back(files[0]);
-                std::unique_ptr<mfm61::MfmDevice61> d2 = make_device(ro.fast, ro.hhsr_merge, &e2);
+                std::unique_ptr<mfm61::MfmDevice61> d2 = make_device(ro.fast, ro.wronski_merge, &e2);
                 mfm61::EngineResult r2;
+                WrDng wd2;
+                if (wr_dng) {
+                    wd2.m = wr_m;
+                    wr_attach(ro, wd2, ref_dng, r2);
+                }
                 ok = d2 && mfm61::run_mfm61(one, files1, ro, *d2, r2);
                 if (d2 && !ok) e2 = r2.why.empty() ? std::string("unknown error") : r2.why;
+                if (wr_dng && d2) ok = wr_finish(wd2, ok, &e2) && ok;
             }
         }
         if (!ok) std::remove(ref_dng.c_str());
@@ -235,6 +322,19 @@ Image process_burst_rcam61_loader(int frame_count, const RawFrameLoaderFn& loade
         for (int c = 0; c < 3; ++c) f.neutral[c] = neutral[c];
         f.noise_s = work.noise_profile_raw[0];
         f.noise_o = work.noise_profile_raw[1];
+        f.noise_pairs = work.noise_profile_pairs;
+        for (int i = 0; i < 6 && i < 2 * work.noise_profile_pairs; ++i) f.noise_prof[i] = work.noise_profile_raw[i];
+        // the camera metadata the Wronski merge's DNG carries: the loader's (core/raw_io.cpp, LibRaw) fields
+        f.make = work.camera_make;
+        f.model = work.camera_model;
+        f.orientation = work.orientation;
+        f.has_cam_xyz = work.has_color_matrix;
+        f.has_rgb_cam = work.has_cam_to_srgb;
+        for (int i = 0; i < 9; ++i) {
+            f.cam_xyz[i] = work.color_matrix[i];
+            f.rgb_cam[i] = work.cam_to_srgb[i];
+        }
+        for (int c = 0; c < 3; ++c) f.cam_mul[c] = work.white_balance[c];
     };
     for (mfm61::RawFrame& f : frames) set_meta(f);
     // IFD0 tags of the output from the capture: camera, orientation, colour matrix, AsShotNeutral

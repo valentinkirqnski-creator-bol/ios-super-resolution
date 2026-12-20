@@ -13,7 +13,6 @@
 #include <thread>
 
 #include "cpu/align61.h"
-#include "cpu/hhsr61.h"
 #include "cpu/shot61.h"
 #include "mfm61_alu.h"
 
@@ -147,12 +146,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     res.W = W; res.H = H; res.GW = GW; res.GH = GH; res.S = S; res.OW = W * S; res.OH = H * S; res.bayer = vb;
 
     // memory guard: the per-frame device storage (packed RAW10, kernel covariance, dilated weight, flow, mask copy;
-    // Handheld MFSR merge: no kernel covariance, the u16 view and the DN table instead)
-    const bool hh = opt.hhsr_merge;
+    // Wronski merge: no 6.1 kernel covariance, the u16 view and the DN table instead)
+    const bool wr = opt.wronski_merge;
     {
-        const size_t per = (size_t)WB * H + (size_t)GW * GH * (hh ? 1 : 7) + ((size_t)GW / 8 + 4) * ((size_t)GH / 8 + 4) * 8 +
+        const size_t per = (size_t)WB * H + (size_t)GW * GH * (wr ? 1 : 7) + ((size_t)GW / 8 + 4) * ((size_t)GH / 8 + 4) * 8 +
                            (opt.mask_prefix.empty() && !opt.on_mask ? 0 : (size_t)GW * GH) +
-                           (hh ? (size_t)W * H * 2 + (size_t)4 * 65536 * 4 : 0);
+                           (wr ? (size_t)W * H * 2 + (size_t)4 * 65536 * 4 : 0);
         const int fit = (int)std::max<size_t>(1, opt.frame_budget_bytes / std::max<size_t>(1, per));
         if (fit < N) N = std::max(1, fit);
     }
@@ -180,15 +179,15 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     }
     const size_t frame_bytes = (size_t)WB * H;
     std::vector<SbBuf61> b_pk((size_t)N);
-    std::vector<SbBuf61> b_dn(hh ? (size_t)N : 0);   // Handheld MFSR merge: the frames' u16 views (sensor values)
+    std::vector<SbBuf61> b_dn(wr ? (size_t)N : 0);   // Wronski merge: the frames' u16 views (sensor values)
     std::vector<uint16_t> v10((size_t)W * H);   // the base frame's 10-bit view (shot setup, unblocker)
     for (int k = 0; k < N; ++k) {
         b_pk[(size_t)k] = alloc(frame_bytes);
         if (!b_pk[(size_t)k]) return fail("out of GPU memory (frame " + std::to_string(k + 1) + ")");
         RawFrame &f = frames[(size_t)k];
-        if (hh) {
+        if (wr) {
             b_dn[(size_t)k] = alloc((size_t)W * H * 2);
-            if (!b_dn[(size_t)k]) return fail("out of GPU memory (Handheld MFSR merge: frame " + std::to_string(k + 1) + ")");
+            if (!b_dn[(size_t)k]) return fail("out of GPU memory (Wronski merge: frame " + std::to_string(k + 1) + ")");
             uint16_t *d = (uint16_t *)b_dn[(size_t)k].cpu;
             for (int y = 0; y < H; ++y) std::memcpy(d + (size_t)y * W, &f.px[(size_t)(y + cy0) * SW + cx0], (size_t)W * 2);
         }
@@ -209,6 +208,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
 
     // ------------------------------------------------------------ shot setup, noise LUT, unblocker
     Shot61 s = setup_shot61(fm, v10.data(), W, H, vb, S);
+    s.centred = opt.centred_lookup;   // Centred Flow Lookup: every flow_scale_offset (fso61)
     const Layout61 &L = s.lay;
     res.msl = s.msl;
     res.snr = s.snr;
@@ -263,7 +263,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     std::vector<SbBuf61> b_cov((size_t)N), b_dil((size_t)N), b_flow((size_t)N), b_rej(keep_rej ? (size_t)N : 2);
     const size_t flow_bytes = (size_t)L.tw * L.th * 8;
     for (int k = 0; k < N; ++k) {
-        if (!hh) {   // the kernel covariance is read by the 6.1 merges only
+        if (!wr) {   // the 6.1 kernel covariance is read by the 6.1 merges only
             b_cov[(size_t)k] = alloc(gpx * 6);
             if (!b_cov[(size_t)k]) return fail("out of GPU memory (covariance)");
         }
@@ -276,81 +276,86 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         b = alloc(gpx);
         if (!b) return fail("out of GPU memory (rejection)");
     }
-    // ------------------------------------------------------------ Handheld MFSR merge: its own per-shot setup
-    // merge domain = RGGB (flip: the BGGR view rotated by 180 degrees); per merge-domain site s = (y & 1) * 2 + (x & 1):
-    // the frame's black level, the base frame's white balance, the 6.1 noise model; per frame its DN table (x the
-    // 6.1 exposure gain X_base / X_k when not 1)
-    Sb61HhP HP;
-    std::memset(&HP, 0, sizeof HP);
-    std::vector<SbBuf61> b_dnl(hh ? (size_t)N : 0);
-    SbBuf61 b_hlut;
-    if (hh) {
-        const int flip = vb == 2 ? 1 : 0;
-        int min_iso_h = fm[0].iso;
-        for (const Frame61 &f : fm) min_iso_h = std::min(min_iso_h, f.iso);
-        const double wbs[4] = {(double)s.wb[0], (double)s.wb[1], (double)s.wb[1], (double)s.wb[2]};
-        auto site_black = [&](int k, double *bl) {
-            for (int q = 0; q < 4; ++q) {
-                const int my = q >> 1, mx = q & 1;
-                const int vy = flip ? 1 - my : my, vx = flip ? 1 - mx : mx;   // view site (W, H even)
-                bl[q] = (double)frames[(size_t)k].black[((vy + cy0) & 1) * 2 + ((vx + cx0) & 1)];
-            }
-        };
-        const double white_h = (double)f0.white;
+    // ------------------------------------------------------------ Wronski merge: its own per-shot setup
+    // domain = the view (RGGB / BGGR); per view site s = (y & 1) * 2 + (x & 1) of frame k its DN table: the earlier
+    // pipeline's loader, max(0, f32((v + 1e-4 - black) / (white - black)) x f32(wb[c] / wb[G])) with wb = the base frame's
+    // cam_mul (x the 6.1 exposure gain X_base / X_k when not 1); the rows stored un-white-balanced (x wb[G] / wb[c])
+    Sb61WrP WP;
+    std::memset(&WP, 0, sizeof WP);
+    std::vector<SbBuf61> b_dnl(wr ? (size_t)N : 0);
+    if (wr) {
+        // GAT noise model: per channel R, G, B the NoiseProfile plane (the last one when fewer), f32, summed in f32 / 3
+        if (f0.noise_pairs < 1) return fail("Wronski merge: no noise model (NoiseProfile)");
+        float sa = 0.0f, sb = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            const int pl = std::min(c, std::min(3, f0.noise_pairs) - 1);
+            sa += (float)f0.noise_prof[2 * pl];
+            sb += (float)f0.noise_prof[2 * pl + 1];
+        }
+        const float wr_alpha = sa / 3.0f, wr_beta = sb / 3.0f;
+        if (!(wr_alpha > 0.0f) || !std::isfinite(wr_alpha) || !std::isfinite(wr_beta))
+            return fail("Wronski merge: no usable noise model (NoiseProfile)");
+        int min_iso_w = fm[0].iso;
+        for (const Frame61 &f : fm) min_iso_w = std::min(min_iso_w, f.iso);
+        int vc[4];   // channel of view site
+        for (int q = 0; q < 4; ++q) vc[q] = f0.cfa[((q >> 1) + cy0) & 1][((q & 1) + cx0) & 1];
+        // white balance: the base frame's LibRaw cam_mul (RawFrame::cam_mul, what that pipeline's loader merges and
+        // stores with); without it f32(1 / AsShotNeutral)
+        float wbx[3] = {s.wb[0], s.wb[1], s.wb[2]};
+        if (f0.cam_mul[0] > 0.0f && f0.cam_mul[1] > 0.0f && f0.cam_mul[2] > 0.0f && std::isfinite(f0.cam_mul[0]) &&
+            std::isfinite(f0.cam_mul[1]) && std::isfinite(f0.cam_mul[2]))
+            for (int c = 0; c < 3; ++c) wbx[c] = f0.cam_mul[c];
+        const float wbg = wbx[1];
+        float site_wb[4];
+        for (int q = 0; q < 4; ++q) site_wb[q] = wbx[vc[q]] / wbg;
+        const float whitef = (float)f0.white;
         for (int k = 0; k < N; ++k) {
-            double bl[4];
-            site_black(k, bl);
+            float bl[4];
+            for (int q = 0; q < 4; ++q) bl[q] = frames[(size_t)k].black[(((q >> 1) + cy0) & 1) * 2 + (((q & 1) + cx0) & 1)];
             for (int q = 0; q < 4; ++q)
-                if (!(white_h > bl[q])) return fail("Handheld MFSR merge: the white level must exceed the black levels");
+                if (!(whitef - bl[q] > 0.0f)) return fail("Wronski merge: the white level must exceed the black levels");
+            const float gain = x_exposure61(fm[0], min_iso_w) / x_exposure61(fm[(size_t)k], min_iso_w);
+            if (!(gain > 0.0f) || !std::isfinite(gain)) return fail("Wronski merge: frame " + std::to_string(k + 1) + " has no usable exposure");
             b_dnl[(size_t)k] = alloc((size_t)4 * 65536 * 4);
-            if (!b_dnl[(size_t)k]) return fail("out of GPU memory (Handheld MFSR merge: DN tables)");
-            const float gain = x_exposure61(fm[0], min_iso_h) / x_exposure61(fm[(size_t)k], min_iso_h);
-            if (!(gain > 0.0f) || !std::isfinite(gain)) return fail("Handheld MFSR merge: frame " + std::to_string(k + 1) + " has no usable exposure");
-            hh61::dn_table(bl, white_h, wbs, gain, (float *)b_dnl[(size_t)k].cpu);
+            if (!b_dnl[(size_t)k]) return fail("out of GPU memory (Wronski merge: DN tables)");
+            float *t = (float *)b_dnl[(size_t)k].cpu;
+            for (int q = 0; q < 4; ++q) {
+                const float denom = whitef - bl[q];
+                for (int d = 0; d < 65536; ++d) {
+                    float v = ((float)d + 1e-4f - bl[q]) / denom;   // the loader's +1e-4 on the sensor value
+                    v *= site_wb[q];
+                    if (!std::isfinite(v)) v = 0.0f;
+                    v = std::max(v, 0.0f);
+                    if (gain != 1.0f) v = v * gain;
+                    t[(size_t)q * 65536 + (size_t)d] = v;
+                }
+            }
         }
-        double bl0[4], al[4], be[4];
-        site_black(0, bl0);
+        WP.W = W; WP.H = H; WP.gw = GW; WP.gh = GH; WP.ow = VW; WP.oh = VH;
+        WP.GW = GW; WP.GH = GH; WP.tw = L.tw; WP.th = L.th;
         for (int q = 0; q < 4; ++q) {
-            al[q] = fm[0].noise_s;
-            be[q] = fm[0].noise_o;
+            WP.cfa[q] = vc[q];
+            if (vc[q] == 0) { WP.ry = q >> 1; WP.rx = q & 1; }
+            if (vc[q] == 2) { WP.by = q >> 1; WP.bx = q & 1; }
         }
-        const double snr_h = hh61::estimate_snr((const uint16_t *)b_dn[0].cpu, W, H, flip, bl0, white_h, al, be);
-        if (!std::isfinite(snr_h)) return fail("Handheld MFSR merge: no SNR estimate for the base frame");
-        const hh61::Params rp = hh61::resolve(snr_h, N);
-        // noise LUT: the model x the white balance, order R, G1, B, G2
-        const double wl[4] = {(double)s.wb[0], (double)s.wb[1], (double)s.wb[2], (double)s.wb[1]};
-        double aw[4], bw[4];
-        for (int i = 0; i < 4; ++i) {
-            aw[i] = fm[0].noise_s * wl[i];
-            bw[i] = fm[0].noise_o * (wl[i] * wl[i]);
-        }
-        b_hlut = alloc((size_t)hh61::kLutRows * hh61::kLutPoints * 4 * 4);
-        if (!b_hlut) return fail("out of GPU memory (Handheld MFSR merge: noise LUT)");
-        hh61::noise_lut(aw, bw, (float *)b_hlut.cpu);
-        HP.W = W; HP.H = H; HP.gw = GW; HP.gh = GH; HP.ow = VW; HP.oh = VH; HP.flip = flip;
-        HP.GW = GW; HP.GH = GH; HP.tw = L.tw; HP.th = L.th; HP.lut_w = hh61::kLutPoints;
-        HP.noise_off_x = (float)(-0.5 / (hh61::kLutPoints - 1));
-        HP.noise_off_y = (float)(-0.5 - 2);
-        HP.noise_scale_x = (float)((double)(hh61::kLutPoints - 1) / hh61::kLutPoints);
-        HP.noise_scale_y = (float)(1.0 / hh61::kLutRows);
-        HP.pp1_x = (float)(rp.k_shrink / rp.sigma_detail);
-        HP.pp1_y = (float)(1.0 / (rp.k_stretch * rp.sigma_detail));
-        HP.pp1_z = (float)rp.D_th;
-        HP.pp1_w = (float)(1.0 / rp.sigma_detail);
-        HP.pp2_x = (float)(1.0 / (rp.sigma_detail * rp.k_denoise));
-        HP.pp2_y = (float)(1.0 / rp.D_tr);
-        HP.frame_t = 4.0f;     // the merge's reference boost: below 4 frames of accumulated robustness ...
-        HP.ref_boost = 2.0f;   // ... the base frame's precision is halved (its kernel twice as wide)
-        HP.aws = 25.0f;        // the 6.1 accumulated weights' scale (R8 x 25 = frames)
-        const Sb61DenoiseP fin = denoise_params61(s, 2);
-        HP.black = fin.black;
-        HP.white = fin.white;
-        res.hh_snr = snr_h;
-        res.hh_k_detail = rp.sigma_detail;
-        res.hh_k_denoise = rp.k_denoise;
-        res.hh_D_th = rp.D_th;
-        res.hh_D_tr = rp.D_tr;
-        res.hh_flip = flip;
+        WP.blue_top = WP.by == 0 ? 1 : 0;
+        WP.diag = vc[0] == 1 ? 1 : 0;
+        WP.alpha = wr_alpha;
+        WP.beta = wr_beta;
+        WP.k_detail = 0.17f;
+        WP.k_denoise = 1.0f;
+        WP.D_th = 0.76f;
+        WP.D_tr = 1.12f;
+        WP.k_stretch = 3.0f;
+        WP.k_shrink = 1.0f;
+        WP.scale = (float)S;
+        // the stored rows un-white-balanced (dng_unwhiten_gains: wb[G] / wb[R], 1, wb[G] / wb[B])
+        WP.sg[0] = wbg / wbx[0];
+        WP.sg[1] = 1.0f;
+        WP.sg[2] = wbg / wbx[2];
+        res.wr_alpha = WP.alpha;
+        res.wr_beta = WP.beta;
+        for (int c = 0; c < 3; ++c) res.wr_sg[c] = WP.sg[c];
     }
     lap(EngineResult::kTSetup);
 
@@ -359,7 +364,20 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     for (const Frame61 &f : fm) min_iso = std::min(min_iso, f.iso);
     std::vector<int> gox((size_t)N, 0), goy((size_t)N, 0);
     if (opt.grid_offset)
-        for (int k = 1; k < N; ++k) ra61::default_grid_offset(k, L.stride, gox[(size_t)k], goy[(size_t)k]);
+        for (int k = 1; k < N; ++k) {
+            ra61::default_grid_offset(k, L.stride, gox[(size_t)k], goy[(size_t)k]);
+            // Separate Frame 1 and 3 Grids: the table puts frame 3 (and 13, 23 ..) at +0.46 stride vertically, the same
+            // grid rows as frame 1's -0.48 stride (-4 / +4 at stride 8); -0.375 stride (-3) gives frames 1 .. 8 distinct
+            // grid rows and columns. Every user of gox / goy (aligner, flow lookups, band windows) sees the same offset.
+            if (opt.grid_offset_fix3 && (k - 1) % 10 == 2) goy[(size_t)k] = (int)std::round(-0.375f * (float)L.stride);
+        }
+    std::string go_diag;   // the diagnostics line: each comparison frame's grid offset (x, y) in alignment pixels
+    if (opt.grid_offset) {
+        go_diag = "  tile grid offsets (stride " + std::to_string(L.stride) + (opt.grid_offset_fix3 ? ", frame 3 separated):" : "):");
+        for (int k = 1; k < N; ++k)
+            go_diag += " " + std::to_string(k) + " (" + std::to_string(gox[(size_t)k]) + "," + std::to_string(goy[(size_t)k]) + ")";
+        go_diag += "\n";
+    }
     auto mk = [&](int k) {
         ra63::RawFrame r;
         r.format = ra63::RawFormat::RAW10;
@@ -433,7 +451,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
 
     // ------------------------------------------------------------ per-frame passes
     const double tf0 = now_s();
-    dev.guide(guide_params61(s, 0, 0), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, hh ? b_lut : b_cov[0]);
+    dev.guide(guide_params61(s, 0, 0), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, wr ? b_lut : b_cov[0]);
     dev.commit();
     for (int k = 1; k < N; ++k) {
         {
@@ -454,7 +472,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             opt.on_flow(k, (const uint16_t *)b_flow[(size_t)k].cpu, L.tw, L.th, fso);
         }
         SbBuf61 &ga = b_ga[k & 1], &rej = b_rej[keep_rej ? (size_t)k : (size_t)(k & 1)];
-        if (hh)   // the guide only (the kernel covariance is read by the 6.1 merges alone; mode 0 = the same guide)
+        if (wr)   // the guide only (the kernel covariance is read by the 6.1 merges alone; mode 0 = the same guide)
             dev.guide(guide_params61(s, k, 0), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_lut);
         else
             dev.guide(guide_params61(s, k, 1), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_cov[(size_t)k]);
@@ -465,7 +483,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     }
     join_workers();
     res.align_cpu = align_cpu;
-    if (!hh) dev.guide(guide_params61(s, 0, 2), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, b_cov[0]);
+    if (!wr) dev.guide(guide_params61(s, 0, 2), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, b_cov[0]);
     {
         std::string why;
         if (!dev.wait(&why)) return fail("GPU: " + why);
@@ -511,7 +529,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     const int BX = BR + 2 * HB;                              // band buffer rows
     SbBuf61 b_acc[2], b_pa[2], b_pb[2], b_out[2];
     for (int i = 0; i < 2; ++i) {
-        if (hh) {   // the Handheld MFSR merge's band buffers are below
+        if (wr) {   // the Wronski merge's band buffers are below
             b_out[i] = alloc((size_t)VW * BR * 6);
             if (!b_out[i]) return fail("out of GPU memory (merge bands)");
             continue;
@@ -575,12 +593,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         dev.denoise(d, b_alu, b_pa[set], b_accw, b_tox, b_toy, b_out[set]);
         dev.commit();
     };
-    // ---- Handheld MFSR merge bands: per frame (comparison frames 1 .. N - 1, then the base frame) the precision
-    // matrices of the merge-domain guide rows the band's fusion reads (window from the frame's 6.1 vertical flow), then
-    // its fusion into num / den; last num / den -> the final encoding
-    SbBuf61 b_num[2], b_den[2], b_prec[2];
+    // ---- Wronski merge bands: per frame (comparison frames 1 .. N - 1, then the base frame) the kernel covariance of the
+    // quad rows the band's fusion reads (window from the frame's 6.1 vertical flow), then its fusion into num / den; last
+    // num / den -> the final encoding
+    SbBuf61 b_num[2], b_den[2], b_kcov[2];
     std::vector<std::vector<float>> vlo((size_t)N), vhi((size_t)N);   // per flow-texture row: min / max vertical flow
-    auto hh_window = [&](int k, int y0, int y1, int &wa, int &wb) {
+    auto wr_window = [&](int k, int y0, int y1, int &wa, int &wb) {
         double lo = 0.0, hi = 0.0;
         if (k > 0) {
             const float f1 = MP[(size_t)k].fso[1], f3 = MP[(size_t)k].fso[3];
@@ -593,12 +611,13 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                 hi = std::max(hi, (double)vhi[(size_t)k][(size_t)r]);
             }
         }
-        const double v0 = (double)toy[(size_t)y0] + lo, v1 = (double)toy[(size_t)y1 - 1] + hi;   // viewport orientation
-        const double m0 = HP.flip ? 1.0 - v1 : v0, m1 = HP.flip ? 1.0 - v0 : v1;                 // merge domain
+        // quad row read at viewport row y with vertical flow f (texture units): ~ (y + 0.5) / VH + f) x GH - 0.5 and the
+        // row below; 3 / 4 rows of margin
+        const double m0 = (double)toy[(size_t)y0] + lo, m1 = (double)toy[(size_t)y1 - 1] + hi;
         wa = (int)std::min<double>(GH - 1, std::max<double>(0, std::floor(m0 * GH - 0.5) - 3));
         wb = (int)std::min<double>(GH - 1, std::max<double>(0, std::floor(m1 * GH - 0.5) + 4));
     };
-    if (hh) {
+    if (wr) {
         for (int k = 1; k < N; ++k) {
             const uint16_t *fl = (const uint16_t *)b_flow[(size_t)k].cpu;
             vlo[(size_t)k].assign((size_t)L.th, 0.0f);
@@ -607,7 +626,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                 float lo = 0.0f, hi = 0.0f;
                 for (int c = 0; c < L.tw; ++c) {
                     const float v = sb61_h2f((sb61_u32)fl[((size_t)r * L.tw + c) * 4 + 1]);
-                    if (!std::isfinite(v)) return fail("Handheld MFSR merge: frame " + std::to_string(k + 1) + " has a non-finite flow");
+                    if (!std::isfinite(v)) return fail("Wronski merge: frame " + std::to_string(k + 1) + " has a non-finite flow");
                     lo = c == 0 ? v : std::min(lo, v);
                     hi = c == 0 ? v : std::max(hi, v);
                 }
@@ -621,44 +640,47 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             band_rows_of(bi, y0, rows, e0, e1);
             for (int k = 0; k < N; ++k) {
                 int wa, wb;
-                hh_window(k, y0, y0 + rows, wa, wb);
+                wr_window(k, y0, y0 + rows, wa, wb);
                 max_rows = std::max(max_rows, wb - wa + 1);
             }
         }
-        res.hh_window_rows = max_rows;
+        res.wr_window_rows = max_rows;
         for (int i = 0; i < 2; ++i) {
             b_num[i] = alloc((size_t)VW * BR * 12);
             b_den[i] = alloc((size_t)VW * BR * 12);
-            b_prec[i] = alloc((size_t)GW * max_rows * 16);
-            if (!b_num[i] || !b_den[i] || !b_prec[i]) return fail("out of GPU memory (Handheld MFSR merge bands)");
+            b_kcov[i] = alloc((size_t)GW * max_rows * 16);
+            if (!b_num[i] || !b_den[i] || !b_kcov[i]) return fail("out of GPU memory (Wronski merge bands)");
         }
     }
-    auto enqueue_hh_band = [&](int bi) {
+    auto enqueue_wr_band = [&](int bi) {
         int y0, rows, e0, e1;
         band_rows_of(bi, y0, rows, e0, e1);
         const int set = bi & 1;
         std::memset(b_num[set].cpu, 0, (size_t)VW * rows * 12);   // set bi & 1 was last used by band bi - 2: finished
         std::memset(b_den[set].cpu, 0, (size_t)VW * rows * 12);
-        Sb61HhP P = HP;
+        Sb61WrP P = WP;
         P.y0 = y0;
         P.rows = rows;
         for (int j = 1; j <= N; ++j) {
             const int k = j < N ? j : 0;
             int wa, wb;
-            hh_window(k, y0, y0 + rows, wa, wb);
+            wr_window(k, y0, y0 + rows, wa, wb);
             P.is_ref = k == 0 ? 1 : 0;
             for (int i = 0; i < 4; ++i) P.fso[i] = k > 0 ? MP[(size_t)k].fso[i] : 0.0f;
             P.py0 = wa;
             P.prows = wb - wa + 1;
-            dev.hh_precision(P, b_dn[(size_t)k], b_dnl[(size_t)k], b_hlut, b_prec[set]);
-            dev.hh_fusion(P, b_alu, b_dn[(size_t)k], b_dnl[(size_t)k], k > 0 ? b_flow[(size_t)k] : b_lut,
-                          k > 0 ? b_dil[(size_t)k] : b_accw, b_prec[set], b_tox, b_toy, b_num[set], b_den[set]);
+            dev.wr_cov(P, b_dn[(size_t)k], b_dnl[(size_t)k], b_kcov[set]);
+            // the base frame reads no flow and no weight (its kernel is its own covariance alone: no accumulated weights,
+            // no boost): b_lut only fills the two slots
+            dev.wr_fusion(P, b_alu, b_dn[(size_t)k], b_dnl[(size_t)k], k > 0 ? b_flow[(size_t)k] : b_lut,
+                          k > 0 ? b_dil[(size_t)k] : b_lut, b_kcov[set], b_tox, b_toy, b_num[set], b_den[set]);
         }
-        dev.hh_resolve(P, b_num[set], b_den[set], b_out[set]);
+        dev.wr_resolve(P, b_num[set], b_den[set], b_out[set]);
         dev.commit();
     };
-    // DNG (camera RGB = black + (v - black) x AsShotNeutral: the merged values are white-balanced) + preview samples
-    const int OW = VW, OH = VH, black = 1024, white = 16383;
+    // DNG (camera RGB = black + (v - black) x AsShotNeutral: the merged values are white-balanced) + preview samples.
+    // Wronski merge: its rows already are camera RGB in [0, 65535] (black 0): stored as they are
+    const int OW = VW, OH = VH, black = wr ? 0 : 1024, white = wr ? 65535 : 16383;
     std::vector<DngTag> tags = opt.dng_tags;
     if (tags.empty() && !files.empty()) tags = dng_tags_from_source(files[0]);
     int PW = 0, PH = 0;
@@ -680,6 +702,10 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                 const uint16_t v = o[i + (size_t)c];
                 out_max = std::max<unsigned>(out_max, v);
                 out_zero += v == 0;
+                if (wr) {
+                    cam[i + (size_t)c] = v;
+                    continue;
+                }
                 const float q = std::nearbyint(1024.0f + ((float)v - 1024.0f) * neu[c]);
                 cam[i + (size_t)c] = (uint16_t)std::min(16383.0f, std::max(0.0f, q));
             }
@@ -700,14 +726,14 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     };
     // stage time: the band loop's wall time minus the DNG writes (the conversion + preview samples count as merge)
     const double tb0 = now_s(), tw_before = res.t[EngineResult::kTWrite];
-    if (hh) enqueue_hh_band(0);
+    if (wr) enqueue_wr_band(0);
     else enqueue_band(0);
     for (int bi = 0; bi < nbands; ++bi) {
         int y0, rows, e0, e1;
         band_rows_of(bi, y0, rows, e0, e1);
         progress("merging", 0.5f + 0.45f * (float)y0 / (float)OH);
         if (bi + 1 < nbands) {
-            if (hh) enqueue_hh_band(bi + 1);
+            if (wr) enqueue_wr_band(bi + 1);
             else enqueue_band(bi + 1);
         }
         std::string why;
@@ -715,7 +741,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             dng.abort();
             return fail("GPU: " + why);
         }
-        if (hh && opt.on_hhsr) opt.on_hhsr(y0, rows, (const float *)b_num[bi & 1].cpu, (const float *)b_den[bi & 1].cpu);
+        if (wr && opt.on_wr) opt.on_wr(y0, rows, (const float *)b_num[bi & 1].cpu, (const float *)b_den[bi & 1].cpu);
         if (!emit_rows((const uint16_t *)b_out[bi & 1].cpu, y0, rows)) {
             dng.abort();
             return fail("cannot write the DNG");
@@ -744,14 +770,15 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                       N, res.frames_in, W, H, cx0, cy0, SW, SH, vb, S, OW, OH, (double)s.msl, (double)s.snr, L.tw, L.th, L.tile,
                       L.stride, L.ox, L.oy, dev.name(), dev.peak_bytes() / 1048576.0, out_max, out_zero);
         res.diag = b;
-        if (hh) {
+        if (wr) {
             std::snprintf(b, sizeof b,
-                          "  Handheld MFSR merge: snr %.6g, k_detail %.3g k_denoise %.3g (fixed), D_th %.6g D_tr %.6g, merge domain %s, "
-                          "precision window <= %d guide rows\n",
-                          res.hh_snr, res.hh_k_detail, res.hh_k_denoise, res.hh_D_th, res.hh_D_tr,
-                          res.hh_flip ? "rotated 180 (BGGR view)" : "as is (RGGB view)", res.hh_window_rows);
+                          "  Wronski merge: k_detail 0.17 k_denoise 1 k_stretch 3 k_shrink 1 D_th 0.76 D_tr 1.12 (fixed), GAT noise "
+                          "alpha %.9g beta %.9g, DNG rows x (%.9g, 1, %.9g) in [0, 65535], covariance window <= %d quad rows\n",
+                          (double)res.wr_alpha, (double)res.wr_beta, (double)res.wr_sg[0], (double)res.wr_sg[2],
+                          res.wr_window_rows);
             res.diag += b;
         }
+        res.diag += go_diag;
         const std::string inf = dev.info();
         if (!inf.empty()) res.diag += "  " + inf + "\n";
     }

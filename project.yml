@@ -49,8 +49,8 @@ targets:
       # mode, astrophotography; 12 / 48 MP; all CFAs; DNG imports) goes through it. The Metal kernels
       # (mfm/gpu/*.metal) are NOT target sources: the Metal device (mfm/*.mm) compiles them at run time from a
       # generated header. The exact path reads Resources/rcam61/mfm61_alu.bin (bundled with Resources above). Strict
-      # FP: the exact path needs IEEE float without contraction of a*b+c. The Handheld MFSR Merge option adds
-      # mfm/cpu/hhsr61*.cpp (picked up by the globs below) and mfm/gpu/mfm61_hhsr.h (in the generated header).
+      # FP: the exact path needs IEEE float without contraction of a*b+c. The Wronski Merge option is
+      # mfm/gpu/mfm61_wronski.h (in the generated header; its CPU twin runs from the same header).
       - path: core/rcam61
         includes:
           - "rcam61_pipeline.cpp"

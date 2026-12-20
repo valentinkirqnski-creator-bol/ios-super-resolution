@@ -81,6 +81,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_exact"]) cfg.rcam61_exact = tuning[@"rcam61_exact"].boolValue;
     if (tuning[@"rcam61_save_reference"]) cfg.rcam61_save_reference = tuning[@"rcam61_save_reference"].boolValue;
     if (tuning[@"rcam61_grid_offset"]) cfg.rcam61_grid_offset = tuning[@"rcam61_grid_offset"].boolValue;
+    if (tuning[@"rcam61_grid_offset_fix3"]) cfg.rcam61_grid_offset_fix3 = tuning[@"rcam61_grid_offset_fix3"].boolValue;
+    if (tuning[@"rcam61_centred_lookup"]) cfg.rcam61_centred_lookup = tuning[@"rcam61_centred_lookup"].boolValue;
     if (tuning[@"rcam61_hhsr_merge"]) cfg.rcam61_hhsr_merge = tuning[@"rcam61_hhsr_merge"].boolValue;
     if (tuning[@"robustness_save_mask"]) cfg.robustness_save_mask = tuning[@"robustness_save_mask"].boolValue;
     // JPG Look (Settings > JPG Look). Clamped to the range the render itself honours.

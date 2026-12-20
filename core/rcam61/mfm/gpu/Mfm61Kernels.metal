@@ -120,33 +120,32 @@ kernel void sb61_k_denoise(constant Sb61DenoiseP &p [[buffer(0)]], device const 
     }
 }
 
-#if !defined(SB61_NO_HHSR)
-// ------------------------------------------------------------------ Handheld MFSR merge (EngineOptions::hhsr_merge)
-// mfm61_hhsr.h: per band, for every frame the precision matrices of its guide-row window, then its fusion into num / den;
+#if !defined(SB61_NO_WRONSKI)
+// ------------------------------------------------------------------ Wronski merge (EngineOptions::wronski_merge)
+// mfm61_wronski.h: per band, for every frame the kernel covariance of its quad-row window, then its fusion into num / den;
 // last the band's num / den -> the final encoding. The Metal device compiles these only when the merge is on
-// (SB61_NO_HHSR defined otherwise: the source is then the 6.1 kernels alone).
-#include "mfm61_hhsr.h"
+// (SB61_NO_WRONSKI defined otherwise: the source is then the 6.1 kernels alone).
+#include "mfm61_wronski.h"
 
-// precision matrices of one frame: merge-domain guide rows [py0, py0 + prows) x gw
-kernel void sb61_k_hh_precision(constant Sb61HhP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
-                                device const ushort *dn [[buffer(2)]], device const float *dnl [[buffer(3)]],
-                                device const float *lut [[buffer(4)]], device float *prec [[buffer(5)]],
-                                uint2 gid [[thread_position_in_grid]]) {
+// kernel covariance of one frame: quad rows [py0, py0 + prows) x gw
+kernel void sb61_k_wr_cov(constant Sb61WrP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
+                          device const ushort *dn [[buffer(2)]], device const float *dnl [[buffer(3)]],
+                          device float *cov [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.gw || (int)gid.y >= p.prows) return;
-    sb61_hh_precision_pixel(p, dn, dnl, lut, (int)gid.x, (int)gid.y, prec);
+    sb61_wr_cov_pixel(p, dn, dnl, (int)gid.x, (int)gid.y, cov);
 }
 
 // one frame into the band's num / den: viewport columns x rows [y0, y0 + rows)
-kernel void sb61_k_hh_fusion(constant Sb61HhP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
+kernel void sb61_k_wr_fusion(constant Sb61WrP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
                              device const ushort *dn [[buffer(2)]], device const float *dnl [[buffer(3)]],
                              device const ushort *flow [[buffer(4)]], device const uchar *mask [[buffer(5)]],
-                             device const float *prec [[buffer(6)]], device const float *tox [[buffer(7)]],
+                             device const float *cov [[buffer(6)]], device const float *tox [[buffer(7)]],
                              device const float *toy [[buffer(8)]], device float *num [[buffer(9)]],
                              device float *den [[buffer(10)]], uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.ow || (int)gid.y >= p.rows) return;
     const int vy = p.y0 + (int)gid.y;
     float nd[6];
-    if (!sb61_hh_fusion_pixel(alu, p, dn, dnl, flow, mask, prec, tox[gid.x], toy[vy], (int)gid.x, vy, nd)) return;
+    if (!sb61_wr_fusion_pixel(alu, p, dn, dnl, flow, mask, cov, tox[gid.x], toy[vy], (int)gid.x, vy, nd)) return;
     const sb61_i64 o = ((sb61_i64)gid.y * p.ow + gid.x) * 3;
     for (int c = 0; c < 3; ++c) {
         num[o + c] = num[o + c] + nd[c];
@@ -155,13 +154,13 @@ kernel void sb61_k_hh_fusion(constant Sb61HhP &p [[buffer(0)]], device const uch
 }
 
 // the band's num / den -> merged u16 rows (the 6.1 final pass's encoding)
-kernel void sb61_k_hh_resolve(constant Sb61HhP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
+kernel void sb61_k_wr_resolve(constant Sb61WrP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
                               device const float *num [[buffer(2)]], device const float *den [[buffer(3)]],
                               device ushort *out [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.ow || (int)gid.y >= p.rows) return;
     const sb61_i64 i = ((sb61_i64)gid.y * p.ow + gid.x) * 3;
     uint v[3];
-    sb61_hh_resolve_pixel(p, num, den, i, v);
+    sb61_wr_resolve_pixel(p, num, den, i, v);
     for (int c = 0; c < 3; ++c) out[i + c] = (ushort)v[c];
 }
 #endif

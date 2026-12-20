@@ -1045,8 +1045,16 @@ struct CameraView: View {
                     Toggle("Tile Grid Offset", isOn: $cam.tuningParams.rcam61_grid_offset)
                     Text("Off by default. Shifts each frame's alignment tile grid by its own offset, so tile borders fall in different places in each frame. Off = the reference behaviour.")
                         .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Handheld MFSR Merge", isOn: $cam.tuningParams.rcam61_hhsr_merge)
-                    Text("Off by default. Only the merge is switched to the Handheld MFSR merge (k_detail 0.17, k_denoise 1.0); RCam 6.1 alignment and robustness stay, its base merge and denoise are skipped.")
+                    if cam.tuningParams.rcam61_grid_offset {
+                        Toggle("Separate Frame 1 and 3 Grids", isOn: $cam.tuningParams.rcam61_grid_offset_fix3)
+                        Text("Off by default. Frame 3's tile grid is moved from +4 to −3 alignment pixels vertically, so its tile borders no longer fall on the same rows as frame 1's. Frames 1–8 then all have different grid rows and columns.")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                    Toggle("Centred Flow Lookup", isOn: $cam.tuningParams.rcam61_centred_lookup)
+                    Text("Off by default. Picks the flow tile whose centre is nearest each pixel instead of the default lookup, which drifts up to 4 alignment pixels toward the frame edges. Applies to rejection and merge alike.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Wronski Merge", isOn: $cam.tuningParams.rcam61_hhsr_merge)
+                    Text("Off by default. Only the merge is switched to the Wronski kernel merge (k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1); RCam 6.1 alignment and robustness stay, its base merge and denoise are skipped.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
