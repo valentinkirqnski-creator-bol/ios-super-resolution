@@ -109,10 +109,8 @@ one-time non-consumable in-app purchase ("com.handheldsr.camera.unlimited",
 Unlimited Shooting) removes the limit. A "Restore Purchases" button is in
 Settings.
 
-Device requirement: the multi-frame merge needs a device with at least 6 GB of
-RAM (iPhone 12 Pro / 13 Pro and iPhone 14 or later). On a device with less RAM
-the app shows an "unsupported device" screen by design. Please review on a
-6 GB+ iPhone (e.g. iPhone 14 or later), where all features are available.
+Device requirement: any iPhone with iOS 15 or later whose camera supports RAW
+capture. There is no RAM requirement.
 
 To test the purchase: press the shutter until the free limit is reached (or open
 Settings) to reach the unlock, or use the sandbox tester.
@@ -125,7 +123,7 @@ Settings) to reach the unlock, or use the sandbox tester.
 1. [ ] GitHub → **Actions → "iOS App Store upload" → Run workflow**.
 2. [ ] If it errors on signing, send me the log; when green the build lands in
        **TestFlight** (proves the whole no-Mac pipeline).
-3. [ ] Install via **TestFlight** on a 6 GB+ iPhone. Verify capture works and the
+3. [ ] Install via **TestFlight** on an iPhone (also on a 4 GB one, e.g. iPhone 12 / 13). Verify capture works and the
        **$1.99 unlock + Restore** work (sandbox purchases work in TestFlight).
 4. [ ] Back in App Store Connect, finish metadata, attach build + IAP.
 5. [ ] **Submit for Review.** Reviews usually take ~1–2 days.
