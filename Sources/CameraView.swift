@@ -985,6 +985,21 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
+                Section(header: Text("Zero Shutter Lag")) {
+                    Toggle(isOn: $cam.zslEnabled) {
+                        settingsRowLabel("Zero Shutter Lag") {
+                            Image(systemName: "bolt")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    Text("Off by default. The camera keeps the last few RAW frames in memory while the viewfinder is open, and the shutter merges those from just before you pressed, starting from the newest. If too few are ready, a normal burst is taken. Not used in Night mode and Astrophotography. Uses more battery and warms the phone.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    if cam.zslEnabled && !cam.zslNote.isEmpty {
+                        Text(cam.zslNote)
+                            .font(.footnote).foregroundColor(.orange)
+                    }
+                }
+
                 Section(header: Text("Night mode")) {
                     Toggle(isOn: $cam.nightEnabled) {
                         settingsRowLabel("Night mode") {
@@ -1042,6 +1057,9 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Save Reference Frame", isOn: $cam.tuningParams.rcam61_save_reference)
                     Text("Off by default. Also saves the reference frame on its own, at the same output size, to Photos (DNG or JPG, like the photo). Comparing it with the photo shows what the other frames added.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Sharpest Reference Frame", isOn: $cam.tuningParams.rcam61_sharp_base)
+                    Text("Off by default. Uses the sharpest of the first 4 frames as the reference instead of the first (the newest 4 with Zero Shutter Lag). Save Reference Frame then saves that frame. Moving subjects may be shown slightly before or after the press.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Tile Grid Offset", isOn: $cam.tuningParams.rcam61_grid_offset)
                     Text("Off by default. Shifts each frame's alignment tile grid by its own offset, so tile borders fall in different places in each frame. Off = the reference behaviour.")

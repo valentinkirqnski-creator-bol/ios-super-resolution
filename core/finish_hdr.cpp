@@ -6,11 +6,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace hhsr {
 namespace {
 
 constexpr f32 kEps = 1e-6f;
+#if defined(__GNUC__) || defined(__clang__)
+#define RESTRICT_ __restrict
+#else
+#define RESTRICT_
+#endif
 // Photographic middle grey: the pivot the base layer is compressed around.
 // Content above it comes down, content below is lifted toward it.
 constexpr f32 kMidGrey = 0.18f;
@@ -211,6 +217,68 @@ inline f32 sample_map(const std::vector<f32>& map, int gw, int gh,
            (v01 * (1.f - tx) + v11 * tx) * ty;
 }
 
+// sample_map() for whole rows of consecutive pixels (the same arithmetic, split where it only depends on x or on y).
+// The horizontal interpolation of a map row is kept until another map row is needed.
+struct MapColumns {
+    int W = 0, gw = 0, gh = 0, shift = 0;
+    std::vector<int> xa, xb;
+    std::vector<f32> tx;
+    void init(int W_, int gw_, int gh_, int shift_) {
+        W = W_; gw = gw_; gh = gh_; shift = shift_;
+        xa.resize((size_t)W); xb.resize((size_t)W); tx.resize((size_t)W);
+        for (int x = 0; x < W; ++x) {
+            const f32 fx = ((f32)x + 0.5f) / (f32)(1 << shift) - 0.5f;
+            const int x0 = (int)std::floor(fx);
+            tx[(size_t)x] = fx - (f32)x0;
+            xa[(size_t)x] = std::min(std::max(x0, 0), gw - 1);
+            xb[(size_t)x] = std::min(std::max(x0 + 1, 0), gw - 1);
+        }
+    }
+};
+struct MapRows {
+    const std::vector<f32>& map;
+    const MapColumns& c;
+    std::vector<f32> buf;
+    int have[2] = {-1, -1};
+    MapRows(const std::vector<f32>& m, const MapColumns& cols) : map(m), c(cols), buf((size_t)cols.W * 2) {}
+    const f32* hrow(int gy, int keep) {   // map row gy at every pixel column; the row `keep` is not overwritten
+        for (int k = 0; k < 2; ++k)
+            if (have[k] == gy) return &buf[(size_t)k * c.W];
+        const int k = have[0] == keep && keep >= 0 ? 1 : 0;
+        const f32* m = &map[(size_t)gy * c.gw];
+        f32* d = &buf[(size_t)k * c.W];
+        for (int x = 0; x < c.W; ++x) {
+            const f32 v00 = m[c.xa[(size_t)x]], v10 = m[c.xb[(size_t)x]], tx = c.tx[(size_t)x];
+            d[x] = (v00 * (1.f - tx) + v10 * tx);
+        }
+        have[k] = gy;
+        return d;
+    }
+    void row(int y, f32* out) {
+        const f32 fy = ((f32)y + 0.5f) / (f32)(1 << c.shift) - 0.5f;
+        const int y0 = (int)std::floor(fy);
+        const f32 ty = fy - (f32)y0;
+        const int ya = std::min(std::max(y0, 0), c.gh - 1);
+        const int yb = std::min(std::max(y0 + 1, 0), c.gh - 1);
+        const f32* a = hrow(ya, yb);
+        const f32* b = hrow(yb, ya);
+        const int W = c.W;
+        for (int x = 0; x < W; ++x) out[x] = a[x] * (1.f - ty) + b[x] * ty;
+    }
+};
+
+// std::lround of 0 <= v < 2^23 (halves up), in a form the compiler can vectorise
+inline int round_pos(f32 v) {
+    const int i = (int)v;
+    return i + (v - (f32)i >= 0.5f ? 1 : 0);
+}
+
+// rows [0, H) in blocks of `block` consecutive rows, in parallel
+template <class F>
+void row_blocks(int H, int block, const F& f) {
+    parallel_rows((H + block - 1) / block, 0, [&](int k) { f(k * block, std::min(H, k * block + block)); });
+}
+
 // ------------------------------------------------------------- output curve
 // Extended Reinhard: maps [0,inf) onto [0,1] and sends `white` exactly to 1, so
 // the brightest content in the frame lands at display white instead of being
@@ -226,14 +294,6 @@ inline f32 srgb_oetf_exact(f32 v) {
 }
 
 constexpr int kOetfN = 2048;
-
-inline f32 lut_sample(const std::vector<f32>& t, f32 x, f32 scale) {
-    const f32 p = x * scale;
-    const int i = (int)p;
-    if (i < 0) return t.front();
-    if (i >= (int)t.size() - 1) return t.back();
-    return t[i] + (t[i + 1] - t[i]) * (p - (f32)i);
-}
 
 // Contrast as an S about mid grey, applied to luminance and re-applied to RGB
 // as a ratio, so it cannot rotate hue the way three independent curves would.
@@ -262,8 +322,22 @@ struct State {
 // Camera sample -> linear sRGB, everything that happens before exposure.
 // Shared verbatim by the analysis pass and the render so the gain map cannot
 // describe a different image from the one it is applied to.
-inline void to_linear_srgb(const State& st, f32 r, f32 g, f32 b,
-                           f32& lr, f32& lg, f32& lb) {
+//
+// n pixels, stored samples in [0, 1]. Every choice is a selection between two computed values, not a branch, so the
+// compiler can work on several pixels at once.
+void to_linear_srgb(const State& state, const f32* RESTRICT_ sr, const f32* RESTRICT_ sg, const f32* RESTRICT_ sb, int n,
+                    f32* RESTRICT_ out_r, f32* RESTRICT_ out_g, f32* RESTRICT_ out_b) {
+    struct { f32 gains[3], black, black_scale, m[9]; struct { f32 clip_soft, clip_threshold, clip_neutral_min, clip_neutral_full; } p; } st;
+    for (int c = 0; c < 3; ++c) st.gains[c] = state.gains[c];
+    for (int c = 0; c < 9; ++c) st.m[c] = state.m[c];
+    st.black = state.black;
+    st.black_scale = state.black_scale;
+    st.p.clip_soft = state.p.clip_soft;
+    st.p.clip_threshold = state.p.clip_threshold;
+    st.p.clip_neutral_min = state.p.clip_neutral_min;
+    st.p.clip_neutral_full = state.p.clip_neutral_full;
+    for (int i = 0; i < n; ++i) {
+    f32 r = sr[i], g = sg[i], b = sb[i];
     // Read the clip BEFORE anything scales the channels. In camera space all
     // three saturate at the same value; after the gains they do not, and a test
     // there sees only the channel the gains pushed through full scale first.
@@ -307,31 +381,43 @@ inline void to_linear_srgb(const State& st, f32 r, f32 g, f32 b,
     const f32 t_white = smoothstepf(st.p.clip_neutral_min, st.p.clip_neutral_full, bal_mn) *
                         smoothstepf(1.0f, 1.15f, bal_mx);
     const f32 t = std::max(t_ceiling, t_white);
-    if (t > 0.f) {
-        r += (bal_mx - r) * t;
-        g += (bal_mx - g) * t;
-        b += (bal_mx - b) * t;
-    }
+    const f32 pr = r + (bal_mx - r) * t;
+    const f32 pg = g + (bal_mx - g) * t;
+    const f32 pb = b + (bal_mx - b) * t;
+    r = t > 0.f ? pr : r;
+    g = t > 0.f ? pg : g;
+    b = t > 0.f ? pb : b;
 
-    lr = st.m[0] * r + st.m[1] * g + st.m[2] * b;
-    lg = st.m[3] * r + st.m[4] * g + st.m[5] * b;
-    lb = st.m[6] * r + st.m[7] * g + st.m[8] * b;
+    const f32 lr = st.m[0] * r + st.m[1] * g + st.m[2] * b;
+    const f32 lg = st.m[3] * r + st.m[4] * g + st.m[5] * b;
+    const f32 lb = st.m[6] * r + st.m[7] * g + st.m[8] * b;
 
     // A saturated camera colour can land outside sRGB on the LOW side. Clamping
     // the negative channel to zero leaves red and blue with no green, which is
     // magenta; desaturating toward the pixel's own luminance instead lands it
     // on the gamut boundary at the same brightness and nearly the same hue.
     const f32 mn = std::min(lr, std::min(lg, lb));
-    if (mn < 0.f) {
-        const f32 y = luma_of(lr, lg, lb);
-        if (y <= 0.f) {
-            lr = lg = lb = 0.f;
-        } else {
-            const f32 s = y / (y - mn);   // in [0,1): sends the low channel to 0
-            lr = std::max(y + (lr - y) * s, 0.f);
-            lg = std::max(y + (lg - y) * s, 0.f);
-            lb = std::max(y + (lb - y) * s, 0.f);
-        }
+    const f32 y = luma_of(lr, lg, lb);
+    const f32 s = y / (y - mn);   // in [0,1): sends the low channel to 0
+    const f32 dr = std::max(y + (lr - y) * s, 0.f);
+    const f32 dg = std::max(y + (lg - y) * s, 0.f);
+    const f32 db = std::max(y + (lb - y) * s, 0.f);
+    const bool out = mn < 0.f, dark = y <= 0.f;
+    const f32 er = dark ? 0.f : dr, eg = dark ? 0.f : dg, eb = dark ? 0.f : db;
+    out_r[i] = out ? er : lr;
+    out_g[i] = out ? eg : lg;
+    out_b[i] = out ? eb : lb;
+    }
+}
+
+constexpr int kPx = 1024;      // pixels per block of the render's inner loops
+
+// n interleaved stored pixels -> planes in [0, 1]
+inline void unpack_rgb16(const uint16_t* RESTRICT_ src, int n, f32* RESTRICT_ r, f32* RESTRICT_ g, f32* RESTRICT_ b) {
+    for (int x = 0; x < n; ++x) {
+        r[x] = src[x * 3 + 0] * (1.f / 65535.f);
+        g[x] = src[x * 3 + 1] * (1.f / 65535.f);
+        b[x] = src[x * 3 + 2] * (1.f / 65535.f);
     }
 }
 
@@ -392,24 +478,27 @@ void denoise_chroma_camera(uint16_t* rgb16, int W, int H, const f32 gains[3],
     std::vector<f32> cnt((size_t)cw * ch, 0.f);
 
     const f32 inv = 1.f / 65535.f;
-    for (int y = 0; y < H; ++y) {
-        const int cy = y >> kCShift;
-        const uint16_t* row = rgb16 + (size_t)y * (size_t)W * 3u;
-        for (int x = 0; x < W; ++x) {
-            const f32 s0 = row[x * 3 + 0] * inv;
-            const f32 s1 = row[x * 3 + 1] * inv;
-            const f32 s2 = row[x * 3 + 2] * inv;
-            if (std::max(s0, std::max(s1, s2)) >= clip_guard) continue;
-            const f32 r = s0 * gains[0];
-            const f32 g = s1 * gains[1];
-            const f32 b = s2 * gains[2];
-            const f32 Y = kWy[0] * r + kWy[1] * g + kWy[2] * b;
-            const size_t c = (size_t)cy * cw + (size_t)(x >> kCShift);
-            dr[c] += r - Y;
-            db[c] += b - Y;
-            cnt[c] += 1.f;
+    // one block of rows per row of cells: a cell's pixels are added in the same order as in a single pass
+    row_blocks(H, 1 << kCShift, [&](int y_from, int y_to) {
+        for (int y = y_from; y < y_to; ++y) {
+            const int cy = y >> kCShift;
+            const uint16_t* row = rgb16 + (size_t)y * (size_t)W * 3u;
+            for (int x = 0; x < W; ++x) {
+                const f32 s0 = row[x * 3 + 0] * inv;
+                const f32 s1 = row[x * 3 + 1] * inv;
+                const f32 s2 = row[x * 3 + 2] * inv;
+                if (std::max(s0, std::max(s1, s2)) >= clip_guard) continue;
+                const f32 r = s0 * gains[0];
+                const f32 g = s1 * gains[1];
+                const f32 b = s2 * gains[2];
+                const f32 Y = kWy[0] * r + kWy[1] * g + kWy[2] * b;
+                const size_t c = (size_t)cy * cw + (size_t)(x >> kCShift);
+                dr[c] += r - Y;
+                db[c] += b - Y;
+                cnt[c] += 1.f;
+            }
         }
-    }
+    });
     for (size_t i = 0; i < dr.size(); ++i) {
         if (cnt[i] > 0.f) {
             dr[i] /= cnt[i];
@@ -456,29 +545,47 @@ void denoise_chroma_camera(uint16_t* rgb16, int W, int H, const f32 gains[3],
     box_filter(dr, br, cw, ch, rad);
     box_filter(db, bb, cw, ch, rad);
 
-    parallel_rows(H, 0, [&](int y) {
-        uint16_t* row = rgb16 + (size_t)y * (size_t)W * 3u;
-        for (int x = 0; x < W; ++x) {
-            const f32 s0 = row[x * 3 + 0] * inv;
-            const f32 s1 = row[x * 3 + 1] * inv;
-            const f32 s2 = row[x * 3 + 2] * inv;
-            if (std::max(s0, std::max(s1, s2)) >= clip_guard) continue;
-            const f32 nr = sample_map(br, cw, ch, (f32)x, (f32)y, kCShift);
-            const f32 nb = sample_map(bb, cw, ch, (f32)x, (f32)y, kCShift);
-            const f32 r = s0 * gains[0];
-            const f32 g = s1 * gains[1];
-            const f32 b = s2 * gains[2];
-            const f32 Y = kWy[0] * r + kWy[1] * g + kWy[2] * b;
-            const f32 cr = (r - Y) + (nr - (r - Y)) * amount;
-            const f32 cb = (b - Y) + (nb - (b - Y)) * amount;
-            // The third difference follows from the identity rather than being
-            // carried, so Y survives exactly instead of approximately.
-            const f32 cg = -(kWy[0] * cr + kWy[2] * cb) / kWy[1];
-            // Back to stored space: the gains go out the way they came in, so
-            // the buffer this hands on is still the container it was read from.
-            row[x * 3 + 0] = (uint16_t)clampf(std::lround((Y + cr) * ginv[0] * 65535.f), 0.f, 65535.f);
-            row[x * 3 + 1] = (uint16_t)clampf(std::lround((Y + cg) * ginv[1] * 65535.f), 0.f, 65535.f);
-            row[x * 3 + 2] = (uint16_t)clampf(std::lround((Y + cb) * ginv[2] * 65535.f), 0.f, 65535.f);
+    MapColumns cols;
+    cols.init(W, cw, ch, kCShift);
+    row_blocks(H, 16, [&](int y_from, int y_to) {
+        MapRows mr(br, cols), mb(bb, cols);
+        std::vector<f32> nrow((size_t)W * 2);
+        const f32 g0 = gains[0], g1 = gains[1], g2 = gains[2], i0 = ginv[0], i1 = ginv[1], i2 = ginv[2];
+        for (int y = y_from; y < y_to; ++y) {
+            uint16_t* RESTRICT_ row = rgb16 + (size_t)y * (size_t)W * 3u;
+            f32* RESTRICT_ nrp = nrow.data();
+            f32* RESTRICT_ nbp = nrow.data() + W;
+            mr.row(y, nrp);
+            mb.row(y, nbp);
+            for (int x = 0; x < W; ++x) {
+                const uint16_t p0 = row[x * 3 + 0], p1 = row[x * 3 + 1], p2 = row[x * 3 + 2];
+                const f32 s0 = p0 * inv;
+                const f32 s1 = p1 * inv;
+                const f32 s2 = p2 * inv;
+                const bool keep = std::max(s0, std::max(s1, s2)) >= clip_guard;
+                const f32 nr = nrp[x];
+                const f32 nb = nbp[x];
+                const f32 r = s0 * g0;
+                const f32 g = s1 * g1;
+                const f32 b = s2 * g2;
+                const f32 Y = kWy[0] * r + kWy[1] * g + kWy[2] * b;
+                const f32 cr = (r - Y) + (nr - (r - Y)) * amount;
+                const f32 cb = (b - Y) + (nb - (b - Y)) * amount;
+                // The third difference follows from the identity rather than being
+                // carried, so Y survives exactly instead of approximately.
+                const f32 cg = -(kWy[0] * cr + kWy[2] * cb) / kWy[1];
+                // Back to stored space: the gains go out the way they came in, so
+                // the buffer this hands on is still the container it was read from.
+                const f32 o0 = (Y + cr) * i0 * 65535.f;
+                const f32 o1 = (Y + cg) * i1 * 65535.f;
+                const f32 o2 = (Y + cb) * i2 * 65535.f;
+                const int q0 = round_pos(std::min(std::max(o0, 0.f), 65535.f));
+                const int q1 = round_pos(std::min(std::max(o1, 0.f), 65535.f));
+                const int q2 = round_pos(std::min(std::max(o2, 0.f), 65535.f));
+                row[x * 3 + 0] = keep ? p0 : (uint16_t)q0;
+                row[x * 3 + 1] = keep ? p1 : (uint16_t)q1;
+                row[x * 3 + 2] = keep ? p2 : (uint16_t)q2;
+            }
         }
     });
 }
@@ -504,20 +611,28 @@ f32 measure_black(const uint16_t* rgb16, int W, int H, const f32 gains[3],
     std::vector<uint32_t> hist((size_t)kBins, 0u);
     const int step = std::max(1, (int)std::lround(std::sqrt((double)W * (double)H / 3.0e6)));
     uint64_t total = 0;
-    for (int y = 0; y < H; y += step) {
-        const uint16_t* row = rgb16 + (size_t)y * (size_t)W * 3u;
-        for (int x = 0; x < W; x += step) {
-            const f32 r = row[x * 3 + 0] * gains[0];
-            const f32 g = row[x * 3 + 1] * gains[1];
-            const f32 b = row[x * 3 + 2] * gains[2];
-            const f32 mn = std::min(r, std::min(g, b)) * (1.f / 65535.f);
-            int bin = (int)(mn / kRange * (f32)(kBins - 1));
-            if (bin < 0) bin = 0;
-            if (bin >= kBins) bin = kBins - 1;
-            ++hist[(size_t)bin];
-            ++total;
+    std::mutex mu;
+    row_blocks((H + step - 1) / step, 64, [&](int a, int e) {
+        std::vector<uint32_t> part((size_t)kBins, 0u);
+        uint64_t n = 0;
+        for (int y = a * step; y < e * step && y < H; y += step) {
+            const uint16_t* row = rgb16 + (size_t)y * (size_t)W * 3u;
+            for (int x = 0; x < W; x += step) {
+                const f32 r = row[x * 3 + 0] * gains[0];
+                const f32 g = row[x * 3 + 1] * gains[1];
+                const f32 b = row[x * 3 + 2] * gains[2];
+                const f32 mn = std::min(r, std::min(g, b)) * (1.f / 65535.f);
+                int bin = (int)(mn / kRange * (f32)(kBins - 1));
+                if (bin < 0) bin = 0;
+                if (bin >= kBins) bin = kBins - 1;
+                ++part[(size_t)bin];
+                ++n;
+            }
         }
-    }
+        std::lock_guard<std::mutex> lk(mu);
+        for (int k = 0; k < kBins; ++k) hist[(size_t)k] += part[(size_t)k];
+        total += n;
+    });
     if (total == 0) return 0.f;
     const uint64_t want = (uint64_t)((double)total * (double)clampf(p.black_percentile, 0.f, 0.05f));
     uint64_t acc = 0;
@@ -539,6 +654,7 @@ void analyse(const uint16_t* rgb16, State& st) {
     st.oetf.resize(kOetfN);
     for (int i = 0; i < kOetfN; ++i)
         st.oetf[i] = srgb_oetf_exact((f32)i / (f32)(kOetfN - 1));
+    st.oetf.push_back(st.oetf.back());     // read (times 0) beside the last entry
 
     // Downsample so the short side keeps ~128 samples: enough for the base
     // layer to follow real scene structure, small enough that the whole
@@ -567,16 +683,19 @@ void analyse(const uint16_t* rgb16, State& st) {
         const int y1 = (gy == gh - 1) ? H : std::min(H, y0 + f);
         for (int y = y0; y < y1; ++y) {
             const uint16_t* row = rgb16 + (size_t)y * (size_t)W * 3u;
-            for (int x = 0; x < W; ++x) {
-                const int gx = std::min(gw - 1, x / f);
-                f32 lr, lg, lb;
-                to_linear_srgb(st, row[x * 3 + 0] * (1.f / 65535.f),
-                                   row[x * 3 + 1] * (1.f / 65535.f),
-                                   row[x * 3 + 2] * (1.f / 65535.f), lr, lg, lb);
-                const f32 l = luma_of(lr, lg, lb);
-                out[gx] += l;
-                if (l > omax[gx]) omax[gx] = l;
-                cnt[gx] += 1.f;
+            f32 r[kPx], g[kPx], b[kPx], lr[kPx], lg[kPx], lb[kPx], lum[kPx];
+            for (int x0 = 0; x0 < W; x0 += kPx) {
+                const int n = std::min(kPx, W - x0);
+                unpack_rgb16(row + (size_t)x0 * 3u, n, r, g, b);
+                to_linear_srgb(st, r, g, b, n, lr, lg, lb);
+                for (int x = 0; x < n; ++x) lum[x] = luma_of(lr[x], lg[x], lb[x]);
+                for (int x = 0; x < n; ++x) {
+                    const int gx = std::min(gw - 1, (x0 + x) / f);
+                    const f32 l = lum[x];
+                    out[gx] += l;
+                    if (l > omax[gx]) omax[gx] = l;
+                    cnt[gx] += 1.f;
+                }
             }
         }
         for (int gx = 0; gx < gw; ++gx) out[gx] /= std::max(cnt[gx], 1.f);
@@ -637,115 +756,142 @@ void analyse(const uint16_t* rgb16, State& st) {
 }
 
 // ------------------------------------------------------------ render pixel
-inline void render_pixel(const State& st, f32 r, f32 g, f32 b,
-                         f32 fx, f32 fy, f32& sr, f32& sg, f32& sb) {
-    f32 lr, lg, lb;
-    to_linear_srgb(st, r, g, b, lr, lg, lb);
+//
+// n pixels (n <= kPx), stored samples in [0, 1], gain_in = the tone-mapping gain map at each of them. Selections instead
+// of branches throughout, as in to_linear_srgb.
+void render_pixels(const State& st, const f32* r, const f32* g, const f32* b, const f32* RESTRICT_ gain_in, int n,
+                   f32* RESTRICT_ out_r, f32* RESTRICT_ out_g, f32* RESTRICT_ out_b) {
+    f32 pr[kPx], pg[kPx], pb[kPx], f0[kPx], f1[kPx], f2[kPx], lo0[kPx], lo1[kPx], lo2[kPx], hi0[kPx], hi1[kPx], hi2[kPx];
+    int i0[kPx], i1[kPx], i2[kPx];
+    to_linear_srgb(st, r, g, b, n, pr, pg, pb);
 
-    lr *= st.exposure;
-    lg *= st.exposure;
-    lb *= st.exposure;
+    const f32 exposure = st.exposure, white = st.white;
+    const f32 osc = (f32)(kOetfN - 1);
+    for (int i = 0; i < n; ++i) {
+    f32 lr = pr[i], lg = pg[i], lb = pb[i];
+    lr *= exposure;
+    lg *= exposure;
+    lb *= exposure;
 
     // ONE factor for all three channels. Bending R, G and B through a tone
     // curve independently compresses whichever is largest the hardest, which
     // drains saturation and rotates hue -- the plastic look of naive tone
     // mapping. A scalar gain cannot do either: every ratio survives it.
-    const f32 gain = sample_map(st.gain, st.gw, st.gh, fx, fy, st.shift);
+    const f32 gain = gain_in[i];
     lr *= gain;
     lg *= gain;
     lb *= gain;
 
     const f32 y_lin = luma_of(lr, lg, lb);
-    f32 y_out = 0.f;
-    if (y_lin > kEps) {
-        y_out = tone_curve(y_lin, st.white);
-        const f32 k = y_out / y_lin;
-        lr *= k;
-        lg *= k;
-        lb *= k;
-    } else {
-        lr = lg = lb = 0.f;
-    }
+    const bool lit = y_lin > kEps;
+    const f32 y_tone = tone_curve(y_lin, white);
+    const f32 kt = y_tone / y_lin;
+    const f32 y_out = lit ? y_tone : 0.f;
+    const f32 mr = lr * kt, mg = lg * kt, mb = lb * kt;
+    lr = lit ? mr : 0.f;
+    lg = lit ? mg : 0.f;
+    lb = lit ? mb : 0.f;
 
     // Holding luminance lets a saturated channel land above 1. Roll it back
     // toward the neutral of that same luminance rather than clipping: a bright
     // saturated colour desaturates toward white the way it does optically, and
     // a per-channel clip here would reintroduce exactly the hue shift the
     // luminance curve just avoided.
-    {
-        const f32 mx = std::max(lr, std::max(lg, lb));
-        if (mx > 1.f) {
-            const f32 t = clampf((mx - 1.f) / std::max(mx - y_out, kEps), 0.f, 1.f);
-            lr += (y_out - lr) * t;
-            lg += (y_out - lg) * t;
-            lb += (y_out - lb) * t;
-        }
+    const f32 mx = std::max(lr, std::max(lg, lb));
+    const f32 t = clampf((mx - 1.f) / std::max(mx - y_out, kEps), 0.f, 1.f);
+    const f32 dr = lr + (y_out - lr) * t;
+    const f32 dg = lg + (y_out - lg) * t;
+    const f32 db = lb + (y_out - lb) * t;
+    lr = mx > 1.f ? dr : lr;
+    lg = mx > 1.f ? dg : lg;
+    lb = mx > 1.f ? db : lb;
+
+    // the position in the OETF table: entry and fraction. At 1 (the last entry) the fraction is 0 and the entry after it
+    // is read as the last one again
+    const f32 q0 = clampf(lr, 0.f, 1.f) * osc, q1 = clampf(lg, 0.f, 1.f) * osc, q2 = clampf(lb, 0.f, 1.f) * osc;
+    const int j0 = (int)q0, j1 = (int)q1, j2 = (int)q2;
+    i0[i] = j0; i1[i] = j1; i2[i] = j2;
+    f0[i] = q0 - (f32)j0; f1[i] = q1 - (f32)j1; f2[i] = q2 - (f32)j2;
+    }
+    const f32* tab = st.oetf.data();     // kOetfN entries and the last one once more
+    for (int i = 0; i < n; ++i) {
+        lo0[i] = tab[i0[i]]; hi0[i] = tab[i0[i] + 1];
+        lo1[i] = tab[i1[i]]; hi1[i] = tab[i1[i] + 1];
+        lo2[i] = tab[i2[i]]; hi2[i] = tab[i2[i] + 1];
     }
 
-    const f32 osc = (f32)(kOetfN - 1);
-    sr = lut_sample(st.oetf, clampf(lr, 0.f, 1.f), osc);
-    sg = lut_sample(st.oetf, clampf(lg, 0.f, 1.f), osc);
-    sb = lut_sample(st.oetf, clampf(lb, 0.f, 1.f), osc);
+    const f32 display_black = st.display_black, contrast = st.p.contrast, saturation = st.p.saturation, vibrance = st.p.vibrance;
+    for (int i = 0; i < n; ++i) {
+    f32 sr = lo0[i] + (hi0[i] - lo0[i]) * f0[i];
+    f32 sg = lo1[i] + (hi1[i] - lo1[i]) * f1[i];
+    f32 sb = lo2[i] + (hi2[i] - lo2[i]) * f2[i];
 
     // Display black anchor. After the OETF, because this is a levels move on
     // the rendered image -- what is being removed is the greyness the shadow
     // lift left behind, not light.
-    if (st.display_black > 0.f) {
-        const f32 bp = st.display_black;
+    if (display_black > 0.f) {
+        const f32 bp = display_black;
         const f32 iv = 1.f / (1.f - bp);
         sr = clampf((sr - bp) * iv, 0.f, 1.f);
         sg = clampf((sg - bp) * iv, 0.f, 1.f);
         sb = clampf((sb - bp) * iv, 0.f, 1.f);
     }
 
-    if (st.p.contrast > 0.f) {
+    if (contrast > 0.f) {
         const f32 yl = luma_of(sr, sg, sb);
-        if (yl > kEps) {
-            const f32 k = s_curve(yl, st.p.contrast) / yl;
-            sr = clampf(sr * k, 0.f, 1.f);
-            sg = clampf(sg * k, 0.f, 1.f);
-            sb = clampf(sb * k, 0.f, 1.f);
-        }
+        const f32 k = s_curve(yl, contrast) / yl;
+        const f32 cr = clampf(sr * k, 0.f, 1.f);
+        const f32 cg = clampf(sg * k, 0.f, 1.f);
+        const f32 cb = clampf(sb * k, 0.f, 1.f);
+        sr = yl > kEps ? cr : sr;
+        sg = yl > kEps ? cg : sg;
+        sb = yl > kEps ? cb : sb;
     }
 
     const f32 yl = luma_of(sr, sg, sb);
-    f32 amount = st.p.saturation - 1.f;
-    if (st.p.vibrance > 0.f) {
+    f32 amount = saturation - 1.f;
+    if (vibrance > 0.f) {
         const f32 mx = std::max(sr, std::max(sg, sb));
         const f32 mn = std::min(sr, std::min(sg, sb));
-        const f32 sat = (mx > kEps) ? (mx - mn) / mx : 0.f;
+        const f32 ratio = (mx - mn) / mx;
+        const f32 sat = (mx > kEps) ? ratio : 0.f;
         const f32 head = (1.f - sat) * (1.f - sat);
-        amount += st.p.vibrance * head;
+        amount += vibrance * head;
     }
     // Never re-saturate a highlight. The steps above neutralise a near-white
     // tone toward its own luminance; vibrance would then amplify whatever
     // channel imbalance is left, hardest exactly there (head is largest for
     // low-saturation pixels), and that is what paints clipped highlights pink.
     amount *= (1.f - smoothstepf(0.78f, 0.98f, yl));
-    if (std::fabs(amount) > 1e-4f) {
+    {
         const f32 k = 1.f + amount;
-        sr = yl + (sr - yl) * k;
-        sg = yl + (sg - yl) * k;
-        sb = yl + (sb - yl) * k;
+        const f32 vr = yl + (sr - yl) * k;
+        const f32 vg = yl + (sg - yl) * k;
+        const f32 vb = yl + (sb - yl) * k;
+        const bool on = std::fabs(amount) > 1e-4f;
+        sr = on ? vr : sr;
+        sg = on ? vg : sg;
+        sb = on ? vb : sb;
     }
 
     const f32 mx = std::max(sr, std::max(sg, sb));
-    if (mx > 1.f) {
+    {
         const f32 t = clampf((mx - 1.f) / std::max(mx, kEps), 0.f, 1.f);
-        sr += (yl - sr) * t;
-        sg += (yl - sg) * t;
-        sb += (yl - sb) * t;
-        const f32 mx2 = std::max(sr, std::max(sg, sb));
-        if (mx2 > 1.f) {
-            const f32 s = 1.f / mx2;
-            sr *= s;
-            sg *= s;
-            sb *= s;
-        }
+        const f32 ar = sr + (yl - sr) * t;
+        const f32 ag = sg + (yl - sg) * t;
+        const f32 ab = sb + (yl - sb) * t;
+        const f32 mx2 = std::max(ar, std::max(ag, ab));
+        const f32 s = 1.f / mx2;
+        const f32 br = ar * s, bg = ag * s, bb = ab * s;
+        const f32 cr = mx2 > 1.f ? br : ar, cg = mx2 > 1.f ? bg : ag, cb = mx2 > 1.f ? bb : ab;
+        sr = mx > 1.f ? cr : sr;
+        sg = mx > 1.f ? cg : sg;
+        sb = mx > 1.f ? cb : sb;
     }
-    sr = clampf(sr, 0.f, 1.f);
-    sg = clampf(sg, 0.f, 1.f);
-    sb = clampf(sb, 0.f, 1.f);
+    out_r[i] = clampf(sr, 0.f, 1.f);
+    out_g[i] = clampf(sg, 0.f, 1.f);
+    out_b[i] = clampf(sb, 0.f, 1.f);
+    }
 }
 
 // Where the render actually puts its darkest content. Runs the real per-pixel
@@ -763,19 +909,33 @@ void measure_display_black(const uint16_t* rgb16, State& st) {
     const int step = std::max(1, (int)std::lround(
         std::sqrt((double)st.W * (double)st.H / 2.0e6)));
     uint64_t total = 0;
-    for (int y = 0; y < st.H; y += step) {
-        const uint16_t* row = rgb16 + (size_t)y * (size_t)st.W * 3u;
-        for (int x = 0; x < st.W; x += step) {
-            f32 sr, sg, sb;
-            render_pixel(st, row[x * 3 + 0] * (1.f / 65535.f),
-                             row[x * 3 + 1] * (1.f / 65535.f),
-                             row[x * 3 + 2] * (1.f / 65535.f),
-                         (f32)x, (f32)y, sr, sg, sb);
-            int bin = (int)(luma_of(sr, sg, sb) * (f32)(kBins - 1));
-            hist[(size_t)clampf((f32)bin, 0.f, (f32)(kBins - 1))] += 1u;
-            ++total;
+    std::mutex mu;
+    row_blocks((st.H + step - 1) / step, 32, [&](int a, int e) {
+        std::vector<uint32_t> part((size_t)kBins, 0u);
+        uint64_t cnt = 0;
+        f32 r[kPx], g[kPx], b[kPx], gain[kPx], sr[kPx], sg[kPx], sb[kPx];
+        for (int y = a * step; y < e * step && y < st.H; y += step) {
+            const uint16_t* row = rgb16 + (size_t)y * (size_t)st.W * 3u;
+            for (int x = 0; x < st.W;) {
+                int n = 0;
+                for (; n < kPx && x < st.W; ++n, x += step) {
+                    r[n] = row[x * 3 + 0] * (1.f / 65535.f);
+                    g[n] = row[x * 3 + 1] * (1.f / 65535.f);
+                    b[n] = row[x * 3 + 2] * (1.f / 65535.f);
+                    gain[n] = sample_map(st.gain, st.gw, st.gh, (f32)x, (f32)y, st.shift);
+                }
+                render_pixels(st, r, g, b, gain, n, sr, sg, sb);
+                for (int i = 0; i < n; ++i) {
+                    int bin = (int)(luma_of(sr[i], sg[i], sb[i]) * (f32)(kBins - 1));
+                    part[(size_t)clampf((f32)bin, 0.f, (f32)(kBins - 1))] += 1u;
+                }
+                cnt += (uint64_t)n;
+            }
         }
-    }
+        std::lock_guard<std::mutex> lk(mu);
+        for (int k = 0; k < kBins; ++k) hist[(size_t)k] += part[(size_t)k];
+        total += cnt;
+    });
     if (total == 0) return;
     const uint64_t want = (uint64_t)((double)total * (double)frac);
     uint64_t acc = 0;
@@ -877,18 +1037,27 @@ static bool finish_hdr_render_rgb16(std::vector<uint16_t>& rgb, int W, int H,
     // it, so at 48MP it would cost 48MB and a quarter of the store traffic for
     // nothing.
     out_rgb8.resize((size_t)W * (size_t)H * 3u);
-    parallel_rows(H, 0, [&](int y) {
-        const uint16_t* src = rgb.data() + (size_t)y * (size_t)W * 3u;
-        uint8_t* dst = out_rgb8.data() + (size_t)y * (size_t)W * 3u;
-        for (int x = 0; x < W; ++x) {
-            f32 sr, sg, sb;
-            render_pixel(st, src[x * 3 + 0] * (1.f / 65535.f),
-                             src[x * 3 + 1] * (1.f / 65535.f),
-                             src[x * 3 + 2] * (1.f / 65535.f),
-                         (f32)x, (f32)y, sr, sg, sb);
-            dst[x * 3 + 0] = (uint8_t)std::lround(sr * 255.f);
-            dst[x * 3 + 1] = (uint8_t)std::lround(sg * 255.f);
-            dst[x * 3 + 2] = (uint8_t)std::lround(sb * 255.f);
+    MapColumns cols;
+    cols.init(W, st.gw, st.gh, st.shift);
+    row_blocks(H, 16, [&](int y_from, int y_to) {
+        MapRows gains(st.gain, cols);
+        std::vector<f32> gain((size_t)W);
+        f32 r[kPx], g[kPx], b[kPx], sr[kPx], sg[kPx], sb[kPx];
+        for (int y = y_from; y < y_to; ++y) {
+            const uint16_t* src = rgb.data() + (size_t)y * (size_t)W * 3u;
+            uint8_t* dst = out_rgb8.data() + (size_t)y * (size_t)W * 3u;
+            gains.row(y, gain.data());
+            for (int x0 = 0; x0 < W; x0 += kPx) {
+                const int n = std::min(kPx, W - x0);
+                unpack_rgb16(src + (size_t)x0 * 3u, n, r, g, b);
+                render_pixels(st, r, g, b, gain.data() + x0, n, sr, sg, sb);
+                uint8_t* RESTRICT_ d = dst + (size_t)x0 * 3u;
+                for (int x = 0; x < n; ++x) {
+                    d[x * 3 + 0] = (uint8_t)round_pos(sr[x] * 255.f);
+                    d[x * 3 + 1] = (uint8_t)round_pos(sg[x] * 255.f);
+                    d[x * 3 + 2] = (uint8_t)round_pos(sb[x] * 255.f);
+                }
+            }
         }
     });
     return true;

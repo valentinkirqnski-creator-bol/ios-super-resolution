@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <vector>
 
+#include "par61.h"
+
 namespace ra61u {
 
 struct Unb61Params {
@@ -58,36 +60,55 @@ inline void unblocker61f(const uint16_t *raw, int W, int H, const Unb61 &p, std:
     const int PW = W / 2, PH = H / 2, T = p.tile, TQ = T / 2;
     OW = (W + T - 1) / T;
     OH = (H + T - 1) / T;
-    auto R = [&](int x, int y) -> int {
-        const int qx = (x >= 0 ? x / 2 : -((-x + 1) / 2)), qy = (y >= 0 ? y / 2 : -((-y + 1) / 2));
-        const int X = 2 * mirror(qx, PW) + (x - 2 * qx), Y = 2 * mirror(qy, PH) + (y - 2 * qy);
-        return raw[(size_t)Y * W + X];
+    // demosaic_green over raw [-2 T, W + 2 T): the last tile column / row reaches T + 6 past a size that is no multiple of
+    // T; the values are kept modulo 2^16, as in the reference
+    const int M = 2 * T, GW = W + 2 * M, GH = H + 2 * M;
+    auto src_index = [&](int x, int P) {   // the raw index read for x: its quad mirrored at the borders, CFA phase kept
+        const int q = (x >= 0 ? x / 2 : -((-x + 1) / 2));
+        return 2 * mirror(q, P) + (x - 2 * q);
     };
-    auto isg = [&](int x, int y) { return (((x + y) & 1) == 0) == p.green_on_even; };
-    // demosaic_green over raw [-T-4, W+T+4)
-    const int M = T + 4, GW = W + 2 * M, GH = H + 2 * M;
-    std::vector<int> g((size_t)GW * GH);
-    for (int y = -M; y < H + M; ++y)
-        for (int x = -M; x < W + M; ++x) {
-            int v;
-            if (isg(x, y)) v = (R(x, y) << 4) & 0xffff;
-            else v = ((R(x, y - 1) + R(x, y + 1) + R(x - 1, y) + R(x + 1, y)) * 4) & 0xffff;
-            g[(size_t)(y + M) * GW + (x + M)] = v;
+    std::vector<int> xm((size_t)GW + 2);
+    for (int x = -M - 1; x <= W + M; ++x) xm[(size_t)(x + M + 1)] = src_index(x, PW);
+    std::vector<uint16_t> g((size_t)GW * GH);
+    par61::rows(GH, 32, [&](int ya, int yb) {
+        for (int y = ya - M; y < yb - M; ++y) {
+            const uint16_t *r0 = raw + (size_t)src_index(y, PH) * W, *rm = raw + (size_t)src_index(y - 1, PH) * W,
+                           *rp = raw + (size_t)src_index(y + 1, PH) * W;
+            uint16_t *d = &g[(size_t)(y + M) * GW + M];
+            const int *X = &xm[(size_t)M + 1];
+            auto edge = [&](int x) { d[x] = (uint16_t)((rm[X[x]] + rp[X[x]] + r0[X[x - 1]] + r0[X[x + 1]]) * 4); };
+            for (int x = -M; x < 1; ++x) edge(x);
+            for (int x = 1; x < W - 1; ++x) d[x] = (uint16_t)((rm[x] + rp[x] + r0[x - 1] + r0[x + 1]) * 4);
+            for (int x = W - 1; x < W + M; ++x) edge(x);
+            // green sites: (x + y) even when green_on_even, odd otherwise
+            for (int x = -M + (((-M + y) & 1) == (p.green_on_even ? 0 : 1) ? 0 : 1); x < W + M; x += 2) d[x] = (uint16_t)(r0[X[x]] << 4);
         }
-    auto Gv = [&](int x, int y) { return g[(size_t)(y + M) * GW + (x + M)]; };
+    });
+    auto Gv = [&](int x, int y) { return (int)g[(size_t)(y + M) * GW + (x + M)]; };
     // downsampled quads [-M/2, PW + M/2)
     const int MQ = M / 2, DW = PW + 2 * MQ, DH = PH + 2 * MQ;
-    std::vector<int> d((size_t)DW * DH);
-    for (int qy = -MQ; qy < PH + MQ; ++qy)
-        for (int qx = -MQ; qx < PW + MQ; ++qx)
-            d[(size_t)(qy + MQ) * DW + qx + MQ] = (Gv(2 * qx, 2 * qy) + Gv(2 * qx + 1, 2 * qy) + Gv(2 * qx, 2 * qy + 1) + Gv(2 * qx + 1, 2 * qy + 1) + 2) >> 2;
-    auto D = [&](int qx, int qy) { return d[(size_t)(qy + MQ) * DW + qx + MQ]; };
-    auto VB = [&](int qx, int qy) { return halve(halve(D(qx, qy - 1), D(qx, qy + 1)), D(qx, qy)); };
-    auto B = [&](int qx, int qy) { return halve(halve(VB(qx - 1, qy), VB(qx + 1, qy)), VB(qx, qy)); };
+    std::vector<uint16_t> d((size_t)DW * DH);
+    par61::rows(DH, 32, [&](int ya, int yb) {
+        for (int y = ya; y < yb; ++y) {
+            const uint16_t *a = &g[(size_t)(2 * (y - MQ) + M) * GW + (M - 2 * MQ)], *b = a + GW;
+            uint16_t *o = &d[(size_t)y * DW];
+            for (int x = 0; x < DW; ++x) o[x] = (uint16_t)(((int)a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1] + 2) >> 2);
+        }
+    });
     const int SW = OW + 2, SH = OH + 2;
     std::vector<int> score((size_t)SW * SH);
     const float NA = (float)(T * T), NB = (float)((T * T) >> 2);
-    for (int ty = -1; ty <= OH; ++ty)
+    par61::rows(OH + 2, 4, [&](int ja, int jb) {
+    // B of the tile row's TQ quad rows, quad columns -TQ .. (OW + 1) TQ - 1
+    const int BW = (OW + 2) * TQ;
+    std::vector<uint16_t> bl((size_t)BW * TQ), vb((size_t)BW + 2);
+    for (int ty = ja - 1; ty < jb - 1; ++ty) {
+        for (int y = 0; y < TQ; ++y) {
+            const uint16_t *m = &d[(size_t)(ty * TQ + y + MQ) * DW + (MQ - TQ - 1)], *u = m - DW, *l = m + DW;
+            uint16_t *v = vb.data(), *o = &bl[(size_t)y * BW];
+            for (int x = 0; x < BW + 2; ++x) v[x] = (uint16_t)halve(halve(u[x], l[x]), m[x]);
+            for (int x = 0; x < BW; ++x) o[x] = (uint16_t)halve(halve(v[x], v[x + 2]), v[x + 1]);
+        }
         for (int tx = -1; tx <= OW; ++tx) {
             float sA = 0, sA2 = 0, sB = 0, sB2 = 0;
             for (int y = 0; y < T; ++y)
@@ -98,7 +119,7 @@ inline void unblocker61f(const uint16_t *raw, int W, int H, const Unb61 &p, std:
                 }
             for (int y = 0; y < TQ; ++y)
                 for (int x = 0; x < TQ; ++x) {
-                    const unsigned v = (unsigned)B(tx * TQ + x, ty * TQ + y);
+                    const unsigned v = (unsigned)bl[(size_t)y * BW + (tx + 1) * TQ + x];
                     sB = sB + (float)v;
                     sB2 = sB2 + (float)(int)(v * v);
                 }
@@ -119,6 +140,8 @@ inline void unblocker61f(const uint16_t *raw, int W, int H, const Unb61 &p, std:
             r = std::fmax(r, 0.0f);
             score[(size_t)(ty + 1) * SW + (tx + 1)] = (int)r;
         }
+    }
+    });
     if (scores_out) *scores_out = score;
     out.assign((size_t)OW * OH, 0);
     auto SC = [&](int x, int y) { return score[(size_t)(y + 1) * SW + (x + 1)]; };

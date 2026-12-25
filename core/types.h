@@ -92,6 +92,9 @@ struct Config {
     bool  rcam61_rigid_flow          = false;
     // "Global Pre-Alignment" (tuning "rcam61_prealign", default off): one shift + roll per frame before the tile aligner.
     bool  rcam61_prealign            = false;
+    // "Sharpest Reference Frame" (tuning "rcam61_sharp_base", default off = the burst's first frame): the sharpest of
+    // the first 4 frames (RCam 6.3's sharpness score and base frame rule) becomes the reference.
+    bool  rcam61_sharp_base          = false;
     // "Robustness Off" (tuning "rcam61_robustness_off", default off): no rejection; every comparison frame is merged
     // with weight 1 wherever it covers the output (both merges), as if its rejection mask were empty.
     bool  rcam61_robustness_off      = false;

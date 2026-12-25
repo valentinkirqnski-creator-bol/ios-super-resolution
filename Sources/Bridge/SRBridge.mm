@@ -87,6 +87,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_grid_offset"]) cfg.rcam61_grid_offset = tuning[@"rcam61_grid_offset"].boolValue;
     if (tuning[@"rcam61_grid_offset_fix3"]) cfg.rcam61_grid_offset_fix3 = tuning[@"rcam61_grid_offset_fix3"].boolValue;
     if (tuning[@"rcam61_centred_lookup"]) cfg.rcam61_centred_lookup = tuning[@"rcam61_centred_lookup"].boolValue;
+    if (tuning[@"rcam61_sharp_base"]) cfg.rcam61_sharp_base = tuning[@"rcam61_sharp_base"].boolValue;
     if (tuning[@"rcam61_prealign"]) cfg.rcam61_prealign = tuning[@"rcam61_prealign"].boolValue;
     if (tuning[@"rcam61_rigid_flow"]) cfg.rcam61_rigid_flow = tuning[@"rcam61_rigid_flow"].boolValue;
     if (tuning[@"rcam61_robustness_off"]) cfg.rcam61_robustness_off = tuning[@"rcam61_robustness_off"].boolValue;
@@ -110,6 +111,12 @@ static Config BurstConfig(float scale, float cropZoom, NSDictionary<NSString *, 
     cfg.num_threads = 0;     // all CPU cores during active processing
     ApplyTuningParams(tuning, cfg);
     return cfg;
+}
+
+// The burst index of the frame the last merge used as its reference (Sharpest Reference Frame; else 0).
+static size_t MergedBaseIndex(size_t count) {
+    const int b = hhsr::rcam61_last_base_index();
+    return b > 0 && (size_t)b < count ? (size_t)b : 0;
 }
 
 // The merge's part of the debug log (HHSRDebugLog): the engine's own report and the size of the DNG it wrote.
@@ -637,10 +644,10 @@ static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_
     }
     if (preview.w <= 0) return NO;
     if (want_rcam84) {
-        // the base frame (frame 0's DNG) for the RCam 8.4 JPEG, while the file is still there
+        // the base frame (the merge's reference: its DNG) for the RCam 8.4 JPEG, while the file is still there
         hhsr::RcamBaseFrame base;
         std::string why;
-        const bool ok = hhsr::rcam_base_from_dng(vpaths[0], cfg.scale, cfg.input_crop_zoom, base, &why);
+        const bool ok = hhsr::rcam_base_from_dng(vpaths[MergedBaseIndex(vpaths.size())], cfg.scale, cfg.input_crop_zoom, base, &why);
         Rcam84StoreBase(base, ok, why, std::string(outPath.UTF8String));
     }
 
@@ -682,8 +689,8 @@ static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_
     }
     if (preview.w <= 0) return NO;
     if (want_rcam84) {
-        // the base frame (frame 0's pixels + metadata) for the RCam 8.4 JPEG, while the capture still exists
-        Rcam84KeepBaseFromFrame(frames[0], cfg.scale, cfg.input_crop_zoom, std::string(outPath.UTF8String));
+        // the base frame (the merge's reference: its pixels + metadata) for the RCam 8.4 JPEG, while the capture still exists
+        Rcam84KeepBaseFromFrame(frames[MergedBaseIndex(frames.count)], cfg.scale, cfg.input_crop_zoom, std::string(outPath.UTF8String));
     }
 
     // The capture succeeded and wrote `outPath`; let the JPEG exporter attach this shot's EXIF (matched by path in
@@ -961,14 +968,17 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
     } else {
         // Box average, not point sampling: averaging the footprint keeps fine detail from aliasing into moire.
         srgb.resize((size_t)ow * (size_t)oh * 3u);
+        std::vector<int> cx0((size_t)ow), cx1((size_t)ow);   // each output column's source columns
+        for (int x = 0; x < ow; ++x) {
+            cx0[(size_t)x] = (int)((double)x * W / (double)ow);
+            cx1[(size_t)x] = std::min(W, std::max(cx0[(size_t)x] + 1, (int)((double)(x + 1) * W / (double)ow)));
+        }
         hhsr::parallel_rows(oh, 0, [&](int y) {
             const int y0 = (int)((double)y * H / (double)oh);
             const int y1 = std::min(H, std::max(y0 + 1,
                                     (int)((double)(y + 1) * H / (double)oh)));
             for (int x = 0; x < ow; ++x) {
-                const int x0 = (int)((double)x * W / (double)ow);
-                const int x1 = std::min(W, std::max(x0 + 1,
-                                        (int)((double)(x + 1) * W / (double)ow)));
+                const int x0 = cx0[(size_t)x], x1 = cx1[(size_t)x];
                 uint32_t acc[3] = {0u, 0u, 0u};
                 uint32_t n = 0u;
                 for (int sy = y0; sy < y1; ++sy) {

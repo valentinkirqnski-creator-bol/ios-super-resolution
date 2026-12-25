@@ -45,6 +45,8 @@ targets:
           - "dng_writer.cpp"
           - "ljpeg.cpp"
           - "finish_hdr.cpp"
+        # -O3 (Release is -Os): the per-pixel loops are written to be vectorised. No effect on the results.
+        compilerFlags: ["-O3"]
       # RCam 6.1 MFM (core/rcam61/rcam61_pipeline.h): the app's only merge engine. Every capture (normal photos, night
       # mode, astrophotography; 12 / 48 MP; all CFAs; DNG imports) goes through it. The Metal kernels
       # (mfm/gpu/*.metal) are NOT target sources: the Metal device (mfm/*.mm) compiles them at run time from a
@@ -59,7 +61,7 @@ targets:
           - "mfm/cpu/*.cpp"
         excludes:
           - "mfm/gpu/**"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+        compilerFlags: ["-O3", "-ffp-contract=off", "-fno-fast-math"]
       # Night mode's shot planner (the lowlight planner algorithm, our code and written-down tuning).
       # Strict FP so it rounds like the reference it was checked against.
       - path: core/night

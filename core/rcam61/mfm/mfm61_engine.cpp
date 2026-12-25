@@ -1,6 +1,8 @@
 // mfm61_engine.cpp - the RCam 6.1 MFM engine (see mfm61_engine.h).
 #include "mfm61_engine.h"
 
+#include "cpu/par61.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -55,6 +57,15 @@ struct Raw10Map {
         if (shift_mode) return (uint16_t)std::min<uint32_t>(((uint32_t)x + half) >> shift, 1023u);
         return (uint16_t)std::min(1023, (int)((float)x * f + 0.5f));
     }
+    void row(const uint16_t *s, uint16_t *d, int n) const {   // v() of n values
+        if (!shift_mode) {
+            for (int i = 0; i < n; ++i) d[i] = v(s[i]);
+            return;
+        }
+        const uint32_t h = half;
+        const int k = shift;
+        for (int i = 0; i < n; ++i) d[i] = (uint16_t)std::min<uint32_t>(((uint32_t)s[i] + h) >> k, 1023u);
+    }
     float black10(float b) const {
         if (shift_mode) return (float)(int)((b + (float)half) / (float)(1 << shift));
         return (float)(int)(b * f + 0.5f);
@@ -77,6 +88,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         res.t[stage] += t - tl;
         tl = t;
     };
+    par61::max_threads() = opt.align_threads;
     Steps61 T(&res.steps);
     std::vector<SbBuf61> owned;
     auto release_all = [&]() {
@@ -193,20 +205,26 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             b_dn[(size_t)k] = alloc((size_t)W * H * 2);
             if (!b_dn[(size_t)k]) return fail("out of GPU memory (Wronski merge: frame " + std::to_string(k + 1) + ")");
             uint16_t *d = (uint16_t *)b_dn[(size_t)k].cpu;
-            for (int y = 0; y < H; ++y) std::memcpy(d + (size_t)y * W, &f.px[(size_t)(y + cy0) * SW + cx0], (size_t)W * 2);
+            par61::rows(H, 64, [&](int ya, int yb) {
+                for (int y = ya; y < yb; ++y) std::memcpy(d + (size_t)y * W, &f.px[(size_t)(y + cy0) * SW + cx0], (size_t)W * 2);
+            });
         }
         uint8_t *pk = (uint8_t *)b_pk[(size_t)k].cpu;
-        for (int y = 0; y < H; ++y) {
-            const uint16_t *src = &f.px[(size_t)(y + cy0) * SW + cx0];
-            uint8_t *row = pk + (size_t)y * WB;
-            std::memset(row, 0, (size_t)WB);
-            for (int x = 0; x < W; ++x) {
-                const uint32_t v = m10.v(src[x]);
-                if (k == 0) v10[(size_t)y * W + x] = (uint16_t)v;
-                row[x / 4 * 5 + (x & 3)] = (uint8_t)(v >> 2);
-                row[x / 4 * 5 + 4] |= (uint8_t)((v & 3u) << (2 * (x & 3)));
+        par61::rows(H, 32, [&](int ya, int yb) {
+            std::vector<uint16_t> line((size_t)W);
+            for (int y = ya; y < yb; ++y) {
+                const uint16_t *src = &f.px[(size_t)(y + cy0) * SW + cx0];
+                uint16_t *v = k == 0 ? &v10[(size_t)y * W] : line.data();
+                m10.row(src, v, W);
+                uint8_t *row = pk + (size_t)y * WB;   // W is a multiple of 4: 4 pixels, 5 bytes
+                for (int x = 0; x < W / 4; ++x) {
+                    const uint16_t *q = v + 4 * x;
+                    uint8_t *o = row + 5 * x;
+                    for (int i = 0; i < 4; ++i) o[i] = (uint8_t)(q[i] >> 2);
+                    o[4] = (uint8_t)((q[0] & 3u) | ((q[1] & 3u) << 2) | ((q[2] & 3u) << 4) | ((q[3] & 3u) << 6));
+                }
             }
-        }
+        });
         std::vector<uint16_t>().swap(f.px);   // the engine works on the packed view only
     }
 
@@ -331,7 +349,8 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             b_dnl[(size_t)k] = alloc((size_t)4 * 65536 * 4);
             if (!b_dnl[(size_t)k]) return fail("out of GPU memory (Wronski merge: DN tables)");
             float *t = (float *)b_dnl[(size_t)k].cpu;
-            for (int q = 0; q < 4; ++q) {
+            par61::rows(4, 1, [&](int qa, int qb) {
+            for (int q = qa; q < qb; ++q) {
                 const float denom = whitef - bl[q];
                 for (int d = 0; d < 65536; ++d) {
                     float v = ((float)d + 1e-4f - bl[q]) / denom;   // the loader's +1e-4 on the sensor value
@@ -342,6 +361,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                     t[(size_t)q * 65536 + (size_t)d] = v;
                 }
             }
+            });
         }
         WP.W = W; WP.H = H; WP.gw = GW; WP.gh = GH; WP.ow = VW; WP.oh = VH;
         WP.GW = GW; WP.GH = GH; WP.tw = L.tw; WP.th = L.th;
@@ -427,12 +447,13 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         } catch (const std::exception &e) {
             return fail(std::string("alignment: ") + e.what());
         }
-        const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
         T.step("base frame pyramid");
-        const int nw = std::max(1, std::min(N - 1, opt.align_threads > 0 ? opt.align_threads : std::min(hw, 6)));
-        res.align_threads = nw;
-        for (int w = 0; w < nw; ++w)
-            workers.emplace_back([&] {
+        // one frame after another on a thread of its own (the passes of the frames already aligned run meanwhile); every
+        // step of a frame is spread over all cores (par61::rows). The tiles of a step do not depend on each other, so the
+        // flow is the same for any number of cores, and only one frame's pyramid is in memory
+        res.align_threads = opt.align_threads > 0 ? opt.align_threads : (int)std::max(1u, std::thread::hardware_concurrency());
+        workers.emplace_back([&] {
+                par61::raise_thread();
                 for (;;) {
                     const int k = next.fetch_add(1);
                     if (k >= N || stop.load()) return;
@@ -550,7 +571,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         const uint8_t *a = (const uint8_t *)b_accw.cpu;
         emit("accw", 0, a);
         if (!opt.mask_prefix.empty() && N > 1) {
-            for (size_t i = 0; i < gpx; ++i) {
+            for (size_t i = 0; i < gpx; ++i) {   // (masks are saved on request only)
                 const float frac = (((float)a[i] / 255.0f) * 25.0f) / (float)(N - 1);
                 m[i] = u8r(std::min(1.0f, std::max(0.0f, frac)) * 255.0f);
             }
@@ -617,7 +638,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         band_rows_of(bi, y0, rows, e0, e1);
         const int n = e1 - e0;
         const int set = bi & 1;
-        std::memset(b_acc[set].cpu, 0, (size_t)TWs * n * 12);   // set bi & 1 was last used by band bi - 2: finished
+        par61::zero(b_acc[set].cpu, (size_t)TWs * n * 12);   // set bi & 1 was last used by band bi - 2: finished
         for (int k = 1; k < N; ++k) {
             Sb61MergeP P = MP[(size_t)k];
             P.y0 = e0;
@@ -738,8 +759,8 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         int y0, rows, e0, e1;
         band_rows_of(bi, y0, rows, e0, e1);
         const int set = bi & 1;
-        std::memset(b_num[set].cpu, 0, (size_t)VW * rows * 12);   // set bi & 1 was last used by band bi - 2: finished
-        std::memset(b_den[set].cpu, 0, (size_t)VW * rows * 12);
+        par61::zero(b_num[set].cpu, (size_t)VW * rows * 12);   // set bi & 1 was last used by band bi - 2: finished
+        par61::zero(b_den[set].cpu, (size_t)VW * rows * 12);
         Sb61WrP P = WP;
         P.y0 = y0;
         P.rows = rows;
@@ -785,22 +806,32 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             opt.on_rgb(y_from, rows, o);
             T.step("output rows: DNG encode + write");
         }
-        cam.resize(nv);
-        for (size_t i = 0; i < nv; i += 3)
-            for (int c = 0; c < 3; ++c) {
-                const uint16_t v = o[i + (size_t)c];
-                out_max = std::max<unsigned>(out_max, v);
-                out_zero += v == 0;
-                if (wr) {
-                    cam[i + (size_t)c] = v;
-                    continue;
-                }
-                const float q = std::nearbyint(1024.0f + ((float)v - 1024.0f) * neu[c]);
-                cam[i + (size_t)c] = (uint16_t)std::min(16383.0f, std::max(0.0f, q));
+        if (!wr) cam.resize(nv);
+        const uint16_t *cr = wr ? o : cam.data();   // Wronski merge: the rows are stored as they are
+        std::mutex om;
+        par61::rows(rows, 32, [&](int ya, int yb) {
+            const size_t a = (size_t)ya * OW * 3, b = (size_t)yb * OW * 3;
+            uint16_t mx = 0;
+            long long zero = 0;
+            for (int y = ya; y < yb; ++y) {
+                const uint16_t *v = o + (size_t)y * OW * 3;
+                uint32_t z = 0;
+                for (int i = 0; i < OW * 3; ++i) { mx = std::max(mx, v[i]); z += v[i] == 0; }
+                zero += z;
             }
+            if (!wr)
+                for (size_t i = a; i < b; i += 3)
+                    for (int c = 0; c < 3; ++c) {
+                        const float q = std::nearbyint(1024.0f + ((float)o[i + (size_t)c] - 1024.0f) * neu[c]);
+                        cam[i + (size_t)c] = (uint16_t)std::min(16383.0f, std::max(0.0f, q));
+                    }
+            std::lock_guard<std::mutex> lk(om);
+            out_max = std::max<unsigned>(out_max, mx);
+            out_zero += zero;
+        });
         T.step("output rows: conversion");
         const double tw0 = now_s();
-        const bool ok = opt.dng_path.empty() || dng.write_rows(cam.data(), rows);
+        const bool ok = opt.dng_path.empty() || dng.write_rows(cr, rows);
         res.t[EngineResult::kTWrite] += now_s() - tw0;
         if (!opt.dng_path.empty()) T.step("output rows: DNG encode + write");
         for (int py = 0; py < PH; ++py) {   // preview samples (nearest)
@@ -808,7 +839,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             if (y < y_from || y >= y_from + rows) continue;
             for (int px = 0; px < PW; ++px) {
                 const int x = std::min(OW - 1, (int)(((double)px + 0.5) * OW / PW));
-                const uint16_t *v = &cam[((size_t)(y - y_from) * OW + x) * 3];
+                const uint16_t *v = &cr[((size_t)(y - y_from) * OW + x) * 3];
                 for (int c = 0; c < 3; ++c)
                     plin[((size_t)py * PW + px) * 3 + c] = std::max(0.0f, ((float)v[c] - (float)black) / (float)(white - black));
             }
@@ -917,7 +948,7 @@ std::string engine_report(const EngineResult &res, const MfmDevice61 &dev) {
     s += "\nSteps of the engine, in order (wall time; they add up to the engine time)\n";
     table(res.steps, res.seconds);
     if (!res.align_steps.rows.empty()) {
-        std::snprintf(b, sizeof b, "\nAlignment (CPU, %d threads in parallel; times summed over the threads and frames)\n", res.align_threads);
+        std::snprintf(b, sizeof b, "\nAlignment (CPU, one frame after another, each step over %d cores; wall time)\n", res.align_threads);
         s += b;
         table(res.align_steps, res.align_steps.total());
     }

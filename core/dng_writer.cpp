@@ -17,10 +17,59 @@
 #if defined(__APPLE__)
 #include <fcntl.h>
 #endif
+#if defined(__APPLE__) || defined(__unix__)
+#include <sys/mman.h>
+#define HHSR_MMAP 1
+#endif
 
 namespace hhsr {
 
 // --- Little-endian TIFF/DNG writer -------------------------------------
+// A whole file, read-only. Mapped where possible: only the parts looked at are read, nothing is copied, and iOS does not
+// charge the pages of a mapped file to the app.
+class FileView {
+public:
+    explicit FileView(const std::string& path) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) return;
+        long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+        if (n > 0 && fseek(f, 0, SEEK_SET) == 0) {
+#if defined(HHSR_MMAP)
+            void* m = mmap(nullptr, (size_t)n, PROT_READ, MAP_PRIVATE, fileno(f), 0);
+            if (m != MAP_FAILED) {
+                map_ = m;
+                p_ = static_cast<const uint8_t*>(m);
+                n_ = (size_t)n;
+            }
+#endif
+            if (!p_) {
+                buf_.resize((size_t)n);
+                if (fread(buf_.data(), 1, buf_.size(), f) == buf_.size()) {
+                    p_ = buf_.data();
+                    n_ = buf_.size();
+                }
+            }
+        }
+        fclose(f);
+    }
+    ~FileView() {
+#if defined(HHSR_MMAP)
+        if (map_) munmap(map_, n_);
+#endif
+    }
+    FileView(const FileView&) = delete;
+    FileView& operator=(const FileView&) = delete;
+    const uint8_t* data() const { return p_; }
+    size_t size() const { return n_; }
+    const uint8_t& operator[](size_t i) const { return p_[i]; }
+
+private:
+    const uint8_t* p_ = nullptr;
+    size_t n_ = 0;
+    void* map_ = nullptr;
+    std::vector<uint8_t> buf_;
+};
+
 enum : uint16_t { T_BYTE = 1, T_ASCII = 2, T_SHORT = 3, T_LONG = 4,
                   T_RATIONAL = 5, T_SRATIONAL = 10 };
 
@@ -1238,16 +1287,8 @@ bool embed_dng_jpeg_preview(const std::string& path,
 bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, int& W, int& H) {
     rgb.clear();
     W = H = 0;
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return false;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
-    long fsz = ftell(f);
-    if (fsz < 16) { fclose(f); return false; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
-
-    std::vector<uint8_t> file((size_t)fsz);
-    if (fread(file.data(), 1, file.size(), f) != file.size()) { fclose(f); return false; }
-    fclose(f);
+    const FileView file(path);
+    if (file.size() < 16) return false;
 
     if (file[0] != 'I' || file[1] != 'I' || r16(file.data() + 2) != 42) return false;
     const uint32_t ifd0 = r32(file.data() + 4);
@@ -1398,7 +1439,7 @@ bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, 
         if (strip_bc == 0 || strip_off + strip_bc > file.size()) { rgb.clear(); return false; }
         z_stream zs{};
         if (inflateInit(&zs) != Z_OK) { rgb.clear(); return false; }
-        zs.next_in = file.data() + strip_off;
+        zs.next_in = const_cast<Bytef*>(file.data() + strip_off);
         zs.avail_in = (uInt)strip_bc;
         zs.next_out = reinterpret_cast<Bytef*>(rgb.data());
         zs.avail_out = (uInt)raw_bytes;
@@ -1451,15 +1492,8 @@ bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& 
 
     if (!load_linear_dng_rgb16(path, rgb, W, H)) return false;
 
-    FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return true;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return true; }
-    long fsz = ftell(f);
-    if (fsz < 16) { fclose(f); return true; }
-    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return true; }
-    std::vector<uint8_t> file((size_t)fsz);
-    if (fread(file.data(), 1, file.size(), f) != file.size()) { fclose(f); return true; }
-    fclose(f);
+    const FileView file(path);
+    if (file.size() < 16) return true;
 
     if (file[0] != 'I' || file[1] != 'I') return true;
     uint32_t ifd = r32(file.data() + 4);

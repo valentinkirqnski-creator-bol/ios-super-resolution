@@ -7,6 +7,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import AudioToolbox
 import CoreMotion
+import os
 
 /// Final save format after SR (DNG always produced; JPG is a tone-mapped export).
 enum ExportFormat: String, CaseIterable, Identifiable, Codable {
@@ -106,6 +107,9 @@ struct TuningParams: Equatable, Codable {
     /// tile whose centre is nearest the pixel; off = the reference lookup, which drifts up to 4 alignment pixels toward
     /// the frame edges. Default off.
     var rcam61_centred_lookup: Bool = false
+    /// Sharpest Reference Frame (tuning "rcam61_sharp_base"): the sharpest of the burst's first 4 frames is the reference
+    /// (merge, Save Reference Frame, metadata, 8.4 finishing). Off = the first frame. Default off.
+    var rcam61_sharp_base: Bool = false
     /// Global Pre-Alignment (tuning "rcam61_prealign"): one shift + roll per frame, found on a small copy, before the tile
     /// aligner. Off = the reference. Default off.
     var rcam61_prealign: Bool = false
@@ -140,7 +144,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
+        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case hdr_black_percentile, hdr_vibrance
         case rcam84_finish
@@ -156,6 +160,7 @@ struct TuningParams: Equatable, Codable {
         rcam61_grid_offset = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset) ?? rcam61_grid_offset
         rcam61_grid_offset_fix3 = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset_fix3) ?? rcam61_grid_offset_fix3
         rcam61_centred_lookup = try c.decodeIfPresent(Bool.self, forKey: .rcam61_centred_lookup) ?? rcam61_centred_lookup
+        rcam61_sharp_base = try c.decodeIfPresent(Bool.self, forKey: .rcam61_sharp_base) ?? rcam61_sharp_base
         rcam61_prealign = try c.decodeIfPresent(Bool.self, forKey: .rcam61_prealign) ?? rcam61_prealign
         rcam61_rigid_flow = try c.decodeIfPresent(Bool.self, forKey: .rcam61_rigid_flow) ?? rcam61_rigid_flow
         rcam61_robustness_off = try c.decodeIfPresent(Bool.self, forKey: .rcam61_robustness_off) ?? rcam61_robustness_off
@@ -208,11 +213,12 @@ final class CameraModel: NSObject, ObservableObject {
     /// Settings > RCam 8.4 Finishing: the imported 8.4 library's file is present, and its status line (md5 checked).
     @Published var rcam84LibraryInstalled: Bool = SRBridge.rcam84LibraryInstalled()
     @Published var rcam84LibraryStatus: String = ""
-    /// Continuous RAW ring buffer: shutter grabs recent frames (no hold-still after tap).
+    /// Zero Shutter Lag (Settings): while the viewfinder runs, RAW frames are taken continuously into a buffer in memory
+    /// and the shutter merges the ones from just before the press, the newest as the reference. Persisted; default off.
     @Published var zslEnabled: Bool = UserDefaults.standard.bool(forKey: "ZSLEnabled") {
         didSet {
             UserDefaults.standard.set(zslEnabled, forKey: "ZSLEnabled")
-            sessionQueue.async { self.applyZSLMode() }
+            publishZSLMode()
         }
     }
     /// Play a short click when the shutter fires. Defaults on; the key is
@@ -249,6 +255,7 @@ final class CameraModel: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(astroEnabled, forKey: "AstroMode")
             if astroEnabled && nightEnabled { nightEnabled = false }
+            publishZSLMode()
         }
     }
     /// Total capture time of an astro shot, in seconds (Settings). Persisted; default 1 minute.
@@ -325,6 +332,7 @@ final class CameraModel: NSObject, ObservableObject {
             UserDefaults.standard.set(nightEnabled, forKey: "NightMode")
             if nightEnabled && astroEnabled { astroEnabled = false }
             updateNightMotion()
+            publishZSLMode()
         }
     }
     /// Optical image stabilization during Night mode shots (Settings). Persisted; default ON.
@@ -355,6 +363,8 @@ final class CameraModel: NSObject, ObservableObject {
     private var nightGyroSamples: [(t: TimeInterval, w: Double)] = []
 
     @Published var zslBufferReady = 0
+    /// Why the zero-shutter-lag buffer is not filling (empty = it is).
+    @Published var zslNote = ""
     @Published var tuningParams: TuningParams = {
         // Bump when app defaults change so existing installs pick up the new preset once.
         let defaultsVersion = 13
@@ -648,7 +658,11 @@ final class CameraModel: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             self, selector: #selector(subjectAreaDidChange),
             name: .AVCaptureDeviceSubjectAreaDidChange, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(dropZSLOnMemoryWarning),
+            name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         updateNightMotion()
+        publishZSLMode()
     }
 
     deinit {
@@ -682,18 +696,37 @@ final class CameraModel: NSObject, ObservableObject {
     private var previewSuspended = false
     private var exposureSyncTimer: Timer?
 
-    private enum CaptureKind { case none, burst, zsl, astro }
+    private enum CaptureKind { case none, burst, astro }
     private enum BurstInputMode { case undecided, directRaw, dngFallback }
     private var captureKind: CaptureKind = .none
     private var burstInputMode: BurstInputMode = .undecided
+    // Zero Shutter Lag (session queue, except the request table).
+    /// One buffered frame, in memory: the direct RAW dictionary, or the DNG file's bytes when that is unavailable.
+    private struct ZSLFrame {
+        var raw: [String: Any]?
+        var dng: Data?
+        var time: Double        // exposure time stamp, host clock seconds
+        var exposure: Double    // shutter x ISO (0 = unknown)
+        var crop: Int           // the 2x mode crop it was stored with
+    }
+    /// The oldest a frame may be at the shutter press, and the newest frame's limit (else a normal burst is taken).
+    private static let zslWindow: Double = 3.0
+    private static let zslNewestLimit: Double = 1.0
     private var zslWanted = false
     private var zslCapturing = false
-    /// True while a burst is capturing/processing — ZSL ring + system ZSL stay off.
+    private var zslRequestedAt: Double = 0
+    private var zslRetryPending = false
+    /// True while a burst is capturing/processing: nothing is buffered.
     private var zslPausedForPipeline = false
-    private var zslRawRing: [[String: Any]] = []
-    private var zslRing: [URL] = []
-    private var zslDir: URL?
-    private var zslSeq = 0
+    private var zslRing: [ZSLFrame] = []        // oldest first
+    /// Raised when the buffer is dropped: a frame requested before that (another lens, ...) is not stored.
+    private var zslGeneration = 0
+    /// The buffer's own capture requests -> their generation. Photos are routed by request, so a buffer frame in flight
+    /// at the shutter press never enters a burst.
+    private var zslRequests: [Int64: Int] = [:]
+    private let zslRequestLock = NSLock()
+    /// How the running shot was captured, for the debug log.
+    private var captureNote = ""
     /// Session-queue flag: true while a shutter→process cycle owns the camera.
     private var pipelineBusy = false
 
@@ -710,6 +743,7 @@ final class CameraModel: NSObject, ObservableObject {
     func setAppActive(_ active: Bool) {
         sessionQueue.async {
             self.isAppActive = active
+            if !active { self.dropZSLFrames() }
             // Leaving the app during an astro / Night mode shot ends the capture; what was taken is merged and saved.
             if !active && self.astroRunning {
                 AstroCrashLog.note("app left the foreground: capture stopped")
@@ -738,6 +772,7 @@ final class CameraModel: NSObject, ObservableObject {
     func setPreviewSuspended(_ suspended: Bool) {
         sessionQueue.async {
             self.previewSuspended = suspended
+            if suspended { self.dropZSLFrames() }
             guard !self.pipelineBusy else { return }
             if suspended {
                 DispatchQueue.main.async {
@@ -867,107 +902,211 @@ final class CameraModel: NSObject, ObservableObject {
         applyZSLMode()
     }
 
-    private func applyZSLMode() {
-        // System ZSL cuts first-frame latency; our disk ring holds the multi-frame burst.
-        // Never run the ring while a burst is in flight.
-        if zslPausedForPipeline {
-            zslWanted = zslEnabled
-            if #available(iOS 17.0, *) {
-                photoOutput.isZeroShutterLagEnabled = false
-            }
-            if !zslEnabled {
-                clearZSLRing()
-                DispatchQueue.main.async { self.zslBufferReady = 0 }
-            }
-            return
-        }
-        if #available(iOS 17.0, *) {
-            photoOutput.isZeroShutterLagEnabled = zslEnabled
-        }
-        if zslEnabled {
-            zslWanted = true
-            ensureZSLDir()
-            pumpZSL()
-        } else {
-            zslWanted = false
-            clearZSLRing()
-            DispatchQueue.main.async { self.zslBufferReady = 0 }
+    // MARK: - Zero Shutter Lag
+
+    /// Host clock seconds, the clock of AVCapturePhoto.timestamp.
+    private static func hostSeconds() -> Double {
+        CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()))
+    }
+
+    /// Main thread: hands the mode to the session queue. Night mode and Astrophotography plan their own frames, so the
+    /// buffer rests while one of them is on.
+    private func publishZSLMode() {
+        let on = zslEnabled && !astroEnabled && !nightEnabled
+        sessionQueue.async {
+            self.zslWanted = on
+            self.applyZSLMode()
         }
     }
 
-    /// Stop continuous ZSL capture (app ring + system flag) for the whole process window.
+    private func applyZSLMode() {
+        let run = zslWanted && !zslPausedForPipeline
+        setSystemZSL(run)
+        if !zslWanted { dropZSLFrames() }
+        if run { scheduleNextZSL() }
+    }
+
+    private func setSystemZSL(_ on: Bool) {
+        if #available(iOS 17.0, *) {
+            guard photoOutput.isZeroShutterLagSupported, photoOutput.isZeroShutterLagEnabled != on else { return }
+            photoOutput.isZeroShutterLagEnabled = on
+        }
+    }
+
+    /// Stops the buffer for the whole capture + merge. What it holds stays for the shutter to take.
     private func pauseZSLForProcessing() {
         zslPausedForPipeline = true
-        zslCapturing = false
-        if captureKind == .zsl { captureKind = .none }
-        if #available(iOS 17.0, *) {
-            photoOutput.isZeroShutterLagEnabled = false
-        }
+        setSystemZSL(false)
     }
 
-    /// Re-enable ZSL only after capture + merge (+ Photos save) fully finish.
+    /// Buffers again only after capture + merge (+ Photos save) fully finish.
     private func resumeZSLAfterProcessing() {
         zslPausedForPipeline = false
         pipelineBusy = false
         captureKind = .none
-        guard zslEnabled else {
-            zslWanted = false
+        applyZSLMode()
+    }
+
+    /// Empties the buffer; frames still in flight are not stored either.
+    private func dropZSLFrames() {
+        zslGeneration += 1
+        zslRing.removeAll()
+        publishZSLCount()
+    }
+
+    @objc private func dropZSLOnMemoryWarning() {
+        sessionQueue.async { self.dropZSLFrames() }
+    }
+
+    private func publishZSLCount() {
+        let n = zslRing.count
+        DispatchQueue.main.async { if self.zslBufferReady != n { self.zslBufferReady = n } }
+    }
+
+    private func publishZSLNote(_ note: String) {
+        DispatchQueue.main.async { if self.zslNote != note { self.zslNote = note } }
+    }
+
+    /// Every buffered frame is a photo request, and iOS plays the shutter sound for each unless it can be suppressed
+    /// (iOS 18+, not in every region).
+    private var zslIsSilent: Bool {
+        if #available(iOS 18.0, *) { return photoOutput.isShutterSoundSuppressionSupported }
+        return false
+    }
+
+    private func scheduleNextZSL(after delay: Double = 0) {
+        guard zslWanted, !zslPausedForPipeline else { return }
+        guard delay > 0 else {
+            sessionQueue.async { self.pumpZSL() }
             return
         }
-        zslWanted = true
-        if #available(iOS 17.0, *) {
-            photoOutput.isZeroShutterLagEnabled = true
-        }
-        ensureZSLDir()
-        scheduleNextZSL()
-    }
-
-    private func ensureZSLDir() {
-        if let dir = zslDir, FileManager.default.fileExists(atPath: dir.path) { return }
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("zsl_\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        zslDir = dir
-    }
-
-    private func clearZSLRing() {
-        let urls = zslRing
-        let rawPaths = zslRawRing.compactMap { $0["path"] as? String }
-        zslRawRing.removeAll(keepingCapacity: true)
-        zslRing.removeAll(keepingCapacity: true)
-        zslCapturing = false
-        captureKind = .none
-        let dir = zslDir
-        zslDir = nil
-        processingQueue.async {
-            for u in urls { try? FileManager.default.removeItem(at: u) }
-            for p in rawPaths { try? FileManager.default.removeItem(atPath: p) }
-            if let dir { try? FileManager.default.removeItem(at: dir) }
-        }
-    }
-
-    /// Keep at most `activeFrameCount` Apple RAW DNGs on disk; oldest dropped.
-    private func pumpZSL() {
-        guard zslWanted, isAppActive, !previewSuspended,
-              !pipelineBusy, !zslPausedForPipeline, !zslCapturing else { return }
-        guard cachedRawPixelFormat != nil
-                || photoOutput.availableRawPhotoPixelFormatTypes.first != nil else { return }
-        ensureZSLDir()
-        guard zslDir != nil else { return }
-        zslCapturing = true
-        captureKind = .zsl
-        if !captureNextRaw(isZSL: true) {
-            // captureNextRaw cleared flags; retry ASAP.
-            scheduleNextZSL()
-        }
-    }
-
-    private func scheduleNextZSL() {
-        guard zslWanted, !pipelineBusy, !zslPausedForPipeline else { return }
-        // No artificial pacing — fire as soon as the session queue can run.
-        sessionQueue.async { [weak self] in
-            guard let self, self.zslWanted, !self.pipelineBusy, !self.zslPausedForPipeline else { return }
+        guard !zslRetryPending else { return }
+        zslRetryPending = true
+        sessionQueue.asyncAfter(deadline: .now() + delay) {
+            self.zslRetryPending = false
             self.pumpZSL()
+        }
+    }
+
+    /// Requests the next buffer frame, one at a time (didFinishCaptureFor asks for the one after).
+    private func pumpZSL() {
+        guard zslWanted, isAppActive, !previewSuspended, session.isRunning,
+              !pipelineBusy, !zslPausedForPipeline else { return }
+        let now = Self.hostSeconds()
+        // A request whose end never came (an interrupted session) must not stop the buffer for good.
+        if zslCapturing && now - zslRequestedAt < 5 { return }
+        guard zslIsSilent else {
+            publishZSLNote("Not available: this iPhone (or region) would play the shutter sound for every buffered frame. Normal bursts are taken.")
+            return
+        }
+        if ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+            dropZSLFrames()
+            publishZSLNote("Paused: the iPhone is hot. Normal bursts are taken.")
+            scheduleNextZSL(after: 5)
+            return
+        }
+        guard let format = cachedRawPixelFormat ?? photoOutput.availableRawPhotoPixelFormatTypes.first else {
+            scheduleNextZSL(after: 1)
+            return
+        }
+        cachedRawPixelFormat = format
+        let settings = makeRawSettings(format)
+        zslRequestLock.lock()
+        zslRequests[settings.uniqueID] = zslGeneration
+        zslRequestLock.unlock()
+        zslCapturing = true
+        zslRequestedAt = now
+        if let why = SRBridge.capturePhotoCatchingException(photoOutput, settings: settings, delegate: self) {
+            _ = takeZSLRequest(settings.uniqueID)
+            zslCapturing = false
+            publishZSLNote("Paused: \(why)")
+            scheduleNextZSL(after: 1)
+            return
+        }
+        publishZSLNote("")
+    }
+
+    /// The generation of a buffer request; nil for any other photo.
+    private func zslRequestGeneration(_ id: Int64) -> Int? {
+        zslRequestLock.lock()
+        defer { zslRequestLock.unlock() }
+        return zslRequests[id]
+    }
+
+    /// Removes a finished request (didFinishCaptureFor); true if it was the buffer's.
+    private func takeZSLRequest(_ id: Int64) -> Bool {
+        zslRequestLock.lock()
+        defer { zslRequestLock.unlock() }
+        return zslRequests.removeValue(forKey: id) != nil
+    }
+
+    /// Photo delegate thread: stores one buffer frame in memory (writing every frame to flash would wear it).
+    private func handleZSLPhoto(_ photo: AVCapturePhoto, error: Error?, generation: Int) {
+        guard error == nil, photo.isRawPhoto else { return }
+        // Leave the merge its memory: with little left nothing is buffered and the shutter takes normal bursts.
+        guard os_proc_available_memory() > 900 << 20 else {
+            sessionQueue.async { self.dropZSLFrames() }
+            publishZSLNote("Paused: not enough free memory. Normal bursts are taken.")
+            return
+        }
+        let crop = rawCaptureCrop()
+        let raw = autoreleasepool { rawFrameDictionary(from: photo, writingTo: nil, centerCrop: crop) }
+        let dng: Data? = raw == nil ? autoreleasepool { photo.fileDataRepresentation() } : nil
+        guard raw != nil || dng != nil else { return }
+        let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let shutter = (exif?[kCGImagePropertyExifExposureTime as String] as? NSNumber)?.doubleValue ?? 0
+        let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? 0
+        let frame = ZSLFrame(raw: raw, dng: dng, time: CMTimeGetSeconds(photo.timestamp), exposure: shutter * iso, crop: crop)
+        sessionQueue.async {
+            guard generation == self.zslGeneration, !self.pipelineBusy, !self.zslPausedForPipeline else { return }
+            self.zslRing.append(frame)
+            let oldest = frame.time - Self.zslWindow
+            self.zslRing.removeAll { $0.time < oldest }
+            let cap = max(self.activeFrameCount, 2)
+            if self.zslRing.count > cap { self.zslRing.removeFirst(self.zslRing.count - cap) }
+            self.publishZSLCount()
+        }
+    }
+
+    /// The buffered frames for a shutter press at `pressed` (host seconds), newest first: the newest is the merge's
+    /// reference, the moment of the press. Frames that do not fit it (too old, the other crop, an exposure more than
+    /// 1.5x apart) are left out. nil when fewer than half of the wanted frames remain: a normal burst is taken then.
+    private func zslBurst(pressed: Double) -> [ZSLFrame]? {
+        let want = max(2, activeFrameCount)
+        guard let newest = zslRing.last, pressed - newest.time <= Self.zslNewestLimit,
+              newest.crop == rawCaptureCrop() else { return nil }
+        var out: [ZSLFrame] = []
+        for f in zslRing.reversed() where out.count < want {
+            guard pressed - f.time <= Self.zslWindow, f.crop == newest.crop, (f.raw == nil) == (newest.raw == nil) else { continue }
+            if f.exposure > 0, newest.exposure > 0 {
+                let ratio = f.exposure / newest.exposure
+                if ratio > 1.5 || ratio < 1 / 1.5 { continue }
+            }
+            out.append(f)
+        }
+        return out.count >= max(2, (want + 1) / 2) ? out : nil
+    }
+
+    /// Hands the buffered frames to the merge's inputs. DNG bytes become files (the importer reads files); a long burst
+    /// goes to files as well, as in a normal burst, so the merge has the memory.
+    private func adoptZSLBurst(_ frames: [ZSLFrame], in dir: URL) {
+        let bytes = frames.reduce(0) { $0 + (($1.raw?["data"] as? Data)?.count ?? 0) }
+        capturedRawFrames.removeAll()
+        capturedDNGs.removeAll()
+        for (i, f) in frames.enumerated() {
+            if var raw = f.raw {
+                if bytes > 250 << 20, let data = raw["data"] as? Data {
+                    let url = dir.appendingPathComponent("zsl_\(i).raw16")
+                    if (try? data.write(to: url)) != nil {
+                        raw["data"] = nil
+                        raw["path"] = url.path
+                    }
+                }
+                capturedRawFrames.append(raw)
+            } else if let dng = f.dng {
+                let url = dir.appendingPathComponent("zsl_\(i).dng")
+                if (try? dng.write(to: url)) != nil { capturedDNGs.append(url) }
+            }
         }
     }
 
@@ -1168,6 +1307,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func switchCameraDevice(to selection: CameraSelection) {
+        dropZSLFrames()   // the old lens's frames
         session.beginConfiguration()
 
         if let input = videoInput {
@@ -1351,6 +1491,7 @@ final class CameraModel: NSObject, ObservableObject {
     private func startPreviewIfNeeded() {
         guard isAppActive, !previewSuspended, !session.isRunning else { return }
         session.startRunning()
+        scheduleNextZSL()
         DispatchQueue.main.async {
             self.isSessionRunning = self.session.isRunning
             self.startAutoExposureSyncIfNeeded()
@@ -1675,6 +1816,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     func captureBurst() {
         guard !isBusy else { return }
+        let pressed = Self.hostSeconds()
         HHSRDebugLog.markShutter()
         flushPendingLensSwitch()
         playShutterSound()
@@ -1703,50 +1845,33 @@ final class CameraModel: NSObject, ObservableObject {
                 return
             }
 
-            // ZSL path: process ring DNGs in place (no copyItem — that was the slow path).
-            let zslRawReady = self.zslRawRing.count >= self.activeFrameCount
-            let zslDNGReady = self.zslRing.count >= self.activeFrameCount
-            if self.zslEnabled && (zslRawReady || zslDNGReady) {
-                self.zslCapturing = false
-                self.captureKind = .none
-                let n = self.activeFrameCount
-                let takeRaw = zslRawReady ? Array(self.zslRawRing.suffix(n)) : []
-                let takeDNG = zslRawReady ? [] : Array(self.zslRing.suffix(n))
-                if zslRawReady {
-                    self.zslRawRing.removeLast(n)
-                } else {
-                    self.zslRing.removeLast(n)
-                }
-                let readyLeft = max(self.zslRawRing.count, self.zslRing.count)
-                // Output-only folder (inputs stay in the ZSL ring dir until processBurst cleans up).
+            // Zero Shutter Lag: merge what the buffer took just before the press. Too little there: a normal burst.
+            let buffered = self.zslWanted ? self.zslBurst(pressed: pressed) : nil
+            self.dropZSLFrames()
+            self.captureNote = self.zslWanted ? "normal burst (the zero-shutter-lag buffer was not ready)" : "normal burst"
+            if let buffered, let newest = buffered.first, let oldest = buffered.last {
                 self.ensureReadyBurstDir()
                 guard let dir = self.readyBurstDir else {
-                    // Put frames back so the buffer is not lost on folder failure.
-                    if zslRawReady {
-                        self.zslRawRing.append(contentsOf: takeRaw)
-                    } else {
-                        self.zslRing.append(contentsOf: takeDNG)
-                    }
                     self.resumeZSLAfterProcessing()
                     DispatchQueue.main.async {
                         self.isBusy = false
                         self.isCapturing = false
-                        self.zslBufferReady = max(self.zslRawRing.count, self.zslRing.count)
                         self.statusText = "Could not create capture folder"
                     }
                     return
                 }
                 self.burstDir = dir
                 self.readyBurstDir = nil
-                self.capturedRawFrames = takeRaw
-                self.capturedDNGs = takeDNG
+                self.captureNote = String(format: "zero shutter lag: %d frames, reference %.2f s before the press, oldest %.2f s before",
+                                          buffered.count, pressed - newest.time, pressed - oldest.time)
                 DispatchQueue.main.async {
-                    self.zslBufferReady = readyLeft
-                    self.statusText = "ZSL \(n) frames · \(lens)"
+                    self.statusText = "ZSL \(buffered.count) frames · \(lens)"
                     self.progress = 0.12
                     self.isCapturing = false
                     self.isProcessing = true
                 }
+                // Two blocks: the first one's hold on the buffered frames ends before the merge starts.
+                self.processingQueue.async { self.adoptZSLBurst(buffered, in: dir) }
                 self.processingQueue.async { self.processBurst() }
                 self.ensureReadyBurstDir()
                 return
@@ -1775,10 +1900,9 @@ final class CameraModel: NSObject, ObservableObject {
             self.capturesRequested = 0
             self.capturesProcessed = 0
             self.captureKind = .burst
-            self.zslCapturing = false
 
             self.lockForBurst {
-                self.captureNextRaw(isZSL: false)
+                self.captureNextRaw()
                 self.ensureReadyBurstDir()
             }
         }
@@ -2358,7 +2482,7 @@ final class CameraModel: NSObject, ObservableObject {
         var ok = false
         if frames.count >= 2 {
             beginDebugLog(streamIsNight ? "Night mode" : "Astrophotography", frames: frames.count, scale: scale,
-                          cropZoom: cropZoom, tuning: tuning)
+                          cropZoom: cropZoom, tuning: tuning, note: "planned long capture")
             AstroCrashLog.note("merge started (\(frames.count) of \(taken) frames captured, \(planned) planned)")
             SRBridge.setRcam84JPEGRequested(wantsRcam84JPEG)
             ok = SRBridge.processRawFrames(
@@ -2574,20 +2698,21 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     @discardableResult
-    private func captureNextRaw(isZSL: Bool = false) -> Bool {
-        if !isZSL, capturesRequested >= currentBurstTotal { return false }
+    private func captureNextRaw() -> Bool {
+        if capturesRequested >= currentBurstTotal { return false }
         guard let rawFormat = cachedRawPixelFormat
                 ?? photoOutput.availableRawPhotoPixelFormatTypes.first else {
-            if isZSL {
-                zslCapturing = false
-                captureKind = .none
-            } else {
-                abortBurst("RAW capture unavailable")
-            }
+            abortBurst("RAW capture unavailable")
             return false
         }
         cachedRawPixelFormat = rawFormat
-        if !isZSL { capturesRequested += 1 }
+        capturesRequested += 1
+        photoOutput.capturePhoto(with: makeRawSettings(rawFormat), delegate: self)
+        return true
+    }
+
+    /// The settings of every burst and buffer frame.
+    private func makeRawSettings(_ rawFormat: OSType) -> AVCapturePhotoSettings {
         let settings = AVCapturePhotoSettings(rawPixelFormatType: rawFormat)
         settings.flashMode = .off
         settings.photoQualityPrioritization = .speed
@@ -2595,8 +2720,7 @@ final class CameraModel: NSObject, ObservableObject {
         settings.isAutoStillImageStabilizationEnabled = false
         applyRawCaptureLimits(to: settings)
         applyShutterSoundSuppression(to: settings)
-        photoOutput.capturePhoto(with: settings, delegate: self)
-        return true
+        return settings
     }
 
     private func configureRawCaptureLimits() {
@@ -2697,7 +2821,10 @@ final class CameraModel: NSObject, ObservableObject {
         isProcessing = true
         progress = 0
         statusText = "Processing \(importedDNGs.count) imported DNGs"
-        processingQueue.async { [weak self] in self?.processBurst() }
+        processingQueue.async { [weak self] in
+            self?.captureNote = "import"
+            self?.processBurst()
+        }
         return true
     }
 
@@ -2710,6 +2837,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_grid_offset": NSNumber(value: tuningParams.rcam61_grid_offset),
             "rcam61_grid_offset_fix3": NSNumber(value: tuningParams.rcam61_grid_offset_fix3),
             "rcam61_centred_lookup": NSNumber(value: tuningParams.rcam61_centred_lookup),
+            "rcam61_sharp_base": NSNumber(value: tuningParams.rcam61_sharp_base),
             "rcam61_prealign": NSNumber(value: tuningParams.rcam61_prealign),
             "rcam61_rigid_flow": NSNumber(value: tuningParams.rcam61_rigid_flow),
             "rcam61_robustness_off": NSNumber(value: tuningParams.rcam61_robustness_off),
@@ -2740,9 +2868,11 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     /// Opens this run's debug log (HHSRDebugLog: a text file in Documents/HHSR Debug Logs, saved when `finish` runs).
-    private func beginDebugLog(_ mode: String, frames: Int, scale: Float, cropZoom: Float, tuning: [String: NSNumber]) {
+    private func beginDebugLog(_ mode: String, frames: Int, scale: Float, cropZoom: Float, tuning: [String: NSNumber],
+                               note: String) {
         var lines = [
             "Frames: \(frames)",
+            "Capture: \(note)",
             "Output scale: \(scale)",
             "Merge crop zoom: \(cropZoom)",
             "Export: \(exportFormat == .jpg ? "JPG" : "DNG")",
@@ -2755,8 +2885,8 @@ final class CameraModel: NSObject, ObservableObject {
 
     private func processBurst() {
         var rawFrames = capturedRawFrames
-        // 2x mode: the frames were cropped to the centre 3 MP as they arrived ("captureCrop" 2). A ZSL ring can still
-        // hold frames from before the mode changed; only frames with the newest frame's crop go into one merge.
+        // 2x mode: the frames were cropped to the centre 3 MP as they arrived ("captureCrop" 2). The mode can change
+        // during a burst; only frames with the newest frame's crop go into one merge.
         let frameCrop = max(1, (rawFrames.last?["captureCrop"] as? NSNumber)?.intValue ?? 1)
         let otherCrop: ([String: Any]) -> Bool = { (($0["captureCrop"] as? NSNumber)?.intValue ?? 1) != frameCrop }
         for f in rawFrames where otherCrop(f) {
@@ -2807,7 +2937,7 @@ final class CameraModel: NSObject, ObservableObject {
         let tuningDict = makeTuningDict()
         beginDebugLog(usingDocDNGs ? "Imported DNGs" : "Photo",
                       frames: (!usingDocDNGs && rawFrames.count >= 2) ? rawFrames.count : paths.count,
-                      scale: algorithmScale, cropZoom: cropZoomForCapture, tuning: tuningDict)
+                      scale: algorithmScale, cropZoom: cropZoomForCapture, tuning: tuningDict, note: captureNote)
 
         var preview: UIImage?
         let inputURLs = capturedDNGs
@@ -2849,8 +2979,8 @@ final class CameraModel: NSObject, ObservableObject {
 
         capturedRawFrames.removeAll()
         capturedDNGs.removeAll()
-        // Free ZSL ring inputs (and non-ZSL frame_*.dng) as soon as LibRaw is done.
-        // Non-ZSL files also live under burstDir; removeBurstDir later is then cheaper.
+        rawFrames.removeAll()   // a zero-shutter-lag burst holds its frames in memory
+        // Free the inputs as soon as the merge is done; removeBurstDir later is then cheaper.
         for u in inputURLs {
             try? FileManager.default.removeItem(at: u)
         }
@@ -3150,8 +3280,10 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             handleAstroPhoto(photo, error: error)
             return
         }
-        if captureKind == .zsl {
-            handleZSLPhoto(photo, error: error)
+        // The zero-shutter-lag buffer's frames, by request too: one still in flight at the shutter press never enters a
+        // burst.
+        if let generation = zslRequestGeneration(photo.resolvedSettings.uniqueID) {
+            handleZSLPhoto(photo, error: error, generation: generation)
             return
         }
         // Not this shot's request during an astro / Night mode shot (e.g. the zero-shutter-lag frame that was in
@@ -3206,60 +3338,6 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
         }
     }
 
-    private func handleZSLPhoto(_ photo: AVCapturePhoto, error: Error?) {
-        // Next capture is started from didFinishCaptureFor (sensor free) so we
-        // do not wait on DNG encode/write before grabbing the following frame.
-        if error != nil || !photo.isRawPhoto { return }
-        let rawURL = zslDir?.appendingPathComponent("zsl_raw_\(UUID().uuidString).raw16")
-        if let rawURL,
-           let rawFrame = autoreleasepool(invoking: { rawFrameDictionary(from: photo, writingTo: rawURL, centerCrop: rawCaptureCrop()) }) {
-            sessionQueue.async {
-                guard !self.pipelineBusy, !self.zslPausedForPipeline else {
-                    if let path = rawFrame["path"] as? String {
-                        try? FileManager.default.removeItem(atPath: path)
-                    }
-                    return
-                }
-                self.zslRawRing.append(rawFrame)
-                let cap = max(self.activeFrameCount, 2)
-                while self.zslRawRing.count > cap {
-                    let old = self.zslRawRing.removeFirst()
-                    if let path = old["path"] as? String {
-                        try? FileManager.default.removeItem(atPath: path)
-                    }
-                }
-                let n = max(self.zslRawRing.count, self.zslRing.count)
-                DispatchQueue.main.async { self.zslBufferReady = n }
-            }
-            return
-        }
-        if let rawURL {
-            try? FileManager.default.removeItem(at: rawURL)
-        }
-
-        // Fallback: pull DNG bytes off the photo callback queue, then mutate the ring.
-        let data: Data? = autoreleasepool { photo.fileDataRepresentation() }
-        guard let data else { return }
-        sessionQueue.async {
-            guard !self.pipelineBusy, !self.zslPausedForPipeline, let dir = self.zslDir else { return }
-            self.zslSeq += 1
-            let url = dir.appendingPathComponent("zsl_\(self.zslSeq).dng")
-            do {
-                try data.write(to: url)
-                self.zslRing.append(url)
-                let cap = max(self.activeFrameCount, 2)
-                while self.zslRing.count > cap {
-                    let old = self.zslRing.removeFirst()
-                    try? FileManager.default.removeItem(at: old)
-                }
-                let n = max(self.zslRawRing.count, self.zslRing.count)
-                DispatchQueue.main.async { self.zslBufferReady = n }
-            } catch {
-                try? FileManager.default.removeItem(at: url)
-            }
-        }
-    }
-    
     func photoOutput(_ output: AVCapturePhotoOutput,
                      didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
                      error: Error?) {
@@ -3269,22 +3347,14 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                 self.astroScheduleNext()
                 return
             }
-            if self.captureKind == .astro { return }   // a stray request (see didFinishProcessingPhoto)
-            if self.captureKind == .burst {
-                if error == nil, self.capturesRequested < self.currentBurstTotal {
-                    _ = self.captureNextRaw(isZSL: false)
-                }
+            if self.takeZSLRequest(resolvedSettings.uniqueID) {
+                self.zslCapturing = false
+                self.scheduleNextZSL(after: error == nil ? 0 : 0.5)
                 return
             }
-            // ZSL: re-arm immediately when the camera is free (before DNG write finishes).
-            guard self.captureKind == .zsl || self.zslCapturing else { return }
-            self.zslCapturing = false
-            if self.captureKind == .zsl { self.captureKind = .none }
-            guard self.zslWanted, !self.pipelineBusy, !self.zslPausedForPipeline else { return }
-            if error != nil {
-                self.scheduleNextZSL()
-            } else {
-                self.pumpZSL()
+            if self.captureKind == .astro { return }   // a stray request (see didFinishProcessingPhoto)
+            if self.captureKind == .burst, error == nil, self.capturesRequested < self.currentBurstTotal {
+                self.captureNextRaw()
             }
         }
     }

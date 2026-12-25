@@ -55,7 +55,7 @@ struct EngineOptions {
     // memory guard: comparison frames are dropped (from the end) until the per-frame device storage fits this many bytes
     size_t frame_budget_bytes = (size_t)1200 << 20;
     int band_rows = 512;           // output rows per band (any value: the same result)
-    int align_threads = 0;         // aligner worker threads (0 = hardware threads, at most 6)
+    int align_threads = 0;         // cores for the CPU steps (0 = all, 1 = one; the result is the same)
     // outputs
     std::string dng_path;          // empty: no DNG
     std::vector<DngTag> dng_tags;  // IFD0 camera / colour tags; empty + files given: those of the base DNG

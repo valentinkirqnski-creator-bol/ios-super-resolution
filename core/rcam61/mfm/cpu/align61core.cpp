@@ -1,6 +1,8 @@
 // ra61_align.cpp - see align61core.h and SPEC.md.
 #include "align61core.h"
 
+#include "par61.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -663,14 +665,20 @@ float exposure_gain(float bt, float bga, float bgd, float t, float ga, float gd)
 
 namespace ra61 {
 namespace {
-inline float fmin61(float a, float b) { if (a == b) return std::signbit(a) ? a : b; return a < b ? a : b; }
-inline float fmax61(float a, float b) { if (a == b) return std::signbit(a) ? b : a; return a > b ? a : b; }
-float median9_61(const float v[9]) {
-    const float t0 = fmax61(v[0], v[1]), t1 = fmax61(v[2], v[3]), t2 = fmin61(t0, t1);
-    const float t3 = fmin61(v[0], v[1]), t4 = fmin61(v[2], v[3]), t5 = fmax61(t3, t4);
+inline float fmin61(float a, float b) {   // min(-0, +0) = -0, max = +0; equal values: the sign bit decides, without a branch
+    const float e = bits2f(f2bits(a) | f2bits(b)), m = a < b ? a : b;
+    return a == b ? e : m;
+}
+inline float fmax61(float a, float b) {
+    const float e = bits2f(f2bits(a) & f2bits(b)), m = a > b ? a : b;
+    return a == b ? e : m;
+}
+inline float median9_61(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, float v8) {
+    const float t0 = fmax61(v0, v1), t1 = fmax61(v2, v3), t2 = fmin61(t0, t1);
+    const float t3 = fmin61(v0, v1), t4 = fmin61(v2, v3), t5 = fmax61(t3, t4);
     const float t6 = fmin61(t2, t5);
-    const float t7 = fmax61(v[6], v[7]), t8 = fmax61(v[4], v[5]), t9 = fmin61(t7, t8);
-    const float t10 = fmin61(v[4], v[5]), t11 = fmin61(v[6], v[7]), t12 = fmax61(t10, t11);
+    const float t7 = fmax61(v6, v7), t8 = fmax61(v4, v5), t9 = fmin61(t7, t8);
+    const float t10 = fmin61(v4, v5), t11 = fmin61(v6, v7), t12 = fmax61(t10, t11);
     const float t13 = fmin61(t9, t12), t14 = fmax61(t6, t13);
     const float t15 = fmax61(t0, t1), t16 = fmax61(t7, t8), t17 = fmin61(t15, t16);
     const float t18 = fmin61(t14, t17);
@@ -678,7 +686,7 @@ float median9_61(const float v[9]) {
     const float t22 = fmax61(t2, t5), t23 = fmax61(t9, t12), t24 = fmin61(t22, t23);
     const float t25 = fmax61(t21, t24);
     const float t26 = fmax61(t18, t25), t27 = fmin61(t18, t25);
-    const float t28 = fmax61(v[8], t27);
+    const float t28 = fmax61(v8, t27);
     return fmin61(t26, t28);
 }
 }  // namespace
@@ -710,21 +718,29 @@ std::vector<uint16_t> flow_texture61(const TileField &F, float gray_w, float gra
     const int W = F.w, H = F.h;
     const int EW = W + 2, EH = H + 2;
     std::vector<float> Mx((size_t)EW * EH), My((size_t)EW * EH);
-    auto src = [&](int c, int x, int y) {
-        x = clampi(x, 0, W - 1); y = clampi(y, 0, H - 1);
-        return F.p[c][(size_t)y * W + x] / (c ? gray_h : gray_w);
-    };
-    float v[9];
-    for (int y = -1; y <= H; ++y)
-        for (int x = -1; x <= W; ++x)
+    // dx / W, dy / H on the grid padded by two clamped tiles per side, then the medians on the grid padded by one
+    const int PW = W + 4, PH = H + 4;
+    std::vector<float> Px((size_t)PW * PH), Py((size_t)PW * PH);
+    for (int y = 0; y < PH; ++y)
+        for (int x = 0; x < PW; ++x) {
+            const size_t i = (size_t)clampi(y - 2, 0, H - 1) * W + clampi(x - 2, 0, W - 1);
+            Px[(size_t)y * PW + x] = F.p[0][i] / gray_w;
+            Py[(size_t)y * PW + x] = F.p[1][i] / gray_h;
+        }
+    par61::rows(EH, 8, [&](int ya, int yb) {
+        for (int y = ya; y < yb; ++y)
             for (int c = 0; c < 2; ++c) {
-                int k = 0;
-                for (int a = -1; a <= 1; ++a)
-                    for (int b = -1; b <= 1; ++b) v[k++] = src(c, x + b, y + a);
-                (c ? My : Mx)[(size_t)(y + 1) * EW + (x + 1)] = median9_61(v);
+                const float *r0 = &(c ? Py : Px)[(size_t)y * PW], *r1 = r0 + PW, *r2 = r1 + PW;
+                float *d = &(c ? My : Mx)[(size_t)y * EW];
+                for (int x = 0; x < EW; ++x) {
+                    d[x] = median9_61(r0[x], r0[x + 1], r0[x + 2], r1[x], r1[x + 1], r1[x + 2], r2[x], r2[x + 1], r2[x + 2]);
+                }
             }
+    });
     std::vector<uint16_t> tex((size_t)W * H * 4);
-    for (int y = 0; y < H; ++y)
+    par61::rows(H, 8, [&](int ya, int yb) {
+    float v[9];
+    for (int y = ya; y < yb; ++y)
         for (int x = 0; x < W; ++x) {
             float lox = 0, hix = 0, loy = 0, hiy = 0;
             for (int a = 0; a < 3; ++a)
@@ -741,7 +757,7 @@ std::vector<uint16_t> flow_texture61(const TileField &F, float gray_w, float gra
                 for (int a = -1; a <= 1; ++a)
                     for (int b = -1; b <= 1; ++b)
                         v[k++] = (*theta)[(size_t)clampi(y + a, 0, H - 1) * W + clampi(x + b, 0, W - 1)];
-                sn = std::sin(median9_61(v));
+                sn = std::sin(median9_61(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]));
                 const float c1 = sn * sn * (0.5f + 0.125f * sn * sn);   // 1 - cos(theta), as the shaders take it
                 for (int a = 0; a < 3; ++a)
                     for (int b = 0; b < 3; ++b) {
@@ -761,6 +777,7 @@ std::vector<uint16_t> flow_texture61(const TileField &F, float gray_w, float gra
             t[2] = float_to_half61(z, variant);
             t[3] = theta ? float_to_half61(sn, variant) : (uint16_t)0;
         }
+    });
     return tex;
 }
 }  // namespace ra61
