@@ -24,10 +24,10 @@
 #include "burst_consensus.h"
 #include "cref.h"
 #include "rob63s/rob63s.h"
+#include "rcam61/rcam61_pipeline.h"
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
 #include "rawlens_pipeline.h"
 #endif
-#include "ssr/ssr_pipeline.h"
 #include <cstdlib>
 #include "grid_offset.h"
 #if defined(__APPLE__)
@@ -3705,10 +3705,31 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
     return preview;
 }
 
+// Config::rcam61_photo: the whole burst through core/rcam61. It writes <stem>_reference.dng and the robustness PNG itself
+// (and removes those of an earlier run). No fallback: a failure fails the burst with its reason.
+static Image finish_rcam61_photo(Image preview, const std::string& why, const ProgressFn& progress, int* ref_index_out) {
+    if (ref_index_out) *ref_index_out = 0;   // the base frame is the burst's first
+    if (preview.h <= 0 || preview.w <= 0) {
+        if (progress) progress("Error: merge failed: " + (why.empty() ? std::string("unknown error") : why), 1.f);
+        return Image();
+    }
+    return preview;
+}
+static Config rcam61_photo_config(const Config& cfg) {
+    Config c = cfg;
+    c.rcam61_save_reference = cfg.rcam_save_reference;
+    return c;
+}
+
 Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loader_in,
                                   const Config& cfg, const std::string& dng_path,
                                   const ProgressFn& progress, int maxPreviewDim,
                                   int* ref_index_out) {
+    if (cfg.rcam61_photo && !cfg.hdr_mode) {
+        std::string why;
+        Image preview = process_burst_rcam61_loader(frame_count, loader_in, rcam61_photo_config(cfg), dng_path, progress, &why);
+        return finish_rcam61_photo(std::move(preview), why, progress, ref_index_out);
+    }
     // <stem>_reference.dng beside the output: removed first so a file from an earlier run (imports reuse
     // one output name) is never saved with this one.
     const fs::path ref_dng = fs::path(dng_path).parent_path() /
@@ -3720,37 +3741,6 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
     main_cfg.internal_reference_pass = false;
     int ref_index = 0;
     Image preview;
-    // Config::ssr_merge_enabled: the whole burst through the Handheld MFSR Merge (core/ssr). No fallback: a failure
-    // ends the burst with the reason. Never in HDR mode (Config::hdr_mode keeps the HDR+ pipeline).
-    if (cfg.ssr_merge_enabled && !cfg.hdr_mode) {
-        std::string why;
-        preview = process_burst_ssr_to_dng(frame_count, loader_in, main_cfg, dng_path, progress, maxPreviewDim, &why);
-        if (preview.h <= 0 && progress) progress("Handheld MFSR Merge failed: " + why, 1.f);
-        if (ref_index_out) *ref_index_out = 0;
-        if (preview.h <= 0 || !cfg.rcam_save_reference) return preview;
-        // Save Reference Frame: the reference (frame 0) alone through the same Handheld MFSR Merge, written to
-        // <stem>_reference.dng. Fed in as both frames, as the standard merge's reference pass below: the copy aligns at
-        // zero motion and is accepted everywhere, so every reference pixel gets the merge's normal kernels and the output
-        // is the reference's own samples. (A one-frame run would not be the same merge: with nothing accepted the
-        // Handheld MFSR gives every reference pixel its wider noise-reduction kernel.) Same Config, so the output size,
-        // grid offset and DNG encoding are the output's; no mask.
-        Config rc = main_cfg;
-        rc.internal_reference_pass = true;
-        rc.robustness_save_mask = false;
-        const RawFrameLoaderFn ref_loader = [&loader_in](int, Config& c, bool is_reference, int crop_h, int crop_w) {
-            return loader_in(0, c, is_reference, crop_h, crop_w);
-        };
-        // statuses prefixed so the app shows them as a second step and never reads them as the output's error
-        const ProgressFn ref_progress = [&progress](const std::string& s, float f) {
-            if (progress) progress("Reference frame: " + s, f);
-        };
-        std::string rwhy;
-        const Image rp = process_burst_ssr_to_dng(2, ref_loader, rc, ref_dng.string(), ref_progress,
-                                                  std::max(1, std::min(maxPreviewDim, 64)), &rwhy);
-        if (rp.h <= 0) fs::remove(ref_dng, ec);
-        if (progress) progress(rp.h > 0 ? "Wrote reference frame DNG" : "Reference frame DNG failed: " + rwhy, 1.f);
-        return preview;
-    }
 #if defined(__APPLE__) || defined(HHSR_WITH_RAWLENS)
     // Config::rawlens_mfsr_enabled: the whole burst through RawLens's MFSR (core/rawlens, Vulkan via MoltenVK),
     // reference = frame 0. If it cannot run, the standard merge below produces the DNG and the status says why.
@@ -3795,6 +3785,11 @@ Image process_burst_loader_to_dng(int frame_count, const RawFrameLoaderFn& loade
 Image process_burst_paths_to_dng(const std::vector<std::string>& paths, const Config& cfg_in,
                                  const std::string& dng_path, const ProgressFn& progress,
                                  int maxPreviewDim, int* ref_index_out) {
+    if (cfg_in.rcam61_photo && !cfg_in.hdr_mode) {
+        std::string why;
+        Image preview = process_burst_rcam61_paths(paths, rcam61_photo_config(cfg_in), dng_path, progress, &why);
+        return finish_rcam61_photo(std::move(preview), why, progress, ref_index_out);
+    }
     // RCam robustness (core/rob63s): RCam's exposure normalisation divides every frame's ISO by the burst's lowest
     // (cpu/shot.cpp setup_shot); the frames are decoded one at a time, so it is read from the files' EXIF up front
     Config cfg = cfg_in;

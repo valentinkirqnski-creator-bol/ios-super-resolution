@@ -149,9 +149,7 @@ std::vector<Image> synth_burst(int h, int w, int n, unsigned seed) {
 // Walks IFD0 + SubIFDs (330) + IFD chain. Supports II (LE) and MM (BE) — Apple
 // ProRAW/DNG is often MM; old LE-only path silently fell back to Pixel α/β.
 // alpha_rgb and beta_rgb are output arrays of 3 floats each.
-// raw / pairs (optional): the tag's doubles as stored (up to 4 planes) and the plane count.
-static bool try_read_dng_noise_profile(const std::string& path, float alpha_rgb[3], float beta_rgb[3],
-                                       double* raw = nullptr, int* pairs = nullptr) {
+static bool try_read_dng_noise_profile(const std::string& path, float alpha_rgb[3], float beta_rgb[3]) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     uint8_t hdr[8];
@@ -189,17 +187,6 @@ static bool try_read_dng_noise_profile(const std::string& path, float alpha_rgb[
         if (std::fseek(f, (long)data_off, SEEK_SET) != 0) return false;
         if (std::fread(bytes.data(), 8, cnt, f) != cnt) return false;
         const uint32_t nplanes = cnt / 2u;
-        if (raw && pairs) {
-            const uint32_t keep = std::min<uint32_t>(nplanes, 4u);
-            for (uint32_t i = 0; i < 2u * keep; ++i) {
-                uint8_t raw8[8];
-                const uint8_t* src = bytes.data() + (size_t)i * 8u;
-                if (le) std::memcpy(raw8, src, 8);
-                else for (int b = 0; b < 8; ++b) raw8[b] = src[7 - b];
-                std::memcpy(&raw[i], raw8, 8);
-            }
-            *pairs = (int)keep;
-        }
         // Read per-channel noise values [R, G, B]. If fewer than 3 planes,
         // replicate the available value to all three channels.
         // The DNG NoiseProfile describes the sensor BEFORE white balance multiplication.
@@ -402,8 +389,7 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
             na[c] = cfg.alpha_dng[c];
             nb[c] = cfg.beta_dng[c];
         }
-        cfg.noise_profile_pairs = 0;
-        if (try_read_dng_noise_profile(path, na, nb, cfg.noise_profile_raw, &cfg.noise_profile_pairs)) {
+        if (try_read_dng_noise_profile(path, na, nb)) {
             for (int c = 0; c < 3; ++c) {
                 cfg.alpha_dng[c] = na[c];
                 cfg.beta_dng[c] = nb[c];
@@ -423,7 +409,6 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
             cfg.debug_string_capture = buf;
         } else {
             cfg.has_noise_profile = false;
-            cfg.noise_profile_pairs = 0;
             char buf[512];
             std::snprintf(buf, sizeof(buf),
                          "NoiseProfile: NOT FOUND (using fallback)\n"
@@ -522,8 +507,7 @@ static Image decode_raw_file(LibRaw& raw, Config& cfg, bool is_reference,
     // RCam robustness (core/rob63s = RCam 6.3 MFM's robustness passes) reads the frame's own sensor values: kept
     // beside the normalised plane (same geometry, cropped with it below)
     std::vector<uint16_t> dn;
-    // (and the Handheld MFSR Merge, core/ssr, which merges the sensor values themselves)
-    const bool keep_dn = (cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled;
+    const bool keep_dn = cfg.robustness_enabled && cfg.robustness_rcam_enabled;
     int dn_w = img.w;
     if (keep_dn) {
         dn.resize((size_t)img.h * img.w);

@@ -510,8 +510,8 @@ struct Config {
     float alpha_dng[3] = {1.80710882e-4f, 1.80710882e-4f, 1.80710882e-4f};
     float beta_dng[3]  = {3.1937599182128e-6f, 3.1937599182128e-6f, 3.1937599182128e-6f};
     bool  has_noise_profile = false;
-    // The DNG NoiseProfile exactly as stored: (S, O) doubles per plane, noise_profile_pairs planes (0 = none read).
-    // Set beside alpha_dng / beta_dng by both loaders; the Handheld MFSR Merge (core/ssr) uses these exact values.
+    // The DNG NoiseProfile exactly as stored: (S, O) doubles per plane, noise_profile_pairs planes (0 = none read). The
+    // capture loader sets them beside alpha_dng / beta_dng; the RCam 6.1 photo merge (core/rcam61) reads them.
     int    noise_profile_pairs = 0;
     double noise_profile_raw[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -1954,19 +1954,6 @@ struct Config {
     // The 6.3 aligner's tile size (tuning key "rcam63_align_tile"; NOT RCam): 0 = RCam 6.3's SNR rule
     // (mfm_align_tile_size), else forced 16 / 32 / 64. The app sets 64 for Night mode and Astrophotography.
     int   rcam63_align_tile          = 0;
-    // "Handheld MFSR Merge" (tuning "ssr_merge", default off here; the app turns it on for every normal photo with HDR
-    // mode off -- CameraModel.processBurst -- and never for Night mode / Astrophotography; core/ssr, MIT): the whole burst through the 2026
-    // revision of Lafenetre's handheld multi-frame super-resolution (Wronski et al. 2019), reproduced stage for stage
-    // (core/ssr/ssr_engine.h), in place of this app's alignment, robustness and merge. Reference = frame 0; 1x / 2x
-    // (Config::scale). Reads the frames' sensor values (Image::dn: both loaders keep them while this is on) and the
-    // DNG NoiseProfile (noise_profile_raw). A failure fails the burst with the reason. Not in Astrophotography.
-    bool  ssr_merge_enabled          = false;
-    // "Handheld MFSR Grid Offset" (tuning "ssr_grid_offset", default off = the merge exactly as published; the app turns it
-    // on with ssr_merge for normal photos): with
-    // ssr_merge_enabled, every comparison frame is aligned on a tile grid shifted by its own offset (core/grid_offset.h,
-    // whole guide px, up to half the 8 px flow-grid step) and the merge reads its flow through the same shift, so tile
-    // border steps fall in a different place in every frame and average out (ssr::Input::grid_offset).
-    bool  ssr_grid_offset_enabled    = false;
     // Resources/rcam63/mfm63_alu.bin in the app bundle (the GPU-model tables; empty: environment variable ROB63_ALU, PC).
     std::string rcam_rob63_alu_path;
     // The burst's lowest ISO (RCam's exposure normalisation X = exposure ms x ISO / min ISO); 0 = unknown: the pair's
@@ -1976,6 +1963,26 @@ struct Config {
     // DNG loader for the reference frame. Without it rob63s uses 1 / white_balance.
     bool   has_as_shot_neutral       = false;
     double as_shot_neutral[3]        = {1.0, 1.0, 1.0};
+    // RCam 6.1 photo merge (tuning key "rcam61_photo"; core/rcam61): the app sets it for every normal photo (12 MP, 48 MP, any
+    // zoom, imported DNGs) with HDR mode off, and never for Night mode / Astrophotography / HDR mode, which keep their own
+    // algorithms. The whole burst then goes through RCam 6.1's alignment + robustness and the Wronski kernel merge with the
+    // settings below, which are fixed: there is no Settings entry for them. rcam_save_reference and robustness_save_mask
+    // (the existing Save Reference Frame / Save Robustness Mask) apply to it.
+    bool  rcam61_photo               = false;
+    bool  rcam61_enabled             = true;    // merge the burst (false = the base frame alone)
+    bool  rcam61_exact               = false;   // the fast GPU kernels
+    bool  rcam61_save_reference      = false;   // set from rcam_save_reference
+    bool  rcam61_grid_offset         = true;    // each frame's alignment tile grid shifted by its own offset
+    bool  rcam61_grid_offset_fix3    = true;    // frames 1 and 3 on different grid rows
+    bool  rcam61_centred_lookup      = true;    // flow lookups take the tile whose centre is nearest
+    bool  rcam61_prealign            = false;   // no global shift + roll before the tile aligner
+    bool  rcam61_rigid_flow          = true;    // every flow tile carries a rotation as well
+    bool  rcam61_robustness_off      = false;   // rejection on
+    float rcam61_green_impact        = 10.0f;
+    bool  rcam61_hhsr_merge          = true;    // Wronski merge
+    float rcam61_wr_k_detail         = 0.17f;
+    float rcam61_wr_k_denoise        = 1.0f;
+    std::string rcam61_alu_path;                // only for rcam61_exact
     // "RawLens MFSR merge" (tuning key "rawlens_mfsr"): the whole burst through RawLens's own MFSR (core/rawlens,
     // core/rawlens_pipeline.h; Vulkan via MoltenVK) in place of this app's alignment, robustness and merge: continuous
     // B-spline motion + soft rejection, minimum kernel width 0.64 px, colour-difference reconstruction (R/B kernels

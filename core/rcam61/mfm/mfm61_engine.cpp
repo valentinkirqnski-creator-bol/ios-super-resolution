@@ -1,0 +1,936 @@
+// mfm61_engine.cpp - the RCam 6.1 MFM engine (see mfm61_engine.h).
+#include "mfm61_engine.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <thread>
+
+#include "cpu/align61.h"
+#include "cpu/shot61.h"
+#include "mfm61_alu.h"
+
+namespace mfm61 {
+
+namespace {
+
+double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+// the 2x2 layout of a view starting at sensor (x0, y0): 1 RGGB, 2 BGGR, 3 GRBG, 4 GBRG, 0 not a Bayer layout
+int view_bayer(const int cfa[2][2], int x0, int y0) {
+    const int c00 = cfa[y0 & 1][x0 & 1], c01 = cfa[y0 & 1][(x0 + 1) & 1], c10 = cfa[(y0 + 1) & 1][x0 & 1],
+              c11 = cfa[(y0 + 1) & 1][(x0 + 1) & 1];
+    if (c00 == 0 && c01 == 1 && c10 == 1 && c11 == 2) return 1;
+    if (c00 == 2 && c01 == 1 && c10 == 1 && c11 == 0) return 2;
+    if (c00 == 1 && c01 == 0 && c10 == 2 && c11 == 1) return 3;
+    if (c00 == 1 && c01 == 2 && c10 == 0 && c11 == 1) return 4;
+    return 0;
+}
+
+// the sensor values -> the reference's 10-bit view: white 2^b - 1 (b >= 10): v10 = min((v + half) >> (b - 10), 1023) and
+// black (float)(int)((black + half) / 2^(b - 10)) (the reference's requantisation); any other white: scaled to 1023
+struct Raw10Map {
+    bool shift_mode = true;
+    int shift = 0;
+    uint32_t half = 0;
+    float f = 1.0f;
+    void init(int white) {
+        int bits = 0;
+        while (bits < 30 && (1 << bits) <= white) ++bits;
+        shift_mode = bits >= 10 && white == (1 << bits) - 1;
+        if (shift_mode) {
+            shift = bits - 10;
+            half = shift > 0 ? 1u << (shift - 1) : 0u;
+        } else {
+            f = 1023.0f / (float)std::max(1, white);
+        }
+    }
+    uint16_t v(uint16_t x) const {
+        if (shift_mode) return (uint16_t)std::min<uint32_t>(((uint32_t)x + half) >> shift, 1023u);
+        return (uint16_t)std::min(1023, (int)((float)x * f + 0.5f));
+    }
+    float black10(float b) const {
+        if (shift_mode) return (float)(int)((b + (float)half) / (float)(1 << shift));
+        return (float)(int)(b * f + 0.5f);
+    }
+    float black_q(float b) const { return shift_mode ? b / (float)(1 << shift) : b * f; }
+};
+
+uint8_t u8r(float v) { return (uint8_t)std::min(255.0f, std::max(0.0f, std::nearbyint(v))); }
+
+}  // namespace
+
+bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &files, const EngineOptions &opt,
+               MfmDevice61 &dev, EngineResult &res) {
+    res = EngineResult();
+    res.device = dev.name();
+    const double t0 = now_s();
+    double tl = t0;
+    auto lap = [&](int stage) {
+        const double t = now_s();
+        res.t[stage] += t - tl;
+        tl = t;
+    };
+    Steps61 T(&res.steps);
+    std::vector<SbBuf61> owned;
+    auto release_all = [&]() {
+        for (SbBuf61 &b : owned) dev.release(b);
+        owned.clear();
+    };
+    auto fail = [&](const std::string &m) {
+        std::string w;
+        dev.wait(&w);
+        release_all();
+        res.ok = false;
+        res.why = m;
+        res.device_peak = dev.peak_bytes();
+        res.seconds = now_s() - t0;
+        return false;
+    };
+    auto progress = [&](const std::string &s, float f) { if (opt.progress) opt.progress(s, f); };
+    auto alloc = [&](size_t bytes) -> SbBuf61 {
+        SbBuf61 b = dev.alloc(bytes);
+        if (b) owned.push_back(b);
+        return b;
+    };
+    auto free_buf = [&](SbBuf61 &b) {
+        for (size_t i = 0; i < owned.size(); ++i)
+            if (owned[i].handle == b.handle) {
+                dev.release(owned[i]);
+                owned.erase(owned.begin() + (long)i);
+                break;
+            }
+        b = SbBuf61();
+    };
+
+    // ------------------------------------------------------------ frames, view
+    if (frames.empty()) return fail("no frames");
+    res.frames_in = (int)frames.size();
+    int N = std::min<int>((int)frames.size(), std::max(1, opt.max_frames));
+    const RawFrame &f0 = frames[0];
+    const int SW = f0.w, SH = f0.h;
+    const int orient0 = f0.orientation;   // the output DNG's Orientation; the saved mask is turned to match it
+    for (int k = 0; k < N; ++k) {
+        const RawFrame &f = frames[(size_t)k];
+        if (f.w != SW || f.h != SH || f.px.size() != (size_t)SW * SH)
+            return fail("frame " + std::to_string(k + 1) + " differs in size from the first (or has no pixels)");
+        if (f.white != f0.white) return fail("frame " + std::to_string(k + 1) + " has another white level");
+        if (!(f.exp_s > 0.0) || f.iso <= 0) return fail("frame " + std::to_string(k + 1) + " has no exposure time / ISO");
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j)
+                if (f.cfa[i][j] != f0.cfa[i][j]) return fail("frame " + std::to_string(k + 1) + " has another CFA layout");
+    }
+    if (f0.white <= 0) return fail("no white level");
+    for (int c = 0; c < 3; ++c)
+        if (!(f0.neutral[c] > 0.0) || !std::isfinite(f0.neutral[c])) return fail("no white balance (AsShotNeutral)");
+    if (!(f0.noise_s > 0.0) || !(f0.noise_o >= 0.0)) return fail("no noise model (NoiseProfile)");
+    const double zoom = std::max(1.0, opt.crop_zoom);
+    int cw = (int)std::nearbyint(SW / zoom / 4.0) * 4, ch = (int)std::nearbyint(SH / zoom / 4.0) * 4;
+    while (cw > SW) cw -= 4;
+    while (ch > SH) ch -= 4;
+    int cx0 = (SW - cw) / 4 * 2, cy0 = (SH - ch) / 4 * 2;
+    int vb = view_bayer(f0.cfa, cx0, cy0);
+    if (vb == 3 || vb == 4) {   // GRBG / GBRG: the view starts one column in (RGGB / BGGR)
+        cx0 += 1;
+        if (cx0 + cw > SW) cw -= 4;
+        vb = view_bayer(f0.cfa, cx0, cy0);
+    }
+    if (vb != 1 && vb != 2) return fail("the sensor's CFA is not a 2x2 Bayer layout");
+    const int W = cw, H = ch;
+    if (W < 256 || H < 256) return fail("the image is too small to merge (" + std::to_string(W) + "x" + std::to_string(H) + ")");
+    const int S = opt.scale >= 2 ? 2 : 1;
+    const int GW = W / 2, GH = H / 2, WB = W / 4 * 5;
+    res.sensor_w = SW; res.sensor_h = SH; res.crop_x0 = cx0; res.crop_y0 = cy0;
+    res.W = W; res.H = H; res.GW = GW; res.GH = GH; res.S = S; res.OW = W * S; res.OH = H * S; res.bayer = vb;
+
+    // memory guard: the per-frame device storage (packed RAW10, kernel covariance, dilated weight, flow, mask copy;
+    // Wronski merge: no 6.1 kernel covariance, the u16 view and the DN table instead)
+    const bool wr = opt.wronski_merge;
+    {
+        const size_t per = (size_t)WB * H + (size_t)GW * GH * (wr ? 1 : 7) + ((size_t)GW / 8 + 4) * ((size_t)GH / 8 + 4) * 8 +
+                           (opt.mask_prefix.empty() && !opt.on_mask ? 0 : (size_t)GW * GH) +
+                           (wr ? (size_t)W * H * 2 + (size_t)4 * 65536 * 4 : 0);
+        const int fit = (int)std::max<size_t>(1, opt.frame_budget_bytes / std::max<size_t>(1, per));
+        if (fit < N) N = std::max(1, fit);
+    }
+    res.frames = N;
+
+    // ------------------------------------------------------------ RAW10 view, per-frame metadata, packing
+    progress("preparing frames", 0.0f);
+    Raw10Map m10;
+    m10.init(f0.white);
+    std::vector<Frame61> fm((size_t)N);
+    for (int k = 0; k < N; ++k) {
+        const RawFrame &f = frames[(size_t)k];
+        Frame61 &d = fm[(size_t)k];
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) {
+                const float b = f.black[((i + cy0) & 1) * 2 + ((j + cx0) & 1)];
+                d.black10[i * 2 + j] = m10.black10(b);
+                d.black_q[i * 2 + j] = m10.black_q(b);
+            }
+        d.exp_s = f.exp_s;
+        d.iso = f.iso;
+        for (int c = 0; c < 3; ++c) d.neutral[c] = f.neutral[c];
+        d.noise_s = f.noise_s;
+        d.noise_o = f.noise_o;
+    }
+    const size_t frame_bytes = (size_t)WB * H;
+    std::vector<SbBuf61> b_pk((size_t)N);
+    std::vector<SbBuf61> b_dn(wr ? (size_t)N : 0);   // Wronski merge: the frames' u16 views (sensor values)
+    std::vector<uint16_t> v10((size_t)W * H);   // the base frame's 10-bit view (shot setup, unblocker)
+    for (int k = 0; k < N; ++k) {
+        b_pk[(size_t)k] = alloc(frame_bytes);
+        if (!b_pk[(size_t)k]) return fail("out of GPU memory (frame " + std::to_string(k + 1) + ")");
+        RawFrame &f = frames[(size_t)k];
+        if (wr) {
+            b_dn[(size_t)k] = alloc((size_t)W * H * 2);
+            if (!b_dn[(size_t)k]) return fail("out of GPU memory (Wronski merge: frame " + std::to_string(k + 1) + ")");
+            uint16_t *d = (uint16_t *)b_dn[(size_t)k].cpu;
+            for (int y = 0; y < H; ++y) std::memcpy(d + (size_t)y * W, &f.px[(size_t)(y + cy0) * SW + cx0], (size_t)W * 2);
+        }
+        uint8_t *pk = (uint8_t *)b_pk[(size_t)k].cpu;
+        for (int y = 0; y < H; ++y) {
+            const uint16_t *src = &f.px[(size_t)(y + cy0) * SW + cx0];
+            uint8_t *row = pk + (size_t)y * WB;
+            std::memset(row, 0, (size_t)WB);
+            for (int x = 0; x < W; ++x) {
+                const uint32_t v = m10.v(src[x]);
+                if (k == 0) v10[(size_t)y * W + x] = (uint16_t)v;
+                row[x / 4 * 5 + (x & 3)] = (uint8_t)(v >> 2);
+                row[x / 4 * 5 + 4] |= (uint8_t)((v & 3u) << (2 * (x & 3)));
+            }
+        }
+        std::vector<uint16_t>().swap(f.px);   // the engine works on the packed view only
+    }
+
+    T.step("frames: view, 10-bit packing, buffers");
+    // ------------------------------------------------------------ shot setup, noise LUT, unblocker
+    Shot61 s = setup_shot61(fm, v10.data(), W, H, vb, S);
+    s.centred = opt.centred_lookup;   // Centred Flow Lookup: every flow_scale_offset (fso61)
+    s.rigid = opt.rigid_flow;         // Rigid Flow: every flow evaluation (rg61)
+    // Green Difference Impact: the guide blends toward green-only luma by min(impact * green differences, 1)
+    s.p[10] = std::min(20.0f, std::max(0.0f, opt.green_impact));
+    const Layout61 &L = s.lay;
+    res.msl = s.msl;
+    res.snr = s.snr;
+    {
+        const int lv[6] = {L.tw, L.th, L.tile, L.stride, L.ox, L.oy};
+        std::memcpy(res.layout, lv, sizeof lv);
+    }
+    const int TWs = s.TW * S, THs = s.TH * S, VX = s.ox * S, VY = s.oy * S, VW = W * S, VH = H * S;
+    if (VX < 0 || VY < 0 || VX + VW > TWs || VY + VH > THs) return fail("tile layout does not cover the frame");
+    T.step("shot setup (signal level, SNR, gains)");
+    std::vector<float> lut(80, 0.0f);
+    {
+        std::vector<std::thread> th;
+        for (int i = 0; i < 10; ++i) th.emplace_back([&, i] { noise_lut_column61(fm, vb, i, lut.data()); });
+        for (auto &t : th) t.join();
+    }
+    T.step("noise table");
+    int uw = 0, uh = 0;
+    std::vector<uint8_t> unb = unblocker_shot61(fm[0], v10.data(), W, H, vb, uw, uh);
+    std::vector<uint16_t>().swap(v10);
+    if (unb.size() != (size_t)uw * uh || uw <= 0 || uh <= 0) return fail("unblocker failed");
+
+    T.step("unblocker map");
+    // ------------------------------------------------------------ device buffers
+    AluBlob61 alu_blob;
+    if (!opt.fast) {
+        std::string why;
+        if (!alu_blob.open(opt.alu_path, &why)) return fail(why);
+    }
+    SbBuf61 b_alu = alloc(opt.fast ? 16 : alu_blob.raw_bytes());   // fast: bound but never read
+    if (!b_alu) return fail("out of GPU memory (ALU tables)");
+    if (!opt.fast) {
+        std::string why;
+        if (!alu_blob.inflate_into(b_alu.cpu, b_alu.bytes, &why)) return fail(why);
+    }
+    auto host_buf = [&](const void *src, size_t bytes) -> SbBuf61 {
+        SbBuf61 b = alloc(bytes);
+        if (b && src) std::memcpy(b.cpu, src, bytes);
+        return b;
+    };
+    std::vector<float> tcx((size_t)GW), tcy((size_t)GH), tox((size_t)VW), toy((size_t)VH);
+    for (int x = 0; x < GW; ++x) tcx[(size_t)x] = frag_tc61(x, GW);
+    for (int y = 0; y < GH; ++y) tcy[(size_t)y] = frag_tc61(y, GH);
+    for (int x = 0; x < VW; ++x) tox[(size_t)x] = frag_tc61(x, VW);
+    for (int y = 0; y < VH; ++y) toy[(size_t)y] = frag_tc61(y, VH);
+    SbBuf61 b_lut = host_buf(lut.data(), lut.size() * 4), b_unb = host_buf(unb.data(), unb.size()),
+            b_tcx = host_buf(tcx.data(), tcx.size() * 4), b_tcy = host_buf(tcy.data(), tcy.size() * 4),
+            b_tox = host_buf(tox.data(), tox.size() * 4), b_toy = host_buf(toy.data(), toy.size() * 4);
+    const size_t gpx = (size_t)GW * GH;
+    SbBuf61 b_g0 = alloc(gpx * 8), b_accw = alloc(gpx);
+    SbBuf61 b_ga[2] = {alloc(gpx * 8), alloc(gpx * 8)};
+    if (!b_lut || !b_unb || !b_tcx || !b_tcy || !b_tox || !b_toy || !b_g0 || !b_accw || !b_ga[0] || !b_ga[1])
+        return fail("out of GPU memory");
+    const bool keep_rej = !opt.mask_prefix.empty() || (bool)opt.on_mask;
+    std::vector<SbBuf61> b_cov((size_t)N), b_dil((size_t)N), b_flow((size_t)N), b_rej(keep_rej ? (size_t)N : 2);
+    const size_t flow_bytes = (size_t)L.tw * L.th * 8;
+    for (int k = 0; k < N; ++k) {
+        if (!wr) {   // the 6.1 kernel covariance is read by the 6.1 merges only
+            b_cov[(size_t)k] = alloc(gpx * 6);
+            if (!b_cov[(size_t)k]) return fail("out of GPU memory (covariance)");
+        }
+        if (k == 0) continue;
+        b_dil[(size_t)k] = alloc(gpx);
+        b_flow[(size_t)k] = alloc(flow_bytes);
+        if (!b_dil[(size_t)k] || !b_flow[(size_t)k]) return fail("out of GPU memory (masks / flow)");
+    }
+    for (SbBuf61 &b : b_rej) {
+        b = alloc(gpx);
+        if (!b) return fail("out of GPU memory (rejection)");
+    }
+    T.step("device buffers + tables");
+    // ------------------------------------------------------------ Wronski merge: its own per-shot setup
+    // domain = the view (RGGB / BGGR); per view site s = (y & 1) * 2 + (x & 1) of frame k its DN table: the earlier
+    // pipeline's loader, max(0, f32((v + 1e-4 - black) / (white - black)) x f32(wb[c] / wb[G])) with wb = the base frame's
+    // cam_mul (x the 6.1 exposure gain X_base / X_k when not 1); the rows stored un-white-balanced (x wb[G] / wb[c])
+    Sb61WrP WP;
+    std::memset(&WP, 0, sizeof WP);
+    std::vector<SbBuf61> b_dnl(wr ? (size_t)N : 0);
+    if (wr) {
+        // GAT noise model: per channel R, G, B the NoiseProfile plane (the last one when fewer), f32, summed in f32 / 3
+        if (f0.noise_pairs < 1) return fail("Wronski merge: no noise model (NoiseProfile)");
+        float sa = 0.0f, sb = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            const int pl = std::min(c, std::min(3, f0.noise_pairs) - 1);
+            sa += (float)f0.noise_prof[2 * pl];
+            sb += (float)f0.noise_prof[2 * pl + 1];
+        }
+        const float wr_alpha = sa / 3.0f, wr_beta = sb / 3.0f;
+        if (!(wr_alpha > 0.0f) || !std::isfinite(wr_alpha) || !std::isfinite(wr_beta))
+            return fail("Wronski merge: no usable noise model (NoiseProfile)");
+        int min_iso_w = fm[0].iso;
+        for (const Frame61 &f : fm) min_iso_w = std::min(min_iso_w, f.iso);
+        int vc[4];   // channel of view site
+        for (int q = 0; q < 4; ++q) vc[q] = f0.cfa[((q >> 1) + cy0) & 1][((q & 1) + cx0) & 1];
+        // white balance: the base frame's LibRaw cam_mul (RawFrame::cam_mul, what that pipeline's loader merges and
+        // stores with); without it f32(1 / AsShotNeutral)
+        float wbx[3] = {s.wb[0], s.wb[1], s.wb[2]};
+        if (f0.cam_mul[0] > 0.0f && f0.cam_mul[1] > 0.0f && f0.cam_mul[2] > 0.0f && std::isfinite(f0.cam_mul[0]) &&
+            std::isfinite(f0.cam_mul[1]) && std::isfinite(f0.cam_mul[2]))
+            for (int c = 0; c < 3; ++c) wbx[c] = f0.cam_mul[c];
+        const float wbg = wbx[1];
+        float site_wb[4];
+        for (int q = 0; q < 4; ++q) site_wb[q] = wbx[vc[q]] / wbg;
+        const float whitef = (float)f0.white;
+        for (int k = 0; k < N; ++k) {
+            float bl[4];
+            for (int q = 0; q < 4; ++q) bl[q] = frames[(size_t)k].black[(((q >> 1) + cy0) & 1) * 2 + (((q & 1) + cx0) & 1)];
+            for (int q = 0; q < 4; ++q)
+                if (!(whitef - bl[q] > 0.0f)) return fail("Wronski merge: the white level must exceed the black levels");
+            const float gain = x_exposure61(fm[0], min_iso_w) / x_exposure61(fm[(size_t)k], min_iso_w);
+            if (!(gain > 0.0f) || !std::isfinite(gain)) return fail("Wronski merge: frame " + std::to_string(k + 1) + " has no usable exposure");
+            b_dnl[(size_t)k] = alloc((size_t)4 * 65536 * 4);
+            if (!b_dnl[(size_t)k]) return fail("out of GPU memory (Wronski merge: DN tables)");
+            float *t = (float *)b_dnl[(size_t)k].cpu;
+            for (int q = 0; q < 4; ++q) {
+                const float denom = whitef - bl[q];
+                for (int d = 0; d < 65536; ++d) {
+                    float v = ((float)d + 1e-4f - bl[q]) / denom;   // the loader's +1e-4 on the sensor value
+                    v *= site_wb[q];
+                    if (!std::isfinite(v)) v = 0.0f;
+                    v = std::max(v, 0.0f);
+                    if (gain != 1.0f) v = v * gain;
+                    t[(size_t)q * 65536 + (size_t)d] = v;
+                }
+            }
+        }
+        WP.W = W; WP.H = H; WP.gw = GW; WP.gh = GH; WP.ow = VW; WP.oh = VH;
+        WP.GW = GW; WP.GH = GH; WP.tw = L.tw; WP.th = L.th;
+        for (int q = 0; q < 4; ++q) {
+            WP.cfa[q] = vc[q];
+            if (vc[q] == 0) { WP.ry = q >> 1; WP.rx = q & 1; }
+            if (vc[q] == 2) { WP.by = q >> 1; WP.bx = q & 1; }
+        }
+        WP.blue_top = WP.by == 0 ? 1 : 0;
+        WP.diag = vc[0] == 1 ? 1 : 0;
+        WP.alpha = wr_alpha;
+        WP.beta = wr_beta;
+        WP.k_detail = std::min(0.40f, std::max(0.05f, opt.wr_k_detail));
+        WP.k_denoise = std::min(4.0f, std::max(0.0f, opt.wr_k_denoise));
+        res.wr_k_detail = WP.k_detail;
+        res.wr_k_denoise = WP.k_denoise;
+        WP.D_th = 0.76f;
+        WP.D_tr = 1.12f;
+        WP.k_stretch = 3.0f;
+        WP.k_shrink = 1.0f;
+        WP.scale = (float)S;
+        // the stored rows un-white-balanced (dng_unwhiten_gains: wb[G] / wb[R], 1, wb[G] / wb[B])
+        WP.sg[0] = wbg / wbx[0];
+        WP.sg[1] = 1.0f;
+        WP.sg[2] = wbg / wbx[2];
+        res.wr_alpha = WP.alpha;
+        res.wr_beta = WP.beta;
+        for (int c = 0; c < 3; ++c) res.wr_sg[c] = WP.sg[c];
+    }
+    if (wr) T.step("Wronski merge tables");
+    lap(EngineResult::kTSetup);
+
+    // ------------------------------------------------------------ alignment (worker threads)
+    int min_iso = fm[0].iso;
+    for (const Frame61 &f : fm) min_iso = std::min(min_iso, f.iso);
+    std::vector<int> gox((size_t)N, 0), goy((size_t)N, 0);
+    if (opt.grid_offset)
+        for (int k = 1; k < N; ++k) {
+            ra61::default_grid_offset(k, L.stride, gox[(size_t)k], goy[(size_t)k]);
+            // Separate Frame 1 and 3 Grids: the table puts frame 3 (and 13, 23 ..) at +0.46 stride vertically, the same
+            // grid rows as frame 1's -0.48 stride (-4 / +4 at stride 8); -0.375 stride (-3) gives frames 1 .. 8 distinct
+            // grid rows and columns. Every user of gox / goy (aligner, flow lookups, band windows) sees the same offset.
+            if (opt.grid_offset_fix3 && (k - 1) % 10 == 2) goy[(size_t)k] = (int)std::round(-0.375f * (float)L.stride);
+        }
+    std::string go_diag;   // the diagnostics line: each comparison frame's grid offset (x, y) in alignment pixels
+    if (opt.grid_offset) {
+        go_diag = "  tile grid offsets (stride " + std::to_string(L.stride) + (opt.grid_offset_fix3 ? ", frame 3 separated):" : "):");
+        for (int k = 1; k < N; ++k)
+            go_diag += " " + std::to_string(k) + " (" + std::to_string(gox[(size_t)k]) + "," + std::to_string(goy[(size_t)k]) + ")";
+        go_diag += "\n";
+    }
+    auto mk = [&](int k) {
+        ra63::RawFrame r;
+        r.format = ra63::RawFormat::RAW10;
+        r.data10 = (const uint8_t *)b_pk[(size_t)k].cpu;
+        r.width = W;
+        r.height = H;
+        r.stride = WB;
+        r.x0 = -2 * L.ox;
+        r.y0 = -2 * L.oy;
+        for (int c = 0; c < 4; ++c) r.black[c] = fm[(size_t)k].black10[c];
+        r.gain = x_exposure61(fm[0], min_iso) / x_exposure61(fm[(size_t)k], min_iso);
+        return r;
+    };
+    a61::Params AP;
+    AP.out_w = L.tw;
+    AP.out_h = L.th;
+    AP.prealign = opt.prealign;
+    std::vector<a61::GlobalRigid> gmo((size_t)N);   // Global Pre-Alignment: each frame's motion (diagnostics)
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int> fstate((size_t)N, 0);   // 0 pending, 1 done, -1 failed
+    std::string align_err;
+    std::atomic<int> next{1};
+    std::atomic<bool> stop{false};
+    double align_cpu = 0, align_end = t0;
+    std::vector<std::thread> workers;
+    a61::Base base_pyr;
+    if (N > 1) {
+        progress("aligning", 0.05f);
+        try {
+            base_pyr = a61::build_base(mk(0), AP);
+        } catch (const std::exception &e) {
+            return fail(std::string("alignment: ") + e.what());
+        }
+        const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
+        T.step("base frame pyramid");
+        const int nw = std::max(1, std::min(N - 1, opt.align_threads > 0 ? opt.align_threads : std::min(hw, 6)));
+        res.align_threads = nw;
+        for (int w = 0; w < nw; ++w)
+            workers.emplace_back([&] {
+                for (;;) {
+                    const int k = next.fetch_add(1);
+                    if (k >= N || stop.load()) return;
+                    const double ta = now_s();
+                    std::string err;
+                    std::vector<uint16_t> tex;
+                    Prof61 ap;
+                    try {
+                        std::vector<float> theta;   // Rigid Flow: each tile's rotation
+                        const ra63::Flow fl = a61::align_frame(base_pyr, mk(k), AP, nullptr, gox[(size_t)k], goy[(size_t)k],
+                                                                 opt.rigid_flow ? &theta : nullptr, &gmo[(size_t)k], &ap);
+                        Steps61 at(&ap);
+                        ra61::TileField t;
+                        t.x0 = fl.field.x0;
+                        t.y0 = fl.field.y0;
+                        t.w = fl.field.w;
+                        t.h = fl.field.h;
+                        for (int c = 0; c < 3; ++c) t.p[c] = fl.field.p[c];
+                        tex = ra61::flow_texture61(t, (float)GW, (float)GH, 0, opt.rigid_flow ? &theta : nullptr, L.stride);
+                        at.step("flow texture");
+                        if (tex.size() * 2 != flow_bytes) err = "flow texture size";
+                    } catch (const std::exception &e) {
+                        err = e.what();
+                    }
+                    if (err.empty()) std::memcpy(b_flow[(size_t)k].cpu, tex.data(), flow_bytes);
+                    std::lock_guard<std::mutex> lk(mu);
+                    align_cpu += now_s() - ta;
+                    res.align_steps.add(ap);
+                    align_end = std::max(align_end, now_s());
+                    if (!err.empty() && align_err.empty()) align_err = "frame " + std::to_string(k + 1) + ": " + err;
+                    fstate[(size_t)k] = err.empty() ? 1 : -1;
+                    cv.notify_all();
+                }
+            });
+    }
+    auto join_workers = [&]() {
+        stop.store(true);
+        for (auto &t : workers) t.join();
+        workers.clear();
+    };
+
+    // ------------------------------------------------------------ per-frame passes
+    const double tf0 = now_s();
+    dev.guide(guide_params61(s, 0, 0), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, wr ? b_lut : b_cov[0]);
+    dev.commit();
+    for (int k = 1; k < N; ++k) {
+        {
+            T.step("per-frame passes: submitting");
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return fstate[(size_t)k] != 0; });
+            T.step("per-frame passes: waiting for the alignment");
+            if (fstate[(size_t)k] < 0) {
+                const std::string e = align_err;
+                lk.unlock();
+                join_workers();
+                return fail("alignment: " + e);
+            }
+        }
+        progress("frame " + std::to_string(k + 1) + " of " + std::to_string(N), 0.1f + 0.4f * (float)k / (float)N);
+        const int gx = gox[(size_t)k], gy = goy[(size_t)k];
+        if (opt.on_flow) {
+            float fso[4];
+            fso61(s, gx, gy, fso);
+            opt.on_flow(k, (const uint16_t *)b_flow[(size_t)k].cpu, L.tw, L.th, fso);
+        }
+        SbBuf61 &ga = b_ga[k & 1], &rej = b_rej[keep_rej ? (size_t)k : (size_t)(k & 1)];
+        if (wr)   // the guide only (the kernel covariance is read by the 6.1 merges alone; mode 0 = the same guide)
+            dev.guide(guide_params61(s, k, 0), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_lut);
+        else
+            dev.guide(guide_params61(s, k, 1), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_cov[(size_t)k]);
+        if (opt.robustness_off) {
+            // Robustness off: nothing rejected. The frame weight is what the dilation writes for an all-zero rejection
+            // (1 - 0 / 3 = 1, stored 255), so accumulation and both merges see every frame fully kept. Host-visible
+            // buffers, written before this frame's passes are committed.
+            std::memset(rej.cpu, 0, gpx);
+            std::memset(b_dil[(size_t)k].cpu, 255, gpx);
+        } else {
+            dev.reject(reject_params61(s, gx, gy, uw, uh), b_alu, b_g0, ga, b_flow[(size_t)k], b_unb, b_lut, b_tcx, b_tcy,
+                       rej);
+            dev.dilate(dilate_params61(s), b_alu, rej, b_tcx, b_tcy, b_dil[(size_t)k]);
+        }
+        dev.accum(accum_params61(s), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
+        dev.commit();
+    }
+    join_workers();
+    res.align_cpu = align_cpu;
+    if (!wr) dev.guide(guide_params61(s, 0, 2), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, b_cov[0]);
+    T.step("per-frame passes: submitting");
+    {
+        std::string why;
+        if (!dev.wait(&why)) return fail("GPU: " + why);
+    }
+    T.step("per-frame passes: waiting for the device");
+    {
+        const double t = now_s();
+        res.t[EngineResult::kTAlign] = N > 1 ? align_end - tf0 : 0.0;
+        res.t[EngineResult::kTFrames] = t - tf0;   // wall: alignment overlapped with the passes
+        tl = t;
+    }
+    free_buf(b_g0);
+    free_buf(b_ga[0]);
+    free_buf(b_ga[1]);
+
+    // ------------------------------------------------------------ masks
+    if (keep_rej) {
+        auto emit = [&](const char *kind, int k, const uint8_t *px) {
+            if (opt.on_mask) opt.on_mask(kind, k, px, GW, GH);
+        };
+        std::vector<uint8_t> m(gpx);
+        for (int k = 1; k < N; ++k) {
+            const uint8_t *r = (const uint8_t *)b_rej[(size_t)k].cpu, *d = (const uint8_t *)b_dil[(size_t)k].cpu;
+            emit("rej", k, r);
+            emit("dil", k, d);
+        }
+        const uint8_t *a = (const uint8_t *)b_accw.cpu;
+        emit("accw", 0, a);
+        if (!opt.mask_prefix.empty() && N > 1) {
+            for (size_t i = 0; i < gpx; ++i) {
+                const float frac = (((float)a[i] / 255.0f) * 25.0f) / (float)(N - 1);
+                m[i] = u8r(std::min(1.0f, std::max(0.0f, frac)) * 255.0f);
+            }
+            // the PNG carries no orientation tag: store it upright, as the photo is shown (TIFF Orientation 1 .. 8;
+            // display pixel (x, y) of the W' x H' image reads stored pixel (sx, sy) of the GW x GH mask)
+            const int o = (orient0 >= 1 && orient0 <= 8) ? orient0 : 1;
+            const bool swap = o >= 5;
+            const int DW = swap ? GH : GW, DH = swap ? GW : GH;
+            std::vector<uint8_t> up(o == 1 ? 0 : gpx);
+            if (o != 1)
+                for (int y = 0; y < DH; ++y)
+                    for (int x = 0; x < DW; ++x) {
+                        int sx = x, sy = y;
+                        switch (o) {
+                        case 2: sx = GW - 1 - x; break;
+                        case 3: sx = GW - 1 - x; sy = GH - 1 - y; break;
+                        case 4: sy = GH - 1 - y; break;
+                        case 5: sx = y; sy = x; break;
+                        case 6: sx = y; sy = GH - 1 - x; break;
+                        case 7: sx = GW - 1 - y; sy = GH - 1 - x; break;
+                        case 8: sx = GW - 1 - y; sy = x; break;
+                        default: break;
+                        }
+                        up[(size_t)y * DW + x] = m[(size_t)sy * GW + sx];
+                    }
+            const std::string f = opt.mask_prefix + "_fraction_of_frames_merged.png";
+            if (write_png_gray8(f, o == 1 ? m.data() : up.data(), DW, DH)) res.mask_files.push_back(f);
+        }
+        for (int k = 1; k < N && k < (int)b_rej.size(); ++k) free_buf(b_rej[(size_t)k]);
+        lap(EngineResult::kTWrite);
+        T.step("robustness mask image");
+    }
+
+    // ------------------------------------------------------------ bands: merge, base merge, denoise, final
+    const int HB = 8 * S;                                    // halo rows (the three denoise passes read +- 7 S rows)
+    const int BR = std::max(16, std::min(VH, opt.band_rows));
+    const int BX = BR + 2 * HB;                              // band buffer rows
+    SbBuf61 b_acc[2], b_pa[2], b_pb[2], b_out[2];
+    for (int i = 0; i < 2; ++i) {
+        if (wr) {   // the Wronski merge's band buffers are below
+            b_out[i] = alloc((size_t)VW * BR * 6);
+            if (!b_out[i]) return fail("out of GPU memory (merge bands)");
+            continue;
+        }
+        b_acc[i] = alloc((size_t)TWs * BX * 12);
+        b_pa[i] = alloc((size_t)TWs * BX * 6);
+        b_pb[i] = alloc((size_t)TWs * BX * 6);
+        b_out[i] = alloc((size_t)VW * BR * 6);
+        if (!b_acc[i] || !b_pa[i] || !b_pb[i] || !b_out[i]) return fail("out of GPU memory (merge bands)");
+    }
+    std::vector<Sb61MergeP> MP((size_t)N);
+    for (int k = 1; k < N; ++k) MP[(size_t)k] = merge_params61(s, k, false, gox[(size_t)k], goy[(size_t)k]);
+    const Sb61MergeP BP = merge_params61(s, 0, true, 0, 0);
+    const Sb61DenoiseP D0 = denoise_params61(s, 0), D1 = denoise_params61(s, 1), D2 = denoise_params61(s, 2);
+    const int nbands = (VH + BR - 1) / BR;
+    auto band_rows_of = [&](int bi, int &y0, int &rows, int &e0, int &e1) {
+        y0 = bi * BR;
+        rows = std::min(BR, VH - y0);
+        e0 = std::max(0, y0 - HB);
+        e1 = std::min(VH, y0 + rows + HB);
+    };
+    auto enqueue_band = [&](int bi) {
+        int y0, rows, e0, e1;
+        band_rows_of(bi, y0, rows, e0, e1);
+        const int n = e1 - e0;
+        const int set = bi & 1;
+        std::memset(b_acc[set].cpu, 0, (size_t)TWs * n * 12);   // set bi & 1 was last used by band bi - 2: finished
+        for (int k = 1; k < N; ++k) {
+            Sb61MergeP P = MP[(size_t)k];
+            P.y0 = e0;
+            P.rows = n;
+            P.r0 = VY + e0;
+            P.rows_buf = n;
+            dev.merge(P, b_alu, b_pk[(size_t)k], b_cov[(size_t)k], b_dil[(size_t)k], b_flow[(size_t)k], b_tox, b_toy, b_acc[set]);
+        }
+        Sb61MergeP B = BP;
+        B.y0 = e0;
+        B.rows = n;
+        B.r0 = VY + e0;
+        B.rows_buf = n;
+        dev.basemerge(B, b_alu, b_pk[0], b_cov[0], b_accw, b_tox, b_toy, b_acc[set], b_pa[set]);
+        Sb61DenoiseP d = D0;
+        d.y0 = e0;
+        d.rows = n;
+        d.ri0 = d.ro0 = VY + e0;
+        d.ri_n = d.ro_n = n;
+        dev.denoise(d, b_alu, b_pa[set], b_accw, b_tox, b_toy, b_pb[set]);
+        d = D1;
+        d.y0 = e0;
+        d.rows = n;
+        d.ri0 = d.ro0 = VY + e0;
+        d.ri_n = d.ro_n = n;
+        dev.denoise(d, b_alu, b_pb[set], b_accw, b_tox, b_toy, b_pa[set]);
+        d = D2;
+        d.y0 = y0;
+        d.rows = rows;
+        d.ri0 = VY + e0;
+        d.ri_n = n;
+        d.ro0 = 0;
+        d.ro_n = rows;
+        dev.denoise(d, b_alu, b_pa[set], b_accw, b_tox, b_toy, b_out[set]);
+        dev.commit();
+    };
+    // ---- Wronski merge bands: per frame (comparison frames 1 .. N - 1, then the base frame) the kernel covariance of the
+    // quad rows the band's fusion reads (window from the frame's 6.1 vertical flow), then its fusion into num / den; last
+    // num / den -> the final encoding
+    SbBuf61 b_num[2], b_den[2], b_kcov[2];
+    std::vector<std::vector<float>> vlo((size_t)N), vhi((size_t)N);   // per flow-texture row: min / max vertical flow
+    auto wr_window = [&](int k, int y0, int y1, int &wa, int &wb) {
+        double lo = 0.0, hi = 0.0;
+        if (k > 0) {
+            const float f1 = MP[(size_t)k].fso[1], f3 = MP[(size_t)k].fso[3];
+            const int r0 = std::max(0, sb61_nearest_index(sb61_mad(sb61_zoom_tc(toy[(size_t)y0]), f1, f3), L.th) - 1);
+            const int r1 = std::min(L.th - 1, sb61_nearest_index(sb61_mad(sb61_zoom_tc(toy[(size_t)y1 - 1]), f1, f3), L.th) + 1);
+            lo = vlo[(size_t)k][(size_t)r0];
+            hi = vhi[(size_t)k][(size_t)r0];
+            for (int r = r0; r <= r1; ++r) {
+                lo = std::min(lo, (double)vlo[(size_t)k][(size_t)r]);
+                hi = std::max(hi, (double)vhi[(size_t)k][(size_t)r]);
+            }
+        }
+        // quad row read at viewport row y with vertical flow f (texture units): ~ (y + 0.5) / VH + f) x GH - 0.5 and the
+        // row below; 3 / 4 rows of margin
+        const double m0 = (double)toy[(size_t)y0] + lo, m1 = (double)toy[(size_t)y1 - 1] + hi;
+        wa = (int)std::min<double>(GH - 1, std::max<double>(0, std::floor(m0 * GH - 0.5) - 3));
+        wb = (int)std::min<double>(GH - 1, std::max<double>(0, std::floor(m1 * GH - 0.5) + 4));
+    };
+    if (wr) {
+        for (int k = 1; k < N; ++k) {
+            // Rigid Flow: how far a pixel can lie from the centre of the tile it looks up (guide px), over the frame
+            float rmx = 0.0f, rmy = 0.0f;
+            if (opt.rigid_flow) {
+                const Sb61MergeP &P = MP[(size_t)k];
+                for (float t : tox) {
+                    const float z = sb61_zoom_tc(t);
+                    const int i = sb61_nearest_index(sb61_mad(z, P.fso[0], P.fso[2]), L.tw);
+                    rmx = std::max(rmx, std::fabs(z * (float)GW - (P.rg[0] * (float)i + P.rg[1])));
+                }
+                for (float t : toy) {
+                    const float z = sb61_zoom_tc(t);
+                    const int i = sb61_nearest_index(sb61_mad(z, P.fso[1], P.fso[3]), L.th);
+                    rmy = std::max(rmy, std::fabs(z * (float)GH - (P.rg[0] * (float)i + P.rg[2])));
+                }
+            }
+            const uint16_t *fl = (const uint16_t *)b_flow[(size_t)k].cpu;
+            vlo[(size_t)k].assign((size_t)L.th, 0.0f);
+            vhi[(size_t)k].assign((size_t)L.th, 0.0f);
+            for (int r = 0; r < L.th; ++r) {
+                float lo = 0.0f, hi = 0.0f;
+                for (int c = 0; c < L.tw; ++c) {
+                    const float v = sb61_h2f((sb61_u32)fl[((size_t)r * L.tw + c) * 4 + 1]);
+                    if (!std::isfinite(v)) return fail("Wronski merge: frame " + std::to_string(k + 1) + " has a non-finite flow");
+                    float ext = 0.0f;   // the rotation's largest vertical share inside the tile (sb61_flow_at)
+                    if (opt.rigid_flow) {
+                        const float sn = std::fabs(sb61_h2f((sb61_u32)fl[((size_t)r * L.tw + c) * 4 + 3]));
+                        if (!std::isfinite(sn)) return fail("Wronski merge: frame " + std::to_string(k + 1) + " has a non-finite flow");
+                        ext = (sn * rmx + sn * sn * (0.5f + 0.125f * sn * sn) * rmy) / (float)GH;
+                    }
+                    lo = c == 0 ? v - ext : std::min(lo, v - ext);
+                    hi = c == 0 ? v + ext : std::max(hi, v + ext);
+                }
+                vlo[(size_t)k][(size_t)r] = lo;
+                vhi[(size_t)k][(size_t)r] = hi;
+            }
+        }
+        int max_rows = 1;
+        for (int bi = 0; bi < nbands; ++bi) {
+            int y0, rows, e0, e1;
+            band_rows_of(bi, y0, rows, e0, e1);
+            for (int k = 0; k < N; ++k) {
+                int wa, wb;
+                wr_window(k, y0, y0 + rows, wa, wb);
+                max_rows = std::max(max_rows, wb - wa + 1);
+            }
+        }
+        res.wr_window_rows = max_rows;
+        for (int i = 0; i < 2; ++i) {
+            b_num[i] = alloc((size_t)VW * BR * 12);
+            b_den[i] = alloc((size_t)VW * BR * 12);
+            b_kcov[i] = alloc((size_t)GW * max_rows * 16);
+            if (!b_num[i] || !b_den[i] || !b_kcov[i]) return fail("out of GPU memory (Wronski merge bands)");
+        }
+    }
+    auto enqueue_wr_band = [&](int bi) {
+        int y0, rows, e0, e1;
+        band_rows_of(bi, y0, rows, e0, e1);
+        const int set = bi & 1;
+        std::memset(b_num[set].cpu, 0, (size_t)VW * rows * 12);   // set bi & 1 was last used by band bi - 2: finished
+        std::memset(b_den[set].cpu, 0, (size_t)VW * rows * 12);
+        Sb61WrP P = WP;
+        P.y0 = y0;
+        P.rows = rows;
+        for (int j = 1; j <= N; ++j) {
+            const int k = j < N ? j : 0;
+            int wa, wb;
+            wr_window(k, y0, y0 + rows, wa, wb);
+            P.is_ref = k == 0 ? 1 : 0;
+            for (int i = 0; i < 4; ++i) {
+                P.fso[i] = k > 0 ? MP[(size_t)k].fso[i] : 0.0f;
+                P.rg[i] = k > 0 ? MP[(size_t)k].rg[i] : 0.0f;
+            }
+            P.py0 = wa;
+            P.prows = wb - wa + 1;
+            dev.wr_cov(P, b_dn[(size_t)k], b_dnl[(size_t)k], b_kcov[set]);
+            // the base frame reads no flow and no weight (its kernel is its own covariance alone: no accumulated weights,
+            // no boost): b_lut only fills the two slots
+            dev.wr_fusion(P, b_alu, b_dn[(size_t)k], b_dnl[(size_t)k], k > 0 ? b_flow[(size_t)k] : b_lut,
+                          k > 0 ? b_dil[(size_t)k] : b_lut, b_kcov[set], b_tox, b_toy, b_num[set], b_den[set]);
+        }
+        dev.wr_resolve(P, b_num[set], b_den[set], b_out[set]);
+        dev.commit();
+    };
+    // DNG (camera RGB = black + (v - black) x AsShotNeutral: the merged values are white-balanced) + preview samples.
+    // Wronski merge: its rows already are camera RGB in [0, 65535] (black 0): stored as they are
+    const int OW = VW, OH = VH, black = wr ? 0 : 1024, white = wr ? 65535 : 16383;
+    std::vector<DngTag> tags = opt.dng_tags;
+    if (tags.empty() && !files.empty()) tags = dng_tags_from_source(files[0]);
+    int PW = 0, PH = 0;
+    dng_preview_size(OW, OH, opt.preview_max_side, PW, PH);
+    DngWriter61 dng;
+    if (!opt.dng_path.empty() && !dng.open(opt.dng_path, OW, OH, PW, PH, tags, black, white, opt.software))
+        return fail("cannot open " + opt.dng_path);
+    const float neu[3] = {(float)fm[0].neutral[0], (float)fm[0].neutral[1], (float)fm[0].neutral[2]};
+    std::vector<float> plin((size_t)PW * PH * 3, 0.0f);
+    std::vector<uint16_t> cam;
+    unsigned out_max = 0;
+    long long out_zero = 0;
+    auto emit_rows = [&](const uint16_t *o, int y_from, int rows) -> bool {
+        const size_t nv = (size_t)rows * OW * 3;
+        T.step("merge bands: submitting");
+        if (opt.on_rgb) {
+            opt.on_rgb(y_from, rows, o);
+            T.step("output rows: DNG encode + write");
+        }
+        cam.resize(nv);
+        for (size_t i = 0; i < nv; i += 3)
+            for (int c = 0; c < 3; ++c) {
+                const uint16_t v = o[i + (size_t)c];
+                out_max = std::max<unsigned>(out_max, v);
+                out_zero += v == 0;
+                if (wr) {
+                    cam[i + (size_t)c] = v;
+                    continue;
+                }
+                const float q = std::nearbyint(1024.0f + ((float)v - 1024.0f) * neu[c]);
+                cam[i + (size_t)c] = (uint16_t)std::min(16383.0f, std::max(0.0f, q));
+            }
+        T.step("output rows: conversion");
+        const double tw0 = now_s();
+        const bool ok = opt.dng_path.empty() || dng.write_rows(cam.data(), rows);
+        res.t[EngineResult::kTWrite] += now_s() - tw0;
+        if (!opt.dng_path.empty()) T.step("output rows: DNG encode + write");
+        for (int py = 0; py < PH; ++py) {   // preview samples (nearest)
+            const int y = std::min(OH - 1, (int)(((double)py + 0.5) * OH / PH));
+            if (y < y_from || y >= y_from + rows) continue;
+            for (int px = 0; px < PW; ++px) {
+                const int x = std::min(OW - 1, (int)(((double)px + 0.5) * OW / PW));
+                const uint16_t *v = &cam[((size_t)(y - y_from) * OW + x) * 3];
+                for (int c = 0; c < 3; ++c)
+                    plin[((size_t)py * PW + px) * 3 + c] = std::max(0.0f, ((float)v[c] - (float)black) / (float)(white - black));
+            }
+        }
+        return ok;
+    };
+    T.step("merge bands: buffers + setup");
+    // stage time: the band loop's wall time minus the DNG writes (the conversion + preview samples count as merge)
+    const double tb0 = now_s(), tw_before = res.t[EngineResult::kTWrite];
+    if (wr) enqueue_wr_band(0);
+    else enqueue_band(0);
+    for (int bi = 0; bi < nbands; ++bi) {
+        int y0, rows, e0, e1;
+        band_rows_of(bi, y0, rows, e0, e1);
+        progress("merging", 0.5f + 0.45f * (float)y0 / (float)OH);
+        if (bi + 1 < nbands) {
+            if (wr) enqueue_wr_band(bi + 1);
+            else enqueue_band(bi + 1);
+        }
+        std::string why;
+        T.step("merge bands: submitting");
+        const bool band_ok = dev.wait_oldest(&why);
+        T.step("merge bands: waiting for the device");
+        if (!band_ok) {
+            dng.abort();
+            return fail("GPU: " + why);
+        }
+        if (wr && opt.on_wr) opt.on_wr(y0, rows, (const float *)b_num[bi & 1].cpu, (const float *)b_den[bi & 1].cpu);
+        if (!emit_rows((const uint16_t *)b_out[bi & 1].cpu, y0, rows)) {
+            dng.abort();
+            return fail("cannot write the DNG");
+        }
+    }
+    res.t[EngineResult::kTMerge] = now_s() - tb0 - (res.t[EngineResult::kTWrite] - tw_before);
+    T.step("output rows: conversion");
+    if (out_max == 0) {   // nothing came back from the device: never a black DNG
+        dng.abort();
+        return fail(std::string("the device (") + dev.name() + ") returned an empty image: nothing was saved");
+    }
+    {
+        const double tw0 = now_s();
+        res.preview.resize(plin.size());
+        dng_render_preview(tags, neu, plin.data(), plin.size() / 3, res.preview.data());
+        res.PW = PW;
+        res.PH = PH;
+        if (!opt.dng_path.empty() && !dng.close(res.preview.data())) return fail("cannot finish the DNG");
+        res.t[EngineResult::kTWrite] += now_s() - tw0;
+    }
+    T.step("preview + closing the DNG");
+    res.device_peak = dev.peak_bytes();
+    {
+        char b[512];
+        std::snprintf(b, sizeof b,
+                      "RCam 6.1 MFM: %d of %d frames, view %dx%d at (%d,%d) of %dx%d, bayer %d, scale %d -> %dx%d, msl %.6g snr %.6g, "
+                      "layout [%d,%d,%d,%d,%d,%d], device %s, peak %.0f MB, output max %u zeros %lld\n",
+                      N, res.frames_in, W, H, cx0, cy0, SW, SH, vb, S, OW, OH, (double)s.msl, (double)s.snr, L.tw, L.th, L.tile,
+                      L.stride, L.ox, L.oy, dev.name(), dev.peak_bytes() / 1048576.0, out_max, out_zero);
+        res.diag = b;
+        if (wr) {
+            std::snprintf(b, sizeof b,
+                          "  Wronski merge: k_detail %.3g k_denoise %.3g, k_stretch 3 k_shrink 1 D_th 0.76 D_tr 1.12 (fixed), GAT noise "
+                          "alpha %.9g beta %.9g, DNG rows x (%.9g, 1, %.9g) in [0, 65535], covariance window <= %d quad rows\n",
+                          (double)res.wr_k_detail, (double)res.wr_k_denoise, (double)res.wr_alpha, (double)res.wr_beta, (double)res.wr_sg[0], (double)res.wr_sg[2],
+                          res.wr_window_rows);
+            res.diag += b;
+        }
+        res.diag += go_diag;
+        if (opt.prealign) {
+            res.diag += "  global pre-alignment (deg, x, y raw px):";
+            for (int k = 1; k < N; ++k) {
+                const a61::GlobalRigid &g = gmo[(size_t)k];
+                std::snprintf(b, sizeof b, g.used ? " %d (%.2f, %.1f, %.1f)" : " %d (none)", k, (double)g.phi * 57.29578,
+                              2.0 * (double)g.tx, 2.0 * (double)g.ty);
+                res.diag += b;
+            }
+            res.diag += "\n";
+        }
+        const std::string inf = dev.info();
+        if (!inf.empty()) res.diag += "  " + inf + "\n";
+    }
+    release_all();
+    T.step("releasing buffers");
+    res.seconds = now_s() - t0;
+    res.ok = true;
+    progress("done", 1.0f);
+    return true;
+}
+
+std::string engine_report(const EngineResult &res, const MfmDevice61 &dev) {
+    std::string s;
+    char b[256];
+    auto table = [&](const Prof61 &p, double whole) {
+        for (const Prof61::Row &r : p.rows) {
+            std::snprintf(b, sizeof b, "  %-46s %9.1f ms %5.1f %%  x%ld\n", r.name.c_str(), r.s * 1000.0,
+                          whole > 0.0 ? 100.0 * r.s / whole : 0.0, r.n);
+            s += b;
+        }
+    };
+    std::snprintf(b, sizeof b, "Device: %s\nResult: %s\n", res.device.c_str(), res.ok ? "ok" : ("FAILED: " + res.why).substr(0, 200).c_str());
+    s += b;
+    std::snprintf(b, sizeof b, "Frames merged: %d of %d, input %dx%d, output %dx%d (%dx)\n", res.frames, res.frames_in, res.W, res.H,
+                  res.OW, res.OH, res.S);
+    s += b;
+    std::snprintf(b, sizeof b, "Engine time: %.1f ms\nPeak device buffers: %.0f MB\n", res.seconds * 1000.0, (double)res.device_peak / 1048576.0);
+    s += b;
+    s += "\nSteps of the engine, in order (wall time; they add up to the engine time)\n";
+    table(res.steps, res.seconds);
+    if (!res.align_steps.rows.empty()) {
+        std::snprintf(b, sizeof b, "\nAlignment (CPU, %d threads in parallel; times summed over the threads and frames)\n", res.align_threads);
+        s += b;
+        table(res.align_steps, res.align_steps.total());
+    }
+    if (dev.gpu_seconds >= 0.0) {
+        std::snprintf(b, sizeof b, "\nGPU time per shader (total GPU time %.1f ms)\n", dev.gpu_seconds * 1000.0);
+        s += b;
+        if (dev.kernels.rows.empty()) s += "  not available: this GPU does not support timestamp sampling\n";
+        table(dev.kernels, dev.gpu_seconds);
+    } else if (!dev.kernels.rows.empty()) {
+        s += "\nTime per kernel (CPU, all threads; inside the \"submitting\" steps above)\n";
+        table(dev.kernels, dev.kernels.total());
+    }
+    return s;
+}
+
+}  // namespace mfm61

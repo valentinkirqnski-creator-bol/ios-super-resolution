@@ -708,6 +708,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam_sabre_gpu"])            cfg.rcam_mfm_gpu = tuning[@"gcam_sabre_gpu"].boolValue;
     if (tuning[@"gcam_sabre_gpu_guide"])      cfg.rcam_mfm_gpu_guide = tuning[@"gcam_sabre_gpu_guide"].boolValue;
     if (tuning[@"gcam_sabre_raw_res"])        cfg.rcam_mfm_raw_res = tuning[@"gcam_sabre_raw_res"].boolValue;
+    // RCam 6.1 photo merge (core/rcam61): normal photos with HDR mode off (CameraModel.processBurst)
+    if (tuning[@"rcam61_photo"]) cfg.rcam61_photo = tuning[@"rcam61_photo"].boolValue;
     if (tuning[@"gcam_save_reference"])       cfg.rcam_save_reference = tuning[@"gcam_save_reference"].boolValue;
     if (tuning[@"gcam_sabre_bilinear_upscale"]) cfg.rcam_mfm_bilinear_upscale = tuning[@"gcam_sabre_bilinear_upscale"].boolValue;
     if (tuning[@"gcam_sabre_min5x5"]) cfg.rcam_mfm_min5x5 = tuning[@"gcam_sabre_min5x5"].boolValue;
@@ -730,9 +732,6 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;
-    // Handheld MFSR Merge: the whole burst through core/ssr in place of the alignment, robustness and merge
-    if (tuning[@"ssr_merge"]) cfg.ssr_merge_enabled = tuning[@"ssr_merge"].boolValue;
-    if (tuning[@"ssr_grid_offset"]) cfg.ssr_grid_offset_enabled = tuning[@"ssr_grid_offset"].boolValue;
     // RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner (core/rcam63/align) feeds the RCam robustness + merge
     if (tuning[@"gcam63_align"]) cfg.rcam63_align_enabled = tuning[@"gcam63_align"].boolValue;
     if (tuning[@"gcam63_align_tile"]) {
@@ -1164,7 +1163,7 @@ static void FillReferenceMetadataFromRawFrame(NSDictionary *frame, Config& cfg) 
 
     std::vector<double> noise;
     CollectNumbers(FirstValueForKeys(dng, @[@"NoiseProfile"]), noise);
-    // the tag's doubles as stored (Handheld MFSR Merge, core/ssr): up to 4 (S, O) planes
+    // the tag's doubles as stored (the RCam 6.1 photo merge reads them): up to 4 (S, O) planes
     cfg.noise_profile_pairs = 0;
     if (noise.size() >= 2 && noise.size() % 2u == 0) {
         const size_t keep = std::min<size_t>(noise.size() / 2u, 4u);
@@ -1334,8 +1333,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
     // RCam robustness (core/rob63s = RCam 6.3 MFM's robustness passes) reads the frame's own sensor values, shutter
     // and ISO: kept beside the decoded plane (the final crop window), attached to the returned Image below
     std::shared_ptr<const std::vector<uint16_t>> keep_dn;
-    // (and the Handheld MFSR Merge, core/ssr, which merges the sensor values themselves)
-    if (((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.ssr_merge_enabled) && out_h > 0 && out_w > 0) {
+    if (((cfg.robustness_enabled && cfg.robustness_rcam_enabled) || cfg.rcam61_photo) && out_h > 0 && out_w > 0) {
         auto v = std::make_shared<std::vector<uint16_t>>((size_t)out_h * (size_t)out_w);
         for (int y = 0; y < out_h; ++y)
             std::memcpy(v->data() + (size_t)y * out_w, base + (size_t)(src_y0 + y) * (size_t)bytes_per_row + (size_t)src_x0 * 2u,
@@ -1348,6 +1346,14 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
         im.shutter_s = frame_shutter_d > 0.0 ? frame_shutter_d : (double)frame_shutter;
         im.iso = (double)std::lround((double)frame_iso);
     };
+    if (cfg.rcam61_photo) {   // the RCam 6.1 photo merge reads the sensor values only: no decoded plane
+        img.h = out_h;
+        img.w = out_w;
+        img.c = 1;
+        img.exposure = frame_exposure;
+        attach_rcam(img);
+        return img;
+    }
     if (!metal_decode_raw16_to_float(base, (size_t)data.length, h, w, bytes_per_row,
                                      flat_black, flat_denom, flat_wb,
                                      src_y0, src_x0, out_h, out_w,
@@ -2131,8 +2137,7 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     // and reloads every frame per band).
     cfg.merge_arch = 2;
     cfg.rcam_save_reference = false;
-    // and its own merge (no Handheld MFSR Merge)
-    cfg.ssr_merge_enabled = false;
+    cfg.rcam61_photo = false;   // its own algorithm, never the photo merge
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
     NSDictionary *first = provider(0);
     if (![first isKindOfClass:NSDictionary.class]) return NO;

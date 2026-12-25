@@ -101,18 +101,17 @@ targets:
           - "cpu/preproc.cpp"
           - "mfm63_metal.mm"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
-      # Handheld MFSR Merge (Config::ssr_merge_enabled: every normal photo with HDR mode off; MIT, core/ssr/LICENSE): the CPU
-      # stages (value for value the reference program's) and the device kernels (ssr_kernels.inc, compiled at run time
-      # as Metal by ssr_metal.mm; the PC runs the same text as C++). Strict float: the results must not depend on
-      # contraction.
-      - path: core/ssr
+      # RCam 6.1 photo merge (Config::rcam61_photo, core/rcam61/rcam61_pipeline.h): every normal photo with HDR mode off. The
+      # Metal kernels (mfm/gpu/*.metal) are NOT target sources: the Metal device (mfm/*.mm) compiles them at run time from a
+      # generated header. Strict FP: the CPU stages need IEEE float without contraction of a*b+c.
+      - path: core/rcam61
         includes:
-          - "ssr_cpu.cpp"
-          - "ssr_align.cpp"
-          - "ssr_rng.cpp"
-          - "ssr_engine.cpp"
-          - "ssr_metal.mm"
-          - "ssr_pipeline.cpp"
+          - "rcam61_pipeline.cpp"
+          - "mfm/*.cpp"
+          - "mfm/*.mm"
+          - "mfm/cpu/*.cpp"
+        excludes:
+          - "mfm/gpu/**"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
       # RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner. Bit-exactness needs IEEE float, no contraction of
       # a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).

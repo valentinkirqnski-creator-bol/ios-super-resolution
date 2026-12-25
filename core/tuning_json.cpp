@@ -243,8 +243,6 @@ void apply_tuning_kv(Config& cfg, const std::map<std::string, double>& kv) {
 
     // --- RCam / MFM ---
     if (has("robustness_gcam_enabled")) cfg.robustness_rcam_enabled = bv("robustness_gcam_enabled");
-    if (has("ssr_merge")) cfg.ssr_merge_enabled = bv("ssr_merge");
-    if (has("ssr_grid_offset")) cfg.ssr_grid_offset_enabled = bv("ssr_grid_offset");
     if (has("gcam_mult"))      cfg.rcam_mult = fv("gcam_mult");
     if (has("gcam_thresh"))    cfg.rcam_thresh = fv("gcam_thresh");
     if (has("gcam_boost"))     cfg.rcam_boost = fv("gcam_boost");

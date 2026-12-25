@@ -3189,14 +3189,10 @@ final class CameraModel: NSObject, ObservableObject {
         // fixed at 16 gray px (32 raw px) instead of its SNR rule, which switches to 64 / 32 in very dark scenes.
         var tuningDict = makeTuningDict()
         tuningDict["gcam63_align_tile"] = NSNumber(value: 16)
-        // Normal photos (12 MP / 48 MP, any zoom) with HDR mode off: the whole burst goes through the Handheld MFSR
-        // Merge (core/ssr, Config::ssr_merge_enabled) instead of this app's alignment, robustness and merge, with its
-        // per-frame alignment grid offset (ssr_grid_offset) and its own k_detail / k_denoise (no override). Night mode and
-        // Astrophotography (nightTuningDict) and HDR mode keep their algorithms.
-        if !hdrMode {
-            tuningDict["ssr_merge"] = NSNumber(value: true)
-            tuningDict["ssr_grid_offset"] = NSNumber(value: true)
-        }
+        // Normal photos (12 MP / 48 MP, any zoom, imports) with HDR mode off merge through RCam 6.1 + the Wronski merge
+        // (core/rcam61, Config::rcam61_photo) with fixed settings. Night mode and Astrophotography (nightTuningDict) and HDR
+        // mode keep their algorithms.
+        tuningDict["rcam61_photo"] = NSNumber(value: !hdrMode)
 
         var preview: UIImage?
         let inputURLs = capturedDNGs
@@ -3247,10 +3243,10 @@ final class CameraModel: NSObject, ObservableObject {
         }
 
         if ok {
-            // Suffixes must match write_robustness_mask_pgm in pipeline.cpp.
+            // Suffix of the mask file the RCam 6.1 photo merge writes (core/rcam61/rcam61_pipeline.h).
             var maskSuffixes: [String] = []
-            if tuningParams.robustness_save_mask {
-                maskSuffixes.append("_robustness.pgm")
+            if tuningParams.robustness_save_mask && !hdrMode {
+                maskSuffixes.append("_robustness_fraction_of_frames_merged.png")
             }
             let base = outURL.deletingPathExtension().path
             let robURLs = maskSuffixes
@@ -3416,7 +3412,8 @@ final class CameraModel: NSObject, ObservableObject {
             var maskJPEGs: [URL] = []
             for rob in robustnessMasks {
                 guard FileManager.default.fileExists(atPath: rob.path),
-                      let img = Self.uiImageFromPGM(url: rob),
+                      let img = rob.pathExtension.lowercased() == "png"
+                        ? UIImage(contentsOfFile: rob.path) : Self.uiImageFromPGM(url: rob),
                       let jpeg = img.jpegData(compressionQuality: 0.92) else { continue }
                 let stem = rob.deletingPathExtension().lastPathComponent
                 let tmp = FileManager.default.temporaryDirectory
