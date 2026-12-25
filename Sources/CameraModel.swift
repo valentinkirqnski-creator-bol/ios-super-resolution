@@ -106,6 +106,12 @@ struct TuningParams: Equatable, Codable {
     /// tile whose centre is nearest the pixel; off = the reference lookup, which drifts up to 4 alignment pixels toward
     /// the frame edges. Default off.
     var rcam61_centred_lookup: Bool = false
+    /// Global Pre-Alignment (tuning "rcam61_prealign"): one shift + roll per frame, found on a small copy, before the tile
+    /// aligner. Off = the reference. Default off.
+    var rcam61_prealign: Bool = false
+    /// Rigid Flow (tuning "rcam61_rigid_flow"): the last alignment stage also finds each tile's rotation; rejection and
+    /// both merges use the tile's motion at every pixel. Off = one translation per tile, the reference. Default off.
+    var rcam61_rigid_flow: Bool = false
     /// Robustness Off (tuning "rcam61_robustness_off"): no rejection, every comparison frame merged with full weight
     /// wherever it covers the output, whichever merge runs. Default off.
     var rcam61_robustness_off: Bool = false
@@ -130,7 +136,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_robustness_off, rcam61_green_impact, rcam61_hhsr_merge
+        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_green_impact, rcam61_hhsr_merge
         case robustness_save_mask
         case hdr_black_percentile, hdr_vibrance
         case rcam84_finish
@@ -146,6 +152,8 @@ struct TuningParams: Equatable, Codable {
         rcam61_grid_offset = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset) ?? rcam61_grid_offset
         rcam61_grid_offset_fix3 = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset_fix3) ?? rcam61_grid_offset_fix3
         rcam61_centred_lookup = try c.decodeIfPresent(Bool.self, forKey: .rcam61_centred_lookup) ?? rcam61_centred_lookup
+        rcam61_prealign = try c.decodeIfPresent(Bool.self, forKey: .rcam61_prealign) ?? rcam61_prealign
+        rcam61_rigid_flow = try c.decodeIfPresent(Bool.self, forKey: .rcam61_rigid_flow) ?? rcam61_rigid_flow
         rcam61_robustness_off = try c.decodeIfPresent(Bool.self, forKey: .rcam61_robustness_off) ?? rcam61_robustness_off
         rcam61_green_impact = try c.decodeIfPresent(Float.self, forKey: .rcam61_green_impact) ?? rcam61_green_impact
         rcam61_hhsr_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam61_hhsr_merge) ?? rcam61_hhsr_merge
@@ -2690,6 +2698,8 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_grid_offset": NSNumber(value: tuningParams.rcam61_grid_offset),
             "rcam61_grid_offset_fix3": NSNumber(value: tuningParams.rcam61_grid_offset_fix3),
             "rcam61_centred_lookup": NSNumber(value: tuningParams.rcam61_centred_lookup),
+            "rcam61_prealign": NSNumber(value: tuningParams.rcam61_prealign),
+            "rcam61_rigid_flow": NSNumber(value: tuningParams.rcam61_rigid_flow),
             "rcam61_robustness_off": NSNumber(value: tuningParams.rcam61_robustness_off),
             "rcam61_green_impact": NSNumber(value: tuningParams.rcam61_green_impact),
             "rcam61_hhsr_merge": NSNumber(value: tuningParams.rcam61_hhsr_merge),

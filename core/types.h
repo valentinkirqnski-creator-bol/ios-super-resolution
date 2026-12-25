@@ -87,6 +87,11 @@ struct Config {
     // (rejection, the 6.1 merge, the Wronski merge) takes the alignment tile whose centre is nearest the pixel; the
     // reference lookup drifts up to 4 alignment pixels toward the frame edges.
     bool  rcam61_centred_lookup      = false;
+    // "Rigid Flow" (tuning "rcam61_rigid_flow", default off = the reference's translation per tile): the last alignment
+    // stage also finds each tile's rotation; rejection and both merges use the tile's motion at every pixel.
+    bool  rcam61_rigid_flow          = false;
+    // "Global Pre-Alignment" (tuning "rcam61_prealign", default off): one shift + roll per frame before the tile aligner.
+    bool  rcam61_prealign            = false;
     // "Robustness Off" (tuning "rcam61_robustness_off", default off): no rejection; every comparison frame is merged
     // with weight 1 wherever it covers the output (both merges), as if its rejection mask were empty.
     bool  rcam61_robustness_off      = false;

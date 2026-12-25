@@ -36,6 +36,12 @@ struct EngineOptions {
     bool grid_offset = false;      // per-frame tile-grid offset of the aligner (off = the reference)
     bool grid_offset_fix3 = false; // with grid_offset: frame 3's vertical offset -0.375 stride (off = the table's +0.46)
     bool centred_lookup = false;   // every flow lookup takes the tile whose centre is nearest (fso61); off = the reference
+    // Rigid Flow (off = the reference's translation): the last alignment stage gives every tile a rotation as well
+    // (cpu/rigid61.h); rejection and both merges evaluate the tile's motion at each pixel (sb61_flow_at)
+    bool rigid_flow = false;
+    // Global Pre-Alignment (off = the reference): one shift + roll per frame (cpu/prealign61.h) before the tile aligner,
+    // which then works on the frame resampled by it; composed into the flow, with or without rigid_flow
+    bool prealign = false;
     bool robustness_off = false;   // no rejection: every comparison frame's weight 1 (the outside-the-frame test stays)
     float green_impact = 10.0f;    // guide's green-difference impact (merge parameter 10; 10 = the reference), 0 .. 20
     // the Wronski merge replaces the per-frame merge, base merge and denoise passes (alignment and robustness stay the
@@ -57,7 +63,7 @@ struct EngineOptions {
     int preview_max_side = 1024;
     std::function<void(const std::string &, float)> progress;
     // test taps: the final pass's rows (white-balanced u16 RGB, black 1024 / white 16383, viewport rows y0 ..), per-frame
-    // flow textures (tw x th RGBA16F bits) with their flow_scale_offset, masks ("rej" / "dil" per frame k, "accw")
+    // flow textures (tw x th RGBA16F bits; 4th channel: Rigid Flow's sin(theta)) with their flow_scale_offset, masks ("rej" / "dil" per frame k, "accw")
     std::function<void(int y0, int rows, const uint16_t *rgb)> on_rgb;
     std::function<void(int k, const uint16_t *tex, int tw, int th, const float fso[4])> on_flow;
     std::function<void(const char *kind, int k, const uint8_t *px, int w, int h)> on_mask;

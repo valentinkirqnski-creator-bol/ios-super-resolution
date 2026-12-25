@@ -141,6 +141,7 @@ struct Shot61 {
     std::vector<std::array<float, 4>> gains, blt;
     float yuv[4] = {0};
     bool centred = false;                 // Centred Flow Lookup (fso61): the nearest tile centre
+    bool rigid = false;                   // Rigid Flow (rg61): every tile also carries a rotation
 };
 
 inline float x_exposure61(const Frame61 &f, int min_iso) {
@@ -241,6 +242,13 @@ inline void fso61(const Shot61 &s, int gx, int gy, float *d) {
          (float)(-(L.oy - gy)) * (1.0f / GH));
 }
 
+// Rigid Flow: {tile stride, centre of tile 0 x, y (guide px, pixel g covering [g, g + 1)), 0}; stride 0 = translation
+inline void rg61(const Shot61 &s, int gx, int gy, float *d) {
+    const Layout61 &L = s.lay;
+    set4(d, s.rigid ? (float)L.stride : 0.0f, (float)L.tile * 0.5f + (float)(L.ox - gx), (float)L.tile * 0.5f + (float)(L.oy - gy),
+         0.0f);
+}
+
 // fragment texture coordinate of pixel centre x on an axis of n pixels, as the reference GPU interpolates it (per 2x2
 // quad, truncating fp32: the measured rule of the PC reference GPU)
 inline float rtz61(double v) {
@@ -278,6 +286,7 @@ inline Sb61RejectP reject_params61(const Shot61 &s, int gx, int gy, int uw, int 
     const float GW = (float)s.GW, GH = (float)s.GH;
     const float ref = t61(rcam61t::kRefWidth[0]) / GW;   // reference width / guide width
     fso61(s, gx, gy, r.fso);
+    rg61(s, gx, gy, r.rg);
     r.unb_scale[0] = 1.0f; r.unb_scale[1] = 1.0f;
     r.unb_thr = ref * t61(rcam61t::kUnbReduce[0]);
     nsb61(r.nsb);
@@ -310,6 +319,7 @@ inline Sb61MergeP merge_params61(const Shot61 &s, int k, bool base, int gx, int 
     const float W = (float)s.W, H = (float)s.H;
     set4(m.ts, W, H, 1.0f / W, 1.0f / H);
     fso61(s, gx, gy, m.fso);
+    rg61(s, gx, gy, m.rg);
     for (int c = 0; c < 4; ++c) { m.gains[c] = s.gains[k][c]; m.blt[c] = s.blt[k][c]; }
     const float bx = 1.5f / W, by = 1.5f / H;
     set4(m.fbp, bx, by, 1.0f - bx, 1.0f - by);

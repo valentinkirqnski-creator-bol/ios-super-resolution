@@ -705,7 +705,8 @@ uint16_t float_to_half61(float v, int variant) {
 // 6.1 flow texture (mfm_input.cc 0x1c4ecc): dx / W and dy / H (IEEE division) first, then a 3x3 median
 // (edge clamped), then z = sqrt((max-min)^2 + (max-min)^2) over the 3x3 window of the medians (unfused),
 // all three converted by the truncating float->half (denormals kept, truncated).
-std::vector<uint16_t> flow_texture61(const TileField &F, float gray_w, float gray_h, int variant) {
+std::vector<uint16_t> flow_texture61(const TileField &F, float gray_w, float gray_h, int variant,
+                                     const std::vector<float> *theta, int stride) {
     const int W = F.w, H = F.h;
     const int EW = W + 2, EH = H + 2;
     std::vector<float> Mx((size_t)EW * EH), My((size_t)EW * EH);
@@ -734,13 +735,31 @@ std::vector<uint16_t> flow_texture61(const TileField &F, float gray_w, float gra
                     lox = mx < lox ? mx : lox; hix = hix < mx ? mx : hix;
                     loy = my < loy ? my : loy; hiy = hiy < my ? my : hiy;
                 }
+            float sn = 0.0f;
+            if (theta) {   // the same ranges, each neighbour minus what this tile's rotation (R - I) r predicts there
+                int k = 0;
+                for (int a = -1; a <= 1; ++a)
+                    for (int b = -1; b <= 1; ++b)
+                        v[k++] = (*theta)[(size_t)clampi(y + a, 0, H - 1) * W + clampi(x + b, 0, W - 1)];
+                sn = std::sin(median9_61(v));
+                const float c1 = sn * sn * (0.5f + 0.125f * sn * sn);   // 1 - cos(theta), as the shaders take it
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 3; ++b) {
+                        const float rx = (float)((b - 1) * stride), ry = (float)((a - 1) * stride);
+                        const float mx = Mx[(size_t)(y + a) * EW + (x + b)] + (c1 * rx + sn * ry) / gray_w;
+                        const float my = My[(size_t)(y + a) * EW + (x + b)] - (sn * rx - c1 * ry) / gray_h;
+                        if (a == 0 && b == 0) { lox = hix = mx; loy = hiy = my; continue; }
+                        lox = std::min(lox, mx); hix = std::max(hix, mx);
+                        loy = std::min(loy, my); hiy = std::max(hiy, my);
+                    }
+            }
             const float ex = hix - lox, ey = hiy - loy;
             const float z = std::sqrt(ex * ex + ey * ey);
             uint16_t *t = &tex[((size_t)y * W + x) * 4];
             t[0] = float_to_half61(Mx[(size_t)(y + 1) * EW + (x + 1)], variant);
             t[1] = float_to_half61(My[(size_t)(y + 1) * EW + (x + 1)], variant);
             t[2] = float_to_half61(z, variant);
-            t[3] = 0;
+            t[3] = theta ? float_to_half61(sn, variant) : (uint16_t)0;
         }
     return tex;
 }

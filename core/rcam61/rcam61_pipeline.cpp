@@ -85,6 +85,8 @@ std::string software_text(const Config& c, bool reference_alone) {
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
     if (c.rcam61_grid_offset && c.rcam61_grid_offset_fix3 && !reference_alone) s += ", frame 3 grid separated";
     if (c.rcam61_centred_lookup && !reference_alone) s += ", centred flow lookup";
+    if (c.rcam61_prealign && !reference_alone) s += ", global pre-alignment";
+    if (c.rcam61_rigid_flow && !reference_alone) s += ", rigid flow";
     if (c.rcam61_robustness_off && !reference_alone) s += ", robustness off";
     if (c.rcam61_green_impact != 10.0f && !reference_alone) {
         char b[64];
@@ -182,6 +184,8 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.grid_offset = cfg.rcam61_grid_offset;
     o.grid_offset_fix3 = cfg.rcam61_grid_offset_fix3;
     o.centred_lookup = cfg.rcam61_centred_lookup;
+    o.prealign = cfg.rcam61_prealign;
+    o.rigid_flow = cfg.rcam61_rigid_flow;
     o.robustness_off = cfg.rcam61_robustness_off;
     o.green_impact = cfg.rcam61_green_impact;
     o.wronski_merge = cfg.rcam61_hhsr_merge;

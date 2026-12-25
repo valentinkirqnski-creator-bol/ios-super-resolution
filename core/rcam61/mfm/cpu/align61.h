@@ -11,6 +11,8 @@
 
 #include "align63core.h"
 #include "l2align61.h"
+#include "prealign61.h"
+#include "rigid61.h"
 
 namespace a61 {
 
@@ -39,6 +41,8 @@ struct Params {
     int white_level = 1023;
     int out_x0 = 0, out_y0 = 0, out_w = 0, out_h = 0;
     int cap0 = 64;                  // 0x40 (0x80 with the "large" option)
+    bool prealign = false;          // Global Pre-Alignment (prealign61.h)
+    RigidParams rigid;              // Rigid Flow only (align_frame's theta)
 };
 
 inline float max_resolvable(const std::vector<Ent> &e) {
@@ -188,6 +192,7 @@ struct Base {
     std::vector<std::vector<float>> prod;      // LK entries
     std::vector<ra61::U32Img> acorr;         // L2 entries: base windowed autocorrelation
     std::vector<ra61::DftTiles> dft;         // L2 entries: base tiled DFT
+    PrePyramid pre;                          // Global Pre-Alignment only
 };
 
 inline Base build_base(const RawFrame &base, const Params &prm) {
@@ -196,6 +201,7 @@ inline Base build_base(const RawFrame &base, const Params &prm) {
     const int gx0 = base.x0 / 2, gy0 = base.y0 / 2, gw = base.width / 2, gh = base.height / 2;
     bp.gray.push_back(ra63::raw_to_gray(base, base.gain, prm.white_level, gx0, gy0, gw, gh));
     bp.grad.push_back(ra63::Grad16());
+    if (prm.prealign) bp.pre = pre_pyramid(bp.gray[0]);
     int x0 = gx0, y0 = gy0, x1 = gx0 + gw - 1, y1 = gy0 + gh - 1;
     int level = 0;
     const size_t n = bp.ent.size();
@@ -237,8 +243,10 @@ struct Dump {                       // per processed entry (coarse -> fine)
 
 // (gox, goy): the frame's tile-grid offset of the final flow grid in gray px (0 = the reference): flow texel i is
 // measured over gray x in [stride i - gox + shift, ... + tile), the reference's own convention for a per-frame grid jitter
+// theta (Rigid Flow): non-null adds the rigid refinement of rigid61.h after the median and receives each tile's rotation
+// global (Global Pre-Alignment, prm.prealign): receives the frame's global motion
 inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params &prm, Dump *dump = nullptr, int gox = 0,
-                              int goy = 0) {
+                              int goy = 0, std::vector<float> *theta = nullptr, GlobalRigid *global = nullptr) {
     const auto &ent = bp.ent;
     const Gray16 &g0 = bp.gray[0];
     ra63::Flow out;
@@ -250,9 +258,21 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
     const int ox0 = prm.out_x0, oy0 = prm.out_y0;
     size_t n = 0;
     while (n < ent.size() && ent[n].active) ++n;
+    if (theta) theta->assign((size_t)ow * oh, 0.0f);
     if (n == 0) { out.field.reset(ox0, oy0, ow, oh); return out; }
     std::vector<Gray16> ag;
     ag.push_back(ra63::raw_to_gray(alt, alt.gain, prm.white_level, g0.x0, g0.y0, g0.w, g0.h));
+    GlobalRigid G;
+    Gray16 unwarped;                // the frame itself when ag[0] is the pre-aligned one
+    if (prm.prealign) {
+        G = global_prealign(bp.pre, pre_pyramid(ag[0]), g0);
+        if (G.used) {
+            Gray16 w = warp_global(ag[0], G);
+            unwarped = std::move(ag[0]);
+            ag[0] = std::move(w);
+        }
+        if (global) *global = G;
+    }
     for (size_t u = 1; u < n; ++u)
         if (ent[u].level != ent[u - 1].level) {
             const Gray16 &B = bp.gray[ent[u].level];
@@ -320,6 +340,25 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
     if (dump) dump->regrid = up;
     ra63::median3x3(up, ox0, oy0, ow, oh, out.field);
     if (dump) dump->median = out.field;
+    if (G.used) {                   // tile centre c, flow d on the pre-aligned frame -> G(c + d) - c on the frame itself
+        const float half = 0.5f * (float)(tile - 1);
+        for (int y = 0; y < oh; ++y)
+            for (int x = 0; x < ow; ++x) {
+                const size_t i = (size_t)y * ow + x;
+                const float cx = (float)(S * (ox0 + x) - (gox - shift)) + half, cy = (float)(S * (oy0 + y) - (goy - shift)) + half;
+                float mx, my;
+                G.map(cx + out.field.p[0][i], cy + out.field.p[1][i], mx, my);
+                out.field.p[0][i] = mx - cx;
+                out.field.p[1][i] = my - cy;
+            }
+        if (theta) std::fill(theta->begin(), theta->end(), G.phi);
+    }
+    if (theta) {
+        ra63::Grad16 own;
+        const ra63::Grad16 *g = &bp.grad[0];
+        if (g->gx.empty()) { own = ra63::image_gradient(g0); g = &own; }
+        rigid_refine(g0, *g, G.used ? unwarped : ag[0], S, tile, gox - shift, goy - shift, prm.rigid, out.field, *theta);
+    }
     const float s = (alt.gain * 4096.0f) / (float)(prm.white_level + 1);
     const float k2 = E0.k == LK ? -1.0f : 1.0f / s;
     if (std::fabs(k2 + -1.0f) > 1e-6f)

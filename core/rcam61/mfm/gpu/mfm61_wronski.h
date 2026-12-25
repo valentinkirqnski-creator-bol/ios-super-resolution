@@ -49,6 +49,7 @@ struct Sb61WrP {
     int blue_top, diag;         // 16-gradient tensor: B on the top row (BGGR / GBRG), green at (0, 0) (GRBG / GBRG)
     int cfa[4];                 // channel (0 R, 1 G, 2 B) of view site (y & 1) * 2 + (x & 1)
     float fso[4];               // the frame's 6.1 flow_scale_offset
+    float rg[4];                // Rigid Flow (sb61_flow_at)
     float alpha, beta;          // GAT noise model: the mean of the DNG NoiseProfile's (S, O) over R, G, B
     float k_detail, k_denoise, D_th, D_tr, k_stretch, k_shrink;
     float scale;                // S
@@ -280,10 +281,8 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
     if (P.is_ref == 0) {   // the 6.1 per-frame merge's weight and flow lookup
         const float zx = sb61_zoom_tc(tcx), zy = sb61_zoom_tc(tcy);
         r = sb61_sample_u8(alu, mask, P.GW, P.GH, zx, zy);
-        const float ftx = sb61_mad(zx, P.fso[0], P.fso[2]), fty = sb61_mad(zy, P.fso[1], P.fso[3]);
-        const int fx = sb61_nearest_index(ftx, P.tw), fy = sb61_nearest_index(fty, P.th);
-        const sb61_i64 fi = ((sb61_i64)fy * P.tw + fx) * 4;
-        const float f0 = sb61_h2f((sb61_u32)flow[fi]), f1 = sb61_h2f((sb61_u32)flow[fi + 1]);
+        float f0, f1, lfv;
+        sb61_flow_at(flow, zx, zy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, f0, f1, lfv);
         const float su = zx + f0, sv = zy + f1;
         const bool outside = sb61_fabs(su - 0.5f) > 0.5f || sb61_fabs(sv - 0.5f) > 0.5f;
         r *= outside ? 0.0f : 1.0f;

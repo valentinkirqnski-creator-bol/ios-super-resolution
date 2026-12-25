@@ -210,6 +210,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     // ------------------------------------------------------------ shot setup, noise LUT, unblocker
     Shot61 s = setup_shot61(fm, v10.data(), W, H, vb, S);
     s.centred = opt.centred_lookup;   // Centred Flow Lookup: every flow_scale_offset (fso61)
+    s.rigid = opt.rigid_flow;         // Rigid Flow: every flow evaluation (rg61)
     // Green Difference Impact: the guide blends toward green-only luma by min(impact * green differences, 1)
     s.p[10] = std::min(20.0f, std::max(0.0f, opt.green_impact));
     const Layout61 &L = s.lay;
@@ -397,6 +398,8 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     a61::Params AP;
     AP.out_w = L.tw;
     AP.out_h = L.th;
+    AP.prealign = opt.prealign;
+    std::vector<a61::GlobalRigid> gmo((size_t)N);   // Global Pre-Alignment: each frame's motion (diagnostics)
     std::mutex mu;
     std::condition_variable cv;
     std::vector<int> fstate((size_t)N, 0);   // 0 pending, 1 done, -1 failed
@@ -424,14 +427,16 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                     std::string err;
                     std::vector<uint16_t> tex;
                     try {
-                        const ra63::Flow fl = a61::align_frame(base_pyr, mk(k), AP, nullptr, gox[(size_t)k], goy[(size_t)k]);
+                        std::vector<float> theta;   // Rigid Flow: each tile's rotation
+                        const ra63::Flow fl = a61::align_frame(base_pyr, mk(k), AP, nullptr, gox[(size_t)k], goy[(size_t)k],
+                                                                 opt.rigid_flow ? &theta : nullptr, &gmo[(size_t)k]);
                         ra61::TileField t;
                         t.x0 = fl.field.x0;
                         t.y0 = fl.field.y0;
                         t.w = fl.field.w;
                         t.h = fl.field.h;
                         for (int c = 0; c < 3; ++c) t.p[c] = fl.field.p[c];
-                        tex = ra61::flow_texture61(t, (float)GW, (float)GH, 0);
+                        tex = ra61::flow_texture61(t, (float)GW, (float)GH, 0, opt.rigid_flow ? &theta : nullptr, L.stride);
                         if (tex.size() * 2 != flow_bytes) err = "flow texture size";
                     } catch (const std::exception &e) {
                         err = e.what();
@@ -653,6 +658,21 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     };
     if (wr) {
         for (int k = 1; k < N; ++k) {
+            // Rigid Flow: how far a pixel can lie from the centre of the tile it looks up (guide px), over the frame
+            float rmx = 0.0f, rmy = 0.0f;
+            if (opt.rigid_flow) {
+                const Sb61MergeP &P = MP[(size_t)k];
+                for (float t : tox) {
+                    const float z = sb61_zoom_tc(t);
+                    const int i = sb61_nearest_index(sb61_mad(z, P.fso[0], P.fso[2]), L.tw);
+                    rmx = std::max(rmx, std::fabs(z * (float)GW - (P.rg[0] * (float)i + P.rg[1])));
+                }
+                for (float t : toy) {
+                    const float z = sb61_zoom_tc(t);
+                    const int i = sb61_nearest_index(sb61_mad(z, P.fso[1], P.fso[3]), L.th);
+                    rmy = std::max(rmy, std::fabs(z * (float)GH - (P.rg[0] * (float)i + P.rg[2])));
+                }
+            }
             const uint16_t *fl = (const uint16_t *)b_flow[(size_t)k].cpu;
             vlo[(size_t)k].assign((size_t)L.th, 0.0f);
             vhi[(size_t)k].assign((size_t)L.th, 0.0f);
@@ -661,8 +681,14 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                 for (int c = 0; c < L.tw; ++c) {
                     const float v = sb61_h2f((sb61_u32)fl[((size_t)r * L.tw + c) * 4 + 1]);
                     if (!std::isfinite(v)) return fail("Wronski merge: frame " + std::to_string(k + 1) + " has a non-finite flow");
-                    lo = c == 0 ? v : std::min(lo, v);
-                    hi = c == 0 ? v : std::max(hi, v);
+                    float ext = 0.0f;   // the rotation's largest vertical share inside the tile (sb61_flow_at)
+                    if (opt.rigid_flow) {
+                        const float sn = std::fabs(sb61_h2f((sb61_u32)fl[((size_t)r * L.tw + c) * 4 + 3]));
+                        if (!std::isfinite(sn)) return fail("Wronski merge: frame " + std::to_string(k + 1) + " has a non-finite flow");
+                        ext = (sn * rmx + sn * sn * (0.5f + 0.125f * sn * sn) * rmy) / (float)GH;
+                    }
+                    lo = c == 0 ? v - ext : std::min(lo, v - ext);
+                    hi = c == 0 ? v + ext : std::max(hi, v + ext);
                 }
                 vlo[(size_t)k][(size_t)r] = lo;
                 vhi[(size_t)k][(size_t)r] = hi;
@@ -700,7 +726,10 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             int wa, wb;
             wr_window(k, y0, y0 + rows, wa, wb);
             P.is_ref = k == 0 ? 1 : 0;
-            for (int i = 0; i < 4; ++i) P.fso[i] = k > 0 ? MP[(size_t)k].fso[i] : 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                P.fso[i] = k > 0 ? MP[(size_t)k].fso[i] : 0.0f;
+                P.rg[i] = k > 0 ? MP[(size_t)k].rg[i] : 0.0f;
+            }
             P.py0 = wa;
             P.prows = wb - wa + 1;
             dev.wr_cov(P, b_dn[(size_t)k], b_dnl[(size_t)k], b_kcov[set]);
@@ -813,6 +842,16 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             res.diag += b;
         }
         res.diag += go_diag;
+        if (opt.prealign) {
+            res.diag += "  global pre-alignment (deg, x, y raw px):";
+            for (int k = 1; k < N; ++k) {
+                const a61::GlobalRigid &g = gmo[(size_t)k];
+                std::snprintf(b, sizeof b, g.used ? " %d (%.2f, %.1f, %.1f)" : " %d (none)", k, (double)g.phi * 57.29578,
+                              2.0 * (double)g.tx, 2.0 * (double)g.ty);
+                res.diag += b;
+            }
+            res.diag += "\n";
+        }
         const std::string inf = dev.info();
         if (!inf.empty()) res.diag += "  " + inf + "\n";
     }

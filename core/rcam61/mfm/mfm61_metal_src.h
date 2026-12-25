@@ -808,6 +808,7 @@ struct Sb61RejectP {
     int GW, GH, tw, th, uw, uh;
     float ts[4], fso[4], unb_scale[2], nsb[4], rp[4];
     float unb_thr, boost, boost_thr, motion_thr;
+    float rg[4];     // Rigid Flow (sb61_flow_at)
 };
 struct Sb61DilateP {
     int GW, GH;
@@ -825,6 +826,7 @@ struct Sb61MergeP {
     int co0, co1;
     float ts[4], fso[4], gains[4], blt[4], fbp[4], fpbis[4], kbp[4], its[2], ito[2];
     float aws;
+    float rg[4];     // Rigid Flow (sb61_flow_at)
 };
 // denoise pass (pass 0 / 1) or final pass (final = 1, pass 2): input planes rows [ri0, ri0 + ri_n) of the target,
 // output planes rows [ro0, ro0 + ro_n) (or, final, output rows of the viewport image starting at viewport row y0)
@@ -878,12 +880,12 @@ inline void sb61_gather_u8(sb61_alu_t alu, SB61_DEV const sb61_u8 *t, int w, int
     out[0] = sb61_alu_f32(alu, SB61_H_U8TOF, (sb61_u32)c0);
     out[1] = sb61_alu_f32(alu, SB61_H_U8TOF, (sb61_u32)c1);
     out[2] = sb61_alu_f32(alu, SB61_H_U8TOF, (sb61_u32)c2);
-    out[3] = sb61_alu_f32(alu, SB61_H_U8TOF, (sb61_u32)c3);
+    out[3] = sb61_alu_f32(alu, SB61_H_U8TOF, ()SB61",
+R"SB61(sb61_u32)c3);
 #endif
 }
 // the 10 x 2 RGBA32F noise LUT
-inline void sb61_sample_lut(SB61_DEV const fl)SB61",
-R"SB61(oat *lut, float u, float v, SB61_THREAD float *out) {
+inline void sb61_sample_lut(SB61_DEV const float *lut, float u, float v, SB61_THREAD float *out) {
     const Sb61Fix fx = sb61_fixcoord(u, 10), fy = sb61_fixcoord(v, 2);
     const int x0 = sb61_clampi(fx.i0, 0, 9), x1 = sb61_clampi(fx.i0 + 1, 0, 9);
     const int y0 = sb61_clampi(fy.i0, 0, 1), y1 = sb61_clampi(fy.i0 + 1, 0, 1);
@@ -1095,9 +1097,9 @@ inline void sb61_guide_pixel(sb61_alu_t alu, Sb61GuideP P, SB61_DEV const sb61_u
     const float s2 = sb61_mixf(sb61_mixf(base, str, coh), bls, blur);
     const float l1 = s1 * s1, l2 = s2 * s2;
     // transpose(R) * diag(l1, l2) * R as the reference GPU compiler evaluates it
-    o1[0] = sb61_fma(ev11 * l2, ev11, (ev10 * l1) * ev10);
-    o1[1] = sb61_fma(ev21 * l2, ev21, (ev20 * l1) * )SB61",
-R"SB61(ev20);
+    o1[0] =)SB61",
+R"SB61( sb61_fma(ev11 * l2, ev11, (ev10 * l1) * ev10);
+    o1[1] = sb61_fma(ev21 * l2, ev21, (ev20 * l1) * ev20);
     if (general) o1[2] = ev10 * sb61_fma(ev11, l2, -(ev11 * l1));
     else {
         const float a = (ev20 * l1) * ev10, b = (ev21 * l2) * ev11;
@@ -1144,12 +1146,33 @@ inline void sb61_bicubic(sb61_alu_t alu, SB61_DEV const sb61_u16 *t, int w, int 
     gy1 = g1[1];
 }
 
+// the frame's flow (texture units) at the normalised coordinate (tcx, tcy): the texel the flow_scale_offset lookup
+// selects; lfv = its local flow variation. Rigid Flow (rg[0] = the tile stride > 0; 0 = the reference's translation): the
+// texel's 4th channel is s = sin(theta) of the tile's rotation about its centre, (stride i + rg[1], stride j + rg[2]) in
+// guide px. At r px from that centre the tile moves by d + (R - I) r, with
+// 1 - cos(theta) = s^2 / 2 + s^4 / 8 (|theta| <= 0.42: within 0.005 px over a tile).
+inline void sb61_flow_at(SB61_DEV const sb61_u16 *flow, float tcx, float tcy, SB61_THREAD const float *fso, int tw, int th,
+                         int GW, int GH, SB61_THREAD const float *rg, SB61_THREAD float &f0, SB61_THREAD float &f1,
+                         SB61_THREAD float &lfv) {
+    const int fx = sb61_nearest_index(sb61_mad(tcx, fso[0], fso[2]), tw);
+    const int fy = sb61_nearest_index(sb61_mad(tcy, fso[1], fso[3]), th);
+    const sb61_i64 fi = ((sb61_i64)fy * tw + fx) * 4;
+    f0 = sb61_h2f((sb61_u32)flow[fi]);
+    f1 = sb61_h2f((sb61_u32)flow[fi + 1]);
+    lfv = sb61_h2f((sb61_u32)flow[fi + 2]);
+    if (rg[0] > 0.0f) {
+        const float s = sb61_h2f((sb61_u32)flow[fi + 3]), c1 = s * s * (0.5f + 0.125f * s * s);
+        const float rx = tcx * (float)GW - (rg[0] * (float)fx + rg[1]);
+        const float ry = tcy * (float)GH - (rg[0] * (float)fy + rg[2]);
+        f0 = f0 - (c1 * rx + s * ry) / (float)GW;
+        f1 = f1 + (s * rx - c1 * ry) / (float)GH;
+    }
+}
+
 inline float sb61_reject_pixel(sb61_alu_t alu, Sb61RejectP P, SB61_DEV const sb61_u16 *bg, SB61_DEV const sb61_u16 *ag,
                                SB61_DEV const sb61_u16 *flow, SB61_DEV const sb61_u8 *unb, SB61_DEV const float *lut, float tcx, float tcy) {
-    const int fx = sb61_nearest_index(sb61_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fy = sb61_nearest_index(sb61_mad(tcy, P.fso[1], P.fso[3]), P.th);
-    const sb61_i64 fi = ((sb61_i64)fy * P.tw + fx) * 4;
-    const float fl0 = sb61_h2f((sb61_u32)flow[fi]), fl1 = sb61_h2f((sb61_u32)flow[fi + 1]), lfv = sb61_h2f((sb61_u32)flow[fi + 2]);
+    float fl0, fl1, lfv;
+    sb61_flow_at(flow, tcx, tcy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, fl0, fl1, lfv);
     const float wu = tcx + fl0, wv = tcy + fl1;
     float unblocker = sb61_sample_u8(alu, unb, P.uw, P.uh, tcx * P.unb_scale[0], tcy * P.unb_scale[1]);
     bool prior = false;
@@ -1234,11 +1257,10 @@ inline void sb61_merge_contrib(sb61_alu_t alu, Sb61MergeP P, SB61_DEV const sb61
     float su = zx, sv = zy;
     if (!P.base) {
         fw = sb61_sample_u8(alu, dil, P.GW, P.GH, zx, zy);
-        const float ftx = sb61_mad(zx, P.fso[0], P.fso[2]), fty = sb61_mad(zy, P.fso[1], P.fso[3]);
-        const int fx = sb61_nearest_index(ftx, P.tw), fy = sb61_nearest_index(fty, P.th);
-        const sb61_i64 fi = ((sb61_i64)fy * P.tw + fx) * 4;
-        su = zx + sb61_h2f((sb61_u32)flow[fi]);
-        sv = zy + sb61_h2f((sb61_u32)flow[fi + 1]);
+        float f0, f1, lfv;
+        sb61_flow_at(flow, zx, zy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, f0, f1, lfv);
+        su = zx + f0;
+        sv = zy + f1;
         const bool outside = sb61_fabs(su - 0.5f) > 0.5f || sb61_fabs(sv - 0.5f) > 0.5f;
         fw *= outside ? 0.0f : 1.0f;
 #ifdef SB61_FAST
@@ -1310,7 +1332,8 @@ inline void sb61_merge_contrib(sb61_alu_t alu, Sb61MergeP P, SB61_DEV const sb61
 }
 
 // fp16 additive blend (ONE, ONE): source and result toward zero
-inline sb61_u32 sb61_blend_add16(sb61_u32 dst, float src) {
+inline sb61_u32 sb61_blend_a)SB61",
+R"SB61(dd16(sb61_u32 dst, float src) {
     const float s = sb61_h2f(sb61_f2h(src, true));
     return sb61_f2h(sb61_h2f(dst) + s, true);
 }
@@ -1335,8 +1358,7 @@ inline sb61_u32 sb61_blend_alpha_color16(float sr, float sa, sb61_u32 dst_bits) 
 #endif
 }
 
-// ------------------)SB61",
-R"SB61(------------------------------------------------ bilateral denoise / final
+// ------------------------------------------------------------------ bilateral denoise / final
 inline void sb61_to_yuv(SB61_THREAD float *c) {
     const float r = c[0], g = c[1], b = c[2];
     c[0] = sb61_fma(0.0721923f, b, sb61_fma(0.7151688f, g, 0.2126390f * r));
@@ -1523,7 +1545,8 @@ kernel void sb61_k_basemerge(constant Sb61MergeP &p [[buffer(0)]], device const 
     const sb61_i64 o = (sb61_i64)(p.VY + vy - p.r0) * p.TWs + p.VX + (int)gid.x;
     const float wcx = sb61_mad(tcx, p.its[0], p.ito[0]), wcy = sb61_mad(tcy, p.its[1], p.ito[1]);
     for (int c = 0; c < 3; ++c) {
-        const float s = sb61_band_nearest(acc, p.TWs, p.THs, p.r0, p.rows_buf, 6, 3 + c, wcx, wcy);
+        const float s = sb61_band_nearest(acc, p.TWs, p.THs, p.r0, p.rows_buf, 6, 3 + c, wcx, )SB61",
+R"SB61(wcy);
         const float tw = s + wts[c];
         const float sr = sb61_q16(sb61_g_rcp(alu, tw)), sa = sb61_q16(col[c]);
         pl[o * 3 + c] = (ushort)sb61_blend_alpha_color16(sr, sa, (uint)acc[o * 6 + c]);
@@ -1544,8 +1567,7 @@ kernel void sb61_k_denoise(constant Sb61DenoiseP &p [[buffer(0)]], device const 
         const sb61_i64 i = ((sb61_i64)gid.y * p.VW + gid.x) * 3;
         for (int c = 0; c < 3; ++c) out[i + c] = (ushort)v[c];
     } else {
-        const sb61_i64 i = ((sb61_i64)(p.VY + vy - p.ro0) * p.TWs + p.VX)SB61",
-R"SB61( + (int)gid.x) * 3;
+        const sb61_i64 i = ((sb61_i64)(p.VY + vy - p.ro0) * p.TWs + p.VX + (int)gid.x) * 3;
         for (int c = 0; c < 3; ++c) out[i + c] = (ushort)sb61_h(o[c]);
     }
 }
@@ -1605,6 +1627,7 @@ struct Sb61WrP {
     int blue_top, diag;         // 16-gradient tensor: B on the top row (BGGR / GBRG), green at (0, 0) (GRBG / GBRG)
     int cfa[4];                 // channel (0 R, 1 G, 2 B) of view site (y & 1) * 2 + (x & 1)
     float fso[4];               // the frame's 6.1 flow_scale_offset
+    float rg[4];                // Rigid Flow (sb61_flow_at)
     float alpha, beta;          // GAT noise model: the mean of the DNG NoiseProfile's (S, O) over R, G, B
     float k_detail, k_denoise, D_th, D_tr, k_stretch, k_shrink;
     float scale;                // S
@@ -1729,7 +1752,8 @@ inline void sb61_wr_cov_pixel(Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV c
             const float norm_ = sb61_wr_sqrt(e1x * e1x + e1y * e1y);
             e1x /= norm_;
             e1y /= norm_;
-            const float sign = sb61_wr_copysign(1.0f, e1x);
+            const float sign =)SB61",
+R"SB61( sb61_wr_copysign(1.0f, e1x);
             e2y = sb61_fabs(e1x);
             e2x = -e1y * sign;
         }
@@ -1759,8 +1783,7 @@ inline void sb61_wr_cov_pixel(Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV c
 }
 
 // ------------------------------------------------------------------ covariance -> precision at a quad position
-// merge.cpp interp_inv_cov (the plain kernel) + soften_inv_cov. raw_det: the comparison-frame rule (int() indices, 1)SB61",
-R"SB61( / det,
+// merge.cpp interp_inv_cov (the plain kernel) + soften_inv_cov. raw_det: the comparison-frame rule (int() indices, 1 / det,
 // identity when |det| <= 1e-10); otherwise the base-frame rule (floor indices, linalg.h invert_2x2: the same inverse)
 inline void sb61_wr_precision(Sb61WrP P, SB61_DEV const float *cov, float kmap_i, float kmap_j, bool raw_det,
                               SB61_THREAD float *ixx, SB61_THREAD float *ixy, SB61_THREAD float *iyy) {
@@ -1837,10 +1860,8 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
     if (P.is_ref == 0) {   // the 6.1 per-frame merge's weight and flow lookup
         const float zx = sb61_zoom_tc(tcx), zy = sb61_zoom_tc(tcy);
         r = sb61_sample_u8(alu, mask, P.GW, P.GH, zx, zy);
-        const float ftx = sb61_mad(zx, P.fso[0], P.fso[2]), fty = sb61_mad(zy, P.fso[1], P.fso[3]);
-        const int fx = sb61_nearest_index(ftx, P.tw), fy = sb61_nearest_index(fty, P.th);
-        const sb61_i64 fi = ((sb61_i64)fy * P.tw + fx) * 4;
-        const float f0 = sb61_h2f((sb61_u32)flow[fi]), f1 = sb61_h2f((sb61_u32)flow[fi + 1]);
+        float f0, f1, lfv;
+        sb61_flow_at(flow, zx, zy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, f0, f1, lfv);
         const float su = zx + f0, sv = zy + f1;
         const bool outside = sb61_fabs(su - 0.5f) > 0.5f || sb61_fabs(sv - 0.5f) > 0.5f;
         r *= outside ? 0.0f : 1.0f;

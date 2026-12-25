@@ -142,7 +142,11 @@ void median3x3(const TileField &in, int ox0, int oy0, int ow, int oh, TileField 
 uint16_t float_to_half_trunc(float v);
 float recip_estimate_nr(float x);
 uint16_t float_to_half61(float v, int variant);
-std::vector<uint16_t> flow_texture61(const TileField &F, float gray_w, float gray_h, int variant = 0);
+// theta (Rigid Flow; null = the reference's texture): each tile's rotation, median filtered like dx / dy; channel 3 =
+// sin(theta), and channel 2 (the local flow variation) is measured against the tile's own rigid motion -- a rotation of
+// the camera alone is then no variation, as a pure translation is none in the reference. stride: tile stride (gray px)
+std::vector<uint16_t> flow_texture61(const TileField &F, float gray_w, float gray_h, int variant = 0,
+                                     const std::vector<float> *theta = nullptr, int stride = 8);
 
 }  // namespace ra61
 

@@ -48,6 +48,7 @@ struct Sb61RejectP {
     int GW, GH, tw, th, uw, uh;
     float ts[4], fso[4], unb_scale[2], nsb[4], rp[4];
     float unb_thr, boost, boost_thr, motion_thr;
+    float rg[4];     // Rigid Flow (sb61_flow_at)
 };
 struct Sb61DilateP {
     int GW, GH;
@@ -65,6 +66,7 @@ struct Sb61MergeP {
     int co0, co1;
     float ts[4], fso[4], gains[4], blt[4], fbp[4], fpbis[4], kbp[4], its[2], ito[2];
     float aws;
+    float rg[4];     // Rigid Flow (sb61_flow_at)
 };
 // denoise pass (pass 0 / 1) or final pass (final = 1, pass 2): input planes rows [ri0, ri0 + ri_n) of the target,
 // output planes rows [ro0, ro0 + ro_n) (or, final, output rows of the viewport image starting at viewport row y0)
@@ -382,12 +384,33 @@ inline void sb61_bicubic(sb61_alu_t alu, SB61_DEV const sb61_u16 *t, int w, int 
     gy1 = g1[1];
 }
 
+// the frame's flow (texture units) at the normalised coordinate (tcx, tcy): the texel the flow_scale_offset lookup
+// selects; lfv = its local flow variation. Rigid Flow (rg[0] = the tile stride > 0; 0 = the reference's translation): the
+// texel's 4th channel is s = sin(theta) of the tile's rotation about its centre, (stride i + rg[1], stride j + rg[2]) in
+// guide px. At r px from that centre the tile moves by d + (R - I) r, with
+// 1 - cos(theta) = s^2 / 2 + s^4 / 8 (|theta| <= 0.42: within 0.005 px over a tile).
+inline void sb61_flow_at(SB61_DEV const sb61_u16 *flow, float tcx, float tcy, SB61_THREAD const float *fso, int tw, int th,
+                         int GW, int GH, SB61_THREAD const float *rg, SB61_THREAD float &f0, SB61_THREAD float &f1,
+                         SB61_THREAD float &lfv) {
+    const int fx = sb61_nearest_index(sb61_mad(tcx, fso[0], fso[2]), tw);
+    const int fy = sb61_nearest_index(sb61_mad(tcy, fso[1], fso[3]), th);
+    const sb61_i64 fi = ((sb61_i64)fy * tw + fx) * 4;
+    f0 = sb61_h2f((sb61_u32)flow[fi]);
+    f1 = sb61_h2f((sb61_u32)flow[fi + 1]);
+    lfv = sb61_h2f((sb61_u32)flow[fi + 2]);
+    if (rg[0] > 0.0f) {
+        const float s = sb61_h2f((sb61_u32)flow[fi + 3]), c1 = s * s * (0.5f + 0.125f * s * s);
+        const float rx = tcx * (float)GW - (rg[0] * (float)fx + rg[1]);
+        const float ry = tcy * (float)GH - (rg[0] * (float)fy + rg[2]);
+        f0 = f0 - (c1 * rx + s * ry) / (float)GW;
+        f1 = f1 + (s * rx - c1 * ry) / (float)GH;
+    }
+}
+
 inline float sb61_reject_pixel(sb61_alu_t alu, Sb61RejectP P, SB61_DEV const sb61_u16 *bg, SB61_DEV const sb61_u16 *ag,
                                SB61_DEV const sb61_u16 *flow, SB61_DEV const sb61_u8 *unb, SB61_DEV const float *lut, float tcx, float tcy) {
-    const int fx = sb61_nearest_index(sb61_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fy = sb61_nearest_index(sb61_mad(tcy, P.fso[1], P.fso[3]), P.th);
-    const sb61_i64 fi = ((sb61_i64)fy * P.tw + fx) * 4;
-    const float fl0 = sb61_h2f((sb61_u32)flow[fi]), fl1 = sb61_h2f((sb61_u32)flow[fi + 1]), lfv = sb61_h2f((sb61_u32)flow[fi + 2]);
+    float fl0, fl1, lfv;
+    sb61_flow_at(flow, tcx, tcy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, fl0, fl1, lfv);
     const float wu = tcx + fl0, wv = tcy + fl1;
     float unblocker = sb61_sample_u8(alu, unb, P.uw, P.uh, tcx * P.unb_scale[0], tcy * P.unb_scale[1]);
     bool prior = false;
@@ -472,11 +495,10 @@ inline void sb61_merge_contrib(sb61_alu_t alu, Sb61MergeP P, SB61_DEV const sb61
     float su = zx, sv = zy;
     if (!P.base) {
         fw = sb61_sample_u8(alu, dil, P.GW, P.GH, zx, zy);
-        const float ftx = sb61_mad(zx, P.fso[0], P.fso[2]), fty = sb61_mad(zy, P.fso[1], P.fso[3]);
-        const int fx = sb61_nearest_index(ftx, P.tw), fy = sb61_nearest_index(fty, P.th);
-        const sb61_i64 fi = ((sb61_i64)fy * P.tw + fx) * 4;
-        su = zx + sb61_h2f((sb61_u32)flow[fi]);
-        sv = zy + sb61_h2f((sb61_u32)flow[fi + 1]);
+        float f0, f1, lfv;
+        sb61_flow_at(flow, zx, zy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, f0, f1, lfv);
+        su = zx + f0;
+        sv = zy + f1;
         const bool outside = sb61_fabs(su - 0.5f) > 0.5f || sb61_fabs(sv - 0.5f) > 0.5f;
         fw *= outside ? 0.0f : 1.0f;
 #ifdef SB61_FAST
