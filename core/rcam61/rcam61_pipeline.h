@@ -37,6 +37,9 @@ namespace hhsr {
 
 constexpr int kRcam61MaxFrames = 15;
 
+// the last burst's timing report as text (the app's debug log), then cleared; also after a failed burst
+std::string rcam61_take_report();
+
 // DNG burst (the files themselves, capture order)
 Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Config& cfg, const std::string& dng_path,
                                  const ProgressFn& progress, std::string* why);

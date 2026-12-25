@@ -13,6 +13,7 @@
 #include <string>
 
 #include "gpu/mfm61_wronski.h"
+#include "prof61.h"
 
 namespace mfm61 {
 
@@ -58,6 +59,10 @@ public:
     virtual std::string info() { return std::string(); }
     virtual size_t allocated_bytes() const { return 0; }
     virtual size_t peak_bytes() const { return 0; }
+    // debug log: time per kernel (CPU device: wall; Metal: GPU time, empty when the GPU cannot sample timestamps), the
+    // total GPU time (< 0: not a GPU)
+    Prof61 kernels;
+    double gpu_seconds = -1.0;
 };
 
 }  // namespace mfm61

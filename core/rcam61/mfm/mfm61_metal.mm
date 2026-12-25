@@ -9,6 +9,9 @@
 // All dispatches go to one serial compute encoder per command buffer, so each dispatch sees the previous one's writes;
 // command buffers of the one queue run in commit order. commit() ends and commits the command buffer; wait() waits for
 // every committed one, wait_oldest() for the oldest (double-buffered merge bands).
+// Debug log: where the GPU can sample timestamps at encoder boundaries, each run of dispatches of one kernel gets its own
+// (still serial) encoder with a start and an end sample; the ticks share out the command buffer's GPU time over the
+// kernels (MfmDevice61::kernels). Elsewhere one encoder per command buffer and only the total is known.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -101,6 +104,8 @@ public:
                 if (why) *why = "6.1 MFM pipeline creation failed on " + gpu + ": " + pso_err;
                 return false;
             }
+        make_samples();
+        gpu_seconds = 0.0;
         return true;
     }
     ~MetalDevice61() override {
@@ -141,59 +146,59 @@ public:
     size_t peak_bytes() const override { return peak_; }
 
     void guide(const Sb61GuideP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 lut, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 g, SbBuf61 cov) override {
-        id<MTLComputeCommandEncoder> e = enc(k_[0], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(0, &p, sizeof p);
         bind(e, {alu, pk, lut, tcx, tcy, g, cov});
         dispatch(e, k_[0], p.GW, p.GH);
     }
     void reject(const Sb61RejectP &p, SbBuf61 alu, SbBuf61 bg, SbBuf61 ag, SbBuf61 flow, SbBuf61 unb, SbBuf61 lut, SbBuf61 tcx,
                 SbBuf61 tcy, SbBuf61 rej) override {
-        id<MTLComputeCommandEncoder> e = enc(k_[1], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(1, &p, sizeof p);
         bind(e, {alu, bg, ag, flow, unb, lut, tcx, tcy, rej});
         dispatch(e, k_[1], p.GW, p.GH);
     }
     void dilate(const Sb61DilateP &p, SbBuf61 alu, SbBuf61 rej, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 dil) override {
-        id<MTLComputeCommandEncoder> e = enc(k_[2], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(2, &p, sizeof p);
         bind(e, {alu, rej, tcx, tcy, dil});
         dispatch(e, k_[2], p.GW, p.GH);
     }
     void accum(const Sb61AccumP &p, SbBuf61 alu, SbBuf61 dil, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 accw) override {
-        id<MTLComputeCommandEncoder> e = enc(k_[3], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(3, &p, sizeof p);
         bind(e, {alu, dil, tcx, tcy, accw});
         dispatch(e, k_[3], p.GW, p.GH);
     }
     void merge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov, SbBuf61 dil, SbBuf61 flow, SbBuf61 tox, SbBuf61 toy,
                SbBuf61 acc) override {
-        id<MTLComputeCommandEncoder> e = enc(k_[4], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(4, &p, sizeof p);
         bind(e, {alu, pk, cov, dil, flow, tox, toy, acc});
         dispatch(e, k_[4], p.VW, p.rows);
     }
     void basemerge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov0, SbBuf61 accw, SbBuf61 tox, SbBuf61 toy, SbBuf61 acc,
                    SbBuf61 pl) override {
-        id<MTLComputeCommandEncoder> e = enc(k_[5], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(5, &p, sizeof p);
         bind(e, {alu, pk, cov0, accw, tox, toy, acc, pl});
         dispatch(e, k_[5], p.VW, p.rows);
     }
     void denoise(const Sb61DenoiseP &p, SbBuf61 alu, SbBuf61 in, SbBuf61 accw, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) override {
-        id<MTLComputeCommandEncoder> e = enc(k_[6], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(6, &p, sizeof p);
         bind(e, {alu, in, accw, tox, toy, out});
         dispatch(e, k_[6], p.VW, p.rows);
     }
     void wr_cov(const Sb61WrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 cov) override {
         if (!wr_ready()) return;
-        id<MTLComputeCommandEncoder> e = enc(k_[7], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(7, &p, sizeof p);
         bind(e, {dn, dn, dnl, cov});   // buffer(1) = the ALU slot, unused by the fast kernels
         dispatch(e, k_[7], p.gw, p.prows);
     }
     void wr_fusion(const Sb61WrP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 cov, SbBuf61 tox,
                    SbBuf61 toy, SbBuf61 num, SbBuf61 den) override {
         if (!wr_ready()) return;
-        id<MTLComputeCommandEncoder> e = enc(k_[8], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(8, &p, sizeof p);
         bind(e, {alu, dn, dnl, flow, mask, cov, tox, toy, num, den});
         dispatch(e, k_[8], p.ow, p.rows);
     }
     void wr_resolve(const Sb61WrP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) override {
         if (!wr_ready()) return;
-        id<MTLComputeCommandEncoder> e = enc(k_[9], &p, sizeof p);
+        id<MTLComputeCommandEncoder> e = enc(9, &p, sizeof p);
         bind(e, {num, num, den, out});   // buffer(1) = the ALU slot, unused
         dispatch(e, k_[9], p.ow, p.rows);
     }
@@ -203,21 +208,27 @@ public:
         ce_ = nil;
         [cb_ commit];
         inflight_.push_back(cb_);
+        inflight_segs_.push_back(segs_);
+        segs_.clear();
+        ce_kernel_ = -1;
         cb_ = nil;
     }
     bool wait(std::string *why) override {
         commit();
         bool ok = true;
-        for (id<MTLCommandBuffer> c : inflight_) ok = finish(c, why) && ok;
+        for (size_t i = 0; i < inflight_.size(); ++i) ok = finish(inflight_[i], inflight_segs_[i], why) && ok;
         inflight_.clear();
+        inflight_segs_.clear();
         return wr_ok(why) && ok;
     }
     bool wait_oldest(std::string *why) override {
         commit();
         if (inflight_.empty()) return wr_ok(why);
         id<MTLCommandBuffer> c = inflight_.front();
+        const std::vector<Seg> segs = inflight_segs_.front();
         inflight_.erase(inflight_.begin());
-        const bool ok = finish(c, why);
+        inflight_segs_.erase(inflight_segs_.begin());
+        const bool ok = finish(c, segs, why);
         return wr_ok(why) && ok;
     }
     bool wr_ok(std::string *why) {
@@ -225,12 +236,21 @@ public:
         if (why) *why = wr_err_;
         return false;
     }
-    bool finish(id<MTLCommandBuffer> c, std::string *why) {
+    // the dispatches of one kernel in one encoder; its timestamps are samples first, first + 1 (first < 0: none)
+    struct Seg {
+        int kernel;
+        long first, n;
+    };
+    bool finish(id<MTLCommandBuffer> c, const std::vector<Seg> &segs, std::string *why) {
         [c waitUntilCompleted];
         ++cbs_;
         const double ms = (c.GPUEndTime - c.GPUStartTime) * 1000.0;
         if (ms > max_cb_ms_) max_cb_ms_ = ms;
-        if (ms > 0.0) gpu_ms_ += ms;
+        if (ms > 0.0) {
+            gpu_ms_ += ms;
+            gpu_seconds = gpu_ms_ / 1000.0;
+            book_kernels(segs, ms / 1000.0);
+        }
         if (c.status != MTLCommandBufferStatusCompleted) {
             const std::string e = "Metal command buffer failed (status " + std::to_string((long)c.status) + "): " + ns_error_text(c.error);
             if (why) *why = e;
@@ -262,10 +282,75 @@ private:
         if (wr_err_.empty()) wr_err_ = "the Wronski merge kernels were not compiled for this Metal device";
         return false;
     }
-    id<MTLComputeCommandEncoder> enc(id<MTLComputePipelineState> k, const void *params, size_t n) {
+    void make_samples() {
+        if (![dev_ supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return;
+        for (id<MTLCounterSet> cs in dev_.counterSets) {
+            if (![cs.name isEqualToString:MTLCommonCounterSetTimestamp]) continue;
+            MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+            d.counterSet = cs;
+            d.label = @"hhsr kernels";
+            d.storageMode = MTLStorageModeShared;
+            d.sampleCount = (NSUInteger)kSamples;
+            NSError *e = nil;
+            samples_ = [dev_ newCounterSampleBufferWithDescriptor:d error:&e];
+            if (!samples_) note("no timestamp samples: " + ns_error_text(e).substr(0, 200));
+            return;
+        }
+    }
+    // the command buffer's GPU time over its kernels, by their ticks (no assumption about the tick length)
+    void book_kernels(const std::vector<Seg> &segs, double seconds) {
+        long first = -1, last = -1;
+        for (const Seg &g : segs)
+            if (g.first >= 0) {
+                if (first < 0) first = g.first;
+                last = g.first + 1;
+            }
+        if (!samples_ || first < 0) return;
+        @autoreleasepool {
+            NSData *d = [samples_ resolveCounterRange:NSMakeRange((NSUInteger)first, (NSUInteger)(last - first + 1))];
+            if (!d || d.length < (NSUInteger)(last - first + 1) * sizeof(MTLCounterResultTimestamp)) return;
+            const MTLCounterResultTimestamp *t = (const MTLCounterResultTimestamp *)d.bytes;
+            std::vector<double> ticks(segs.size(), 0.0);
+            double sum = 0.0;
+            for (size_t i = 0; i < segs.size(); ++i) {
+                if (segs[i].first < 0) continue;
+                const uint64_t a = t[segs[i].first - first].timestamp, b = t[segs[i].first - first + 1].timestamp;
+                if (a == MTLCounterErrorValue || b == MTLCounterErrorValue || b <= a) continue;
+                ticks[i] = (double)(b - a);
+                sum += ticks[i];
+            }
+            if (!(sum > 0.0)) return;
+            static const char *const names[10] = {
+                "guide + kernel covariance", "rejection", "dilate", "accumulated weights", "per-frame merge", "base-frame merge",
+                "denoise + final pass", "Wronski kernel covariance", "Wronski fusion", "Wronski resolve"};
+            for (size_t i = 0; i < segs.size(); ++i) kernels.add(names[segs[i].kernel], seconds * ticks[i] / sum, segs[i].n);
+        }
+    }
+    id<MTLComputeCommandEncoder> enc(int ki, const void *params, size_t n) {
         if (!cb_) cb_ = [queue_ commandBuffer];
-        if (!ce_) ce_ = [cb_ computeCommandEncoder];   // serial dispatch type: each dispatch sees the previous ones
-        [ce_ setComputePipelineState:k];
+        if (samples_ && ce_ && ce_kernel_ != ki) {   // another kernel: its own encoder, for its own timestamps
+            [ce_ endEncoding];
+            ce_ = nil;
+        }
+        if (!ce_) {   // serial dispatch type: each dispatch sees the previous ones
+            Seg g = {ki, -1, 0};
+            if (samples_ && next_sample_ + 2 <= kSamples) {
+                MTLComputePassDescriptor *pd = [MTLComputePassDescriptor computePassDescriptor];
+                pd.dispatchType = MTLDispatchTypeSerial;
+                pd.sampleBufferAttachments[0].sampleBuffer = samples_;
+                pd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)next_sample_;
+                pd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)next_sample_ + 1;
+                ce_ = [cb_ computeCommandEncoderWithDescriptor:pd];
+                g.first = next_sample_;
+                next_sample_ += 2;
+            } else {
+                ce_ = [cb_ computeCommandEncoder];
+            }
+            segs_.push_back(g);
+            ce_kernel_ = ki;
+        }
+        if (!segs_.empty()) ++segs_.back().n;
+        [ce_ setComputePipelineState:k_[ki]];
         [ce_ setBytes:params length:(NSUInteger)n atIndex:0];
         return ce_;
     }
@@ -292,6 +377,14 @@ private:
     id<MTLCommandBuffer> cb_ = nil;
     id<MTLComputeCommandEncoder> ce_ = nil;
     std::vector<id<MTLCommandBuffer>> inflight_;
+    // timestamps per kernel (nil samples_: not supported). 4096 samples = the largest sample buffer (32 KB); a run uses
+    // about two per kernel change, and encoders beyond them are just not timed
+    static constexpr long kSamples = 4096;
+    id<MTLCounterSampleBuffer> samples_ = nil;
+    long next_sample_ = 0;
+    std::vector<Seg> segs_;                       // of the open command buffer
+    std::vector<std::vector<Seg>> inflight_segs_; // beside inflight_
+    int ce_kernel_ = -1;
     std::string notes_;
     long dispatches_ = 0, cbs_ = 0;
     double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;

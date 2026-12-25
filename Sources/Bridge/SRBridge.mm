@@ -1,4 +1,5 @@
 #import "SRBridge.h"
+#import "HHSRDebugLog.h"
 #import <UIKit/UIKit.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -111,11 +112,21 @@ static Config BurstConfig(float scale, float cropZoom, NSDictionary<NSString *, 
     return cfg;
 }
 
+// The merge's part of the debug log (HHSRDebugLog): the engine's own report and the size of the DNG it wrote.
+static void LogMergeReport(NSString *outPath) {
+    NSString *report = [NSString stringWithUTF8String:hhsr::rcam61_take_report().c_str()];
+    if (report.length > 0) [HHSRDebugLog addSection:@"Merge engine" text:report];
+    const unsigned long long n = [NSFileManager.defaultManager attributesOfItemAtPath:outPath error:nil].fileSize;
+    if (n > 0)
+        [HHSRDebugLog addSection:@"Output" text:[NSString stringWithFormat:@"Merged DNG: %.1f MB", (double)n / 1048576.0]];
+}
+
 static ProgressFn BurstProgress(void (^progress)(NSString *, float)) {
     if (!progress) return nullptr;
     return [progress](const std::string &stage, float f) {
         @autoreleasepool {
             NSString *s = [NSString stringWithUTF8String:stage.c_str()];
+            if (s) [HHSRDebugLog stage:s];
             progress(s ?: @"", f);
         }
     };
@@ -622,6 +633,7 @@ static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_
     Image preview;
     @autoreleasepool {
         preview = process_burst_paths_to_dng(vpaths, cfg, std::string(outPath.UTF8String), cb);
+        LogMergeReport(outPath);
     }
     if (preview.w <= 0) return NO;
     if (want_rcam84) {
@@ -666,6 +678,7 @@ static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_
     @autoreleasepool {
         preview = process_burst_loader_to_dng((int)frames.count, loader, cfg,
                                               std::string(outPath.UTF8String), cb);
+        LogMergeReport(outPath);
     }
     if (preview.w <= 0) return NO;
     if (want_rcam84) {

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <system_error>
 
 #include "../dng_writer.h"
@@ -19,6 +20,23 @@
 namespace hhsr {
 
 namespace {
+
+// the debug log's engine report of the last burst (rcam61_take_report)
+std::mutex g_report_mu;
+std::string g_report;
+void report_clear() {
+    std::lock_guard<std::mutex> lk(g_report_mu);
+    g_report.clear();
+}
+void report_add(const std::string& s) {
+    std::lock_guard<std::mutex> lk(g_report_mu);
+    g_report += s;
+}
+std::string report_ms(const char* what, double seconds) {
+    char b[120];
+    std::snprintf(b, sizeof b, "%s: %.1f ms\n", what, seconds * 1000.0);
+    return b;
+}
 
 // the fast GPU kernels: Metal builds with Exact off; everything else is the exact CPU device
 bool use_fast(const Config& c) {
@@ -206,7 +224,9 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     if (cfg.robustness_save_mask && cfg.rcam61_enabled) o.mask_prefix = with_suffix(dng_path, "_robustness");
     o.progress = [&](const std::string& s, float f) { if (progress) progress("RCam 6.1 MFM: " + s, 0.05f + 0.9f * f); };
     std::string err;
+    const double t_dev = mfm61::prof_now();
     std::unique_ptr<mfm61::MfmDevice61> dev = make_device(o.fast, o.wronski_merge, &err);
+    report_add(report_ms(o.fast ? "Device setup + shader compilation" : "Device setup", mfm61::prof_now() - t_dev));
     if (!dev) return fail("Metal: " + err);
     mfm61::EngineResult r;
     const bool wr_dng = cfg.rcam61_hhsr_merge;
@@ -217,6 +237,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     }
     const Config wr_m = wd.m;   // the Save Reference Frame pass writes with the same metadata
     const bool run_ok = mfm61::run_mfm61(frames, files, o, *dev, r);
+    report_add(mfm61::engine_report(r, *dev) + "\nEngine diagnostics\n" + r.diag);
     std::string werr;
     if (wr_dng && !wr_finish(wd, run_ok, &werr)) {
         if (run_ok) return fail(werr);
@@ -271,6 +292,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
                     wr_attach(ro, wd2, ref_dng, r2);
                 }
                 ok = d2 && mfm61::run_mfm61(one, files1, ro, *d2, r2);
+                if (d2) report_add("\n--- Save Reference Frame pass ---\n" + mfm61::engine_report(r2, *d2));
                 if (d2 && !ok) e2 = r2.why.empty() ? std::string("unknown error") : r2.why;
                 if (wr_dng && d2) ok = wr_finish(wd2, ok, &e2) && ok;
             }
@@ -284,17 +306,27 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
 
 }  // namespace
 
+std::string rcam61_take_report() {
+    std::lock_guard<std::mutex> lk(g_report_mu);
+    std::string s;
+    s.swap(g_report);
+    return s;
+}
+
 Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Config& cfg, const std::string& dng_path,
                                  const ProgressFn& progress, std::string* why) {
+    report_clear();
     if (paths.empty()) { if (why) *why = "no frames"; return Image(); }
     if (!resources_ok(cfg, why)) return Image();
     // the first frames in burst order (frame 0 = the base frame); Merge off: the base frame alone
     const size_t n = std::min<size_t>(paths.size(), cfg.rcam61_enabled ? (size_t)kRcam61MaxFrames : 1);
     std::vector<mfm61::RawFrame> frames(n);
+    const double t_read = mfm61::prof_now();
     for (size_t k = 0; k < n; ++k) {
         if (progress) progress("RCam 6.1 MFM: reading frame " + std::to_string(k + 1), 0.05f * (float)k / (float)n);
         if (!mfm61::read_raw_frame(paths[k], frames[k])) { if (why) *why = "cannot read " + paths[k]; return Image(); }
     }
+    report_add(report_ms("Reading the frames", mfm61::prof_now() - t_read));
     const std::vector<std::string> used(paths.begin(), paths.begin() + (long)n);
     const ReloadFn reload = [&used](mfm61::RawFrame& f, std::string* e) {
         if (mfm61::read_raw_frame(used[0], f)) return true;
@@ -311,12 +343,14 @@ Image process_burst_rcam61_loader(int frame_count, const RawFrameLoaderFn& loade
         if (why) *why = m;
         return Image();
     };
+    report_clear();
     if (frame_count < 1 || !loader) return fail("no frames");
     if (!resources_ok(cfg_in, why)) return Image();
     const int n = std::min(frame_count, cfg_in.rcam61_enabled ? kRcam61MaxFrames : 1);
     Config work = cfg_in;
     work.burst_frame_count = frame_count;
     std::vector<mfm61::RawFrame> frames((size_t)n);
+    const double t_read = mfm61::prof_now();
     int W = 0, H = 0;
     // frame k's pixels, exposure time and ISO into f (the metadata below is the burst's, set once)
     auto load_px = [&](int k, Config& lc, bool first, mfm61::RawFrame& f) -> std::string {
@@ -340,6 +374,7 @@ Image process_burst_rcam61_loader(int frame_count, const RawFrameLoaderFn& loade
         const std::string e = load_px(k, lc, k == 0, frames[(size_t)k]);
         if (!e.empty()) return fail(e);
     }
+    report_add(report_ms("Reading the frames", mfm61::prof_now() - t_read));
     // the metadata the engine reads (the loader filled `work` with the first frame's): per-site black levels, white
     // level, AsShotNeutral, the NoiseProfile's first pair, the CFA
     if (!work.has_black_levels || !(work.white_level > 0.f)) return fail("no black / white levels");

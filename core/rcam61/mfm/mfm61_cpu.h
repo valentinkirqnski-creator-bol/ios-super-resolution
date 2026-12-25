@@ -34,6 +34,7 @@ public:
         b = SbBuf61();
     }
     void guide(const Sb61GuideP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 lut, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 g, SbBuf61 cov) override {
+        Timer61 timer(kernels, "guide + kernel covariance");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
         uint16_t *G = (uint16_t *)g.cpu, *C = (uint16_t *)cov.cpu;
@@ -51,6 +52,7 @@ public:
     }
     void reject(const Sb61RejectP &p, SbBuf61 alu, SbBuf61 bg, SbBuf61 ag, SbBuf61 flow, SbBuf61 unb, SbBuf61 lut, SbBuf61 tcx,
                 SbBuf61 tcy, SbBuf61 rej) override {
+        Timer61 timer(kernels, "rejection");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
         rows(p.GH, [&](int y) {
@@ -61,6 +63,7 @@ public:
         });
     }
     void dilate(const Sb61DilateP &p, SbBuf61 alu, SbBuf61 rej, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 dil) override {
+        Timer61 timer(kernels, "dilate");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
         rows(p.GH, [&](int y) {
@@ -70,6 +73,7 @@ public:
         });
     }
     void accum(const Sb61AccumP &p, SbBuf61 alu, SbBuf61 dil, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 accw) override {
+        Timer61 timer(kernels, "accumulated weights");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
         rows(p.GH, [&](int y) {
@@ -81,6 +85,7 @@ public:
     }
     void merge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov, SbBuf61 dil, SbBuf61 flow, SbBuf61 tox, SbBuf61 toy,
                SbBuf61 acc) override {
+        Timer61 timer(kernels, "per-frame merge");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
         uint16_t *ac = (uint16_t *)acc.cpu;
@@ -104,6 +109,7 @@ public:
     }
     void basemerge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov0, SbBuf61 accw, SbBuf61 tox, SbBuf61 toy, SbBuf61 acc,
                    SbBuf61 pl) override {
+        Timer61 timer(kernels, "base-frame merge");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
         const uint16_t *ac = (const uint16_t *)acc.cpu;
@@ -127,6 +133,7 @@ public:
         });
     }
     void denoise(const Sb61DenoiseP &p, SbBuf61 alu, SbBuf61 in, SbBuf61 accw, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) override {
+        Timer61 timer(kernels, "denoise + final pass");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
         uint16_t *O = (uint16_t *)out.cpu;
@@ -147,6 +154,7 @@ public:
         });
     }
     void wr_cov(const Sb61WrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 cov) override {
+        Timer61 timer(kernels, "Wronski kernel covariance");
         rows(p.prows, [&](int ly) {
             for (int x = 0; x < p.gw; ++x)
                 sb61_wr_cov_pixel(p, (const sb61_u16 *)dn.cpu, (const float *)dnl.cpu, x, ly, (float *)cov.cpu);
@@ -154,6 +162,7 @@ public:
     }
     void wr_fusion(const Sb61WrP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 cov, SbBuf61 tox,
                    SbBuf61 toy, SbBuf61 num, SbBuf61 den) override {
+        Timer61 timer(kernels, "Wronski fusion");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
         float *N = (float *)num.cpu, *D = (float *)den.cpu;
@@ -173,6 +182,7 @@ public:
         });
     }
     void wr_resolve(const Sb61WrP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) override {
+        Timer61 timer(kernels, "Wronski resolve");
         uint16_t *O = (uint16_t *)out.cpu;
         rows(p.rows, [&](int y) {
             for (int x = 0; x < p.ow; ++x) {

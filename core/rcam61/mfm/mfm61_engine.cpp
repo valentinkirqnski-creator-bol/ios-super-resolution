@@ -77,6 +77,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         res.t[stage] += t - tl;
         tl = t;
     };
+    Steps61 T(&res.steps);
     std::vector<SbBuf61> owned;
     auto release_all = [&]() {
         for (SbBuf61 &b : owned) dev.release(b);
@@ -88,6 +89,8 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         release_all();
         res.ok = false;
         res.why = m;
+        res.device_peak = dev.peak_bytes();
+        res.seconds = now_s() - t0;
         return false;
     };
     auto progress = [&](const std::string &s, float f) { if (opt.progress) opt.progress(s, f); };
@@ -207,6 +210,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         std::vector<uint16_t>().swap(f.px);   // the engine works on the packed view only
     }
 
+    T.step("frames: view, 10-bit packing, buffers");
     // ------------------------------------------------------------ shot setup, noise LUT, unblocker
     Shot61 s = setup_shot61(fm, v10.data(), W, H, vb, S);
     s.centred = opt.centred_lookup;   // Centred Flow Lookup: every flow_scale_offset (fso61)
@@ -222,17 +226,20 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     }
     const int TWs = s.TW * S, THs = s.TH * S, VX = s.ox * S, VY = s.oy * S, VW = W * S, VH = H * S;
     if (VX < 0 || VY < 0 || VX + VW > TWs || VY + VH > THs) return fail("tile layout does not cover the frame");
+    T.step("shot setup (signal level, SNR, gains)");
     std::vector<float> lut(80, 0.0f);
     {
         std::vector<std::thread> th;
         for (int i = 0; i < 10; ++i) th.emplace_back([&, i] { noise_lut_column61(fm, vb, i, lut.data()); });
         for (auto &t : th) t.join();
     }
+    T.step("noise table");
     int uw = 0, uh = 0;
     std::vector<uint8_t> unb = unblocker_shot61(fm[0], v10.data(), W, H, vb, uw, uh);
     std::vector<uint16_t>().swap(v10);
     if (unb.size() != (size_t)uw * uh || uw <= 0 || uh <= 0) return fail("unblocker failed");
 
+    T.step("unblocker map");
     // ------------------------------------------------------------ device buffers
     AluBlob61 alu_blob;
     if (!opt.fast) {
@@ -280,6 +287,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         b = alloc(gpx);
         if (!b) return fail("out of GPU memory (rejection)");
     }
+    T.step("device buffers + tables");
     // ------------------------------------------------------------ Wronski merge: its own per-shot setup
     // domain = the view (RGGB / BGGR); per view site s = (y & 1) * 2 + (x & 1) of frame k its DN table: the earlier
     // pipeline's loader, max(0, f32((v + 1e-4 - black) / (white - black)) x f32(wb[c] / wb[G])) with wb = the base frame's
@@ -363,6 +371,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         res.wr_beta = WP.beta;
         for (int c = 0; c < 3; ++c) res.wr_sg[c] = WP.sg[c];
     }
+    if (wr) T.step("Wronski merge tables");
     lap(EngineResult::kTSetup);
 
     // ------------------------------------------------------------ alignment (worker threads)
@@ -419,7 +428,9 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             return fail(std::string("alignment: ") + e.what());
         }
         const int hw = (int)std::max(1u, std::thread::hardware_concurrency());
+        T.step("base frame pyramid");
         const int nw = std::max(1, std::min(N - 1, opt.align_threads > 0 ? opt.align_threads : std::min(hw, 6)));
+        res.align_threads = nw;
         for (int w = 0; w < nw; ++w)
             workers.emplace_back([&] {
                 for (;;) {
@@ -428,10 +439,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                     const double ta = now_s();
                     std::string err;
                     std::vector<uint16_t> tex;
+                    Prof61 ap;
                     try {
                         std::vector<float> theta;   // Rigid Flow: each tile's rotation
                         const ra63::Flow fl = a61::align_frame(base_pyr, mk(k), AP, nullptr, gox[(size_t)k], goy[(size_t)k],
-                                                                 opt.rigid_flow ? &theta : nullptr, &gmo[(size_t)k]);
+                                                                 opt.rigid_flow ? &theta : nullptr, &gmo[(size_t)k], &ap);
+                        Steps61 at(&ap);
                         ra61::TileField t;
                         t.x0 = fl.field.x0;
                         t.y0 = fl.field.y0;
@@ -439,6 +452,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                         t.h = fl.field.h;
                         for (int c = 0; c < 3; ++c) t.p[c] = fl.field.p[c];
                         tex = ra61::flow_texture61(t, (float)GW, (float)GH, 0, opt.rigid_flow ? &theta : nullptr, L.stride);
+                        at.step("flow texture");
                         if (tex.size() * 2 != flow_bytes) err = "flow texture size";
                     } catch (const std::exception &e) {
                         err = e.what();
@@ -446,6 +460,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                     if (err.empty()) std::memcpy(b_flow[(size_t)k].cpu, tex.data(), flow_bytes);
                     std::lock_guard<std::mutex> lk(mu);
                     align_cpu += now_s() - ta;
+                    res.align_steps.add(ap);
                     align_end = std::max(align_end, now_s());
                     if (!err.empty() && align_err.empty()) align_err = "frame " + std::to_string(k + 1) + ": " + err;
                     fstate[(size_t)k] = err.empty() ? 1 : -1;
@@ -465,8 +480,10 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     dev.commit();
     for (int k = 1; k < N; ++k) {
         {
+            T.step("per-frame passes: submitting");
             std::unique_lock<std::mutex> lk(mu);
             cv.wait(lk, [&] { return fstate[(size_t)k] != 0; });
+            T.step("per-frame passes: waiting for the alignment");
             if (fstate[(size_t)k] < 0) {
                 const std::string e = align_err;
                 lk.unlock();
@@ -503,10 +520,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     join_workers();
     res.align_cpu = align_cpu;
     if (!wr) dev.guide(guide_params61(s, 0, 2), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, b_cov[0]);
+    T.step("per-frame passes: submitting");
     {
         std::string why;
         if (!dev.wait(&why)) return fail("GPU: " + why);
     }
+    T.step("per-frame passes: waiting for the device");
     {
         const double t = now_s();
         res.t[EngineResult::kTAlign] = N > 1 ? align_end - tf0 : 0.0;
@@ -562,6 +581,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         }
         for (int k = 1; k < N && k < (int)b_rej.size(); ++k) free_buf(b_rej[(size_t)k]);
         lap(EngineResult::kTWrite);
+        T.step("robustness mask image");
     }
 
     // ------------------------------------------------------------ bands: merge, base merge, denoise, final
@@ -760,7 +780,11 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     long long out_zero = 0;
     auto emit_rows = [&](const uint16_t *o, int y_from, int rows) -> bool {
         const size_t nv = (size_t)rows * OW * 3;
-        if (opt.on_rgb) opt.on_rgb(y_from, rows, o);
+        T.step("merge bands: submitting");
+        if (opt.on_rgb) {
+            opt.on_rgb(y_from, rows, o);
+            T.step("output rows: DNG encode + write");
+        }
         cam.resize(nv);
         for (size_t i = 0; i < nv; i += 3)
             for (int c = 0; c < 3; ++c) {
@@ -774,9 +798,11 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                 const float q = std::nearbyint(1024.0f + ((float)v - 1024.0f) * neu[c]);
                 cam[i + (size_t)c] = (uint16_t)std::min(16383.0f, std::max(0.0f, q));
             }
+        T.step("output rows: conversion");
         const double tw0 = now_s();
         const bool ok = opt.dng_path.empty() || dng.write_rows(cam.data(), rows);
         res.t[EngineResult::kTWrite] += now_s() - tw0;
+        if (!opt.dng_path.empty()) T.step("output rows: DNG encode + write");
         for (int py = 0; py < PH; ++py) {   // preview samples (nearest)
             const int y = std::min(OH - 1, (int)(((double)py + 0.5) * OH / PH));
             if (y < y_from || y >= y_from + rows) continue;
@@ -789,6 +815,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         }
         return ok;
     };
+    T.step("merge bands: buffers + setup");
     // stage time: the band loop's wall time minus the DNG writes (the conversion + preview samples count as merge)
     const double tb0 = now_s(), tw_before = res.t[EngineResult::kTWrite];
     if (wr) enqueue_wr_band(0);
@@ -802,7 +829,10 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             else enqueue_band(bi + 1);
         }
         std::string why;
-        if (!dev.wait_oldest(&why)) {
+        T.step("merge bands: submitting");
+        const bool band_ok = dev.wait_oldest(&why);
+        T.step("merge bands: waiting for the device");
+        if (!band_ok) {
             dng.abort();
             return fail("GPU: " + why);
         }
@@ -813,6 +843,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         }
     }
     res.t[EngineResult::kTMerge] = now_s() - tb0 - (res.t[EngineResult::kTWrite] - tw_before);
+    T.step("output rows: conversion");
     if (out_max == 0) {   // nothing came back from the device: never a black DNG
         dng.abort();
         return fail(std::string("the device (") + dev.name() + ") returned an empty image: nothing was saved");
@@ -826,6 +857,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         if (!opt.dng_path.empty() && !dng.close(res.preview.data())) return fail("cannot finish the DNG");
         res.t[EngineResult::kTWrite] += now_s() - tw0;
     }
+    T.step("preview + closing the DNG");
     res.device_peak = dev.peak_bytes();
     {
         char b[512];
@@ -858,10 +890,47 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         if (!inf.empty()) res.diag += "  " + inf + "\n";
     }
     release_all();
+    T.step("releasing buffers");
     res.seconds = now_s() - t0;
     res.ok = true;
     progress("done", 1.0f);
     return true;
+}
+
+std::string engine_report(const EngineResult &res, const MfmDevice61 &dev) {
+    std::string s;
+    char b[256];
+    auto table = [&](const Prof61 &p, double whole) {
+        for (const Prof61::Row &r : p.rows) {
+            std::snprintf(b, sizeof b, "  %-46s %9.1f ms %5.1f %%  x%ld\n", r.name.c_str(), r.s * 1000.0,
+                          whole > 0.0 ? 100.0 * r.s / whole : 0.0, r.n);
+            s += b;
+        }
+    };
+    std::snprintf(b, sizeof b, "Device: %s\nResult: %s\n", res.device.c_str(), res.ok ? "ok" : ("FAILED: " + res.why).substr(0, 200).c_str());
+    s += b;
+    std::snprintf(b, sizeof b, "Frames merged: %d of %d, input %dx%d, output %dx%d (%dx)\n", res.frames, res.frames_in, res.W, res.H,
+                  res.OW, res.OH, res.S);
+    s += b;
+    std::snprintf(b, sizeof b, "Engine time: %.1f ms\nPeak device buffers: %.0f MB\n", res.seconds * 1000.0, (double)res.device_peak / 1048576.0);
+    s += b;
+    s += "\nSteps of the engine, in order (wall time; they add up to the engine time)\n";
+    table(res.steps, res.seconds);
+    if (!res.align_steps.rows.empty()) {
+        std::snprintf(b, sizeof b, "\nAlignment (CPU, %d threads in parallel; times summed over the threads and frames)\n", res.align_threads);
+        s += b;
+        table(res.align_steps, res.align_steps.total());
+    }
+    if (dev.gpu_seconds >= 0.0) {
+        std::snprintf(b, sizeof b, "\nGPU time per shader (total GPU time %.1f ms)\n", dev.gpu_seconds * 1000.0);
+        s += b;
+        if (dev.kernels.rows.empty()) s += "  not available: this GPU does not support timestamp sampling\n";
+        table(dev.kernels, dev.gpu_seconds);
+    } else if (!dev.kernels.rows.empty()) {
+        s += "\nTime per kernel (CPU, all threads; inside the \"submitting\" steps above)\n";
+        table(dev.kernels, dev.kernels.total());
+    }
+    return s;
 }
 
 }  // namespace mfm61

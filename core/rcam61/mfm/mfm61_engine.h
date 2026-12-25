@@ -96,6 +96,10 @@ struct EngineResult {
     int PW = 0, PH = 0;
     std::vector<std::string> mask_files;
     size_t device_peak = 0;
+    // debug log: the engine thread's steps in order (they add up to about `seconds`), the aligner's steps summed over its
+    // threads, the thread count
+    Prof61 steps, align_steps;
+    int align_threads = 0;
     std::string device, diag;
 };
 
@@ -103,5 +107,7 @@ struct EngineResult {
 // released as they are packed. files: the frames' DNGs (for the output tags; may be empty).
 bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &files, const EngineOptions &opt,
                MfmDevice61 &dev, EngineResult &res);
+// the run as text for the debug log: size, steps, alignment, kernels, device memory (also after a failed run)
+std::string engine_report(const EngineResult &res, const MfmDevice61 &dev);
 
 }  // namespace mfm61

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "../prof61.h"
 #include "align63core.h"
 #include "l2align61.h"
 #include "prealign61.h"
@@ -245,8 +246,11 @@ struct Dump {                       // per processed entry (coarse -> fine)
 // measured over gray x in [stride i - gox + shift, ... + tile), the reference's own convention for a per-frame grid jitter
 // theta (Rigid Flow): non-null adds the rigid refinement of rigid61.h after the median and receives each tile's rotation
 // global (Global Pre-Alignment, prm.prealign): receives the frame's global motion
+// prof: non-null adds the time of each step (debug log)
 inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params &prm, Dump *dump = nullptr, int gox = 0,
-                              int goy = 0, std::vector<float> *theta = nullptr, GlobalRigid *global = nullptr) {
+                              int goy = 0, std::vector<float> *theta = nullptr, GlobalRigid *global = nullptr,
+                              mfm61::Prof61 *prof = nullptr) {
+    mfm61::Steps61 T(prof);
     const auto &ent = bp.ent;
     const Gray16 &g0 = bp.gray[0];
     ra63::Flow out;
@@ -262,6 +266,7 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
     if (n == 0) { out.field.reset(ox0, oy0, ow, oh); return out; }
     std::vector<Gray16> ag;
     ag.push_back(ra63::raw_to_gray(alt, alt.gain, prm.white_level, g0.x0, g0.y0, g0.w, g0.h));
+    T.step("gray image");
     GlobalRigid G;
     Gray16 unwarped;                // the frame itself when ag[0] is the pre-aligned one
     if (prm.prealign) {
@@ -272,12 +277,14 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
             ag[0] = std::move(w);
         }
         if (global) *global = G;
+        T.step("global pre-alignment");
     }
     for (size_t u = 1; u < n; ++u)
         if (ent[u].level != ent[u - 1].level) {
             const Gray16 &B = bp.gray[ent[u].level];
             ag.push_back(ra63::downsample(ag.back(), ent[u - 1].factor, B.x0, B.y0, B.w, B.h));
         }
+    T.step("pyramid");
     std::vector<ra61::U32Img> aac(ag.size());
     std::vector<bool> aac_ok(ag.size(), false);
     TileField cur, init;
@@ -306,6 +313,8 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
                         for (int c = 0; c < 3; ++c) cur.at(c, tx, ty) = init.at(c, tx, ty);
             for (int it = 0; it < E.n; ++it) lk_iterate61(bp.grad[E.level], bp.prod[i], E.box, A, E.T, cur);
         }
+        T.step(E.k == LK ? "Lucas-Kanade refinement" : E.k == L1 ? "block matching, finest level (L1)"
+                                                                   : "block matching, coarse levels (L2)");
         if (dump) { dump->idx.push_back(i); dump->init.push_back(init); dump->result.push_back(cur); }
         if (i == 0) break;
         const Ent &F = ent[i - 1];
@@ -324,6 +333,7 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
             ra63::upsample_select(cur, rate, bp.gray[F.level], ag[F.level], 0, 0, F.T, F.T, f * gxe, f * gye, f, 1.0f,
                                     F.box, init);
         }
+        T.step("upsampling between levels");
     }
     const Ent &E0 = ent[0];
     const int T0 = E0.T;
@@ -340,6 +350,7 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
     if (dump) dump->regrid = up;
     ra63::median3x3(up, ox0, oy0, ow, oh, out.field);
     if (dump) dump->median = out.field;
+    T.step("flow grid + median");
     if (G.used) {                   // tile centre c, flow d on the pre-aligned frame -> G(c + d) - c on the frame itself
         const float half = 0.5f * (float)(tile - 1);
         for (int y = 0; y < oh; ++y)
@@ -358,6 +369,7 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
         const ra63::Grad16 *g = &bp.grad[0];
         if (g->gx.empty()) { own = ra63::image_gradient(g0); g = &own; }
         rigid_refine(g0, *g, G.used ? unwarped : ag[0], S, tile, gox - shift, goy - shift, prm.rigid, out.field, *theta);
+        T.step("rigid refinement");
     }
     const float s = (alt.gain * 4096.0f) / (float)(prm.white_level + 1);
     const float k2 = E0.k == LK ? -1.0f : 1.0f / s;

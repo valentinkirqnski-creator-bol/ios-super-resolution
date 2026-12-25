@@ -1675,6 +1675,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     func captureBurst() {
         guard !isBusy else { return }
+        HHSRDebugLog.markShutter()
         flushPendingLensSwitch()
         playShutterSound()
 
@@ -1796,6 +1797,7 @@ final class CameraModel: NSObject, ObservableObject {
     /// capture ends. `stopAstro` ends it early; the frames taken so far are merged and saved.
     func captureAstro() {
         guard !isBusy else { return }
+        HHSRDebugLog.markShutter()
         flushPendingLensSwitch()
         playShutterSound()
         let total = Double(max(1, astroTotalSeconds))
@@ -1968,6 +1970,7 @@ final class CameraModel: NSObject, ObservableObject {
     /// The viewfinder shows the progress ring and "Hold still" until the last frame is in.
     func captureNight() {
         guard !isBusy else { return }
+        HHSRDebugLog.markShutter()
         flushPendingLensSwitch()
         playShutterSound()
         isBusy = true
@@ -2354,6 +2357,8 @@ final class CameraModel: NSObject, ObservableObject {
         }
         var ok = false
         if frames.count >= 2 {
+            beginDebugLog(streamIsNight ? "Night mode" : "Astrophotography", frames: frames.count, scale: scale,
+                          cropZoom: cropZoom, tuning: tuning)
             AstroCrashLog.note("merge started (\(frames.count) of \(taken) frames captured, \(planned) planned)")
             SRBridge.setRcam84JPEGRequested(wantsRcam84JPEG)
             ok = SRBridge.processRawFrames(
@@ -2683,6 +2688,7 @@ final class CameraModel: NSObject, ObservableObject {
             finish(success: false, message: "Pick at least 2 DNG files")
             return false
         }
+        HHSRDebugLog.markShutter()
         importedDNGs = Array(dngs.prefix(effectiveMaxFrameCount))
         // Honour the user's 12MP/48MP selection (the resolution control) for
         // imports too, instead of forcing 48MP and silently overwriting it.
@@ -2731,6 +2737,20 @@ final class CameraModel: NSObject, ObservableObject {
         guard tuningParams.rcam61_save_reference else { return [] }
         let refURL = URL(fileURLWithPath: outURL.deletingPathExtension().path + "_reference.dng")
         return FileManager.default.fileExists(atPath: refURL.path) ? [refURL] : []
+    }
+
+    /// Opens this run's debug log (HHSRDebugLog: a text file in Documents/HHSR Debug Logs, saved when `finish` runs).
+    private func beginDebugLog(_ mode: String, frames: Int, scale: Float, cropZoom: Float, tuning: [String: NSNumber]) {
+        var lines = [
+            "Frames: \(frames)",
+            "Output scale: \(scale)",
+            "Merge crop zoom: \(cropZoom)",
+            "Export: \(exportFormat == .jpg ? "JPG" : "DNG")",
+        ]
+        for key in tuning.keys.sorted() {
+            if let value = tuning[key] { lines.append("\(key): \(value)") }
+        }
+        HHSRDebugLog.begin(mode, details: lines.joined(separator: "\n"))
     }
 
     private func processBurst() {
@@ -2785,6 +2805,9 @@ final class CameraModel: NSObject, ObservableObject {
         }
 
         let tuningDict = makeTuningDict()
+        beginDebugLog(usingDocDNGs ? "Imported DNGs" : "Photo",
+                      frames: (!usingDocDNGs && rawFrames.count >= 2) ? rawFrames.count : paths.count,
+                      scale: algorithmScale, cropZoom: cropZoomForCapture, tuning: tuningDict)
 
         var preview: UIImage?
         let inputURLs = capturedDNGs
@@ -2925,6 +2948,7 @@ final class CameraModel: NSObject, ObservableObject {
                               burstDir: URL?) {
         let format = exportFormat
         let use84 = format == .jpg && wantsRcam84JPEG
+        HHSRDebugLog.stage("waiting for Photos access")
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 SRBridge.releaseRcam84BaseFrame()
@@ -2948,6 +2972,8 @@ final class CameraModel: NSObject, ObservableObject {
             // because both render the finished merged DNG the same way (the old
             // in-app `preview` was a flatter, non-tone-mapped pipeline render).
             var ispThumb: UIImage? = preview
+            HHSRDebugLog.stage(format == .dng ? "embedding the JPG preview in the DNG"
+                               : (use84 ? "JPG export (RCam 8.4 finishing)" : "JPG export"))
             if format == .dng {
                 // DNG-only asset: embed tone-mapped JPEG SubIFD so Photos can
                 // thumbnail (ImageIO cannot decode Deflate LinearRaw IFD0), and
@@ -2977,6 +3003,9 @@ final class CameraModel: NSObject, ObservableObject {
 
             // Each robustness image (a PNG written by the merge) becomes its own JPEG,
             // named after the source file so they are distinguishable in Photos.
+            if !robustnessMasks.isEmpty || !extraDNGs.isEmpty {
+                HHSRDebugLog.stage("robustness mask + reference frame export")
+            }
             var maskJPEGs: [URL] = []
             for rob in robustnessMasks {
                 guard FileManager.default.fileExists(atPath: rob.path),
@@ -3002,6 +3031,7 @@ final class CameraModel: NSObject, ObservableObject {
                 }
             }
             SRBridge.releaseRcam84BaseFrame()   // every JPEG of this shot is written
+            HHSRDebugLog.stage("saving to Photos")
             PHPhotoLibrary.shared().performChanges({
                 let req = PHAssetCreationRequest.forAsset()
                 let opts = PHAssetResourceCreationOptions()
@@ -3070,6 +3100,8 @@ final class CameraModel: NSObject, ObservableObject {
     private func finish(success: Bool, message: String) {
         // An astro / Night mode shot ends here (saved or failed): no crash, so its crash-log session is dropped.
         AstroCrashLog.endSession(success ? "saved" : "failed: " + message)
+        // This run's debug log is complete (nothing happens when no merge was started).
+        HHSRDebugLog.finish(success, message: message)
         // The picker opened a security scope on each imported file; release it
         // now that the pipeline is done reading them.
         for url in importedDNGs { url.stopAccessingSecurityScopedResource() }
