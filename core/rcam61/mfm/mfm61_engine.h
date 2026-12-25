@@ -45,10 +45,12 @@ struct EngineOptions {
     bool robustness_off = false;   // no rejection: every comparison frame's weight 1 (the outside-the-frame test stays)
     float green_impact = 10.0f;    // guide's green-difference impact (merge parameter 10; 10 = the reference), 0 .. 20
     // the Wronski merge replaces the per-frame merge, base merge and denoise passes (alignment and robustness stay the
-    // 6.1 passes'); k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1, D_th 0.76, D_tr 1.12 fixed. The device must
+    // 6.1 passes'); k_detail 0.17 and k_denoise 1.0 by default (wr_k_detail, wr_k_denoise), k_stretch 3, k_shrink 1, D_th 0.76, D_tr 1.12 fixed. The device must
     // provide its kernels (Metal: made with them). Its GAT noise model: the mean over R, G, B of the base frame's DNG
     // NoiseProfile planes (RawFrame::noise_prof; the last plane repeated when fewer than 3)
     bool wronski_merge = false;
+    float wr_k_detail = 0.17f;     // wronski_merge: k_detail (0.17 = the default), 0.05 .. 0.40
+    float wr_k_denoise = 1.0f;     // wronski_merge: k_denoise (1.0 = the default), 0 .. 4
     int max_frames = 15;           // the first frames of the burst (frame 0 = the base frame)
     // memory guard: comparison frames are dropped (from the end) until the per-frame device storage fits this many bytes
     size_t frame_budget_bytes = (size_t)1200 << 20;
@@ -81,6 +83,7 @@ struct EngineResult {
     // wronski_merge: its noise model, the green white-balance gain the encoding multiplies back, the largest covariance
     // window (quad rows)
     float wr_alpha = 0, wr_beta = 0, wr_sg[3] = {1, 1, 1};   // Wronski merge: noise model, DNG row gains
+    float wr_k_detail = 0, wr_k_denoise = 0;                 // Wronski merge: the k_detail / k_denoise used
     int wr_window_rows = 0;
     int layout[6] = {0, 0, 0, 0, 0, 0};   // tw, th, tile, stride, ox, oy
     // seconds per stage: 0 read / view / pack / setup (LUT, unblocker), 1 alignment (wall, overlapped with 2),

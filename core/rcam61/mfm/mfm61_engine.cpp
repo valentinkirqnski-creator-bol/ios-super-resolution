@@ -346,8 +346,10 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         WP.diag = vc[0] == 1 ? 1 : 0;
         WP.alpha = wr_alpha;
         WP.beta = wr_beta;
-        WP.k_detail = 0.17f;
-        WP.k_denoise = 1.0f;
+        WP.k_detail = std::min(0.40f, std::max(0.05f, opt.wr_k_detail));
+        WP.k_denoise = std::min(4.0f, std::max(0.0f, opt.wr_k_denoise));
+        res.wr_k_detail = WP.k_detail;
+        res.wr_k_denoise = WP.k_denoise;
         WP.D_th = 0.76f;
         WP.D_tr = 1.12f;
         WP.k_stretch = 3.0f;
@@ -835,9 +837,9 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         res.diag = b;
         if (wr) {
             std::snprintf(b, sizeof b,
-                          "  Wronski merge: k_detail 0.17 k_denoise 1 k_stretch 3 k_shrink 1 D_th 0.76 D_tr 1.12 (fixed), GAT noise "
+                          "  Wronski merge: k_detail %.3g k_denoise %.3g, k_stretch 3 k_shrink 1 D_th 0.76 D_tr 1.12 (fixed), GAT noise "
                           "alpha %.9g beta %.9g, DNG rows x (%.9g, 1, %.9g) in [0, 65535], covariance window <= %d quad rows\n",
-                          (double)res.wr_alpha, (double)res.wr_beta, (double)res.wr_sg[0], (double)res.wr_sg[2],
+                          (double)res.wr_k_detail, (double)res.wr_k_denoise, (double)res.wr_alpha, (double)res.wr_beta, (double)res.wr_sg[0], (double)res.wr_sg[2],
                           res.wr_window_rows);
             res.diag += b;
         }

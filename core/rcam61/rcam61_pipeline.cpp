@@ -80,7 +80,15 @@ void remove_old_masks(const std::string& dng_path) {
 
 std::string software_text(const Config& c, bool reference_alone) {
     std::string s = std::string("RCam 6.1 MFM, ") + (out_scale(c) == 2 ? "2x" : "1x");
-    if (c.rcam61_hhsr_merge) s += ", Wronski merge";
+    if (c.rcam61_hhsr_merge) {
+        s += ", Wronski merge";
+        if (c.rcam61_wr_k_detail != 0.17f || c.rcam61_wr_k_denoise != 1.0f) {
+            char b[96];
+            std::snprintf(b, sizeof b, " (k_detail %.2f, k_denoise %.2f)", (double)c.rcam61_wr_k_detail,
+                          (double)c.rcam61_wr_k_denoise);
+            s += b;
+        }
+    }
     if (!use_fast(c)) s += ", exact";
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
     if (c.rcam61_grid_offset && c.rcam61_grid_offset_fix3 && !reference_alone) s += ", frame 3 grid separated";
@@ -189,6 +197,8 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.robustness_off = cfg.rcam61_robustness_off;
     o.green_impact = cfg.rcam61_green_impact;
     o.wronski_merge = cfg.rcam61_hhsr_merge;
+    o.wr_k_detail = cfg.rcam61_wr_k_detail;
+    o.wr_k_denoise = cfg.rcam61_wr_k_denoise;
     o.max_frames = cfg.rcam61_enabled ? kRcam61MaxFrames : 1;   // off: the base frame alone through the engine
     o.dng_path = dng_path;
     o.dng_tags = tags;

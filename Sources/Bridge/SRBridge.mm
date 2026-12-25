@@ -91,6 +91,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_robustness_off"]) cfg.rcam61_robustness_off = tuning[@"rcam61_robustness_off"].boolValue;
     if (tuning[@"rcam61_green_impact"]) cfg.rcam61_green_impact = tuning[@"rcam61_green_impact"].floatValue;
     if (tuning[@"rcam61_hhsr_merge"]) cfg.rcam61_hhsr_merge = tuning[@"rcam61_hhsr_merge"].boolValue;
+    if (tuning[@"rcam61_wr_k_detail"]) cfg.rcam61_wr_k_detail = tuning[@"rcam61_wr_k_detail"].floatValue;
+    if (tuning[@"rcam61_wr_k_denoise"]) cfg.rcam61_wr_k_denoise = tuning[@"rcam61_wr_k_denoise"].floatValue;
     if (tuning[@"robustness_save_mask"]) cfg.robustness_save_mask = tuning[@"robustness_save_mask"].boolValue;
     // JPG Look (Settings > JPG Look). Clamped to the range the render itself honours.
     if (tuning[@"hdr_black_percentile"])

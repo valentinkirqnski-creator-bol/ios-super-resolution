@@ -99,9 +99,13 @@ struct Config {
     // robustness guide moves from full colour to green-only luma where the two greens of a Bayer quad differ.
     float rcam61_green_impact        = 10.0f;
     // "Wronski Merge" (tuning "rcam61_hhsr_merge", default off): the merge alone is switched to the Wronski kernel merge
-    // (fixed k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1); alignment and robustness stay RCam 6.1's, its base
+    // (k_detail 0.17, k_denoise 1.0 by default, fixed k_stretch 3, k_shrink 1); alignment and robustness stay RCam 6.1's, its base
     // merge and denoise passes are skipped. Off = the RCam 6.1 merge.
     bool  rcam61_hhsr_merge          = false;
+    // "k_detail" / "k_denoise" (tuning "rcam61_wr_k_detail" 0.05 .. 0.40, default 0.17; "rcam61_wr_k_denoise" 0 .. 4,
+    // default 1.0): the Wronski merge's kernel size, k = k_detail * ((1 - D) * k_edge + D * k_denoise). Wronski Merge only.
+    float rcam61_wr_k_detail         = 0.17f;
+    float rcam61_wr_k_denoise        = 1.0f;
     // Resources/rcam61/mfm61_alu.bin (the exact path's GPU-model tables; set by the bridge, not a setting)
     std::string rcam61_alu_path;
     // "Save Robustness Mask" (tuning "robustness_save_mask", default off): the engine also writes its robustness PNGs

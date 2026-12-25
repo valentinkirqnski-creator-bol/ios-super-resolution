@@ -1069,7 +1069,16 @@ struct CameraView: View {
                     Text("Default 10 (the reference value). Robustness compares frames on a guide image that blends from full colour toward green-only brightness where the two greens of each Bayer quad differ (fine detail, moiré), by min(value × green difference, 1). 0 = always full colour; higher = switches to green-only sooner, so colour moiré is rejected less.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Wronski Merge", isOn: $cam.tuningParams.rcam61_hhsr_merge)
-                    Text("Off by default. Only the merge is switched to the Wronski kernel merge (k_detail 0.17, k_denoise 1.0, k_stretch 3, k_shrink 1); RCam 6.1 alignment and robustness stay, its base merge and denoise are skipped.")
+                    Text("Off by default. Only the merge is switched to the Wronski kernel merge (k_detail and k_denoise below, k_stretch 3, k_shrink 1); RCam 6.1 alignment and robustness stay, its base merge and denoise are skipped.")
+                        .font(.footnote).foregroundColor(.secondary)
+                    lookSliderRow("k_detail", $cam.tuningParams.rcam61_wr_k_detail, 0.05...0.40, "%.2f")
+                    lookSliderRow("k_denoise", $cam.tuningParams.rcam61_wr_k_denoise, 0...4, "%.2f")
+                    Button("Reset to 0.17 / 1.0") {
+                        cam.tuningParams.rcam61_wr_k_detail = 0.17
+                        cam.tuningParams.rcam61_wr_k_denoise = 1.0
+                    }
+                    .disabled(cam.tuningParams.rcam61_wr_k_detail == 0.17 && cam.tuningParams.rcam61_wr_k_denoise == 1.0)
+                    Text("Wronski Merge only (defaults 0.17 and 1.0). The merge kernel size is k_detail × ((1 − D) × edge size + D × k_denoise), D = how flat the area is. Lower k_detail = sharper, more detail and more noise; higher = smoother. Higher k_denoise = more smoothing in flat areas only; edges are unchanged.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
