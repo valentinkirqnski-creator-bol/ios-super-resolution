@@ -143,7 +143,7 @@ targets:
         # Raise CFBundleShortVersionString for every App Store Connect upload (the approved 1.0 train is closed),
         # and CFBundleVersion (build number) for every new build of the same version.
         CFBundleShortVersionString: "1.6"
-        CFBundleVersion: "7"
+        CFBundleVersion: "8"
         # The app uses only the OS's standard TLS (via StoreKit); no custom or
         # non-exempt encryption. Declaring this skips the export-compliance
         # question on every App Store Connect submission.

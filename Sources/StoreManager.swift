@@ -30,7 +30,11 @@ final class StoreManager: ObservableObject {
     /// the paywall is offered. Never resets.
     static let freeTotalLimit = 10
 
-    @Published private(set) var isUnlocked = false
+    /// TestFlight branch: there is no photo limit. Everyone counts as unlocked, no capture is counted and the store is
+    /// not contacted. Never release a build of this branch on the App Store: it gives the purchase away.
+    static let unlimitedForEveryone = true
+
+    @Published private(set) var isUnlocked = StoreManager.unlimitedForEveryone
     @Published private(set) var product: Product?
     @Published private(set) var purchaseInFlight = false
     @Published private(set) var photosUsed = 0
@@ -41,6 +45,7 @@ final class StoreManager: ObservableObject {
 
     private init() {
         photosUsed = UserDefaults.standard.integer(forKey: usedKey)
+        if Self.unlimitedForEveryone { return }
         // Listen for transactions that arrive outside an explicit purchase()
         // (Ask to Buy approvals, purchases made on another device, refunds).
         updatesTask = Task { [weak self] in
@@ -118,7 +123,7 @@ final class StoreManager: ObservableObject {
 
     /// Re-derive entitlement from the app's current StoreKit entitlements.
     func refreshEntitlement() async {
-        var unlocked = false
+        var unlocked = Self.unlimitedForEveryone
         for await result in Transaction.currentEntitlements {
             if case .verified(let transaction) = result,
                transaction.productID == Self.unlimitedProductID,
