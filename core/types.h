@@ -1972,6 +1972,7 @@ struct Config {
     bool  rcam61_enabled             = true;    // merge the burst (false = the base frame alone)
     bool  rcam61_exact               = false;   // the fast GPU kernels
     bool  rcam61_save_reference      = false;   // set from rcam_save_reference
+    bool  rcam61_sharp_base          = true;    // reference = the sharpest of the first 4 frames (RCam 6.3's score and rule)
     bool  rcam61_grid_offset         = true;    // each frame's alignment tile grid shifted by its own offset
     bool  rcam61_grid_offset_fix3    = true;    // frames 1 and 3 on different grid rows
     bool  rcam61_centred_lookup      = true;    // flow lookups take the tile whose centre is nearest

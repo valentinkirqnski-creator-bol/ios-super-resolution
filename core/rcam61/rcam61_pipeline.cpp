@@ -11,6 +11,7 @@
 #include <system_error>
 
 #include "../dng_writer.h"
+#include "mfm/frame_select63.h"
 #include "mfm/mfm61_cpu.h"
 #include "mfm/mfm61_engine.h"
 #if defined(__APPLE__)
@@ -24,9 +25,11 @@ namespace {
 // the debug log's engine report of the last burst (rcam61_take_report)
 std::mutex g_report_mu;
 std::string g_report;
+int g_base_index = 0;   // rcam61_last_base_index
 void report_clear() {
     std::lock_guard<std::mutex> lk(g_report_mu);
     g_report.clear();
+    g_base_index = 0;
 }
 void report_add(const std::string& s) {
     std::lock_guard<std::mutex> lk(g_report_mu);
@@ -36,6 +39,57 @@ std::string report_ms(const char* what, double seconds) {
     char b[120];
     std::snprintf(b, sizeof b, "%s: %.1f ms\n", what, seconds * 1000.0);
     return b;
+}
+
+// Sharpest Reference Frame: RCam 6.3's base frame rule over the burst's first 4 frames, frame 0 being the one nearest the
+// shutter press (also in a zero-shutter-lag burst, newest first). RCam lets only frames within 205 ms of that one compete;
+// these bursts are slower than that, so the rule gets the frames' order as their time: all 4 compete and the distance
+// weight counts frames, as it does at RCam's own steady frame rate. Reads the pixels, black / white levels, CFA, noise
+// model, exposure and ISO of the frames.
+int choose_base(const std::vector<mfm61::RawFrame>& frames, const Config& cfg) {
+    const int n = (int)std::min<size_t>(frames.size(), 4);
+    if (!cfg.rcam61_sharp_base || n < 2) return 0;
+    const double t0 = mfm61::prof_now();
+    int min_iso = frames[0].iso;
+    for (const mfm61::RawFrame& f : frames) min_iso = std::min(min_iso, f.iso);
+    const fs63::Selection s = fs63::select_frames(n, [&](int k, fs63::RawFrame& o) {
+        const mfm61::RawFrame& f = frames[(size_t)k];
+        if (f.w <= 0 || f.h <= 0 || f.px.size() != (size_t)f.w * f.h) return false;
+        o.dn = f.px.data();
+        o.w = f.w;
+        o.h = f.h;
+        o.stride = (size_t)f.w;
+        const int a = f.cfa[0][0], b = f.cfa[0][1], c = f.cfa[1][0], d = f.cfa[1][1];
+        o.bayer = b == 1 && c == 1 && a == 0 && d == 2 ? 1 : b == 1 && c == 1 && a == 2 && d == 0 ? 2
+                  : a == 1 && d == 1 && b == 0 && c == 2 ? 3 : a == 1 && d == 1 && b == 2 && c == 0 ? 4 : 5;
+        o.white = f.white;
+        for (int i = 0; i < 4; ++i) {
+            o.black[i] = f.black[i];
+            o.noise_s[i] = (float)f.noise_s;
+            o.noise_o[i] = (float)f.noise_o;
+        }
+        o.exp_ms = (float)(f.exp_s * 1000.0);
+        o.analog_gain = min_iso > 0 ? (float)((double)f.iso / (double)min_iso) : 1.f;
+        o.ts_ns = (int64_t)k * 1000000;
+        return true;
+    }, true, false, 0, 4);
+    const int base = s.ok && s.base >= 0 && s.base < n ? s.base : 0;
+    std::string r = "Reference: frame " + std::to_string(base + 1) + " of the burst, the sharpest of the first " + std::to_string(n) + " (score:";
+    char b[48];
+    for (int k = 0; k < n; ++k) {
+        std::snprintf(b, sizeof b, " %.4g", (double)s.objective[(size_t)k]);
+        r += b;
+    }
+    report_add(r + ")\n" + (s.ok ? std::string() : "  not chosen: " + s.why + "\n") + report_ms("Choosing the reference", mfm61::prof_now() - t0));
+    std::lock_guard<std::mutex> lk(g_report_mu);
+    g_base_index = base;
+    return base;
+}
+
+// element b to the front, the others in their order
+template <class T>
+void base_first(std::vector<T>& v, int b) {
+    if (b > 0) std::rotate(v.begin(), v.begin() + b, v.begin() + b + 1);
 }
 
 // the fast GPU kernels: Metal builds with Exact off; everything else is the exact CPU device
@@ -111,6 +165,7 @@ std::string software_text(const Config& c, bool reference_alone) {
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
     if (c.rcam61_grid_offset && c.rcam61_grid_offset_fix3 && !reference_alone) s += ", frame 3 grid separated";
     if (c.rcam61_centred_lookup && !reference_alone) s += ", centred flow lookup";
+    if (c.rcam61_sharp_base) s += ", sharpest reference frame";
     if (c.rcam61_prealign && !reference_alone) s += ", global pre-alignment";
     if (c.rcam61_rigid_flow && !reference_alone) s += ", rigid flow";
     if (c.rcam61_robustness_off && !reference_alone) s += ", robustness off";
@@ -313,6 +368,11 @@ std::string rcam61_take_report() {
     return s;
 }
 
+int rcam61_last_base_index() {
+    std::lock_guard<std::mutex> lk(g_report_mu);
+    return g_base_index;
+}
+
 Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Config& cfg, const std::string& dng_path,
                                  const ProgressFn& progress, std::string* why) {
     report_clear();
@@ -327,7 +387,12 @@ Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Co
         if (!mfm61::read_raw_frame(paths[k], frames[k])) { if (why) *why = "cannot read " + paths[k]; return Image(); }
     }
     report_add(report_ms("Reading the frames", mfm61::prof_now() - t_read));
-    const std::vector<std::string> used(paths.begin(), paths.begin() + (long)n);
+    std::vector<std::string> used(paths.begin(), paths.begin() + (long)n);
+    {   // the base frame first; its file is also the one the tags and the reference DNG come from
+        const int b = choose_base(frames, cfg);
+        base_first(frames, b);
+        base_first(used, b);
+    }
     const ReloadFn reload = [&used](mfm61::RawFrame& f, std::string* e) {
         if (mfm61::read_raw_frame(used[0], f)) return true;
         if (e) *e = "cannot read " + used[0];
@@ -375,7 +440,29 @@ Image process_burst_rcam61_loader(int frame_count, const RawFrameLoaderFn& loade
         if (!e.empty()) return fail(e);
     }
     report_add(report_ms("Reading the frames", mfm61::prof_now() - t_read));
-    // the metadata the engine reads (the loader filled `work` with the first frame's): per-site black levels, white
+    // the base frame first. Its metadata replaces the first frame's (the loader fills `work` again from it).
+    int base = 0;
+    if (work.rcam61_sharp_base && work.has_black_levels && work.white_level > 0.f && work.noise_profile_pairs >= 1) {
+        for (mfm61::RawFrame& f : frames) {   // what the choice reads; set for good below
+            for (int i = 0; i < 4; ++i) {
+                f.cfa[i >> 1][i & 1] = std::max(0, std::min(2, (int)work.cfa.p[i >> 1][i & 1]));
+                f.black[i] = work.black_levels[f.cfa[i >> 1][i & 1]];
+            }
+            f.white = (int)std::lround(work.white_level);
+            f.noise_s = work.noise_profile_raw[0];
+            f.noise_o = work.noise_profile_raw[1];
+        }
+        base = choose_base(frames, work);
+        if (base > 0) {
+            Config bc = cfg_in;
+            bc.burst_frame_count = frame_count;
+            const Image im = loader(base, bc, true, H, W);
+            if (im.h != H || im.w != W) return fail("the reference frame could not be read again");
+            work = bc;
+            base_first(frames, base);
+        }
+    }
+    // the metadata the engine reads (the loader filled `work` with the base frame's): per-site black levels, white
     // level, AsShotNeutral, the NoiseProfile's first pair, the CFA
     if (!work.has_black_levels || !(work.white_level > 0.f)) return fail("no black / white levels");
     if (work.noise_profile_pairs < 1) return fail("needs the DNG NoiseProfile");
@@ -442,10 +529,10 @@ Image process_burst_rcam61_loader(int frame_count, const RawFrameLoaderFn& loade
         tags.push_back(mfm61::dng_tag_rational(50728, nn));
     }
     tags.push_back(mfm61::dng_tag_short(50831, {1}));   // ColorimetricReference
-    // the reference pass: frame 0's pixels again (the engine consumed them)
+    // the reference pass: the base frame's pixels again (the engine consumed them)
     const ReloadFn reload = [&](mfm61::RawFrame& f, std::string* e) {
         Config c = work;
-        const std::string m = load_px(0, c, false, f);
+        const std::string m = load_px(base, c, false, f);
         if (!m.empty()) {
             if (e) *e = m;
             return false;

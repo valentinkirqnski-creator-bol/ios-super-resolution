@@ -3708,7 +3708,7 @@ static Image process_burst_loader_to_dng_impl(int frame_count, const RawFrameLoa
 // Config::rcam61_photo: the whole burst through core/rcam61. It writes <stem>_reference.dng and the robustness PNG itself
 // (and removes those of an earlier run). No fallback: a failure fails the burst with its reason.
 static Image finish_rcam61_photo(Image preview, const std::string& why, const ProgressFn& progress, int* ref_index_out) {
-    if (ref_index_out) *ref_index_out = 0;   // the base frame is the burst's first
+    if (ref_index_out) *ref_index_out = rcam61_last_base_index();   // the burst index of the base frame
     if (preview.h <= 0 || preview.w <= 0) {
         if (progress) progress("Error: merge failed: " + (why.empty() ? std::string("unknown error") : why), 1.f);
         return Image();

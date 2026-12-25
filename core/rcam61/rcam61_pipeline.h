@@ -21,6 +21,8 @@
 // Device: Metal on Apple, the CPU elsewhere. Config::rcam61_exact: the exact path (the CPU, bit-identical to the
 // reference implementation; needs Resources/rcam61/mfm61_alu.bin = Config::rcam61_alu_path); off = the fast GPU kernels.
 // Config::rcam61_grid_offset: per-frame tile-grid offset of the aligner (off = the reference behaviour).
+// Config::rcam61_sharp_base: the sharpest of the burst's first 4 frames is the base frame (it is also the one
+// <stem>_reference.dng, the output's metadata and tags come from); off = frame 0.
 // Config::rcam61_prealign: one global shift + roll per frame before the tile aligner.
 // Config::rcam61_rigid_flow: every flow tile carries a rotation as well (off = the reference's translation).
 // Config::rcam61_centred_lookup: every flow lookup takes the tile whose centre is nearest (off = the reference lookup).
@@ -39,6 +41,8 @@ constexpr int kRcam61MaxFrames = 15;
 
 // the last burst's timing report as text (the app's debug log), then cleared; also after a failed burst
 std::string rcam61_take_report();
+// the reference of the last burst: its index in the burst as it was handed in (0 unless Config::rcam61_sharp_base)
+int rcam61_last_base_index();
 
 // DNG burst (the files themselves, capture order)
 Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Config& cfg, const std::string& dng_path,
