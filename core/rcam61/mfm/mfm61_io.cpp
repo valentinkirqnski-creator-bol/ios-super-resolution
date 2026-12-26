@@ -1,6 +1,7 @@
 // mfm61_io.cpp - see mfm61_io.h
 
 #include "mfm61_io.h"
+#include "cpu/par61.h"
 
 #include <algorithm>
 #include <cmath>
@@ -419,7 +420,9 @@ void dng_render_preview(const std::vector<DngTag> &tags, const float neutral[3],
     mul3(kXyzD50ToProPhoto, pcs, to_pp);
     inv3(kXyzD50ToProPhoto, pp_to_xyz);
     mul3(kXyzD50ToSrgb, pp_to_xyz, pp_to_srgb);
-    for (size_t i = 0; i < n_px; ++i) {
+    const size_t block = 4096;
+    par61::rows((int)((n_px + block - 1) / block), 1, [&](int ba, int bb) {
+    for (size_t i = (size_t)ba * block; i < std::min(n_px, (size_t)bb * block); ++i) {
         const float *c = cam + i * 3;
         float p[3];
         for (int r = 0; r < 3; ++r)
@@ -435,6 +438,7 @@ void dng_render_preview(const std::vector<DngTag> &tags, const float neutral[3],
             out[i * 3 + (size_t)r] = (uint8_t)std::min(255.0f, srgb_enc(l) * 255.0f + 0.5f);
         }
     }
+    });
 }
 
 float dng_baseline_exposure(const std::vector<DngTag> &tags) {

@@ -75,6 +75,38 @@ struct Raw10Map {
     float black_q(float b) const { return shift_mode ? b / (float)(1 << shift) : b * f; }
 };
 
+// RAW10: 4 pixels (10 bit) -> 5 bytes, the high 8 bits of each and one byte with the low 2 of all; n: a multiple of 4
+void pack10(const uint16_t *v, int n, uint8_t *o) {
+    for (int x = 0; x < n; x += 4, o += 5) {
+        uint64_t q;
+        std::memcpy(&q, v + x, 8);          // little-endian: pixel i in bits 16 i ..
+        uint64_t h = (q >> 2) & 0x00ff00ff00ff00ffull;
+        h = (h | (h >> 8)) & 0x0000ffff0000ffffull;
+        const uint32_t hi = (uint32_t)(h | (h >> 16));
+        const uint64_t l = q & 0x0003000300030003ull;
+        std::memcpy(o, &hi, 4);
+        o[4] = (uint8_t)(l | (l >> 14) | (l >> 28) | (l >> 42));
+    }
+}
+
+// a row of samples -> 64 bits (four chains over 8 byte words; the row number is mixed in, so rows can be added up)
+uint64_t row_hash(const uint16_t *p, size_t n, uint64_t row) {
+    const uint64_t K = 0x9e3779b97f4a7c15ull;
+    uint64_t h[4] = {row * K + 1, row * K + 2, row * K + 3, row * K + 4};
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16)
+        for (int k = 0; k < 4; ++k) {
+            uint64_t w;
+            std::memcpy(&w, p + i + 4 * k, 8);
+            h[k] = (h[k] ^ w) * K;
+            h[k] ^= h[k] >> 32;
+        }
+    for (; i < n; ++i) h[0] = ((h[0] ^ p[i]) * K) ^ (h[0] >> 29);
+    uint64_t r = 0;
+    for (int k = 0; k < 4; ++k) r = ((r ^ h[k]) * K) ^ (r >> 31);
+    return r;
+}
+
 uint8_t u8r(float v) { return (uint8_t)std::min(255.0f, std::max(0.0f, std::nearbyint(v))); }
 
 }  // namespace
@@ -110,6 +142,11 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     auto progress = [&](const std::string &s, float f) { if (opt.progress) opt.progress(s, f); };
     auto alloc = [&](size_t bytes) -> SbBuf61 {
         SbBuf61 b = dev.alloc(bytes);
+        if (b) owned.push_back(b);
+        return b;
+    };
+    auto alloc_uncleared = [&](size_t bytes) -> SbBuf61 {   // for buffers written completely before they are read
+        SbBuf61 b = dev.alloc_uncleared(bytes);
         if (b) owned.push_back(b);
         return b;
     };
@@ -197,34 +234,32 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     }
     const size_t frame_bytes = (size_t)WB * H;
     std::vector<SbBuf61> b_pk((size_t)N);
-    std::vector<SbBuf61> b_dn(wr ? (size_t)N : 0);   // Wronski merge: the frames' u16 views (sensor values)
+    // Wronski merge: the frames' u16 views (sensor values), one after another in one buffer
+    auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+    const size_t dn_step = align256((size_t)W * H * 2);
+    SbBuf61 b_dn_all;
+    std::vector<SbBuf61> b_dn(wr ? (size_t)N : 0);
+    if (wr) {
+        b_dn_all = alloc_uncleared(dn_step * (size_t)N);
+        if (!b_dn_all) return fail("out of GPU memory (Wronski merge: frames)");
+        for (int k = 0; k < N; ++k) b_dn[(size_t)k] = b_dn_all.view(dn_step * (size_t)k, (size_t)W * H * 2);
+    }
     std::vector<uint16_t> v10((size_t)W * H);   // the base frame's 10-bit view (shot setup, unblocker)
     for (int k = 0; k < N; ++k) {
-        b_pk[(size_t)k] = alloc(frame_bytes);
+        b_pk[(size_t)k] = alloc_uncleared(frame_bytes);
         if (!b_pk[(size_t)k]) return fail("out of GPU memory (frame " + std::to_string(k + 1) + ")");
         RawFrame &f = frames[(size_t)k];
-        if (wr) {
-            b_dn[(size_t)k] = alloc((size_t)W * H * 2);
-            if (!b_dn[(size_t)k]) return fail("out of GPU memory (Wronski merge: frame " + std::to_string(k + 1) + ")");
-            uint16_t *d = (uint16_t *)b_dn[(size_t)k].cpu;
-            par61::rows(H, 64, [&](int ya, int yb) {
-                for (int y = ya; y < yb; ++y) std::memcpy(d + (size_t)y * W, &f.px[(size_t)(y + cy0) * SW + cx0], (size_t)W * 2);
-            });
-        }
+        uint16_t *dn = nullptr;
+        if (wr) dn = (uint16_t *)b_dn[(size_t)k].cpu;
         uint8_t *pk = (uint8_t *)b_pk[(size_t)k].cpu;
         par61::rows(H, 32, [&](int ya, int yb) {
             std::vector<uint16_t> line((size_t)W);
             for (int y = ya; y < yb; ++y) {
                 const uint16_t *src = &f.px[(size_t)(y + cy0) * SW + cx0];
                 uint16_t *v = k == 0 ? &v10[(size_t)y * W] : line.data();
+                if (dn) std::memcpy(dn + (size_t)y * W, src, (size_t)W * 2);
                 m10.row(src, v, W);
-                uint8_t *row = pk + (size_t)y * WB;   // W is a multiple of 4: 4 pixels, 5 bytes
-                for (int x = 0; x < W / 4; ++x) {
-                    const uint16_t *q = v + 4 * x;
-                    uint8_t *o = row + 5 * x;
-                    for (int i = 0; i < 4; ++i) o[i] = (uint8_t)(q[i] >> 2);
-                    o[4] = (uint8_t)((q[0] & 3u) | ((q[1] & 3u) << 2) | ((q[2] & 3u) << 4) | ((q[3] & 3u) << 6));
-                }
+                pack10(v, W, pk + (size_t)y * WB);
             }
         });
         std::vector<uint16_t>().swap(f.px);   // the engine works on the packed view only
@@ -293,15 +328,18 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     const bool keep_rej = !opt.mask_prefix.empty() || (bool)opt.on_mask;
     std::vector<SbBuf61> b_cov((size_t)N), b_dil((size_t)N), b_flow((size_t)N), b_rej(keep_rej ? (size_t)N : 2);
     const size_t flow_bytes = (size_t)L.tw * L.th * 8;
+    const size_t dil_step = align256(gpx), flow_step = align256(flow_bytes);
+    // one buffer each, frame k at k steps (the base frame's part, 0, is never read)
+    const SbBuf61 b_dil_all = alloc(dil_step * (size_t)N), b_flow_all = alloc(flow_step * (size_t)N);
+    if (!b_dil_all || !b_flow_all) return fail("out of GPU memory (masks / flow)");
     for (int k = 0; k < N; ++k) {
         if (!wr) {   // the 6.1 kernel covariance is read by the 6.1 merges only
             b_cov[(size_t)k] = alloc(gpx * 6);
             if (!b_cov[(size_t)k]) return fail("out of GPU memory (covariance)");
         }
         if (k == 0) continue;
-        b_dil[(size_t)k] = alloc(gpx);
-        b_flow[(size_t)k] = alloc(flow_bytes);
-        if (!b_dil[(size_t)k] || !b_flow[(size_t)k]) return fail("out of GPU memory (masks / flow)");
+        b_dil[(size_t)k] = b_dil_all.view(dil_step * (size_t)k, gpx);
+        b_flow[(size_t)k] = b_flow_all.view(flow_step * (size_t)k, flow_bytes);
     }
     for (SbBuf61 &b : b_rej) {
         b = alloc(gpx);
@@ -314,7 +352,9 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     // cam_mul (x the 6.1 exposure gain X_base / X_k when not 1); the rows stored un-white-balanced (x wb[G] / wb[c])
     Sb61WrP WP;
     std::memset(&WP, 0, sizeof WP);
+    SbBuf61 b_dnl_all;
     std::vector<SbBuf61> b_dnl(wr ? (size_t)N : 0);
+    std::vector<int> dnl_at(wr ? (size_t)N : 0, 0);   // frames with equal tables (black levels, gain) share one
     if (wr) {
         // GAT noise model: per channel R, G, B the NoiseProfile plane (the last one when fewer), f32, summed in f32 / 3
         if (f0.noise_pairs < 1) return fail("Wronski merge: no noise model (NoiseProfile)");
@@ -341,6 +381,9 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         float site_wb[4];
         for (int q = 0; q < 4; ++q) site_wb[q] = wbx[vc[q]] / wbg;
         const float whitef = (float)f0.white;
+        struct Key { float bl[4], gain; };
+        std::vector<Key> made;
+        const size_t dnl_bytes = (size_t)4 * 65536 * 4;
         for (int k = 0; k < N; ++k) {
             float bl[4];
             for (int q = 0; q < 4; ++q) bl[q] = frames[(size_t)k].black[(((q >> 1) + cy0) & 1) * 2 + (((q & 1) + cx0) & 1)];
@@ -348,9 +391,21 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                 if (!(whitef - bl[q] > 0.0f)) return fail("Wronski merge: the white level must exceed the black levels");
             const float gain = x_exposure61(fm[0], min_iso_w) / x_exposure61(fm[(size_t)k], min_iso_w);
             if (!(gain > 0.0f) || !std::isfinite(gain)) return fail("Wronski merge: frame " + std::to_string(k + 1) + " has no usable exposure");
-            b_dnl[(size_t)k] = alloc((size_t)4 * 65536 * 4);
-            if (!b_dnl[(size_t)k]) return fail("out of GPU memory (Wronski merge: DN tables)");
-            float *t = (float *)b_dnl[(size_t)k].cpu;
+            Key key;
+            std::memcpy(key.bl, bl, sizeof bl);
+            key.gain = gain;
+            size_t at = 0;
+            while (at < made.size() && std::memcmp(&made[at], &key, sizeof key) != 0) ++at;
+            dnl_at[(size_t)k] = (int)at;
+            if (at < made.size()) continue;
+            made.push_back(key);
+        }
+        b_dnl_all = alloc_uncleared(dnl_bytes * made.size());
+        if (!b_dnl_all) return fail("out of GPU memory (Wronski merge: DN tables)");
+        for (int k = 0; k < N; ++k) b_dnl[(size_t)k] = b_dnl_all.view(dnl_bytes * (size_t)dnl_at[(size_t)k], dnl_bytes);
+        for (size_t n = 0; n < made.size(); ++n) {
+            const float *bl = made[n].bl, gain = made[n].gain;
+            float *t = (float *)b_dnl_all.cpu + n * 4 * 65536;
             par61::rows(4, 1, [&](int qa, int qb) {
             for (int q = qa; q < qb; ++q) {
                 const float denom = whitef - bl[q];
@@ -558,13 +613,21 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     free_buf(b_g0);
     free_buf(b_ga[0]);
     free_buf(b_ga[1]);
+    if (wr)   // the Wronski merge reads the u16 views; the packed frames have served the alignment and the guides
+        for (SbBuf61 &b : b_pk) free_buf(b);
 
     // ------------------------------------------------------------ masks
+    struct Side {   // the PNG's thread; joined on every way out
+        std::thread t;
+        bool ok = false;
+        ~Side() { join(); }
+        void join() { if (t.joinable()) t.join(); }
+    } png;
+    std::string png_file;
     if (keep_rej) {
         auto emit = [&](const char *kind, int k, const uint8_t *px) {
             if (opt.on_mask) opt.on_mask(kind, k, px, GW, GH);
         };
-        std::vector<uint8_t> m(gpx);
         for (int k = 1; k < N; ++k) {
             const uint8_t *r = (const uint8_t *)b_rej[(size_t)k].cpu, *d = (const uint8_t *)b_dil[(size_t)k].cpu;
             emit("rej", k, r);
@@ -573,8 +636,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         const uint8_t *a = (const uint8_t *)b_accw.cpu;
         emit("accw", 0, a);
         if (!opt.mask_prefix.empty() && N > 1) {
+            png_file = opt.mask_prefix + "_fraction_of_frames_merged.png";
+            png.t = std::thread([&png, m = std::vector<uint8_t>(a, a + gpx), gpx, N, orient0, GW, GH, f = png_file]() mutable {
+            par61::raise_thread();
+            try {
             for (size_t i = 0; i < gpx; ++i) {   // (masks are saved on request only)
-                const float frac = (((float)a[i] / 255.0f) * 25.0f) / (float)(N - 1);
+                const float frac = (((float)m[i] / 255.0f) * 25.0f) / (float)(N - 1);
                 m[i] = u8r(std::min(1.0f, std::max(0.0f, frac)) * 255.0f);
             }
             // the PNG carries no orientation tag: store it upright, as the photo is shown (TIFF Orientation 1 .. 8;
@@ -599,12 +666,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                         }
                         up[(size_t)y * DW + x] = m[(size_t)sy * GW + sx];
                     }
-            const std::string f = opt.mask_prefix + "_fraction_of_frames_merged.png";
-            if (write_png_gray8(f, o == 1 ? m.data() : up.data(), DW, DH)) res.mask_files.push_back(f);
+            png.ok = write_png_gray8(f, o == 1 ? m.data() : up.data(), DW, DH);
+            } catch (...) {}
+            });
         }
         for (int k = 1; k < N && k < (int)b_rej.size(); ++k) free_buf(b_rej[(size_t)k]);
         lap(EngineResult::kTWrite);
-        T.step("robustness mask image");
     }
 
     // ------------------------------------------------------------ bands: merge, base merge, denoise, final
@@ -614,7 +681,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     SbBuf61 b_acc[2], b_pa[2], b_pb[2], b_out[2];
     for (int i = 0; i < 2; ++i) {
         if (wr) {   // the Wronski merge's band buffers are below
-            b_out[i] = alloc((size_t)VW * BR * 6);
+            b_out[i] = alloc_uncleared((size_t)VW * BR * 6);
             if (!b_out[i]) return fail("out of GPU memory (merge bands)");
             continue;
         }
@@ -678,9 +745,8 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         dev.commit();
     };
     // ---- Wronski merge bands: per frame (comparison frames 1 .. N - 1, then the base frame) the kernel covariance of the
-    // quad rows the band's fusion reads (window from the frame's 6.1 vertical flow), then its fusion into num / den; last
-    // num / den -> the final encoding
-    SbBuf61 b_num[2], b_den[2], b_kcov[2];
+    // quad rows the band's merge reads (window from the frame's 6.1 vertical flow); then all frames merged in one pass
+    SbBuf61 b_kcov[2];
     std::vector<std::vector<float>> vlo((size_t)N), vhi((size_t)N);   // per flow-texture row: min / max vertical flow
     auto wr_window = [&](int k, int y0, int y1, int &wa, int &wb) {
         double lo = 0.0, hi = 0.0;
@@ -740,50 +806,56 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             }
         }
         int max_rows = 1;
+        size_t max_cov = 0;   // bytes of a band's windows together
         for (int bi = 0; bi < nbands; ++bi) {
             int y0, rows, e0, e1;
             band_rows_of(bi, y0, rows, e0, e1);
+            size_t sum = 0;
             for (int k = 0; k < N; ++k) {
                 int wa, wb;
                 wr_window(k, y0, y0 + rows, wa, wb);
                 max_rows = std::max(max_rows, wb - wa + 1);
+                sum += align256((size_t)GW * (wb - wa + 1) * 12);
             }
+            max_cov = std::max(max_cov, sum);
         }
         res.wr_window_rows = max_rows;
         for (int i = 0; i < 2; ++i) {
-            b_num[i] = alloc((size_t)VW * BR * 12);
-            b_den[i] = alloc((size_t)VW * BR * 12);
-            b_kcov[i] = alloc((size_t)GW * max_rows * 16);
-            if (!b_num[i] || !b_den[i] || !b_kcov[i]) return fail("out of GPU memory (Wronski merge bands)");
+            b_kcov[i] = alloc_uncleared(max_cov);
+            if (!b_kcov[i]) return fail("out of GPU memory (Wronski merge bands)");
         }
     }
     auto enqueue_wr_band = [&](int bi) {
         int y0, rows, e0, e1;
         band_rows_of(bi, y0, rows, e0, e1);
         const int set = bi & 1;
-        par61::zero(b_num[set].cpu, (size_t)VW * rows * 12);   // set bi & 1 was last used by band bi - 2: finished
-        par61::zero(b_den[set].cpu, (size_t)VW * rows * 12);
-        Sb61WrP P = WP;
+        Sb61WrP P = WP;       // set bi & 1 was last used by band bi - 2: finished
         P.y0 = y0;
         P.rows = rows;
-        for (int j = 1; j <= N; ++j) {
-            const int k = j < N ? j : 0;
+        std::vector<Sb61WrF> fr((size_t)N);
+        size_t cov_at = 0;
+        for (int j = 1; j <= N; ++j) {   // the comparison frames in order, then the base frame (no flow, no weight: its
+            const int k = j < N ? j : 0;   // kernel is its own covariance alone, no accumulated weights, no boost)
             int wa, wb;
             wr_window(k, y0, y0 + rows, wa, wb);
-            P.is_ref = k == 0 ? 1 : 0;
+            Sb61WrF &f = fr[(size_t)j - 1];
+            std::memset(&f, 0, sizeof f);
             for (int i = 0; i < 4; ++i) {
-                P.fso[i] = k > 0 ? MP[(size_t)k].fso[i] : 0.0f;
-                P.rg[i] = k > 0 ? MP[(size_t)k].rg[i] : 0.0f;
+                f.fso[i] = k > 0 ? MP[(size_t)k].fso[i] : 0.0f;
+                f.rg[i] = k > 0 ? MP[(size_t)k].rg[i] : 0.0f;
             }
-            P.py0 = wa;
-            P.prows = wb - wa + 1;
-            dev.wr_cov(P, b_dn[(size_t)k], b_dnl[(size_t)k], b_kcov[set]);
-            // the base frame reads no flow and no weight (its kernel is its own covariance alone: no accumulated weights,
-            // no boost): b_lut only fills the two slots
-            dev.wr_fusion(P, b_alu, b_dn[(size_t)k], b_dnl[(size_t)k], k > 0 ? b_flow[(size_t)k] : b_lut,
-                          k > 0 ? b_dil[(size_t)k] : b_lut, b_kcov[set], b_tox, b_toy, b_num[set], b_den[set]);
+            P.py0 = f.py0 = wa;
+            P.prows = f.prows = wb - wa + 1;
+            f.dn_o = (int)(dn_step / 2 * (size_t)k);
+            f.dnl_o = dnl_at[(size_t)k] * 4 * 65536;
+            f.flow_o = (int)(flow_step / 2 * (size_t)k);
+            f.mask_o = (int)(dil_step * (size_t)k);
+            f.cov_o = (int)(cov_at / 4);
+            const size_t cov_bytes = (size_t)GW * f.prows * 12;
+            dev.wr_cov(P, b_dn[(size_t)k], b_dnl[(size_t)k], b_kcov[set].view(cov_at, cov_bytes));
+            cov_at += align256(cov_bytes);
         }
-        dev.wr_resolve(P, b_num[set], b_den[set], b_out[set]);
+        dev.wr_merge(P, fr.data(), N, b_alu, b_dn_all, b_dnl_all, b_flow_all, b_dil_all, b_kcov[set], b_tox, b_toy, b_out[set]);
         dev.commit();
     };
     // DNG (camera RGB = black + (v - black) x AsShotNeutral: the merged values are white-balanced) + preview samples.
@@ -801,6 +873,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     std::vector<uint16_t> cam;
     unsigned out_max = 0;
     long long out_zero = 0;
+    uint64_t out_hash = 0;   // of all merged samples (diagnostics): equal fingerprints = the same image, bit for bit
     auto emit_rows = [&](const uint16_t *o, int y_from, int rows) -> bool {
         const size_t nv = (size_t)rows * OW * 3;
         T.step("merge bands: submitting");
@@ -815,11 +888,13 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             const size_t a = (size_t)ya * OW * 3, b = (size_t)yb * OW * 3;
             uint16_t mx = 0;
             long long zero = 0;
+            uint64_t hash = 0;
             for (int y = ya; y < yb; ++y) {
                 const uint16_t *v = o + (size_t)y * OW * 3;
                 uint32_t z = 0;
                 for (int i = 0; i < OW * 3; ++i) { mx = std::max(mx, v[i]); z += v[i] == 0; }
                 zero += z;
+                hash += row_hash(v, (size_t)OW * 3, (uint64_t)(y_from + y));
             }
             if (!wr)
                 for (size_t i = a; i < b; i += 3)
@@ -830,6 +905,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             std::lock_guard<std::mutex> lk(om);
             out_max = std::max<unsigned>(out_max, mx);
             out_zero += zero;
+            out_hash += hash;
         });
         T.step("output rows: conversion");
         const double tw0 = now_s();
@@ -885,7 +961,6 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             dng.abort();
             return fail("GPU: " + why);
         }
-        if (wr && opt.on_wr) opt.on_wr(y0, rows, (const float *)b_num[bi & 1].cpu, (const float *)b_den[bi & 1].cpu);
         const uint16_t *merged = (const uint16_t *)b_out[bi & 1].cpu;
         if (!(clean ? clean->push(merged, rows) : emit_rows(merged, y0, rows))) {
             dng.abort();
@@ -894,6 +969,11 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     }
     res.t[EngineResult::kTMerge] = now_s() - tb0 - (res.t[EngineResult::kTWrite] - tw_before);
     T.step("output rows: conversion");
+    if (png.t.joinable()) {
+        png.join();
+        if (png.ok) res.mask_files.push_back(png_file);
+        T.step("robustness mask image");
+    }
     if (out_max == 0) {   // nothing came back from the device: never a black DNG
         dng.abort();
         return fail(std::string("the device (") + dev.name() + ") returned an empty image: nothing was saved");
@@ -917,6 +997,8 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                       N, res.frames_in, W, H, cx0, cy0, SW, SH, vb, S, OW, OH, (double)s.msl, (double)s.snr, L.tw, L.th, L.tile,
                       L.stride, L.ox, L.oy, dev.name(), dev.peak_bytes() / 1048576.0, out_max, out_zero);
         res.diag = b;
+        std::snprintf(b, sizeof b, "  fingerprint of the merged pixels: %016llx\n", (unsigned long long)out_hash);
+        res.diag += b;
         if (wr) {
             std::snprintf(b, sizeof b,
                           "  Wronski merge: k_detail %.3g k_denoise %.3g, k_stretch 3 k_shrink 1 D_th 0.76 D_tr 1.12 (fixed), GAT noise "

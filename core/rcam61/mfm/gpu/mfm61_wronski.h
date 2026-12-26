@@ -33,9 +33,11 @@
 // Buffers:
 //   dn     ushort  W x H            the frame's view (sensor values)
 //   dnl    float   4 x 65536        per view site (y & 1) * 2 + (x & 1) and sensor value: the domain value above
-//   cov    float   gw x prows x 4   kernel covariance (xx, xy, yy, 0) of quad rows [py0, py0 + prows)
+//   cov    float   gw x prows x 3   kernel covariance (xx, xy, yy) of quad rows [py0, py0 + prows)
 //   flow   ushort  tw x th x 4      the frame's 6.1 flow texture (fp16); mask uchar GW x GH: its 6.1 dilated weight
-//   num, den float 3 per pixel of a band (viewport columns x band rows); out ushort 3 per pixel (the final encoding)
+//   out    ushort 3 per pixel of a band (viewport columns x band rows): the final encoding
+// All frames are merged by one kernel, pixel by pixel: the per-channel sums never leave the registers. The frames' arrays
+// lie in one buffer each (Sb61WrF: where a frame's part starts).
 #pragma once
 #include "mfm61_passes.h"
 
@@ -47,7 +49,7 @@ struct Sb61WrP {
     int GW, GH, tw, th;         // the 6.1 guide grid and flow texture
     int ry, rx, by, bx;         // view CFA: R at (ry, rx), B at (by, bx)
     int blue_top, diag;         // 16-gradient tensor: B on the top row (BGGR / GBRG), green at (0, 0) (GRBG / GBRG)
-    int cfa[4];                 // channel (0 R, 1 G, 2 B) of view site (y & 1) * 2 + (x & 1)
+    int cfa[4];                 // channel (0 R, 1 G, 2 B) of view site (y & 1) * 2 + (x & 1); host side (shaders: sb61_wr_channel)
     float fso[4];               // the frame's 6.1 flow_scale_offset
     float rg[4];                // Rigid Flow (sb61_flow_at)
     float alpha, beta;          // GAT noise model: the mean of the DNG NoiseProfile's (S, O) over R, G, B
@@ -55,6 +57,13 @@ struct Sb61WrP {
     float scale;                // S
     float sg[3];                // encoding: per channel x this (wb[G] / wb[c]: the stored rows un-white-balanced)
     int pad0, pad1, pad2;
+};
+// one frame of the band's merge: its values of the fields above, and where its arrays start (elements)
+struct Sb61WrF {
+    float fso[4], rg[4];
+    int py0, prows;
+    int dn_o, dnl_o, flow_o, mask_o, cov_o;
+    int pad0;
 };
 
 // ------------------------------------------------------------------ maths
@@ -82,7 +91,12 @@ inline int sb61_wr_lround(float x) {
 
 // the frame's domain value at view raw pixel (x, y)
 inline float sb61_wr_raw(SB61_DEV const sb61_u16 *dn, SB61_DEV const float *dnl, int W, int x, int y) {
-    return dnl[(((y & 1) << 1) | (x & 1)) * 65536 + (int)dn[(sb61_i64)y * W + x]];
+    return dnl[(((y & 1) << 1) | (x & 1)) * 65536 + (int)dn[y * W + x]];   // (a frame has far fewer than 2^31 samples)
+}
+// channel (0 R, 1 G, 2 B) of view site (y & 1) * 2 + (x & 1). By comparison, not from P.cfa: an array indexed by a variable
+// keeps the whole parameter struct in the GPU's stack memory (measured on a Radeon: the merge 30 times slower)
+inline int sb61_wr_channel(Sb61WrP P, int site) {
+    return site == ((P.ry << 1) | P.rx) ? 0 : (site == ((P.by << 1) | P.bx) ? 2 : 1);
 }
 // generalised Anscombe transform (kernels.cpp apply_gat)
 inline float sb61_wr_gat(float v, float alpha, float beta) {
@@ -196,11 +210,10 @@ inline void sb61_wr_cov_pixel(Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV c
         k2 = P.k_detail * ((1.0f - D) * kk2 + D * P.k_denoise);
     }
     const float k1s = k1 * k1, k2s = k2 * k2;
-    const sb61_i64 o = ((sb61_i64)ly * gw + ox) * 4;
+    const int o = (ly * gw + ox) * 3;
     out[o] = k1s * e1x * e1x + k2s * e2x * e2x;
     out[o + 1] = k1s * e1x * e1y + k2s * e2x * e2y;
     out[o + 2] = k1s * e1y * e1y + k2s * e2y * e2y;
-    out[o + 3] = 0.0f;
 }
 
 // ------------------------------------------------------------------ covariance -> precision at a quad position
@@ -222,10 +235,10 @@ inline void sb61_wr_precision(Sb61WrP P, SB61_DEV const float *cov, float kmap_i
     const int cy = P.gh - 1 < fy + 1 ? P.gh - 1 : fy + 1;
     // window rows (the engine sizes the window to cover every row a band reads)
     const int wy0 = sb61_clampi(fy - P.py0, 0, P.prows - 1), wy1 = sb61_clampi(cy - P.py0, 0, P.prows - 1);
-    SB61_DEV const float *tl = cov + ((sb61_i64)wy0 * P.gw + fx) * 4;
-    SB61_DEV const float *tr = cov + ((sb61_i64)wy0 * P.gw + cx) * 4;
-    SB61_DEV const float *bl = cov + ((sb61_i64)wy1 * P.gw + fx) * 4;
-    SB61_DEV const float *br = cov + ((sb61_i64)wy1 * P.gw + cx) * 4;
+    SB61_DEV const float *tl = cov + (wy0 * P.gw + fx) * 3;
+    SB61_DEV const float *tr = cov + (wy0 * P.gw + cx) * 3;
+    SB61_DEV const float *bl = cov + (wy1 * P.gw + fx) * 3;
+    SB61_DEV const float *br = cov + (wy1 * P.gw + cx) * 3;
     float v[3];
     for (int q = 0; q < 3; ++q) {
         const float top = tl[q] + frac_x * (tr[q] - tl[q]);
@@ -270,6 +283,61 @@ inline void sb61_wr_precision(Sb61WrP P, SB61_DEV const float *cov, float kmap_i
     *ixx = a; *ixy = b; *iyy = c;
 }
 
+// ------------------------------------------------------------------ the 3 x 3 samples around (cj, ci), all inside the frame
+// The border loop below for a window inside the frame, without its per-sample branches and channel-indexed arrays (slow on
+// a GPU). In a Bayer layout the nine samples fall into four classes, each of one channel:
+//     D V D        C: the centre, D: the diagonals, H / V: left and right / above and below
+//     H C H        green centre: G = C + D, the other two channels are H and V
+//     D V D        red / blue centre: G = H + V, its own channel C, the opposite one D
+// Every channel adds its samples in the loop's order (row by row).
+inline float sb61_wr_weight(float ixx, float ixy, float iyy, float dist_x, float dist_y) {
+    float z = ixx * dist_x * dist_x + 2.0f * ixy * dist_x * dist_y + iyy * dist_y * dist_y;
+    z = sb61_max(0.0f, z);
+    return sb61_wr_exp(-0.5f * z);
+}
+inline void sb61_wr_window(Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV const float *dnl, float px, float py, int cj, int ci,
+                           float ixx, float ixy, float iyy, float r, SB61_THREAD float *nd) {
+    const float x0 = (float)(cj - 1) - px, x1 = (float)cj - px, x2 = (float)(cj + 1) - px;
+    const float y0 = (float)(ci - 1) - py, y1 = (float)ci - py, y2 = (float)(ci + 1) - py;
+    const int sx = cj & 1, sy = (ci & 1) << 1;                 // the centre's view site: sy | sx
+    const int tc = (sy | sx) * 65536, th = (sy | (sx ^ 1)) * 65536, tv = ((sy ^ 2) | sx) * 65536, td = ((sy ^ 2) | (sx ^ 1)) * 65536;
+    const int o0 = (ci - 1) * P.W + cj, o1 = o0 + P.W, o2 = o1 + P.W;
+    float w0 = sb61_wr_weight(ixx, ixy, iyy, x0, y0), w1 = sb61_wr_weight(ixx, ixy, iyy, x1, y0), w2 = sb61_wr_weight(ixx, ixy, iyy, x2, y0);
+    float w3 = sb61_wr_weight(ixx, ixy, iyy, x0, y1), w4 = sb61_wr_weight(ixx, ixy, iyy, x1, y1), w5 = sb61_wr_weight(ixx, ixy, iyy, x2, y1);
+    float w6 = sb61_wr_weight(ixx, ixy, iyy, x0, y2), w7 = sb61_wr_weight(ixx, ixy, iyy, x1, y2), w8 = sb61_wr_weight(ixx, ixy, iyy, x2, y2);
+    if (P.is_ref == 0) {
+        w0 = w0 * r; w1 = w1 * r; w2 = w2 * r;
+        w3 = w3 * r; w4 = w4 * r; w5 = w5 * r;
+        w6 = w6 * r; w7 = w7 * r; w8 = w8 * r;
+    }
+    const float c0 = dnl[td + (int)dn[o0 - 1]], c1 = dnl[tv + (int)dn[o0]], c2 = dnl[td + (int)dn[o0 + 1]];
+    const float c3 = dnl[th + (int)dn[o1 - 1]], c4 = dnl[tc + (int)dn[o1]], c5 = dnl[th + (int)dn[o1 + 1]];
+    const float c6 = dnl[td + (int)dn[o2 - 1]], c7 = dnl[tv + (int)dn[o2]], c8 = dnl[td + (int)dn[o2 + 1]];
+    const int chc = sb61_wr_channel(P, sy | sx), chh = sb61_wr_channel(P, sy | (sx ^ 1));
+    const bool g = chc == 1;
+    // green: C + D (0 2 4 6 8) or H + V (1 3 5 7); a: V (1 7) or C (4); b: H (3 5) or D (0 2 6 8)
+    float gv, gw, av, aw, bv, bw;
+    if (g) {
+        gv = c0 * w0; gv = gv + c2 * w2; gv = gv + c4 * w4; gv = gv + c6 * w6; gv = gv + c8 * w8;
+        gw = w0 + w2; gw = gw + w4; gw = gw + w6; gw = gw + w8;
+        av = c1 * w1; av = av + c7 * w7;
+        aw = w1 + w7;
+        bv = c3 * w3; bv = bv + c5 * w5;
+        bw = w3 + w5;
+    } else {
+        gv = c1 * w1; gv = gv + c3 * w3; gv = gv + c5 * w5; gv = gv + c7 * w7;
+        gw = w1 + w3; gw = gw + w5; gw = gw + w7;
+        av = c4 * w4;
+        aw = w4;
+        bv = c0 * w0; bv = bv + c2 * w2; bv = bv + c6 * w6; bv = bv + c8 * w8;
+        bw = w0 + w2; bw = bw + w6; bw = bw + w8;
+    }
+    // a is red: green centre with red not beside it in the row, or a red centre
+    const bool ar = g ? chh != 0 : chc == 0;
+    nd[0] = ar ? av : bv; nd[1] = gv; nd[2] = ar ? bv : av;
+    nd[3] = ar ? aw : bw; nd[4] = gw; nd[5] = ar ? bw : aw;
+}
+
 // ------------------------------------------------------------------ fusion: one frame at viewport pixel (x, y0 + y)
 // nd: the frame's contributions n0 n1 n2 (sum of w x r x value per channel) and d0 d1 d2 (sum of w x r). tcx / tcy: the
 // 6.1 fragment coordinates of the pixel (the engine's tox / toy), for the 6.1 lookups. Returns false when the frame adds
@@ -281,6 +349,9 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
     if (P.is_ref == 0) {   // the 6.1 per-frame merge's weight and flow lookup
         const float zx = sb61_zoom_tc(tcx), zy = sb61_zoom_tc(tcy);
         r = sb61_sample_u8(alu, mask, P.GW, P.GH, zx, zy);
+#ifdef SB61_FAST
+        if (r == 0.0f) return false;   // rejected: nothing else to read
+#endif
         float f0, f1, lfv;
         sb61_flow_at(flow, zx, zy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, f0, f1, lfv);
         const float su = zx + f0, sv = zy + f1;
@@ -306,12 +377,17 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
         sb61_wr_precision(P, cov, (py - 0.5f) / 2.0f, (px - 0.5f) / 2.0f, false, &ixx, &ixy, &iyy);
     }
     const int cj = sb61_wr_lround(px), ci = sb61_wr_lround(py);
+    if (cj >= 1 && cj < P.W - 1 && ci >= 1 && ci < P.H - 1) {
+        sb61_wr_window(P, dn, dnl, px, py, cj, ci, ixx, ixy, iyy, r, nd);
+        return true;
+    }
+    // at the frame's border: sample by sample
     float val[3] = {0.0f, 0.0f, 0.0f}, acc[3] = {0.0f, 0.0f, 0.0f};
     for (int di = -1; di <= 1; ++di) {
         for (int dj = -1; dj <= 1; ++dj) {
             const int j = cj + dj, i = ci + di;
             if (!(j >= 0 && j < P.W && i >= 0 && i < P.H)) continue;
-            const int ch = P.cfa[((i & 1) << 1) | (j & 1)];
+            const int ch = sb61_wr_channel(P, ((i & 1) << 1) | (j & 1));
             const float c = sb61_wr_raw(dn, dnl, P.W, j, i);
             const float dist_x = (float)j - px;
             const float dist_y = (float)i - py;
@@ -335,14 +411,25 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
 // ------------------------------------------------------------------ num / den -> the DNG rows
 // pipeline_paths.cpp encode_band_rows_ptr (linear, not baked): cn = den > 0 ? num / den : 0; clampf(cn x sg, 0, 1);
 // u16(v x 65535 + 0.5). A NaN (never from finite sums) is stored as 0.
-inline void sb61_wr_resolve_pixel(Sb61WrP P, SB61_DEV const float *num, SB61_DEV const float *den, sb61_i64 i,
+inline void sb61_wr_resolve_pixel(Sb61WrP P, SB61_THREAD const float *num, SB61_THREAD const float *den,
                                   SB61_THREAD sb61_u32 *outv) {
     for (int c = 0; c < 3; ++c) {
-        const float d = den[i + c];
-        const float cn = d > 0.0f ? num[i + c] / d : 0.0f;
+        const float d = den[c];
+        const float cn = d > 0.0f ? num[c] / d : 0.0f;
         float v = cn * P.sg[c];
         v = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
         if (v != v) v = 0.0f;
         outv[c] = (sb61_u32)(v * 65535.0f + 0.5f);
     }
+}
+
+// the band parameters with frame f's own fields in place
+inline Sb61WrP sb61_wr_frame(Sb61WrP P, Sb61WrF f) {
+    for (int i = 0; i < 4; ++i) {
+        P.fso[i] = f.fso[i];
+        P.rg[i] = f.rg[i];
+    }
+    P.py0 = f.py0;
+    P.prows = f.prows;
+    return P;
 }

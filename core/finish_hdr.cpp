@@ -480,22 +480,38 @@ void denoise_chroma_camera(uint16_t* rgb16, int W, int H, const f32 gains[3],
     const f32 inv = 1.f / 65535.f;
     // one block of rows per row of cells: a cell's pixels are added in the same order as in a single pass
     row_blocks(H, 1 << kCShift, [&](int y_from, int y_to) {
+        std::vector<f32> line((size_t)W * 3);     // R - Y, B - Y and 1 of each pixel; 0 (adds nothing) where clipped
+        const f32 g0 = gains[0], g1 = gains[1], g2 = gains[2];
         for (int y = y_from; y < y_to; ++y) {
-            const int cy = y >> kCShift;
-            const uint16_t* row = rgb16 + (size_t)y * (size_t)W * 3u;
+            const size_t c0 = (size_t)(y >> kCShift) * cw;
+            const uint16_t* RESTRICT_ row = rgb16 + (size_t)y * (size_t)W * 3u;
+            f32* RESTRICT_ vr = line.data();
+            f32* RESTRICT_ vb = vr + W;
+            f32* RESTRICT_ vn = vb + W;
             for (int x = 0; x < W; ++x) {
                 const f32 s0 = row[x * 3 + 0] * inv;
                 const f32 s1 = row[x * 3 + 1] * inv;
                 const f32 s2 = row[x * 3 + 2] * inv;
-                if (std::max(s0, std::max(s1, s2)) >= clip_guard) continue;
-                const f32 r = s0 * gains[0];
-                const f32 g = s1 * gains[1];
-                const f32 b = s2 * gains[2];
+                const bool clipped = std::max(s0, std::max(s1, s2)) >= clip_guard;
+                const f32 r = s0 * g0;
+                const f32 g = s1 * g1;
+                const f32 b = s2 * g2;
                 const f32 Y = kWy[0] * r + kWy[1] * g + kWy[2] * b;
-                const size_t c = (size_t)cy * cw + (size_t)(x >> kCShift);
-                dr[c] += r - Y;
-                db[c] += b - Y;
-                cnt[c] += 1.f;
+                const f32 er = r - Y, eb = b - Y;
+                vr[x] = clipped ? 0.f : er;
+                vb[x] = clipped ? 0.f : eb;
+                vn[x] = clipped ? 0.f : 1.f;
+            }
+            for (int c = 0; c < cw; ++c) {
+                f32 ar = dr[c0 + c], ab = db[c0 + c], an = cnt[c0 + c];
+                for (int x = c << kCShift, e = std::min(W, x + (1 << kCShift)); x < e; ++x) {
+                    ar += vr[x];
+                    ab += vb[x];
+                    an += vn[x];
+                }
+                dr[c0 + c] = ar;
+                db[c0 + c] = ab;
+                cnt[c0 + c] = an;
             }
         }
     });
@@ -689,12 +705,17 @@ void analyse(const uint16_t* rgb16, State& st) {
                 unpack_rgb16(row + (size_t)x0 * 3u, n, r, g, b);
                 to_linear_srgb(st, r, g, b, n, lr, lg, lb);
                 for (int x = 0; x < n; ++x) lum[x] = luma_of(lr[x], lg[x], lb[x]);
-                for (int x = 0; x < n; ++x) {
+                for (int x = 0; x < n;) {         // cell by cell, the pixels in order
                     const int gx = std::min(gw - 1, (x0 + x) / f);
-                    const f32 l = lum[x];
-                    out[gx] += l;
-                    if (l > omax[gx]) omax[gx] = l;
-                    cnt[gx] += 1.f;
+                    const int e = gx == gw - 1 ? n : std::min(n, (gx + 1) * f - x0);
+                    f32 a = out[gx], m = omax[gx];
+                    cnt[gx] += (f32)(e - x);
+                    for (; x < e; ++x) {
+                        a += lum[x];
+                        m = lum[x] > m ? lum[x] : m;
+                    }
+                    out[gx] = a;
+                    omax[gx] = m;
                 }
             }
         }
@@ -948,9 +969,9 @@ void measure_display_black(const uint16_t* rgb16, State& st) {
                               0.f, cap);
 }
 
-bool prepare(std::vector<uint16_t>& rgb, int W, int H,
+bool prepare(uint16_t* rgb, int W, int H,
              const LinearDngColorInfo& info, const FinishHdrParams& p, State& st) {
-    if (rgb.empty() || W <= 0 || H <= 0) return false;
+    if (!rgb || W <= 0 || H <= 0) return false;
     st = State{};
     st.W = W;
     st.H = H;
@@ -1008,13 +1029,13 @@ bool prepare(std::vector<uint16_t>& rgb, int W, int H,
 
     build_render_matrix(info, total_gain, st.m);
 
-    denoise_chroma_camera(rgb.data(), W, H, st.gains, p);
+    denoise_chroma_camera(rgb, W, H, st.gains, p);
 
-    st.black = measure_black(rgb.data(), W, H, st.gains, p);
+    st.black = measure_black(rgb, W, H, st.gains, p);
     st.black_scale = 1.f / std::max(1.f - st.black, 1e-3f);
 
-    analyse(rgb.data(), st);
-    measure_display_black(rgb.data(), st);
+    analyse(rgb, st);
+    measure_display_black(rgb, st);
     return true;
 }
 
@@ -1024,10 +1045,10 @@ bool prepare(std::vector<uint16_t>& rgb, int W, int H,
 // camera-native linear RGB16 buffer. Used by both finish_hdr_from_dng and
 // finish_hdr_from_linear_rgb16 so a DNG and an in-memory buffer render
 // identically.
-static bool finish_hdr_render_rgb16(std::vector<uint16_t>& rgb, int W, int H,
+static bool finish_hdr_render_rgb16(uint16_t* rgb, int W, int H,
                                     const LinearDngColorInfo& info,
                                     const FinishHdrParams& p,
-                                    std::vector<uint8_t>& out_rgb8) {
+                                    Pixels8& out_rgb8) {
     if (W <= 0 || H <= 0) return false;
 
     State st;
@@ -1044,7 +1065,7 @@ static bool finish_hdr_render_rgb16(std::vector<uint16_t>& rgb, int W, int H,
         std::vector<f32> gain((size_t)W);
         f32 r[kPx], g[kPx], b[kPx], sr[kPx], sg[kPx], sb[kPx];
         for (int y = y_from; y < y_to; ++y) {
-            const uint16_t* src = rgb.data() + (size_t)y * (size_t)W * 3u;
+            const uint16_t* src = rgb + (size_t)y * (size_t)W * 3u;
             uint8_t* dst = out_rgb8.data() + (size_t)y * (size_t)W * 3u;
             gains.row(y, gain.data());
             for (int x0 = 0; x0 < W; x0 += kPx) {
@@ -1064,27 +1085,27 @@ static bool finish_hdr_render_rgb16(std::vector<uint16_t>& rgb, int W, int H,
 }
 
 bool finish_hdr_from_dng(const std::string& dng_path, const FinishHdrParams& p,
-                         std::vector<uint8_t>& out_rgb8, int& W, int& H,
+                         Pixels8& out_rgb8, int& W, int& H,
                          int& orientation_out) {
     out_rgb8.clear();
     W = H = 0;
     orientation_out = 1;
 
-    std::vector<uint16_t> rgb;
+    Pixels16 rgb;
     LinearDngColorInfo info;
     if (!load_linear_dng_rgb16_info(dng_path, rgb, W, H, info) || W <= 0 || H <= 0)
         return false;
     orientation_out = info.orientation;
 
-    return finish_hdr_render_rgb16(rgb, W, H, info, p, out_rgb8);
+    return finish_hdr_render_rgb16(rgb.empty() ? nullptr : rgb.data(), W, H, info, p, out_rgb8);
 }
 
 bool finish_hdr_from_linear_rgb16(std::vector<uint16_t>& rgb, int W, int H,
                                   const LinearDngColorInfo& info,
                                   const FinishHdrParams& p,
-                                  std::vector<uint8_t>& out_rgb8) {
+                                  Pixels8& out_rgb8) {
     out_rgb8.clear();
-    return finish_hdr_render_rgb16(rgb, W, H, info, p, out_rgb8);
+    return finish_hdr_render_rgb16(rgb.empty() ? nullptr : rgb.data(), W, H, info, p, out_rgb8);
 }
 
 }  // namespace hhsr

@@ -72,8 +72,6 @@ struct EngineOptions {
     std::function<void(int y0, int rows, const uint16_t *rgb)> on_rgb;
     std::function<void(int k, const uint16_t *tex, int tw, int th, const float fso[4])> on_flow;
     std::function<void(const char *kind, int k, const uint8_t *px, int w, int h)> on_mask;
-    // test tap (wronski_merge): each band's num / den (viewport rows y0 .., 3 floats per pixel each), before the encoding
-    std::function<void(int y0, int rows, const float *num, const float *den)> on_wr;
 };
 
 struct EngineResult {

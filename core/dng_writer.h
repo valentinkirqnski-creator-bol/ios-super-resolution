@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <vector>
+#include "pixel_vec.h"
 
 namespace hhsr {
 
@@ -85,6 +86,8 @@ struct LinearDngColorInfo {
 };
 
 bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& rgb,
+                                int& W, int& H, LinearDngColorInfo& info);
+bool load_linear_dng_rgb16_info(const std::string& path, Pixels16& rgb,
                                 int& W, int& H, LinearDngColorInfo& info);
 
 // Streaming LinearRaw RGB DNG. The image strip is written with one of the
@@ -218,7 +221,7 @@ private:
     // buffering scheme. Copying (~2ms for a 480-row band, against tens of ms of
     // encode) keeps write_rows' contract exactly as synchronous as it was, so
     // no call site has to reason about the worker's lifetime.
-    std::vector<uint16_t> async_buf_;
+    Pixels16 async_buf_;
     std::vector<std::vector<uint8_t>> enc_scratch_;   // one per strip slot, reused
     int async_rows_ = 0;
     bool async_ok_ = true;

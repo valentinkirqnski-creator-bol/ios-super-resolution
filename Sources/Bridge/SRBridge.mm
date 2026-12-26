@@ -774,7 +774,7 @@ static NSDictionary* BuildJpegExportOpts(NSString* dngPath, float quality) {
 
 // Frees the vector a data provider was given ownership of, below.
 static void ReleaseRGB8Backing(void* info, const void* /*data*/, size_t /*size*/) {
-    delete static_cast<std::vector<uint8_t>*>(info);
+    delete static_cast<hhsr::Pixels8*>(info);
 }
 
 // Wrap interleaved 8-bit sRGB in a CGImage. The caller owns the returned ref.
@@ -782,12 +782,12 @@ static void ReleaseRGB8Backing(void* info, const void* /*data*/, size_t /*size*/
 // The pixels are MOVED in, not copied: at 48MP this buffer is 145MB, and handing CoreGraphics a copy would hold 290MB
 // for as long as both were alive. The vector goes onto the heap and the data provider owns it from there --
 // CGImageCreate retains the provider, and the callback above frees the vector when the image is released.
-static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
+static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
     if (W <= 0 || H <= 0 || rgb.size() < (size_t)W * (size_t)H * 3u) return NULL;
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     if (!cs) cs = CGColorSpaceCreateDeviceRGB();
     if (!cs) return NULL;
-    auto* owned = new std::vector<uint8_t>(std::move(rgb));
+    auto* owned = new hhsr::Pixels8(std::move(rgb));
     CGDataProviderRef provider = CGDataProviderCreateWithData(
         owned, owned->data(), owned->size(), ReleaseRGB8Backing);
     if (!provider) {
@@ -806,7 +806,7 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
     if (dngPath.length == 0 || jpgPath.length == 0) return NO;
 
-    std::vector<uint8_t> srgb;
+    hhsr::Pixels8 srgb;
     int W = 0, H = 0, orientation = 1;
     if (!hhsr::finish_hdr_from_dng(std::string(dngPath.UTF8String), g_hdr,
                                    srgb, W, H, orientation)) {
@@ -946,7 +946,7 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
 
     // The SAME render as the JPG export (finish_hdr), downscaled: the preview Photos shows for a DNG-only asset
     // (ImageIO cannot decode a LinearRaw IFD0 itself), the in-app thumbnail and a JPG export of the same capture agree.
-    std::vector<uint8_t> full;
+    hhsr::Pixels8 full;
     int W = 0, H = 0, orientation = 1;
     if (!hhsr::finish_hdr_from_dng(std::string(dngPath.UTF8String), g_hdr,
                                    full, W, H, orientation) ||
@@ -963,7 +963,7 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
     const int ow = std::max(1, (int)std::lround(W * scale));
     const int oh = std::max(1, (int)std::lround(H * scale));
 
-    std::vector<uint8_t> srgb;
+    hhsr::Pixels8 srgb;
     if (ow == W && oh == H) {
         srgb = std::move(full);
     } else {

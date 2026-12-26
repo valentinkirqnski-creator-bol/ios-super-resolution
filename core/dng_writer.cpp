@@ -896,7 +896,11 @@ bool DngStreamWriter::write_rows(const uint16_t* rgb16, int nrows) {
         if (!join_async()) return false;
         const size_t n = (size_t)nrows * (size_t)W_ * 3u;
         if (async_buf_.size() < n) async_buf_.resize(n);
-        std::memcpy(async_buf_.data(), rgb16, n * sizeof(uint16_t));
+        const size_t row = (size_t)W_ * 3u;
+        parallel_rows((nrows + 31) / 32, num_threads_, [&](int k) {
+            const size_t a = (size_t)k * 32u, m = std::min<size_t>(32u, (size_t)nrows - a);
+            std::memcpy(async_buf_.data() + a * row, rgb16 + a * row, m * row * sizeof(uint16_t));
+        });
         async_rows_ = nrows;
         rows_written_ += nrows;
         async_thread_ = new std::thread([this]() {
@@ -1284,7 +1288,9 @@ bool embed_dng_jpeg_preview(const std::string& path,
     return true;
 }
 
-bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, int& W, int& H) {
+namespace {
+template <class V>
+bool load_rgb16(const std::string& path, V& rgb, int& W, int& H) {
     rgb.clear();
     W = H = 0;
     const FileView file(path);
@@ -1486,11 +1492,11 @@ bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, 
     return true;
 }
 
-bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& rgb,
-                                int& W, int& H, LinearDngColorInfo& info) {
+template <class V>
+bool load_rgb16_info(const std::string& path, V& rgb, int& W, int& H, LinearDngColorInfo& info) {
     info = LinearDngColorInfo{};
 
-    if (!load_linear_dng_rgb16(path, rgb, W, H)) return false;
+    if (!load_rgb16(path, rgb, W, H)) return false;
 
     const FileView file(path);
     if (file.size() < 16) return true;
@@ -1605,6 +1611,17 @@ bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& 
         }
     }
     return true;
+}
+}  // namespace
+
+bool load_linear_dng_rgb16(const std::string& path, std::vector<uint16_t>& rgb, int& W, int& H) {
+    return load_rgb16(path, rgb, W, H);
+}
+bool load_linear_dng_rgb16_info(const std::string& path, std::vector<uint16_t>& rgb, int& W, int& H, LinearDngColorInfo& info) {
+    return load_rgb16_info(path, rgb, W, H, info);
+}
+bool load_linear_dng_rgb16_info(const std::string& path, Pixels16& rgb, int& W, int& H, LinearDngColorInfo& info) {
+    return load_rgb16_info(path, rgb, W, H, info);
 }
 
 bool load_linear_dng_rgb16_color(const std::string& path, std::vector<uint16_t>& rgb,

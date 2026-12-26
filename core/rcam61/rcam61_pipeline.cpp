@@ -2,6 +2,7 @@
 #include "rcam61_pipeline.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -9,8 +10,10 @@
 #include <memory>
 #include <mutex>
 #include <system_error>
+#include <thread>
 
 #include "../dng_writer.h"
+#include "mfm/cpu/par61.h"
 #include "mfm/frame_select63.h"
 #include "mfm/mfm61_cpu.h"
 #include "mfm/mfm61_engine.h"
@@ -385,9 +388,25 @@ Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Co
     const size_t n = std::min<size_t>(paths.size(), cfg.rcam61_enabled ? (size_t)kRcam61MaxFrames : 1);
     std::vector<mfm61::RawFrame> frames(n);
     const double t_read = mfm61::prof_now();
-    for (size_t k = 0; k < n; ++k) {
-        if (progress) progress("RCam 6.1 MFM: reading frame " + std::to_string(k + 1), 0.05f * (float)k / (float)n);
-        if (!mfm61::read_raw_frame(paths[k], frames[k])) { if (why) *why = "cannot read " + paths[k]; return Image(); }
+    {   // LibRaw decodes a file on one core: up to 4 files at a time (each needs some memory of its own while it decodes)
+        std::atomic<size_t> next{0}, bad{n};
+        std::mutex mu;
+        size_t done = 0;
+        const auto work = [&](bool caller) {   // progress is reported from the calling thread only
+            for (size_t k; bad.load() == n && (k = next.fetch_add(1)) < n;) {
+                bool ok = false;
+                try { ok = mfm61::read_raw_frame(paths[k], frames[k]); } catch (...) {}
+                std::lock_guard<std::mutex> lk(mu);
+                if (!ok) { bad.store(std::min(bad.load(), k)); return; }
+                ++done;
+                if (caller && progress) progress("RCam 6.1 MFM: read frame " + std::to_string(done) + " of " + std::to_string(n), 0.05f * (float)done / (float)n);
+            }
+        };
+        std::vector<std::thread> th;
+        for (size_t t = 1; t < std::min<size_t>(n, 4); ++t) th.emplace_back([&] { par61::raise_thread(); work(false); });
+        work(true);
+        for (std::thread& t : th) t.join();
+        if (bad.load() < n) { if (why) *why = "cannot read " + paths[bad.load()]; return Image(); }
     }
     report_add(report_ms("Reading the frames", mfm61::prof_now() - t_read));
     std::vector<std::string> used(paths.begin(), paths.begin() + (long)n);

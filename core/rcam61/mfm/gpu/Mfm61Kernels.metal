@@ -122,8 +122,8 @@ kernel void sb61_k_denoise(constant Sb61DenoiseP &p [[buffer(0)]], device const 
 
 #if !defined(SB61_NO_WRONSKI)
 // ------------------------------------------------------------------ Wronski merge (EngineOptions::wronski_merge)
-// mfm61_wronski.h: per band, for every frame the kernel covariance of its quad-row window, then its fusion into num / den;
-// last the band's num / den -> the final encoding. The Metal device compiles these only when the merge is on
+// mfm61_wronski.h: per band the kernel covariance of every frame's quad-row window, then all frames merged and encoded in
+// one pass. The Metal device compiles these only when the merge is on
 // (SB61_NO_WRONSKI defined otherwise: the source is then the 6.1 kernels alone).
 #include "mfm61_wronski.h"
 
@@ -135,32 +135,43 @@ kernel void sb61_k_wr_cov(constant Sb61WrP &p [[buffer(0)]], device const uchar 
     sb61_wr_cov_pixel(p, dn, dnl, (int)gid.x, (int)gid.y, cov);
 }
 
-// one frame into the band's num / den: viewport columns x rows [y0, y0 + rows)
-kernel void sb61_k_wr_fusion(constant Sb61WrP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
-                             device const ushort *dn [[buffer(2)]], device const float *dnl [[buffer(3)]],
-                             device const ushort *flow [[buffer(4)]], device const uchar *mask [[buffer(5)]],
-                             device const float *cov [[buffer(6)]], device const float *tox [[buffer(7)]],
-                             device const float *toy [[buffer(8)]], device float *num [[buffer(9)]],
-                             device float *den [[buffer(10)]], uint2 gid [[thread_position_in_grid]]) {
+// all frames of a band -> merged u16 rows: fr[0 .. n - 2] the comparison frames in order, fr[n - 1] the base frame
+kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
+                            device const ushort *dn [[buffer(2)]], device const float *dnl [[buffer(3)]],
+                            device const ushort *flow [[buffer(4)]], device const uchar *mask [[buffer(5)]],
+                            device const float *cov [[buffer(6)]], device const float *tox [[buffer(7)]],
+                            device const float *toy [[buffer(8)]], device ushort *out [[buffer(9)]],
+                            constant Sb61WrF *fr [[buffer(10)]], constant int &n [[buffer(11)]],
+                            uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.ow || (int)gid.y >= p.rows) return;
-    const int vy = p.y0 + (int)gid.y;
-    float nd[6];
-    if (!sb61_wr_fusion_pixel(alu, p, dn, dnl, flow, mask, cov, tox[gid.x], toy[vy], (int)gid.x, vy, nd)) return;
-    const sb61_i64 o = ((sb61_i64)gid.y * p.ow + gid.x) * 3;
-    for (int c = 0; c < 3; ++c) {
-        num[o + c] = num[o + c] + nd[c];
-        den[o + c] = den[o + c] + nd[3 + c];
+    const int x = (int)gid.x, vy = p.y0 + (int)gid.y;
+    const float tcx = tox[gid.x], tcy = toy[vy];
+    float num[3] = {0.0f, 0.0f, 0.0f}, den[3] = {0.0f, 0.0f, 0.0f}, nd[6];
+    for (int k = 0; k + 1 < n; ++k) {
+        const Sb61WrF f = fr[k];
+        Sb61WrP q = sb61_wr_frame(p, f);
+        q.is_ref = 0;
+        if (!sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow + f.flow_o, mask + f.mask_o, cov + f.cov_o, tcx, tcy,
+                                  x, vy, nd))
+            continue;
+        for (int c = 0; c < 3; ++c) {
+            num[c] = num[c] + nd[c];
+            den[c] = den[c] + nd[3 + c];
+        }
     }
-}
-
-// the band's num / den -> merged u16 rows (the 6.1 final pass's encoding)
-kernel void sb61_k_wr_resolve(constant Sb61WrP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
-                              device const float *num [[buffer(2)]], device const float *den [[buffer(3)]],
-                              device ushort *out [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
-    if ((int)gid.x >= p.ow || (int)gid.y >= p.rows) return;
-    const sb61_i64 i = ((sb61_i64)gid.y * p.ow + gid.x) * 3;
+    {
+        const Sb61WrF f = fr[n - 1];
+        Sb61WrP q = sb61_wr_frame(p, f);
+        q.is_ref = 1;
+        if (sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow, mask, cov + f.cov_o, tcx, tcy, x, vy, nd))
+            for (int c = 0; c < 3; ++c) {
+                num[c] = num[c] + nd[c];
+                den[c] = den[c] + nd[3 + c];
+            }
+    }
     uint v[3];
-    sb61_wr_resolve_pixel(p, num, den, i, v);
+    sb61_wr_resolve_pixel(p, num, den, v);
+    const int i = ((int)gid.y * p.ow + x) * 3;
     for (int c = 0; c < 3; ++c) out[i + c] = (ushort)v[c];
 }
 #endif

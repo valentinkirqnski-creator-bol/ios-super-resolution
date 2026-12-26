@@ -1,6 +1,7 @@
 #include "ljpeg.h"
 #include <cstring>
 #include <algorithm>
+#include <memory>
 
 namespace hhsr {
 namespace {
@@ -22,6 +23,18 @@ inline int category(int32_t d) {
     for (uint32_t t = m; t; t >>= 1) ++s;
     return s;
 #endif
+}
+
+// category() of n differences. |d| is exact as a float, whose exponent is the position of its top bit
+void categories(const int16_t* d, uint8_t* q, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t v = d[i];
+        const float f = (float)(v < 0 ? -v : v);
+        int32_t u;
+        std::memcpy(&u, &f, sizeof u);
+        const int32_t e = (u >> 23) - 126;
+        q[i] = (uint8_t)(e < 0 ? 0 : e);
+    }
 }
 
 // Reduce a - b into [-32768, 32767]. Differences are modulo 2^16 in lossless
@@ -164,20 +177,18 @@ struct BitWriter {
         if ((size_t)(limit - p) < kSlack) reserve_more();
     }
 
-    // up to 31 bits; at most 31 wait in the accumulator between two calls
-    inline void put(uint32_t v, int n) {
-        acc = (acc << n) | (uint64_t)(v & ((1u << n) - 1u));
+    // n bits at once (1 <= n <= 56, n + the waiting ones <= 63); all whole bytes leave the accumulator, so at most 7 wait
+    // afterwards.
+    inline void put_many(uint64_t v, int n) {
+        acc = (acc << n) | v;
         nbits += n;
-        if (nbits < 32) return;
-        nbits -= 32;
-        const uint32_t w = (uint32_t)(acc >> nbits);
-        p[0] = (uint8_t)(w >> 24);
-        p[1] = (uint8_t)(w >> 16);
-        p[2] = (uint8_t)(w >> 8);
-        p[3] = (uint8_t)w;
-        const uint32_t inv = ~w;                // a 0xFF byte in w = a zero byte in ~w
-        if (((inv - 0x01010101u) & w & 0x80808080u) == 0) { p += 4; return; }
-        for (int k = 24; k >= 0; k -= 8) byte((uint8_t)(w >> k));
+        const int k = nbits >> 3;
+        const uint64_t w = acc << (64 - nbits);     // the waiting bits at the top; what is above them falls out
+        for (int i = 0; i < 8; ++i) p[i] = (uint8_t)(w >> (56 - 8 * i));
+        nbits &= 7;
+        const uint64_t inv = ~w;                    // a 0xFF byte (also one past the k that count): the slow way
+        if (((inv - 0x0101010101010101ull) & w & 0x8080808080808080ull) == 0) { p += k; return; }
+        for (int i = 0; i < k; ++i) byte((uint8_t)(w >> (56 - 8 * i)));
     }
     inline void byte(uint8_t b) {
         *p++ = b;
@@ -186,6 +197,7 @@ struct BitWriter {
     // JPEG pads the final partial byte with 1-bits.
     void flush() {
         ensure();
+        acc &= ((uint64_t)1 << nbits) - 1u;
         while (nbits >= 8) {
             nbits -= 8;
             byte((uint8_t)((acc >> nbits) & 0xFFu));
@@ -212,9 +224,10 @@ struct HuffDec {
     uint8_t vals[kNSym] = {0};
     int     nvals = 0;
     bool    present = false;
-    // the first kLook bits of the stream -> code length << 8 | symbol; 0 = a longer (or invalid) code
+    // the first kLook bits of the stream -> (code length + value bits) << 16 | code length << 8 | symbol; 0 = a longer (or
+    // invalid) code
     static constexpr int kLook = 10;
-    uint16_t look[1 << kLook];
+    uint32_t look[1 << kLook];
 };
 
 bool build_huff_dec(const uint8_t bits[17], const uint8_t* vals, int nvals, HuffDec& d) {
@@ -244,7 +257,7 @@ bool build_huff_dec(const uint8_t bits[17], const uint8_t* vals, int nvals, Huff
             const int idx = d.valptr[len] + (int)(c - d.mincode[len]);
             const uint32_t lo = (uint32_t)c << (HuffDec::kLook - len), n = 1u << (HuffDec::kLook - len);
             if (idx >= nvals || lo + n > (1u << HuffDec::kLook)) return false;
-            for (uint32_t k = 0; k < n; ++k) d.look[lo + k] = (uint16_t)((len << 8) | d.vals[idx]);
+            for (uint32_t k = 0; k < n; ++k) d.look[lo + k] = ((uint32_t)(len + d.vals[idx]) << 16) | (uint32_t)(len << 8) | d.vals[idx];
         }
     return true;
 }
@@ -266,7 +279,8 @@ struct BitReader {
         if (nbits >= 32) return;
         if (end - p >= 8) {     // 8 bytes at once when none of them is 0xFF
             uint64_t w = 0;
-            for (int k = 0; k < 8; ++k) w = (w << 8) | p[k];
+            w = (uint64_t)p[0] << 56 | (uint64_t)p[1] << 48 | (uint64_t)p[2] << 40 | (uint64_t)p[3] << 32 |
+                (uint64_t)p[4] << 24 | (uint64_t)p[5] << 16 | (uint64_t)p[6] << 8 | (uint64_t)p[7];
             const uint64_t inv = ~w;
             if (((inv - 0x0101010101010101ull) & w & 0x8080808080808080ull) == 0) {
                 const int take = (64 - nbits) >> 3;
@@ -304,7 +318,7 @@ struct BitReader {
 inline int decode_sym(BitReader& br, const HuffDec& d) {
     const uint32_t e = d.look[br.acc >> (64 - HuffDec::kLook)];
     if (e) {
-        br.skip((int)(e >> 8));
+        br.skip((int)((e >> 8) & 0xFFu));
         return (int)(e & 0xFFu);
     }
     for (int len = 1; len <= 16; ++len) {
@@ -316,6 +330,48 @@ inline int decode_sym(BitReader& br, const HuffDec& d) {
         return d.vals[idx];
     }
     return -1;
+}
+
+// The entropy-coded rows (predictor 1). NC: the number of components when known at compile time
+template <int NC>
+bool decode_scan(BitReader& br_in, const HuffDec* const* tab, uint16_t* dst, int W, int rows, int ncomp_) {
+    const int ncomp = NC ? NC : ncomp_;
+    BitReader br = br_in;                                 // a local copy stays in registers
+    const size_t stride = (size_t)W * (size_t)ncomp;
+    for (int y = 0; y < rows; ++y) {
+        uint16_t* r = dst + (size_t)y * stride;
+        uint32_t pred[4];                                 // row start: the sample above, 2^15 in the first row
+        for (int c = 0; c < ncomp; ++c) pred[c] = y > 0 ? (uint32_t)(r - stride)[c] : 32768u;
+        for (int x = 0; x < W; ++x, r += ncomp)
+            for (int c = 0; c < ncomp; ++c) {
+                br.refill();                              // a code (16) and a value (15) at most
+                const HuffDec& d = *tab[c];
+                const uint32_t e = d.look[br.acc >> (64 - HuffDec::kLook)];
+                int s = (int)(e & 0xFFu);
+                uint64_t v;                               // the value's bits at the top
+                if (e == 0 || s >= 16) {
+                    s = decode_sym(br, d);
+                    if (s < 0 || s > 16) return false;
+                    if (s == 16) {                        // -32768, no value bits
+                        pred[c] = (pred[c] + 32768u) & 0xFFFFu;
+                        r[c] = (uint16_t)pred[c];
+                        continue;
+                    }
+                    v = br.acc;
+                    br.skip(s);
+                } else {
+                    v = br.acc << ((e >> 8) & 0xFFu);
+                    br.skip((int)(e >> 16));
+                }
+                // s value bits (none for s = 0); a clear top bit marks a negative value, stored as v + 2^s - 1
+                const uint32_t b = (uint32_t)((v >> 1) >> (63 - s));
+                const uint32_t neg = (uint32_t)~((int64_t)v >> 63) & ((1u << s) - 1u);
+                pred[c] = (pred[c] + b - neg) & 0xFFFFu;
+                r[c] = (uint16_t)pred[c];
+            }
+        if (br.bad()) return false;
+    }
+    return true;
 }
 
 // Header writer over the scratch buffer. `n` always has room: the buffer is
@@ -338,8 +394,9 @@ bool ljpeg_encode(const uint16_t* src, int W, int rows, int ncomp,
     // Category is kept beside the difference rather than recomputed in pass 2:
     // it is needed once for the histogram and once for the code, and the bit
     // scan is not free at three samples per pixel.
-    std::vector<int16_t> diff(nsamp);
-    std::vector<uint8_t> cat(nsamp);
+    // (Not cleared: every element is written below.)
+    std::unique_ptr<int16_t[]> diff(new int16_t[nsamp]);
+    std::unique_ptr<uint8_t[]> cat(new uint8_t[nsamp]);
     uint64_t freq[4][kNSym];
     std::memset(freq, 0, sizeof freq);
 
@@ -351,8 +408,8 @@ bool ljpeg_encode(const uint16_t* src, int W, int rows, int ncomp,
         const size_t row0 = (size_t)y * (size_t)W * (size_t)ncomp;
         const uint16_t* r = src + row0;
         const uint16_t* up = r - (size_t)W * (size_t)ncomp;
-        int16_t* d = diff.data() + row0;
-        uint8_t* q = cat.data() + row0;
+        int16_t* d = diff.get() + row0;
+        uint8_t* q = cat.get() + row0;
         for (int c = 0; c < ncomp; ++c) {
             const uint32_t pred = (y == 0) ? 32768u : (uint32_t)up[c];
             const int32_t v = wrap_diff(r[c], pred);
@@ -364,7 +421,7 @@ bool ljpeg_encode(const uint16_t* src, int W, int rows, int ncomp,
         const size_t n = (size_t)W * (size_t)ncomp;
         // int16 wraps exactly like wrap_diff
         for (size_t i = (size_t)ncomp; i < n; ++i) d[i] = (int16_t)(uint16_t)(r[i] - r[i - (size_t)ncomp]);
-        for (size_t i = (size_t)ncomp; i < n; ++i) q[i] = (uint8_t)category(d[i]);
+        categories(d + ncomp, q + ncomp, n - (size_t)ncomp);
         for (size_t i = (size_t)ncomp; i < n; i += (size_t)ncomp)
             for (int c = 0; c < ncomp; ++c) ++freq[c][q[i + c]];
     }
@@ -420,19 +477,48 @@ bool ljpeg_encode(const uint16_t* src, int W, int rows, int ncomp,
 
     const size_t scan_start = (size_t)(hw.p - buf.data());
     BitWriter bw(buf, scan_start);
-    const int16_t* dp = diff.data();
-    const uint8_t* qp = cat.data();
-    for (size_t i = 0; i < nsamp; i += (size_t)ncomp) {
-        bw.ensure();
-        for (int c = 0; c < ncomp; ++c) {
-            const int s = qp[i + c];
-            const HuffEnc& hc = h[c];
-            if (s == 0 || s == 16) { bw.put(hc.code[s], hc.size[s]); continue; }
-            // The code and the value's bits in one piece (at most 16 + 15). Positive values code as themselves; negative
-            // ones as v + 2^s - 1, which leaves the top bit clear and marks them negative.
-            const int32_t v = dp[i + c];
-            const uint32_t mag = (uint32_t)((v > 0) ? v : (v + (int32_t)((1u << s) - 1u)));
-            bw.put(((uint32_t)hc.code[s] << s) | mag, hc.size[s] + s);
+    const int16_t* dp = diff.get();
+    const uint8_t* qp = cat.get();
+    // Per category: the code shifted up by the value's bits, the length of both, and the mask of the value's bits.
+    // Positive values code as themselves; negative ones as v + 2^s - 1, which leaves the top bit clear and marks them
+    // negative. Categories 0 and 16 carry no value bits.
+    struct Sym { uint32_t code, mask; int32_t neg, len; } sym[4][kNSym];
+    std::memset(sym, 0, sizeof sym);
+    for (int c = 0; c < ncomp; ++c)
+        for (int k = 0; k < kNSym; ++k) {
+            const int extra = k == 16 ? 0 : k;
+            sym[c][k].code = (uint32_t)h[c].code[k] << extra;
+            sym[c][k].mask = (1u << extra) - 1u;
+            sym[c][k].neg = (int32_t)((1u << extra) - 1u);
+            sym[c][k].len = h[c].size[k] + extra;
+        }
+    auto bits_of = [&](size_t i, int c, int& len) -> uint32_t {      // at most 16 + 15 bits
+        const Sym& y = sym[c][qp[i]];
+        const int32_t v = dp[i];
+        len = y.len;
+        return y.code | ((uint32_t)(v + ((v >> 31) & y.neg)) & y.mask);
+    };
+    if (ncomp == 3) {
+        for (size_t i = 0; i < nsamp; i += 3) {
+            bw.ensure();
+            int l0, l1, l2;
+            const uint64_t w0 = bits_of(i, 0, l0), w1 = bits_of(i + 1, 1, l1), w2 = bits_of(i + 2, 2, l2);
+            if (l0 + l1 + l2 <= 56) {
+                bw.put_many((((w0 << l1) | w1) << l2) | w2, l0 + l1 + l2);
+            } else {
+                bw.put_many(w0, l0);
+                bw.put_many(w1, l1);
+                bw.put_many(w2, l2);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < nsamp; i += (size_t)ncomp) {
+            bw.ensure();
+            for (int c = 0; c < ncomp; ++c) {
+                int l;
+                const uint32_t w = bits_of(i + (size_t)c, c, l);
+                bw.put_many(w, l);
+            }
         }
     }
     bw.flush();
@@ -521,36 +607,9 @@ bool ljpeg_decode(const uint8_t* data, size_t len, uint16_t* dst,
         if (td[c] < 0 || td[c] > 3 || !dec[td[c]].present) return false;
 
     BitReader br(data + pos, len - pos);
-    for (int y = 0; y < rows; ++y) {
-        uint16_t* r = dst + (size_t)y * (size_t)W * (size_t)ncomp;
-        const uint16_t* up = r - (size_t)W * (size_t)ncomp;
-        for (int x = 0; x < W; ++x) {
-            const size_t base = (size_t)x * (size_t)ncomp;
-            for (int c = 0; c < ncomp; ++c) {
-                br.refill();                              // a code (16) and a value (15) at most
-                const int s = decode_sym(br, dec[td[c]]);
-                if (s < 0 || s > 16) return false;
-                int32_t v;
-                if (s == 0) {
-                    v = 0;
-                } else if (s == 16) {
-                    v = -32768;
-                } else {
-                    const uint32_t b = (uint32_t)(br.acc >> (64 - s));
-                    br.skip(s);
-                    v = (int32_t)b;
-                    if ((b & (1u << (s - 1))) == 0) v -= (int32_t)((1u << s) - 1u);
-                }
-                uint32_t pred;
-                if (x > 0)      pred = r[base + c - ncomp];
-                else if (y > 0) pred = up[c];
-                else            pred = 32768u;
-                r[base + c] = (uint16_t)((pred + (uint32_t)v) & 0xFFFFu);
-            }
-        }
-        if (br.bad()) return false;
-    }
-    return true;
+    const HuffDec* tab[4];
+    for (int c = 0; c < ncomp; ++c) tab[c] = &dec[td[c]];
+    return ncomp == 3 ? decode_scan<3>(br, tab, dst, W, rows, 3) : decode_scan<0>(br, tab, dst, W, rows, ncomp);
 }
 
 } // namespace hhsr

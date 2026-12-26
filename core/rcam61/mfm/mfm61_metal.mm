@@ -96,10 +96,9 @@ public:
         k_[6] = pso(@"sb61_k_denoise");
         if (wronski) {
             k_[7] = pso(@"sb61_k_wr_cov");
-            k_[8] = pso(@"sb61_k_wr_fusion");
-            k_[9] = pso(@"sb61_k_wr_resolve");
+            k_[8] = pso(@"sb61_k_wr_merge");
         }
-        for (int i = 0; i < (wronski ? 10 : 7); ++i)
+        for (int i = 0; i < (wronski ? 9 : 7); ++i)
             if (!k_[i]) {
                 if (why) *why = "6.1 MFM pipeline creation failed on " + gpu + ": " + pso_err;
                 return false;
@@ -114,7 +113,13 @@ public:
     }
     const char *name() const override { return "Metal (fast)"; }
 
+    // the engine relies on zero-filled buffers (accumulated weights)
     SbBuf61 alloc(size_t bytes) override {
+        SbBuf61 b = alloc_uncleared(bytes);
+        if (b) std::memset(b.cpu, 0, std::max<size_t>(bytes, 16));
+        return b;
+    }
+    SbBuf61 alloc_uncleared(size_t bytes) override {
         const size_t n = std::max<size_t>(bytes, 16);
         if (n > (size_t)dev_.maxBufferLength) {
             note("buffer of " + std::to_string(n) + " B exceeds maxBufferLength");
@@ -125,7 +130,6 @@ public:
             note("newBufferWithLength(" + std::to_string(n) + ") returned nil");
             return SbBuf61();
         }
-        std::memset(b.contents, 0, b.length);   // the engine relies on zero-filled buffers (accumulated weights)
         SbBuf61 r;
         r.handle = (__bridge_retained void *)b;
         r.cpu = b.contents;
@@ -189,18 +193,18 @@ public:
         bind(e, {dn, dn, dnl, cov});   // buffer(1) = the ALU slot, unused by the fast kernels
         dispatch(e, k_[7], p.gw, p.prows);
     }
-    void wr_fusion(const Sb61WrP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 cov, SbBuf61 tox,
-                   SbBuf61 toy, SbBuf61 num, SbBuf61 den) override {
+    void wr_merge(const Sb61WrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
+                  SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) override {
         if (!wr_ready()) return;
+        if (n < 1 || (size_t)n * sizeof *f > 4096) {   // setBytes' limit
+            if (wr_err_.empty()) wr_err_ = "the Wronski merge cannot take " + std::to_string(n) + " frames";
+            return;
+        }
         id<MTLComputeCommandEncoder> e = enc(8, &p, sizeof p);
-        bind(e, {alu, dn, dnl, flow, mask, cov, tox, toy, num, den});
+        bind(e, {alu, dn, dnl, flow, mask, cov, tox, toy, out});
+        [e setBytes:f length:(NSUInteger)((size_t)n * sizeof *f) atIndex:10];
+        [e setBytes:&n length:sizeof n atIndex:11];
         dispatch(e, k_[8], p.ow, p.rows);
-    }
-    void wr_resolve(const Sb61WrP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) override {
-        if (!wr_ready()) return;
-        id<MTLComputeCommandEncoder> e = enc(9, &p, sizeof p);
-        bind(e, {num, num, den, out});   // buffer(1) = the ALU slot, unused
-        dispatch(e, k_[9], p.ow, p.rows);
     }
     void commit() override {
         if (!cb_) return;
@@ -278,7 +282,7 @@ public:
 private:
     // the Wronski merge kernels exist only on a device made with them: a dispatch without fails the run
     bool wr_ready() {
-        if (k_[7] && k_[8] && k_[9]) return true;
+        if (k_[7] && k_[8]) return true;
         if (wr_err_.empty()) wr_err_ = "the Wronski merge kernels were not compiled for this Metal device";
         return false;
     }
@@ -320,9 +324,9 @@ private:
                 sum += ticks[i];
             }
             if (!(sum > 0.0)) return;
-            static const char *const names[10] = {
+            static const char *const names[9] = {
                 "guide + kernel covariance", "rejection", "dilate", "accumulated weights", "per-frame merge", "base-frame merge",
-                "denoise + final pass", "Wronski kernel covariance", "Wronski fusion", "Wronski resolve"};
+                "denoise + final pass", "Wronski kernel covariance", "Wronski merge"};
             for (size_t i = 0; i < segs.size(); ++i) kernels.add(names[segs[i].kernel], seconds * ticks[i] / sum, segs[i].n);
         }
     }
@@ -357,7 +361,7 @@ private:
     static void bind(id<MTLComputeCommandEncoder> e, std::initializer_list<SbBuf61> bufs) {
         NSUInteger i = 1;
         for (const SbBuf61 &b : bufs) {
-            [e setBuffer:(__bridge id<MTLBuffer>)b.handle offset:0 atIndex:i];
+            [e setBuffer:(__bridge id<MTLBuffer>)b.handle offset:(NSUInteger)b.offset atIndex:i];
             ++i;
         }
     }
@@ -389,7 +393,7 @@ private:
     long dispatches_ = 0, cbs_ = 0;
     double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;
     size_t cur_ = 0, peak_ = 0;
-    id<MTLComputePipelineState> k_[10] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    id<MTLComputePipelineState> k_[9] = {nil, nil, nil, nil, nil, nil, nil, nil, nil};
     std::string wr_err_;
 };
 

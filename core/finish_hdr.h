@@ -54,6 +54,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "pixel_vec.h"
 
 namespace hhsr {
 
@@ -187,7 +188,7 @@ struct FinishHdrParams {
 // `orientation_out` receives the file's TIFF orientation so the encoder can tag
 // the JPEG with it. Returns false if the DNG cannot be decoded.
 bool finish_hdr_from_dng(const std::string& dng_path, const FinishHdrParams& p,
-                         std::vector<uint8_t>& out_rgb8, int& W, int& H,
+                         Pixels8& out_rgb8, int& W, int& H,
                          int& orientation_out);
 
 // Render an already-demosaiced, camera-native linear RGB buffer through the same
@@ -200,6 +201,6 @@ bool finish_hdr_from_dng(const std::string& dng_path, const FinishHdrParams& p,
 bool finish_hdr_from_linear_rgb16(std::vector<uint16_t>& rgb, int W, int H,
                                   const LinearDngColorInfo& info,
                                   const FinishHdrParams& p,
-                                  std::vector<uint8_t>& out_rgb8);
+                                  Pixels8& out_rgb8);
 
 }  // namespace hhsr
