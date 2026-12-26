@@ -164,6 +164,7 @@ std::string software_text(const Config& c, bool reference_alone) {
             s += b;
         }
     }
+    if (c.rcam61_resolve) s += ", 9.8 resolve";
     if (c.rcam61_few_frame && c.rcam61_hhsr_merge && out_scale(c) == 2 && !(reference_alone && c.rcam61_enabled)) s += ", few-frame clean-up";
     if (!use_fast(c)) s += ", exact";
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
@@ -275,6 +276,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.green_impact = cfg.rcam61_green_impact;
     o.wronski_merge = cfg.rcam61_hhsr_merge;
     o.few_frame = cfg.rcam61_few_frame;
+    o.resolve = cfg.rcam61_resolve;   // (the saved reference too: it is one frame everywhere)
     o.wr_k_detail = cfg.rcam61_wr_k_detail;
     o.wr_k_denoise = cfg.rcam61_wr_k_denoise;
     o.max_frames = cfg.rcam61_enabled ? kRcam61MaxFrames : 1;   // off: the base frame alone through the engine

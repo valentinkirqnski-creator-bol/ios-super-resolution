@@ -18,6 +18,7 @@
 #include "cpu/align61.h"
 #include "cpu/shot61.h"
 #include "fewframe61.h"
+#include "resolve61.h"
 #include "mfm61_alu.h"
 
 namespace mfm61 {
@@ -940,6 +941,28 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             return emit_rows(o, y, rows);
         }));
     }
+    // the resolve: the merged rows pass through it first (it holds back the last 4 rows of a band)
+    std::unique_ptr<Resolve61> resolve;
+    if (opt.resolve) {
+        Resolve61::Setup c;
+        c.W = OW;
+        c.H = OH;
+        c.acc = (const uint8_t *)b_accw.cpu;
+        c.GW = GW;
+        c.GH = GH;
+        c.tox = tox.data();
+        c.toy = toy.data();
+        c.black = wr ? 0.0f : 1024.0f;
+        c.white = wr ? 65535.0f : 16383.0f;
+        if (wr)
+            for (int i = 0; i < 3; ++i) c.sg[i] = WP.sg[i];
+        if (S == 1) Resolve61::red_site(vb, c.oy, c.ox);
+        c.snr = s.snr;
+        resolve.reset(new Resolve61(c, [&](const uint16_t *o, int y, int rows) {
+            T.step("resolve");
+            return clean ? clean->push(o, rows) : emit_rows(o, y, rows);
+        }));
+    }
     T.step("merge bands: buffers + setup");
     // stage time: the band loop's wall time minus the DNG writes (the conversion + preview samples count as merge)
     const double tb0 = now_s(), tw_before = res.t[EngineResult::kTWrite];
@@ -962,7 +985,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             return fail("GPU: " + why);
         }
         const uint16_t *merged = (const uint16_t *)b_out[bi & 1].cpu;
-        if (!(clean ? clean->push(merged, rows) : emit_rows(merged, y0, rows))) {
+        if (!(resolve ? resolve->push(merged, rows) : clean ? clean->push(merged, rows) : emit_rows(merged, y0, rows))) {
             dng.abort();
             return fail("cannot write the DNG");
         }
@@ -1005,6 +1028,11 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                           "alpha %.9g beta %.9g, DNG rows x (%.9g, 1, %.9g) in [0, 65535], covariance window <= %d quad rows\n",
                           (double)res.wr_k_detail, (double)res.wr_k_denoise, (double)res.wr_alpha, (double)res.wr_beta, (double)res.wr_sg[0], (double)res.wr_sg[2],
                           res.wr_window_rows);
+            res.diag += b;
+        }
+        if (resolve) {
+            res.resolve_share = resolve->changed_fraction();
+            std::snprintf(b, sizeof b, "  resolve: worked on %.1f %% of the image\n", 100.0 * res.resolve_share);
             res.diag += b;
         }
         if (clean) {

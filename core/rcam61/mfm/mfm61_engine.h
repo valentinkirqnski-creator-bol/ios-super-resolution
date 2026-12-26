@@ -52,6 +52,9 @@ struct EngineOptions {
     // Few-Frame Clean-Up (fewframe61.h): a network over the final merged rows where few frames were merged. wronski_merge at
     // scale 2 only; ignored otherwise
     bool few_frame = false;
+    // RCam 9.8's resolve (resolve61.h) over the merged rows, with either merge at 1x or 2x: a demosaic of the merged mosaic
+    // where 3 frames or fewer were merged, blended out up to 4. Runs before the Few-Frame Clean-Up
+    bool resolve = false;
     float wr_k_detail = 0.17f;     // wronski_merge: k_detail (0.17 = the default), 0.05 .. 0.40
     float wr_k_denoise = 1.0f;     // wronski_merge: k_denoise (1.0 = the default), 0 .. 4
     int max_frames = 15;           // the first frames of the burst (frame 0 = the base frame)
@@ -86,6 +89,7 @@ struct EngineResult {
     float wr_alpha = 0, wr_beta = 0, wr_sg[3] = {1, 1, 1};   // Wronski merge: noise model, DNG row gains
     float wr_k_detail = 0, wr_k_denoise = 0;                 // Wronski merge: the k_detail / k_denoise used
     int wr_window_rows = 0;
+    double resolve_share = -1;     // resolve: share of the image's tiles it ran on (-1: not run)
     double few_frame_share = -1;   // Few-Frame Clean-Up: share of the image it worked on (-1: not run)
     int layout[6] = {0, 0, 0, 0, 0, 0};   // tw, th, tile, stride, ox, oy
     // seconds per stage: 0 read / view / pack / setup (LUT, unblocker), 1 alignment (wall, overlapped with 2),

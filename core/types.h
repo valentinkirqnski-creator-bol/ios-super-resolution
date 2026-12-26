@@ -105,6 +105,9 @@ struct Config {
     // (k_detail 0.17, k_denoise 1.0 by default, fixed k_stretch 3, k_shrink 1); alignment and robustness stay RCam 6.1's, its base
     // merge and denoise passes are skipped. Off = the RCam 6.1 merge.
     bool  rcam61_hhsr_merge          = false;
+    // "RCam 9.8 Resolve" (tuning "rcam61_resolve", default off): RCam 9.8's resolve after the merge, the RCam 6.1 or the
+    // Wronski one: where 3 frames or fewer were merged the merged image is demosaiced again, blended out up to 4 frames.
+    bool  rcam61_resolve             = false;
     // "Few-Frame Clean-Up" (tuning "rcam61_few_frame", default off): a small network over the final merged image that
     // cleans the areas where only the reference or few frames were merged. Wronski Merge at 2x output only.
     bool  rcam61_few_frame           = false;
