@@ -1089,6 +1089,10 @@ struct CameraView: View {
                     Toggle("Wronski Merge", isOn: $cam.tuningParams.rcam61_hhsr_merge)
                     Text("Off by default. Only the merge is switched to the Wronski kernel merge (k_detail and k_denoise below, k_stretch 3, k_shrink 1); RCam 6.1 alignment and robustness stay, its base merge and denoise are skipped.")
                         .font(.footnote).foregroundColor(.secondary)
+                    Toggle("Few-Frame Clean-Up", isOn: $cam.tuningParams.rcam61_few_frame)
+                        .disabled(!cam.tuningParams.rcam61_hhsr_merge)
+                    Text("Experimental, off by default. A small neural network cleans the finished photo where only the reference or a few frames were merged: fewer colour fringes and steeper edges. Areas with 5 or more frames are not touched. Works with Wronski Merge at 2x output only. The saved reference frame is never cleaned.")
+                        .font(.footnote).foregroundColor(.secondary)
                     lookSliderRow("k_detail", $cam.tuningParams.rcam61_wr_k_detail, 0.05...0.40, "%.2f")
                     lookSliderRow("k_denoise", $cam.tuningParams.rcam61_wr_k_denoise, 0...4, "%.2f")
                     Button("Reset to 0.17 / 1.0") {

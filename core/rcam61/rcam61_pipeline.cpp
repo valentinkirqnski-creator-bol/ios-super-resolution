@@ -161,6 +161,7 @@ std::string software_text(const Config& c, bool reference_alone) {
             s += b;
         }
     }
+    if (c.rcam61_few_frame && c.rcam61_hhsr_merge && out_scale(c) == 2 && !(reference_alone && c.rcam61_enabled)) s += ", few-frame clean-up";
     if (!use_fast(c)) s += ", exact";
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
     if (c.rcam61_grid_offset && c.rcam61_grid_offset_fix3 && !reference_alone) s += ", frame 3 grid separated";
@@ -270,6 +271,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.robustness_off = cfg.rcam61_robustness_off;
     o.green_impact = cfg.rcam61_green_impact;
     o.wronski_merge = cfg.rcam61_hhsr_merge;
+    o.few_frame = cfg.rcam61_few_frame;
     o.wr_k_detail = cfg.rcam61_wr_k_detail;
     o.wr_k_denoise = cfg.rcam61_wr_k_denoise;
     o.max_frames = cfg.rcam61_enabled ? kRcam61MaxFrames : 1;   // off: the base frame alone through the engine
@@ -333,6 +335,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
             if (ok) {
                 mfm61::EngineOptions ro = o;
                 ro.max_frames = 1;
+                ro.few_frame = false;   // the saved reference stays the plain one-frame merge
                 ro.dng_path = ref_dng;
                 ro.mask_prefix.clear();
                 ro.software = software_text(cfg, true);

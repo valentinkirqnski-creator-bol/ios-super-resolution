@@ -11,11 +11,13 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <thread>
 
 #include "cpu/align61.h"
 #include "cpu/shot61.h"
+#include "fewframe61.h"
 #include "mfm61_alu.h"
 
 namespace mfm61 {
@@ -846,6 +848,22 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         }
         return ok;
     };
+    // Few-Frame Clean-Up: the rows pass through the network on their way out (it holds back the last 24 rows of a band)
+    std::unique_ptr<FewFrame61> clean;
+    if (opt.few_frame && wr && S == 2) {
+        FewFrame61::Setup c;
+        c.W = OW;
+        c.H = OH;
+        c.acc = (const uint8_t *)b_accw.cpu;
+        c.alpha = WP.alpha;
+        c.beta = WP.beta;
+        for (int i = 0; i < 3; ++i) c.sg[i] = WP.sg[i];
+        c.bayer = vb;
+        clean.reset(new FewFrame61(c, [&](const uint16_t *o, int y, int rows) {
+            T.step("few-frame clean-up");
+            return emit_rows(o, y, rows);
+        }));
+    }
     T.step("merge bands: buffers + setup");
     // stage time: the band loop's wall time minus the DNG writes (the conversion + preview samples count as merge)
     const double tb0 = now_s(), tw_before = res.t[EngineResult::kTWrite];
@@ -868,7 +886,8 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             return fail("GPU: " + why);
         }
         if (wr && opt.on_wr) opt.on_wr(y0, rows, (const float *)b_num[bi & 1].cpu, (const float *)b_den[bi & 1].cpu);
-        if (!emit_rows((const uint16_t *)b_out[bi & 1].cpu, y0, rows)) {
+        const uint16_t *merged = (const uint16_t *)b_out[bi & 1].cpu;
+        if (!(clean ? clean->push(merged, rows) : emit_rows(merged, y0, rows))) {
             dng.abort();
             return fail("cannot write the DNG");
         }
@@ -904,6 +923,11 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                           "alpha %.9g beta %.9g, DNG rows x (%.9g, 1, %.9g) in [0, 65535], covariance window <= %d quad rows\n",
                           (double)res.wr_k_detail, (double)res.wr_k_denoise, (double)res.wr_alpha, (double)res.wr_beta, (double)res.wr_sg[0], (double)res.wr_sg[2],
                           res.wr_window_rows);
+            res.diag += b;
+        }
+        if (clean) {
+            res.few_frame_share = clean->changed_fraction();
+            std::snprintf(b, sizeof b, "  few-frame clean-up: worked on %.1f %% of the image\n", 100.0 * res.few_frame_share);
             res.diag += b;
         }
         res.diag += go_diag;

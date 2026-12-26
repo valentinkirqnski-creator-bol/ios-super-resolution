@@ -126,6 +126,9 @@ struct TuningParams: Equatable, Codable {
     /// k_denoise 1.0 by default, k_stretch 3, k_shrink 1); alignment and robustness stay RCam 6.1's, its base merge and denoise passes
     /// are skipped. Default off.
     var rcam61_hhsr_merge: Bool = false
+    /// Few-Frame Clean-Up (tuning "rcam61_few_frame"): a small network over the final merged image, only where the reference
+    /// alone or few frames were merged. Wronski Merge at 2x output only. Default off.
+    var rcam61_few_frame: Bool = false
     /// Wronski Merge k_detail (tuning "rcam61_wr_k_detail", 0.05 ... 0.40, default 0.17) and k_denoise
     /// (tuning "rcam61_wr_k_denoise", 0 ... 4, default 1.0): the merge kernel size. Used only with Wronski Merge.
     var rcam61_wr_k_detail: Float = 0.17
@@ -144,7 +147,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
+        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_few_frame, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case hdr_black_percentile, hdr_vibrance
         case rcam84_finish
@@ -165,6 +168,7 @@ struct TuningParams: Equatable, Codable {
         rcam61_rigid_flow = try c.decodeIfPresent(Bool.self, forKey: .rcam61_rigid_flow) ?? rcam61_rigid_flow
         rcam61_robustness_off = try c.decodeIfPresent(Bool.self, forKey: .rcam61_robustness_off) ?? rcam61_robustness_off
         rcam61_green_impact = try c.decodeIfPresent(Float.self, forKey: .rcam61_green_impact) ?? rcam61_green_impact
+        rcam61_few_frame = try c.decodeIfPresent(Bool.self, forKey: .rcam61_few_frame) ?? rcam61_few_frame
         rcam61_hhsr_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam61_hhsr_merge) ?? rcam61_hhsr_merge
         rcam61_wr_k_detail = try c.decodeIfPresent(Float.self, forKey: .rcam61_wr_k_detail) ?? rcam61_wr_k_detail
         rcam61_wr_k_denoise = try c.decodeIfPresent(Float.self, forKey: .rcam61_wr_k_denoise) ?? rcam61_wr_k_denoise
@@ -2842,6 +2846,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_rigid_flow": NSNumber(value: tuningParams.rcam61_rigid_flow),
             "rcam61_robustness_off": NSNumber(value: tuningParams.rcam61_robustness_off),
             "rcam61_green_impact": NSNumber(value: tuningParams.rcam61_green_impact),
+            "rcam61_few_frame": NSNumber(value: tuningParams.rcam61_few_frame),
             "rcam61_hhsr_merge": NSNumber(value: tuningParams.rcam61_hhsr_merge),
             "rcam61_wr_k_detail": NSNumber(value: tuningParams.rcam61_wr_k_detail),
             "rcam61_wr_k_denoise": NSNumber(value: tuningParams.rcam61_wr_k_denoise),
