@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -204,6 +205,14 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     // memory guard: the per-frame device storage (packed RAW10, kernel covariance, dilated weight, flow, mask copy;
     // Wronski merge: no 6.1 kernel covariance, the u16 view and the DN table instead)
     const bool wr = opt.wronski_merge;
+    // Few-Frame Clean-Up: its network loads while the frames are aligned
+    const bool clean_want = opt.few_frame && wr && S == 2;
+    std::string clean_why = "its network file is missing";
+    std::future<std::unique_ptr<FewFrameNet61>> clean_load;
+    if (clean_want && !opt.few_frame_path.empty()) {
+        clean_why.clear();
+        clean_load = std::async(std::launch::async, [&clean_why, path = opt.few_frame_path] { return make_few_frame_net(path, &clean_why); });
+    }
     {
         const size_t per = (size_t)WB * H + (size_t)GW * GH * (wr ? 1 : 7) + ((size_t)GW / 8 + 4) * ((size_t)GH / 8 + 4) * 8 +
                            (opt.mask_prefix.empty() && !opt.on_mask ? 0 : (size_t)GW * GH) +
@@ -925,10 +934,16 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         }
         return ok;
     };
-    // Few-Frame Clean-Up: the rows pass through the network on their way out (it holds back the last 24 rows of a band)
+    // Few-Frame Clean-Up: the rows pass through the network on their way out (it holds rows back until a row of its tiles is complete)
+    std::unique_ptr<FewFrameNet61> clean_net;
     std::unique_ptr<FewFrame61> clean;
-    if (opt.few_frame && wr && S == 2) {
+    if (clean_load.valid()) {
+        clean_net = clean_load.get();
+        T.step("few-frame clean-up: waiting for the network to load");
+    }
+    if (clean_net) {
         FewFrame61::Setup c;
+        c.net = clean_net.get();
         c.W = OW;
         c.H = OH;
         c.acc = (const uint8_t *)b_accw.cpu;
@@ -1037,8 +1052,11 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         }
         if (clean) {
             res.few_frame_share = clean->changed_fraction();
-            std::snprintf(b, sizeof b, "  few-frame clean-up: worked on %.1f %% of the image\n", 100.0 * res.few_frame_share);
+            std::snprintf(b, sizeof b, "  few-frame clean-up: worked on %.1f %% of the image%s\n", 100.0 * res.few_frame_share,
+                          clean->failed() ? "; THE NETWORK FAILED, the rest is not cleaned" : "");
             res.diag += b;
+        } else if (clean_want) {
+            res.diag += "  few-frame clean-up: NOT RUN (" + clean_why + ")\n";
         }
         res.diag += go_diag;
         if (opt.prealign) {

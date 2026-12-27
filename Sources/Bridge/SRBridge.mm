@@ -78,6 +78,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     {
         NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm61_alu" ofType:@"bin"];
         if (alu) cfg.rcam61_alu_path = alu.UTF8String;
+        NSString *few = [[NSBundle mainBundle] pathForResource:@"few_frame_clean" ofType:@"bin"];   // Few-Frame Clean-Up's network
+        if (few) cfg.rcam61_few_frame_path = few.UTF8String;
     }
     if (!tuning) return;
     // RCam 6.1 MFM (Settings > RCam 6.1 MFM)

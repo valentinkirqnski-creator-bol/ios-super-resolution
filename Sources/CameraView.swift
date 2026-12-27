@@ -1094,7 +1094,7 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Few-Frame Clean-Up", isOn: $cam.tuningParams.rcam61_few_frame)
                         .disabled(!cam.tuningParams.rcam61_hhsr_merge)
-                    Text("Experimental, off by default. A small neural network cleans the finished photo where only the reference or a few frames were merged: fewer colour fringes and steeper edges. Areas with 5 or more frames are not touched. Works with Wronski Merge at 2x output only. The saved reference frame is never cleaned.")
+                    Text("Experimental, off by default. A small neural network cleans the finished photo where only the reference or a few frames were merged: smoother, thinner edges and fewer colour fringes. Runs on the Neural Engine and needs iOS 16; if it cannot run, the photo is saved without it. Areas with 5 or more frames are not touched. Works with Wronski Merge at 2x output only. The saved reference frame is never cleaned.")
                         .font(.footnote).foregroundColor(.secondary)
                     lookSliderRow("k_detail", $cam.tuningParams.rcam61_wr_k_detail, 0.05...0.40, "%.2f")
                     lookSliderRow("k_denoise", $cam.tuningParams.rcam61_wr_k_denoise, 0...4, "%.2f")

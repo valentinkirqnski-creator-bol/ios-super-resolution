@@ -3,6 +3,7 @@
 #import "HHSRDebugLog.h"
 
 #import <CoreML/CoreML.h>
+#import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
 
 #include <algorithm>
@@ -16,8 +17,7 @@ namespace {
 
 std::atomic<bool> g_started{false}, g_cancel{false};
 
-const int kChannels = 68, kIn = 544, kOut = 504;   // one tile: 504 x 504 guide pixels + 20 on every side
-const int kTiles = 4 * 3 * 7;                      // 2016 x 1512 guide pixels, 7 comparison frames
+const int kChannels = 68, kIn = 544, kHalo = 20;   // the biggest tile: 504 x 504 guide pixels + 20 on every side
 
 float half_to_float(uint16_t h) {
     const int e = (h >> 10) & 31, m = h & 1023;
@@ -25,18 +25,20 @@ float half_to_float(uint16_t h) {
     return (h & 0x8000) ? -v : v;
 }
 
-// the network's answer as floats, whatever type and row stride Core ML returned it with
-std::vector<float> read_output(MLMultiArray *a, bool half) {
+// the o x o weights as floats, whatever type and row stride Core ML returned them with
+std::vector<float> read_output(MLMultiArray *a, int o) {
     std::vector<float> v;
     const NSUInteger n = a.shape.count;
-    if (n < 2 || a.shape[n - 1].intValue != kOut || a.shape[n - 2].intValue != kOut) return v;
+    if (n < 2 || a.shape[n - 1].intValue != o || a.shape[n - 2].intValue != o) return v;
+    const bool half = a.dataType == MLMultiArrayDataTypeFloat16;
+    if (!half && a.dataType != MLMultiArrayDataTypeFloat32) return v;
     const long sx = a.strides[n - 1].longValue, sy = a.strides[n - 2].longValue;
-    v.resize((size_t)kOut * kOut);
+    v.resize((size_t)o * o);
     const void *p = a.dataPointer;
-    for (int y = 0; y < kOut; ++y)
-        for (int x = 0; x < kOut; ++x) {
+    for (int y = 0; y < o; ++y)
+        for (int x = 0; x < o; ++x) {
             const long i = y * sy + x * sx;
-            v[(size_t)y * kOut + x] = half ? half_to_float(((const uint16_t *)p)[i]) : ((const float *)p)[i];
+            v[(size_t)y * o + x] = half ? half_to_float(((const uint16_t *)p)[i]) : ((const float *)p)[i];
         }
     return v;
 }
@@ -73,138 +75,179 @@ std::vector<float> read_output(MLMultiArray *a, bool half) {
     }
 }
 
+/// One size of tile: s x s guide pixels in, (s - 40) x (s - 40) out.
+static int tiles_per_photo(int s) {
+    const int o = s - 2 * kHalo;
+    return ((2016 + o - 1) / o) * ((1512 + o - 1) / o) * 7;   // 2016 x 1512 guide pixels, 7 comparison frames
+}
+
+/// Made-up features, +-0.5 .. 2, a fixed function of the place in the 544 tile: a smaller tile is a cut-out of the big one,
+/// so its weights have to be the same numbers.
+static MLMultiArray *make_input(int s, int oy, int ox, CVPixelBufferRef *pb, NSError **err) API_AVAILABLE(ios(16.0)) {
+    // memory the Neural Engine can read without a copy
+    NSDictionary *attr = @{ (id)kCVPixelBufferIOSurfacePropertiesKey : @{} };
+    if (CVPixelBufferCreate(kCFAllocatorDefault, (size_t)s, (size_t)kChannels * s, kCVPixelFormatType_OneComponent16Half,
+                            (__bridge CFDictionaryRef)attr, pb) != kCVReturnSuccess) {
+        *pb = nullptr;
+    }
+    MLMultiArray *plain = nil;
+    uint8_t *base;
+    size_t row;
+    if (*pb) {
+        CVPixelBufferLockBaseAddress(*pb, 0);
+        base = (uint8_t *)CVPixelBufferGetBaseAddress(*pb);
+        row = CVPixelBufferGetBytesPerRow(*pb);
+    } else {   // too tall for shared memory: ordinary memory
+        plain = [[MLMultiArray alloc] initWithShape:@[ @1, @(kChannels), @(s), @(s) ] dataType:MLMultiArrayDataTypeFloat16 error:err];
+        if (!plain) return nil;
+        base = (uint8_t *)plain.dataPointer;
+        row = (size_t)s * 2;
+    }
+    for (int c = 0; c < kChannels; ++c)
+        for (int y = 0; y < s; ++y) {
+            uint16_t *q = (uint16_t *)(base + ((size_t)c * s + y) * row);
+            for (int x = 0; x < s; ++x) {
+                uint32_t h = (uint32_t)((c * kIn + y + oy) * kIn + x + ox) * 2654435761u;
+                h ^= h >> 15;
+                h *= 2246822519u;
+                h ^= h >> 13;
+                q[x] = (uint16_t)(0x3800u + ((h >> 12) & 0x7FFu) + ((h >> 31) << 15));
+            }
+        }
+    if (plain) return plain;
+    CVPixelBufferUnlockBaseAddress(*pb, 0);
+    return [[MLMultiArray alloc] initWithPixelBuffer:*pb shape:@[ @1, @(kChannels), @(s), @(s) ]];
+}
+
 /// NO: cancelled.
 + (BOOL)measure:(NSMutableString *)log API_AVAILABLE(ios(16.0)) {
     NSProcessInfo *pi = NSProcessInfo.processInfo;
-    [log appendFormat:@"Neural Engine speed test (learned robustness network; no photo is changed)\n%@\nLow Power Mode: %@, thermal state %ld (0 = normal)\n"
-                       "One photo = %d tiles\n",
-                      pi.operatingSystemVersionString, pi.lowPowerModeEnabled ? @"on" : @"off", (long)pi.thermalState, kTiles];
-    for (NSString *kind in @[ @"fp16", @"fp32" ]) {   // fp32 input only when the half-precision one does not load or run
-        const bool half = [kind isEqualToString:@"fp16"];
-        [log appendFormat:@"\n=== %@ input ===\n", half ? @"16-bit" : @"32-bit"];
-        NSString *res = [NSBundle.mainBundle pathForResource:[@"learned_rob_" stringByAppendingString:kind] ofType:@"bin"];
-        if (!res) {
-            [log appendString:@"model file missing in the app\n"];
-            continue;
+    [log appendFormat:@"Neural Engine speed test 2 (learned robustness network, several ways of writing the same maths; no photo is changed)\n"
+                       "%@\nLow Power Mode: %@, thermal state %ld (0 = normal)\nTimes are for the network alone, without its inputs.\n",
+                      pi.operatingSystemVersionString, pi.lowPowerModeEnabled ? @"on" : @"off", (long)pi.thermalState];
+    struct Variant { const char *name; int s; };
+    const Variant all[] = {{"dil", 544}, {"dil", 352}, {"dil", 256}, {"dil", 160}, {"plain", 544}, {"plain", 256}};
+    std::vector<float> ref;   // the processor's weights of the 544 tile
+    for (const Variant &v : all) {
+        @autoreleasepool {
+            NSString *name = [NSString stringWithFormat:@"%s_%d", v.name, v.s];
+            [log appendFormat:@"\n=== %@: %s, tiles of %d, %d per photo ===\n", name,
+                              v.name[0] == 'd' ? "layers as trained" : "ordinary layers on rearranged data", v.s, tiles_per_photo(v.s)];
+            NSError *err = nil;
+            NSURL *url = [self compile:name error:&err];
+            if (!url) {
+                [log appendFormat:@"compiling failed: %@\n", err.localizedDescription];
+                continue;
+            }
+            const BOOL go = [self runModel:url size:v.s reference:&ref log:log];
+            [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+            if (!go) return NO;
         }
-        // the file is compiled here, not by Xcode; Core ML wants the .mlmodel ending
-        NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"learned_rob_%@.mlmodel", kind]];
-        [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
-        NSError *err = nil;
-        if (![NSFileManager.defaultManager copyItemAtPath:res toPath:tmp error:&err]) {
-            [log appendFormat:@"copy failed: %@\n", err.localizedDescription];
-            continue;
-        }
-        CFTimeInterval t = CACurrentMediaTime();
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        NSURL *compiled = [MLModel compileModelAtURL:[NSURL fileURLWithPath:tmp] error:&err];
-#pragma clang diagnostic pop
-        [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
-        if (!compiled) {
-            [log appendFormat:@"compiling failed: %@\n", err.localizedDescription];
-            continue;
-        }
-        [log appendFormat:@"compiling the model: %.0f ms (once per installation in a finished version)\n", (CACurrentMediaTime() - t) * 1000.0];
-        BOOL cancelled = NO;
-        const BOOL ok = [self runModel:compiled half:half log:log cancelled:&cancelled];
-        [NSFileManager.defaultManager removeItemAtURL:compiled error:nil];
-        if (cancelled) return NO;
-        if (ok) break;
     }
     [log appendFormat:@"\nthermal state at the end: %ld\n", (long)pi.thermalState];
     return YES;
 }
 
-/// NO: this input type does not work on the Neural Engine setting.
-+ (BOOL)runModel:(NSURL *)url half:(bool)half log:(NSMutableString *)log cancelled:(BOOL *)cancelled API_AVAILABLE(ios(16.0)) {
+/// The file is compiled here, not by Xcode; Core ML wants the .mlmodel ending.
++ (NSURL *)compile:(NSString *)name error:(NSError **)err API_AVAILABLE(ios(16.0)) {
+    NSString *res = [NSBundle.mainBundle pathForResource:[@"learned_rob_" stringByAppendingString:name] ofType:@"bin"];
+    if (!res) return nil;
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"learned_rob_%@.mlmodel", name]];
+    [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+    if (![NSFileManager.defaultManager copyItemAtPath:res toPath:tmp error:err]) return nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSURL *url = [MLModel compileModelAtURL:[NSURL fileURLWithPath:tmp] error:err];
+#pragma clang diagnostic pop
+    [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+    return url;
+}
+
++ (MLModel *)load:(NSURL *)url units:(MLComputeUnits)units error:(NSError **)err API_AVAILABLE(ios(16.0)) {
+    MLModelConfiguration *c = [[MLModelConfiguration alloc] init];
+    c.computeUnits = units;
+    return [MLModel modelWithContentsOfURL:url configuration:c error:err];
+}
+
+/// NO: cancelled.
++ (BOOL)runModel:(NSURL *)url size:(int)s reference:(std::vector<float> *)ref log:(NSMutableString *)log API_AVAILABLE(ios(16.0)) {
+    const int oy = s == kIn ? 0 : 100, ox = s == kIn ? 0 : 60, o = s - 2 * kHalo, per = tiles_per_photo(s);
     NSError *err = nil;
-    MLMultiArray *x = [[MLMultiArray alloc] initWithShape:@[ @1, @(kChannels), @(kIn), @(kIn) ]
-                                                 dataType:half ? MLMultiArrayDataTypeFloat16 : MLMultiArrayDataTypeFloat32
-                                                    error:&err];
-    if (!x) {
-        [log appendFormat:@"input failed: %@\n", err.localizedDescription];
-        return NO;
-    }
-    {   // made-up features, +-0.5 .. 2, the same on every run
-        const size_t n = (size_t)kChannels * kIn * kIn;
-        uint32_t s = 12345;
-        void *p = x.dataPointer;
-        for (size_t i = 0; i < n; ++i) {
-            s = s * 1664525u + 1013904223u;
-            const uint16_t h = (uint16_t)(0x3800u + ((s >> 12) & 0x7FFu) + ((s >> 31) << 15));
-            if (half) ((uint16_t *)p)[i] = h;
-            else ((float *)p)[i] = half_to_float(h);
-        }
-    }
-    MLDictionaryFeatureProvider *in =
-        [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{ @"features" : [MLFeatureValue featureValueWithMultiArray:x] } error:&err];
+    CVPixelBufferRef pb = nullptr;
+    MLMultiArray *x = make_input(s, oy, ox, &pb, &err);
+    MLDictionaryFeatureProvider *in = x ? [[MLDictionaryFeatureProvider alloc]
+        initWithDictionary:@{ @"features" : [MLFeatureValue featureValueWithMultiArray:x] } error:&err] : nil;
+    BOOL go = YES;
     if (!in) {
         [log appendFormat:@"input failed: %@\n", err.localizedDescription];
-        return NO;
+    } else {
+        [log appendFormat:@"input in %s memory\n", pb ? "shared" : "ordinary"];
+        go = [self runModel:url input:in size:s out:o oy:oy ox:ox perPhoto:per reference:ref log:log];
     }
-    struct Mode { MLComputeUnits units; const char *name; int tiles; };
-    const Mode modes[] = {{MLComputeUnitsCPUAndNeuralEngine, "Neural Engine", kTiles},
-                          {MLComputeUnitsCPUAndGPU, "GPU", 12},
-                          {MLComputeUnitsCPUOnly, "processor only", 3}};
-    std::vector<float> first;
-    BOOL worked = NO;
-    for (const Mode &m : modes) {
-        @autoreleasepool {
-            MLModelConfiguration *c = [[MLModelConfiguration alloc] init];
-            c.computeUnits = m.units;
-            CFTimeInterval t = CACurrentMediaTime();
-            MLModel *model = [MLModel modelWithContentsOfURL:url configuration:c error:&err];
-            if (!model) {
-                [log appendFormat:@"%s: loading failed: %@\n", m.name, err.localizedDescription];
-                if (&m == &modes[0]) return NO;
-                continue;
+    in = nil;
+    x = nil;
+    if (pb) CVPixelBufferRelease(pb);
+    return go;
+}
+
++ (BOOL)runModel:(NSURL *)url input:(MLDictionaryFeatureProvider *)in size:(int)s out:(int)o oy:(int)oy ox:(int)ox
+        perPhoto:(int)per reference:(std::vector<float> *)ref log:(NSMutableString *)log API_AVAILABLE(ios(16.0)) {
+    NSError *err = nil;
+    if (ref->empty() && s == kIn) {
+        MLModel *cpu = [self load:url units:MLComputeUnitsCPUOnly error:&err];
+        MLMultiArray *w = [[cpu predictionFromFeatures:in error:&err] featureValueForName:@"weight"].multiArrayValue;
+        if (w) *ref = read_output(w, o);
+        if (ref->empty()) [log appendFormat:@"no reference from the processor: %@\n", err.localizedDescription];
+    }
+    CFTimeInterval t = CACurrentMediaTime();
+    MLModel *a = [self load:url units:MLComputeUnitsCPUAndNeuralEngine error:&err];
+    if (!a) {
+        [log appendFormat:@"loading failed: %@\n", err.localizedDescription];
+        return YES;
+    }
+    const double load = CACurrentMediaTime() - t;
+    t = CACurrentMediaTime();
+    MLMultiArray *w = [[a predictionFromFeatures:in error:&err] featureValueForName:@"weight"].multiArrayValue;
+    if (!w) {
+        [log appendFormat:@"running failed: %@\n", err.localizedDescription];
+        return YES;
+    }
+    [log appendFormat:@"loading %.0f ms, first tile %.0f ms\n", load * 1000.0, (CACurrentMediaTime() - t) * 1000.0];
+    const std::vector<float> got = read_output(w, o);
+    if (!ref->empty() && !got.empty()) {
+        const int ro = kIn - 2 * kHalo;
+        float e = 0;
+        for (int y = 0; y < o; ++y)
+            for (int q = 0; q < o; ++q) {
+                const float d = std::fabs(got[(size_t)y * o + q] - (*ref)[(size_t)(y + oy) * ro + q + ox]);
+                if (!(d <= e)) e = d;   // a NaN sticks out too
             }
-            const double load = CACurrentMediaTime() - t;
-            double warm = 0, sum = 0, worst = 0;
-            int done = 0;
-            for (int i = 0; i <= m.tiles; ++i) {   // tile 0 is the warm-up
-                if (g_cancel.load()) {
-                    *cancelled = YES;
-                    return NO;
-                }
+        [log appendFormat:@"largest difference of a weight from the original on the processor: %.4f\n", e];
+    } else {
+        [log appendString:@"weights not compared\n"];
+    }
+    MLModel *b = [self load:url units:MLComputeUnitsCPUAndNeuralEngine error:&err];
+    if (b) [b predictionFromFeatures:in error:nil];
+    MLModel *models[2] = {a, b};
+    const int n = std::min(per, 120);
+    for (int lanes = 1; lanes <= (b ? 2 : 1); ++lanes) {   // two lanes: the next tile is ready when one ends
+        std::atomic<int> next{0}, failed{0};
+        std::atomic<int> *pn = &next, *pf = &failed;
+        MLModel *const __strong *pm = models;
+        t = CACurrentMediaTime();
+        dispatch_apply((size_t)lanes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+            while (pn->fetch_add(1) < n && !g_cancel.load()) {
                 @autoreleasepool {
-                    t = CACurrentMediaTime();
-                    id<MLFeatureProvider> out = [model predictionFromFeatures:in error:&err];
-                    const double d = CACurrentMediaTime() - t;
-                    MLMultiArray *w = [out featureValueForName:@"weight"].multiArrayValue;
-                    if (!w) {
-                        [log appendFormat:@"%s: running failed: %@\n", m.name, err.localizedDescription];
-                        break;
-                    }
-                    if (i == 0) {
-                        warm = d;
-                        std::vector<float> v = read_output(w, w.dataType == MLMultiArrayDataTypeFloat16);
-                        if (first.empty()) {
-                            first.swap(v);
-                        } else if (v.size() == first.size()) {
-                            float e = 0;
-                            for (size_t q = 0; q < v.size(); ++q) e = std::max(e, std::fabs(v[q] - first[q]));
-                            [log appendFormat:@"%s: largest difference of a weight from the Neural Engine setting: %.4f\n", m.name, e];
-                        }
-                    } else {
-                        sum += d;
-                        worst = std::max(worst, d);
-                        ++done;
-                    }
+                    if (![pm[k] predictionFromFeatures:in error:nil]) pf->fetch_add(1);
                 }
             }
-            if (done == 0) {
-                if (&m == &modes[0]) return NO;
-                continue;
-            }
-            worked = YES;
-            [log appendFormat:@"%s: loading %.0f ms, first tile %.0f ms, then %.1f ms per tile (slowest %.1f, %d tiles) -> %.2f s per photo%@\n",
-                              m.name, load * 1000.0, warm * 1000.0, sum / done * 1000.0, worst * 1000.0, done, sum / done * kTiles,
-                              done == kTiles ? @"" : @" (projected)"];
-        }
+        });
+        const double d = (CACurrentMediaTime() - t) / n;
+        if (g_cancel.load()) return NO;
+        [log appendFormat:@"%d at a time: %.2f ms per tile -> %.2f s per photo%@%@\n", lanes, d * 1000.0, d * per,
+                          n == per ? @"" : @" (projected)", failed.load() ? @"  SOME TILES FAILED" : @""];
     }
-    return worked;
+    return YES;
 }
 
 @end

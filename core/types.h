@@ -111,6 +111,8 @@ struct Config {
     // "Few-Frame Clean-Up" (tuning "rcam61_few_frame", default off): a small network over the final merged image that
     // cleans the areas where only the reference or few frames were merged. Wronski Merge at 2x output only.
     bool  rcam61_few_frame           = false;
+    // Resources/few_frame/few_frame_clean.bin (its network, a Core ML model; set by the bridge, not a setting)
+    std::string rcam61_few_frame_path;
     // "k_detail" / "k_denoise" (tuning "rcam61_wr_k_detail" 0.05 .. 0.40, default 0.17; "rcam61_wr_k_denoise" 0 .. 4,
     // default 1.0): the Wronski merge's kernel size, k = k_detail * ((1 - D) * k_edge + D * k_denoise). Wronski Merge only.
     float rcam61_wr_k_detail         = 0.17f;

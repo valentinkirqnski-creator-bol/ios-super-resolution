@@ -276,6 +276,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.green_impact = cfg.rcam61_green_impact;
     o.wronski_merge = cfg.rcam61_hhsr_merge;
     o.few_frame = cfg.rcam61_few_frame;
+    o.few_frame_path = cfg.rcam61_few_frame_path;
     o.resolve = cfg.rcam61_resolve;   // (the saved reference too: it is one frame everywhere)
     o.wr_k_detail = cfg.rcam61_wr_k_detail;
     o.wr_k_denoise = cfg.rcam61_wr_k_denoise;

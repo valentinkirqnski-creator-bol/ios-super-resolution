@@ -3,8 +3,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /// Speed test of the learned robustness network (Resources/learned_rob, Core ML) on the Neural Engine. It changes no
-/// photo: once per app start, some seconds after the first photo is saved, it runs the network on made-up numbers for
-/// as many tiles as an 8-frame 12 MP burst has, and writes the times to
+/// photo: once per app start, some seconds after the first photo is saved, it times the network on made-up numbers,
+/// written in several ways that give the same weights (tile sizes, layer types), and writes the times to
 /// Documents/HHSR Debug Logs/"Neural Engine speed test <date>.txt".
 @interface NESpeedTest : NSObject
 /// Runs the test in the background, the first time it is called; later calls do nothing. iOS 16 and later.
