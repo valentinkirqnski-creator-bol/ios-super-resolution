@@ -107,6 +107,10 @@ bool use_fast(const Config& c) {
 
 int out_scale(const Config& c) { return c.scale >= 1.5f ? 2 : 1; }
 
+// SR Merge: at 2x output only. It runs on the Wronski merge's setup (tables, kernels, DNG writer)
+bool use_sr(const Config& c) { return c.rcam61_sr_merge && out_scale(c) == 2; }
+bool use_wr(const Config& c) { return c.rcam61_hhsr_merge || use_sr(c); }
+
 bool resources_ok(const Config& c, std::string* why) {
     if (!use_fast(c) && c.rcam61_alu_path.empty()) {
         if (why) *why = "mfm61_alu.bin is missing from the app bundle (needed by Exact)";
@@ -155,7 +159,9 @@ void remove_old_masks(const std::string& dng_path) {
 
 std::string software_text(const Config& c, bool reference_alone) {
     std::string s = std::string("RCam 6.1 MFM, ") + (out_scale(c) == 2 ? "2x" : "1x");
-    if (c.rcam61_hhsr_merge) {
+    if (use_sr(c)) {
+        s += ", SR merge";
+    } else if (c.rcam61_hhsr_merge) {
         s += ", Wronski merge";
         if (c.rcam61_wr_k_detail != 0.17f || c.rcam61_wr_k_denoise != 1.0f) {
             char b[96];
@@ -165,7 +171,7 @@ std::string software_text(const Config& c, bool reference_alone) {
         }
     }
     if (c.rcam61_resolve) s += ", 9.8 resolve";
-    if (c.rcam61_few_frame && c.rcam61_hhsr_merge && out_scale(c) == 2 && !(reference_alone && c.rcam61_enabled)) s += ", few-frame clean-up";
+    if (c.rcam61_few_frame && c.rcam61_hhsr_merge && !use_sr(c) && out_scale(c) == 2 && !(reference_alone && c.rcam61_enabled)) s += ", few-frame clean-up";
     if (!use_fast(c)) s += ", exact";
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
     if (c.rcam61_grid_offset && c.rcam61_grid_offset_fix3 && !reference_alone) s += ", frame 3 grid separated";
@@ -274,7 +280,8 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.rigid_flow = cfg.rcam61_rigid_flow;
     o.robustness_off = cfg.rcam61_robustness_off;
     o.green_impact = cfg.rcam61_green_impact;
-    o.wronski_merge = cfg.rcam61_hhsr_merge;
+    o.wronski_merge = use_wr(cfg);
+    o.sr_merge = use_sr(cfg);
     o.few_frame = cfg.rcam61_few_frame;
     o.few_frame_path = cfg.rcam61_few_frame_path;
     o.resolve = cfg.rcam61_resolve;   // (the saved reference too: it is one frame everywhere)
@@ -292,7 +299,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     report_add(report_ms(o.fast ? "Device setup + shader compilation" : "Device setup", mfm61::prof_now() - t_dev));
     if (!dev) return fail("Metal: " + err);
     mfm61::EngineResult r;
-    const bool wr_dng = cfg.rcam61_hhsr_merge;
+    const bool wr_dng = use_wr(cfg);
     WrDng wd;
     if (wr_dng) {
         wd.m = wr_meta(cfg, frames[0]);
@@ -321,7 +328,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
                   "RCam 6.1 MFM: %d of %d frames %dx%d -> %dx%d, SNR %.2f, %.1f s (setup %.1f, align %.1f + frame passes %.1f "
                   "(overlapped), %s %.1f, write %.1f)%s",
                   r.frames, r.frames_in, r.W, r.H, r.OW, r.OH, (double)r.snr, r.seconds, r.t[ER::kTSetup], r.t[ER::kTAlign],
-                  r.t[ER::kTFrames], o.wronski_merge ? "Wronski merge" : "merge + denoise", r.t[ER::kTMerge],
+                  r.t[ER::kTFrames], o.sr_merge ? "SR merge" : o.wronski_merge ? "Wronski merge" : "merge + denoise", r.t[ER::kTMerge],
                   r.t[ER::kTWrite], o.fast ? "" : ", exact");
     if (progress) progress(line, 0.97f);
     Image preview(r.PH, r.PW, 3);

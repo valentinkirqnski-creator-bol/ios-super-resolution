@@ -49,6 +49,9 @@ struct EngineOptions {
     // provide its kernels (Metal: made with them). Its GAT noise model: the mean over R, G, B of the base frame's DNG
     // NoiseProfile planes (RawFrame::noise_prof; the last plane repeated when fewer than 3)
     bool wronski_merge = false;
+    // SR merge (gpu/mfm61_srmerge.h): with wronski_merge and scale 2 (else ignored) a least-squares merge replaces the
+    // Wronski one: same setup, inputs and encoding, no kernel sizes. No Few-Frame Clean-Up after it
+    bool sr_merge = false;
     // Few-Frame Clean-Up (fewframe61.h): a network over the final merged rows where few frames were merged. wronski_merge at
     // scale 2 only; ignored otherwise
     bool few_frame = false;
@@ -90,6 +93,7 @@ struct EngineResult {
     float wr_alpha = 0, wr_beta = 0, wr_sg[3] = {1, 1, 1};   // Wronski merge: noise model, DNG row gains
     float wr_k_detail = 0, wr_k_denoise = 0;                 // Wronski merge: the k_detail / k_denoise used
     int wr_window_rows = 0;
+    float sr_a[2] = {0, 0};        // SR merge: its two step lengths
     double resolve_share = -1;     // resolve: share of the image's tiles it ran on (-1: not run)
     double few_frame_share = -1;   // Few-Frame Clean-Up: share of the image it worked on (-1: not run)
     int layout[6] = {0, 0, 0, 0, 0, 0};   // tw, th, tile, stride, ox, oy

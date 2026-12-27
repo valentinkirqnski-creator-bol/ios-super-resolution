@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string>
 
+#include "gpu/mfm61_srmerge.h"
 #include "gpu/mfm61_wronski.h"
 #include "prof61.h"
 
@@ -59,6 +60,17 @@ public:
     virtual void wr_cov(const Sb61WrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 cov) = 0;
     virtual void wr_merge(const Sb61WrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
                           SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) = 0;
+    // SR merge (EngineOptions::sr_merge, gpu/mfm61_srmerge.h), over the window p.w.y0 .. of output rows (float ow x rows x 3):
+    // the starting picture (dn: the base frame; green, colour: work rows [ra, ra + nr)), the gradient of all frames (f, n,
+    // dn .. toy as for wr_merge), the tent (in and out differ; tmp: the horizontal half), y -= a s, per row
+    // out0 .. out0 + outn the sums <a, b> and <b, c>, and the encoding of these rows
+    virtual void sr_start(const Sb61SrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 green, SbBuf61 colour, SbBuf61 y) = 0;
+    virtual void sr_gradient(const Sb61SrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow,
+                             SbBuf61 mask, SbBuf61 tox, SbBuf61 toy, SbBuf61 y, SbBuf61 g) = 0;
+    virtual void sr_tent(const Sb61SrP &p, SbBuf61 in, SbBuf61 tmp, SbBuf61 out) = 0;
+    virtual void sr_step(const Sb61SrP &p, SbBuf61 s, SbBuf61 y) = 0;
+    virtual void sr_sums(const Sb61SrP &p, SbBuf61 a, SbBuf61 b, SbBuf61 c, SbBuf61 out) = 0;
+    virtual void sr_encode(const Sb61SrP &p, SbBuf61 y, SbBuf61 out) = 0;
     // submit the enqueued work (non-blocking) / wait for all submitted work; false if the GPU reported an error
     virtual void commit() = 0;
     virtual bool wait(std::string *why) = 0;

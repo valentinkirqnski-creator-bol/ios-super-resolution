@@ -205,8 +205,9 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     // memory guard: the per-frame device storage (packed RAW10, kernel covariance, dilated weight, flow, mask copy;
     // Wronski merge: no 6.1 kernel covariance, the u16 view and the DN table instead)
     const bool wr = opt.wronski_merge;
+    const bool sr = opt.sr_merge && wr && S == 2;
     // Few-Frame Clean-Up: its network loads while the frames are aligned
-    const bool clean_want = opt.few_frame && wr && S == 2;
+    const bool clean_want = opt.few_frame && wr && S == 2 && !sr;
     std::string clean_why = "its network file is missing";
     std::future<std::unique_ptr<FewFrameNet61>> clean_load;
     if (clean_want && !opt.few_frame_path.empty()) {
@@ -686,7 +687,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
 
     // ------------------------------------------------------------ bands: merge, base merge, denoise, final
     const int HB = 8 * S;                                    // halo rows (the three denoise passes read +- 7 S rows)
-    const int BR = std::max(16, std::min(VH, opt.band_rows));
+    const int BR = std::max(16, std::min(VH, sr ? std::min(256, opt.band_rows) : opt.band_rows));
     const int BX = BR + 2 * HB;                              // band buffer rows
     SbBuf61 b_acc[2], b_pa[2], b_pb[2], b_out[2];
     for (int i = 0; i < 2; ++i) {
@@ -777,7 +778,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         wa = (int)std::min<double>(GH - 1, std::max<double>(0, std::floor(m0 * GH - 0.5) - 3));
         wb = (int)std::min<double>(GH - 1, std::max<double>(0, std::floor(m1 * GH - 0.5) + 4));
     };
-    if (wr) {
+    if (wr && !sr) {
         for (int k = 1; k < N; ++k) {
             // Rigid Flow: how far a pixel can lie from the centre of the tile it looks up (guide px), over the frame
             float rmx = 0.0f, rmy = 0.0f;
@@ -868,6 +869,100 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         dev.wr_merge(P, fr.data(), N, b_alu, b_dn_all, b_dnl_all, b_flow_all, b_dil_all, b_kcov[set], b_tox, b_toy, b_out[set]);
         dev.commit();
     };
+    // ---- SR merge bands: windows of output rows with HB rows of margin; y, the gradient and its smoothed form in float
+    // (one set: the queue runs the bands one after another)
+    SbBuf61 b_sy, b_sg, b_st, b_green, b_colour, b_ssum;
+    std::vector<Sb61WrF> sr_f(sr ? (size_t)N : 0);
+    for (int j = 1; sr && j <= N; ++j) {   // the comparison frames in order, then the base frame
+        const int k = j < N ? j : 0;
+        Sb61WrF &f = sr_f[(size_t)j - 1];
+        std::memset(&f, 0, sizeof f);
+        for (int i = 0; i < 4; ++i) {
+            f.fso[i] = k > 0 ? MP[(size_t)k].fso[i] : 0.0f;
+            f.rg[i] = k > 0 ? MP[(size_t)k].rg[i] : 0.0f;
+        }
+        f.dn_o = (int)(dn_step / 2 * (size_t)k);
+        f.dnl_o = dnl_at[(size_t)k] * 4 * 65536;
+        f.flow_o = (int)(flow_step / 2 * (size_t)k);
+        f.mask_o = (int)(dil_step * (size_t)k);
+    }
+    auto sr_window = [&](int y0, int rows) {   // rows [y0, y0 + rows) with their margins
+        const int e0 = std::max(0, y0 - HB), e1 = std::min(VH, y0 + rows + HB);
+        Sb61SrP P;
+        std::memset(&P, 0, sizeof P);
+        P.w = WP;
+        P.w.y0 = e0;
+        P.w.rows = e1 - e0;
+        P.ra = std::max(0, e0 / 2 - 5);
+        P.nr = std::min(H, e1 / 2 + 6) - P.ra;
+        P.out0 = y0 - e0;
+        P.outn = rows;
+        return P;
+    };
+    // the gradient (raw) or A^T W A in, into g
+    auto sr_grad = [&](Sb61SrP P, bool raw, const SbBuf61 &in, const SbBuf61 &g) {
+        P.raw = raw ? 1 : 0;
+        dev.sr_gradient(P, sr_f.data(), N, b_alu, b_dn_all, b_dnl_all, b_flow_all, b_dil_all, b_tox, b_toy, in, g);
+    };
+    if (sr) {
+        const size_t row = (size_t)VW * 12;
+        const int raw_rows = BX / 2 + 12;
+        b_sy = alloc_uncleared(row * BX);
+        b_sg = alloc_uncleared(row * BX);
+        b_st = alloc_uncleared(row * BX);
+        b_green = alloc_uncleared((size_t)W * raw_rows * 4);
+        b_colour = alloc_uncleared((size_t)W * raw_rows * 12);
+        // the step lengths of the whole image from strips of rows: 64 of every 512. A step's gradient g, its smoothed form
+        // s and A^T W A s: a = <g, s> / <s, A^T W A s>
+        const int SR = std::min(64, VH), every = 512, strips = std::max(1, (VH - SR) / every + 1), SX = SR + 2 * HB;
+        b_ssum = alloc_uncleared((size_t)strips * align256((size_t)SR * 8));
+        SbBuf61 b_s2 = alloc_uncleared(row * SX), b_s3 = alloc_uncleared(row * SX);
+        if (!b_sy || !b_sg || !b_st || !b_green || !b_colour || !b_ssum || !b_s2 || !b_s3) return fail("out of GPU memory (SR merge bands)");
+        for (int step = 0; step < 2; ++step) {
+            for (int i = 0; i < strips; ++i) {
+                Sb61SrP P = sr_window(i * every, SR);
+                dev.sr_start(P, b_dn[0], b_dnl[0], b_green, b_colour, b_sy);
+                for (int q = 0; q <= step; ++q) {
+                    sr_grad(P, true, b_sy, b_sg);
+                    dev.sr_tent(P, b_sg, b_st, b_s2);
+                    if (q == step) break;
+                    P.a = res.sr_a[q];
+                    dev.sr_step(P, b_s2, b_sy);
+                }
+                sr_grad(P, false, b_s2, b_s3);
+                dev.sr_sums(P, b_sg, b_s2, b_s3, b_ssum.view((size_t)i * align256((size_t)SR * 8), (size_t)SR * 8));
+                dev.commit();
+            }
+            std::string why;
+            if (!dev.wait(&why)) return fail("GPU: " + why);
+            double num = 0.0, den = 0.0;
+            for (int i = 0; i < strips; ++i) {
+                const float *v = (const float *)((const char *)b_ssum.cpu + (size_t)i * align256((size_t)SR * 8));
+                for (int r = 0; r < SR; ++r) { num += v[r * 2]; den += v[r * 2 + 1]; }
+            }
+            const double a = den > 0.0 ? num / den : 0.0;
+            if (!std::isfinite(a) || !(a >= 0.0)) return fail("SR merge: no usable step length");
+            res.sr_a[step] = (float)std::min(a, 8.0);
+        }
+        free_buf(b_s2);
+        free_buf(b_s3);
+        T.step("SR merge: step lengths");
+    }
+    auto enqueue_sr_band = [&](int bi) {
+        int y0, rows, e0, e1;
+        band_rows_of(bi, y0, rows, e0, e1);
+        Sb61SrP P = sr_window(y0, rows);
+        dev.sr_start(P, b_dn[0], b_dnl[0], b_green, b_colour, b_sy);
+        for (int step = 0; step < 2; ++step) {
+            sr_grad(P, true, b_sy, b_sg);
+            dev.sr_tent(P, b_sg, b_st, b_sg);
+            P.a = res.sr_a[step];
+            dev.sr_step(P, b_sg, b_sy);
+        }
+        dev.sr_encode(P, b_sy, b_out[bi & 1]);   // set bi & 1 was last used by band bi - 2: finished
+        dev.commit();
+    };
+    auto enqueue = [&](int bi) { sr ? enqueue_sr_band(bi) : wr ? enqueue_wr_band(bi) : enqueue_band(bi); };
     // DNG (camera RGB = black + (v - black) x AsShotNeutral: the merged values are white-balanced) + preview samples.
     // Wronski merge: its rows already are camera RGB in [0, 65535] (black 0): stored as they are
     const int OW = VW, OH = VH, black = wr ? 0 : 1024, white = wr ? 65535 : 16383;
@@ -981,16 +1076,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     T.step("merge bands: buffers + setup");
     // stage time: the band loop's wall time minus the DNG writes (the conversion + preview samples count as merge)
     const double tb0 = now_s(), tw_before = res.t[EngineResult::kTWrite];
-    if (wr) enqueue_wr_band(0);
-    else enqueue_band(0);
+    enqueue(0);
     for (int bi = 0; bi < nbands; ++bi) {
         int y0, rows, e0, e1;
         band_rows_of(bi, y0, rows, e0, e1);
         progress("merging", 0.5f + 0.45f * (float)y0 / (float)OH);
-        if (bi + 1 < nbands) {
-            if (wr) enqueue_wr_band(bi + 1);
-            else enqueue_band(bi + 1);
-        }
+        if (bi + 1 < nbands) enqueue(bi + 1);
         std::string why;
         T.step("merge bands: submitting");
         const bool band_ok = dev.wait_oldest(&why);
@@ -1037,7 +1128,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         res.diag = b;
         std::snprintf(b, sizeof b, "  fingerprint of the merged pixels: %016llx\n", (unsigned long long)out_hash);
         res.diag += b;
-        if (wr) {
+        if (sr) {
+            std::snprintf(b, sizeof b, "  SR merge: 2 steps, lengths %.4f %.4f, DNG rows x (%.9g, 1, %.9g) in [0, 65535]%s\n",
+                          (double)res.sr_a[0], (double)res.sr_a[1], (double)res.wr_sg[0], (double)res.wr_sg[2],
+                          opt.few_frame ? "; few-frame clean-up: not used with the SR merge" : "");
+            res.diag += b;
+        } else if (wr) {
             std::snprintf(b, sizeof b,
                           "  Wronski merge: k_detail %.3g k_denoise %.3g, k_stretch 3 k_shrink 1 D_th 0.76 D_tr 1.12 (fixed), GAT noise "
                           "alpha %.9g beta %.9g, DNG rows x (%.9g, 1, %.9g) in [0, 65535], covariance window <= %d quad rows\n",

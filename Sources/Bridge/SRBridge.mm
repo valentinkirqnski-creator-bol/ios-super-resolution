@@ -95,6 +95,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_robustness_off"]) cfg.rcam61_robustness_off = tuning[@"rcam61_robustness_off"].boolValue;
     if (tuning[@"rcam61_green_impact"]) cfg.rcam61_green_impact = tuning[@"rcam61_green_impact"].floatValue;
     if (tuning[@"rcam61_hhsr_merge"]) cfg.rcam61_hhsr_merge = tuning[@"rcam61_hhsr_merge"].boolValue;
+    if (tuning[@"rcam61_sr_merge"]) cfg.rcam61_sr_merge = tuning[@"rcam61_sr_merge"].boolValue;
     if (tuning[@"rcam61_resolve"]) cfg.rcam61_resolve = tuning[@"rcam61_resolve"].boolValue;
     if (tuning[@"rcam61_few_frame"]) cfg.rcam61_few_frame = tuning[@"rcam61_few_frame"].boolValue;
     if (tuning[@"rcam61_wr_k_detail"]) cfg.rcam61_wr_k_detail = tuning[@"rcam61_wr_k_detail"].floatValue;

@@ -174,4 +174,91 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
     const int i = ((int)gid.y * p.ow + x) * 3;
     for (int c = 0; c < 3; ++c) out[i + c] = (ushort)v[c];
 }
+// mfm61_srmerge.h: the SR merge's passes over a window of output rows
+#include "mfm61_srmerge.h"
+
+kernel void sb61_k_sr_green(constant Sb61SrP &p [[buffer(0)]], device const ushort *dn [[buffer(1)]],
+                            device const float *dnl [[buffer(2)]], device float *g [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.w.W || (int)gid.y >= p.nr) return;
+    g[(int)gid.y * p.w.W + (int)gid.x] = sb61_sr_green(p, dn, dnl, (int)gid.x, (int)gid.y);
+}
+kernel void sb61_k_sr_colour(constant Sb61SrP &p [[buffer(0)]], device const ushort *dn [[buffer(1)]],
+                             device const float *dnl [[buffer(2)]], device const float *g [[buffer(3)]],
+                             device float *rgb [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.w.W || (int)gid.y >= p.nr) return;
+    sb61_sr_colour(p, dn, dnl, g, (int)gid.x, (int)gid.y, rgb);
+}
+kernel void sb61_k_sr_enlarge(constant Sb61SrP &p [[buffer(0)]], device const float *rgb [[buffer(1)]],
+                              device float *y [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.w.ow || (int)gid.y >= p.w.rows) return;
+    sb61_sr_enlarge(p, rgb, (int)gid.x, (int)gid.y, y);
+}
+// fr, n: as for sb61_k_wr_merge
+kernel void sb61_k_sr_gradient(constant Sb61SrP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
+                               device const ushort *dn [[buffer(2)]], device const float *dnl [[buffer(3)]],
+                               device const ushort *flow [[buffer(4)]], device const uchar *mask [[buffer(5)]],
+                               device const float *tox [[buffer(6)]], device const float *toy [[buffer(7)]],
+                               device const float *y [[buffer(8)]], device float *g [[buffer(9)]],
+                               constant Sb61WrF *fr [[buffer(10)]], constant int &n [[buffer(11)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.w.ow || (int)gid.y >= p.w.rows) return;
+    const int x = (int)gid.x, ly = (int)gid.y;
+    const float tcx = tox[x], tcy = toy[p.w.y0 + ly];
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+    for (int k = 0; k < n; ++k) {
+        const Sb61WrF f = fr[k];
+        Sb61WrP q = sb61_wr_frame(p.w, f);
+        q.is_ref = k + 1 == n ? 1 : 0;
+        float e = 0.0f;
+        int c = 0;
+        if (!sb61_sr_gradient(alu, p, q, dn + f.dn_o, dnl + f.dnl_o, flow + f.flow_o, mask + f.mask_o, y, tcx, tcy, x, ly, &e, &c))
+            continue;
+        s0 += c == 0 ? e : 0.0f;
+        s1 += c == 1 ? e : 0.0f;
+        s2 += c == 2 ? e : 0.0f;
+    }
+    const int i = (ly * p.w.ow + x) * 3;
+    g[i] = s0;
+    g[i + 1] = s1;
+    g[i + 2] = s2;
+}
+kernel void sb61_k_sr_tent_x(constant Sb61SrP &p [[buffer(0)]], device const float *in [[buffer(1)]],
+                             device float *out [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.w.ow || (int)gid.y >= p.w.rows) return;
+    sb61_sr_tent(p, in, (int)gid.x, (int)gid.y, false, out);
+}
+kernel void sb61_k_sr_tent_y(constant Sb61SrP &p [[buffer(0)]], device const float *in [[buffer(1)]],
+                             device float *out [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.w.ow || (int)gid.y >= p.w.rows) return;
+    sb61_sr_tent(p, in, (int)gid.x, (int)gid.y, true, out);
+}
+kernel void sb61_k_sr_step(constant Sb61SrP &p [[buffer(0)]], device const float *s [[buffer(1)]],
+                           device float *y [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.w.ow || (int)gid.y >= p.w.rows) return;
+    const int i = ((int)gid.y * p.w.ow + (int)gid.x) * 3;
+    for (int c = 0; c < 3; ++c) y[i + c] = y[i + c] - p.a * s[i + c];
+}
+// one thread per row out0 + gid.y: <a, b> and <b, c> of the row
+kernel void sb61_k_sr_sums(constant Sb61SrP &p [[buffer(0)]], device const float *a [[buffer(1)]],
+                           device const float *b [[buffer(2)]], device const float *c [[buffer(3)]],
+                           device float *out [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x != 0 || (int)gid.y >= p.outn) return;
+    const int o = (p.out0 + (int)gid.y) * p.w.ow * 3;
+    float s = 0.0f, t = 0.0f;
+    for (int x = 0; x < p.w.ow * 3; ++x) {
+        s += a[o + x] * b[o + x];
+        t += b[o + x] * c[o + x];
+    }
+    out[(int)gid.y * 2] = s;
+    out[(int)gid.y * 2 + 1] = t;
+}
+kernel void sb61_k_sr_encode(constant Sb61SrP &p [[buffer(0)]], device const float *y [[buffer(1)]],
+                             device ushort *out [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+    if ((int)gid.x >= p.w.ow || (int)gid.y >= p.outn) return;
+    uint v[3];
+    sb61_sr_encode(p, y, (int)gid.x, (int)gid.y, v);
+    const int i = ((int)gid.y * p.w.ow + (int)gid.x) * 3;
+    for (int c = 0; c < 3; ++c) out[i + c] = (ushort)v[c];
+}
 #endif

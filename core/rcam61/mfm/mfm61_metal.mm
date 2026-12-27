@@ -97,8 +97,17 @@ public:
         if (wronski) {
             k_[7] = pso(@"sb61_k_wr_cov");
             k_[8] = pso(@"sb61_k_wr_merge");
+            k_[9] = pso(@"sb61_k_sr_green");
+            k_[10] = pso(@"sb61_k_sr_colour");
+            k_[11] = pso(@"sb61_k_sr_enlarge");
+            k_[12] = pso(@"sb61_k_sr_gradient");
+            k_[13] = pso(@"sb61_k_sr_tent_x");
+            k_[14] = pso(@"sb61_k_sr_tent_y");
+            k_[15] = pso(@"sb61_k_sr_step");
+            k_[16] = pso(@"sb61_k_sr_sums");
+            k_[17] = pso(@"sb61_k_sr_encode");
         }
-        for (int i = 0; i < (wronski ? 9 : 7); ++i)
+        for (int i = 0; i < (wronski ? kKernels : 7); ++i)
             if (!k_[i]) {
                 if (why) *why = "6.1 MFM pipeline creation failed on " + gpu + ": " + pso_err;
                 return false;
@@ -205,6 +214,58 @@ public:
         [e setBytes:f length:(NSUInteger)((size_t)n * sizeof *f) atIndex:10];
         [e setBytes:&n length:sizeof n atIndex:11];
         dispatch(e, k_[8], p.ow, p.rows);
+    }
+    void sr_start(const Sb61SrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 green, SbBuf61 colour, SbBuf61 y) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(9, &p, sizeof p);
+        bind(e, {dn, dnl, green});
+        dispatch(e, k_[9], p.w.W, p.nr);
+        e = enc(10, &p, sizeof p);
+        bind(e, {dn, dnl, green, colour});
+        dispatch(e, k_[10], p.w.W, p.nr);
+        e = enc(11, &p, sizeof p);
+        bind(e, {colour, y});
+        dispatch(e, k_[11], p.w.ow, p.w.rows);
+    }
+    void sr_gradient(const Sb61SrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
+                     SbBuf61 tox, SbBuf61 toy, SbBuf61 y, SbBuf61 g) override {
+        if (!wr_ready()) return;
+        if (n < 1 || (size_t)n * sizeof *f > 4096) {   // setBytes' limit
+            if (wr_err_.empty()) wr_err_ = "the SR merge cannot take " + std::to_string(n) + " frames";
+            return;
+        }
+        id<MTLComputeCommandEncoder> e = enc(12, &p, sizeof p);
+        bind(e, {alu, dn, dnl, flow, mask, tox, toy, y, g});
+        [e setBytes:f length:(NSUInteger)((size_t)n * sizeof *f) atIndex:10];
+        [e setBytes:&n length:sizeof n atIndex:11];
+        dispatch(e, k_[12], p.w.ow, p.w.rows);
+    }
+    void sr_tent(const Sb61SrP &p, SbBuf61 in, SbBuf61 tmp, SbBuf61 out) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(13, &p, sizeof p);
+        bind(e, {in, tmp});
+        dispatch(e, k_[13], p.w.ow, p.w.rows);
+        e = enc(14, &p, sizeof p);
+        bind(e, {tmp, out});
+        dispatch(e, k_[14], p.w.ow, p.w.rows);
+    }
+    void sr_step(const Sb61SrP &p, SbBuf61 s, SbBuf61 y) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(15, &p, sizeof p);
+        bind(e, {s, y});
+        dispatch(e, k_[15], p.w.ow, p.w.rows);
+    }
+    void sr_sums(const Sb61SrP &p, SbBuf61 a, SbBuf61 b, SbBuf61 c, SbBuf61 out) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(16, &p, sizeof p);
+        bind(e, {a, b, c, out});
+        dispatch(e, k_[16], 1, p.outn);
+    }
+    void sr_encode(const Sb61SrP &p, SbBuf61 y, SbBuf61 out) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(17, &p, sizeof p);
+        bind(e, {y, out});
+        dispatch(e, k_[17], p.w.ow, p.outn);
     }
     void commit() override {
         if (!cb_) return;
@@ -324,9 +385,11 @@ private:
                 sum += ticks[i];
             }
             if (!(sum > 0.0)) return;
-            static const char *const names[9] = {
+            static const char *const names[kKernels] = {
                 "guide + kernel covariance", "rejection", "dilate", "accumulated weights", "per-frame merge", "base-frame merge",
-                "denoise + final pass", "Wronski kernel covariance", "Wronski merge"};
+                "denoise + final pass", "Wronski kernel covariance", "Wronski merge", "SR merge: green", "SR merge: colour",
+                "SR merge: enlarge", "SR merge: gradient", "SR merge: smooth x", "SR merge: smooth y", "SR merge: step",
+                "SR merge: step length", "SR merge: encoding"};
             for (size_t i = 0; i < segs.size(); ++i) kernels.add(names[segs[i].kernel], seconds * ticks[i] / sum, segs[i].n);
         }
     }
@@ -393,7 +456,8 @@ private:
     long dispatches_ = 0, cbs_ = 0;
     double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;
     size_t cur_ = 0, peak_ = 0;
-    id<MTLComputePipelineState> k_[9] = {nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    static constexpr int kKernels = 18;
+    id<MTLComputePipelineState> k_[kKernels] = {};   // nil
     std::string wr_err_;
 };
 
