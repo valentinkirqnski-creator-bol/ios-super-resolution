@@ -3,3 +3,4 @@
 #import "AstroCrashLog.h"
 #import "HHSRDebugLog.h"
 #import "NESpeedTest.h"
+#import "BSRTSpeedTest.h"
