@@ -122,6 +122,7 @@ targets:
     dependencies:
       - sdk: Accelerate.framework
       - sdk: Metal.framework
+      - sdk: CoreML.framework
       - sdk: MetalPerformanceShaders.framework
       - sdk: MetalPerformanceShadersGraph.framework
       - sdk: Foundation.framework

@@ -2890,6 +2890,7 @@ final class CameraModel: NSObject, ObservableObject {
         for key in tuning.keys.sorted() {
             if let value = tuning[key] { lines.append("\(key): \(value)") }
         }
+        NESpeedTest.cancel()   // a speed test under way gives way to this run
         HHSRDebugLog.begin(mode, details: lines.joined(separator: "\n"))
     }
 
@@ -3242,6 +3243,8 @@ final class CameraModel: NSObject, ObservableObject {
         AstroCrashLog.endSession(success ? "saved" : "failed: " + message)
         // This run's debug log is complete (nothing happens when no merge was started).
         HHSRDebugLog.finish(success, message: message)
+        // Speed test of the learned robustness network, once per app start (its own text file; no photo is changed).
+        if success { NESpeedTest.runOnce() }
         // The picker opened a security scope on each imported file; release it
         // now that the pipeline is done reading them.
         for url in importedDNGs { url.stopAccessingSecurityScopedResource() }

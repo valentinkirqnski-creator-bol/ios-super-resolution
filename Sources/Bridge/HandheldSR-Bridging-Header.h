@@ -2,3 +2,4 @@
 #import "SRBridge.h"
 #import "AstroCrashLog.h"
 #import "HHSRDebugLog.h"
+#import "NESpeedTest.h"
