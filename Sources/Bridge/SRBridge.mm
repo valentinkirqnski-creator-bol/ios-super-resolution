@@ -15,7 +15,7 @@
 
 #include "core/types.h"
 #include "core/pipeline.h"
-#include "core/finish_hdr.h"
+#include "core/photo_look.h"
 #include "core/dng_writer.h"
 #include "core/parallel.h"
 #include "core/night/night_plan.h"
@@ -56,10 +56,27 @@ static UIImage* UIImageFromPreview(const Image& preview) {
     return img;
 }
 
-// The JPG look (core/finish_hdr): the render behind the JPG export and the DNG's Photos preview. Those entry points
+// The JPG look (core/photo_look): the render behind the JPG export and the DNG's Photos preview. Those entry points
 // take only a path -- there is no Config to thread through -- so the values are parked here when the tuning
 // dictionary is parsed.
-static hhsr::FinishHdrParams g_hdr;
+static hhsr::PhotoLookParams g_look;
+static bool g_look_corners = true;   // JPG Look > Correct Dark Corners
+
+// The lens behind the last merged DNG, for the corner correction: `zoom` = sensor width / width of the merged window
+// (1 = all of it), 0 = a lens the fall-off is not known for. Written by the merge entry points, read by path.
+static std::string g_look_dng;
+static float g_look_zoom = 0.f;
+
+// The iPhone 15 / 15 Plus main camera, the one lens core/photo_look knows the fall-off of, by its EXIF LensModel
+// ("iPhone 15 back dual wide camera 5.96mm f/1.6"; the 15 Pro's is 6.765 mm).
+static bool IsKnownMainLens(const std::string &lens) {
+    return lens.find("iPhone 15") != std::string::npos && lens.find("5.96mm") != std::string::npos;
+}
+
+static void SetLookLens(NSString *outPath, const std::string &lens, float zoom) {
+    g_look_dng = outPath.UTF8String;
+    g_look_zoom = IsKnownMainLens(lens) ? std::max(1.f, zoom) : 0.f;
+}
 
 // Capture EXIF for the exported JPEG. exportHDRJPEGFromLinearDNG / embedJPEGPreviewInDNG only receive a path, not a
 // Config -- this session cache is how the JPEG gets the same Make/Model/ISO/shutter/etc. without re-parsing the
@@ -101,11 +118,9 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_wr_k_detail"]) cfg.rcam61_wr_k_detail = tuning[@"rcam61_wr_k_detail"].floatValue;
     if (tuning[@"rcam61_wr_k_denoise"]) cfg.rcam61_wr_k_denoise = tuning[@"rcam61_wr_k_denoise"].floatValue;
     if (tuning[@"robustness_save_mask"]) cfg.robustness_save_mask = tuning[@"robustness_save_mask"].boolValue;
-    // JPG Look (Settings > JPG Look). Clamped to the range the render itself honours.
-    if (tuning[@"hdr_black_percentile"])
-        g_hdr.display_black_percentile =
-            std::min(0.05f, std::max(0.f, tuning[@"hdr_black_percentile"].floatValue));
-    if (tuning[@"hdr_vibrance"]) g_hdr.vibrance = tuning[@"hdr_vibrance"].floatValue;
+    // JPG Look (Settings > JPG Look)
+    if (tuning[@"look_exposure"]) g_look.exposure_ev = std::min(1.f, std::max(-3.f, tuning[@"look_exposure"].floatValue));
+    if (tuning[@"look_corners"]) g_look_corners = tuning[@"look_corners"].boolValue;
 }
 
 // The Config every burst starts from: the output scale, the digital-zoom crop and the tuning.
@@ -530,6 +545,29 @@ static std::string Rcam84ReferenceSibling(const std::string &dng) {
     return dng.substr(0, dng.size() - 4) + "_reference.dng";
 }
 
+// The JPG look's settings for one DNG: the corners only for a DNG (or its saved reference frame) of the last merge.
+static hhsr::PhotoLookParams LookParamsFor(NSString *dngPath) {
+    hhsr::PhotoLookParams p = g_look;
+    const std::string dng = dngPath.UTF8String;
+    const bool known = !g_look_dng.empty() && (dng == g_look_dng || dng == Rcam84ReferenceSibling(g_look_dng));
+    p.corner_zoom = (g_look_corners && known) ? g_look_zoom : 0.f;
+    return p;
+}
+
+// EXIF LensModel of a DNG file ("" when it has none).
+static std::string LensModelOfFile(const std::string &path) {
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (!src) return std::string();
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+        CFRelease(src);
+        NSDictionary *exif = props[(__bridge NSString *)kCGImagePropertyExifDictionary];
+        NSString *lens = [exif isKindOfClass:NSDictionary.class] ? exif[(__bridge NSString *)kCGImagePropertyExifLensModel] : nil;
+        return [lens isKindOfClass:NSString.class] ? std::string(lens.UTF8String) : std::string();
+    }
+}
+
 // The fields the finishing's DNG reader takes, from a captured frame's metadata.
 static bool Rcam84RawMetaFromFrame(NSDictionary *frame, hhsr::RcamRawMeta &md, std::string &why) {
     NSDictionary *metadata = DictValue(frame, @"metadata");
@@ -656,6 +694,7 @@ static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_
         Rcam84StoreBase(base, ok, why, std::string(outPath.UTF8String));
     }
 
+    SetLookLens(outPath, LensModelOfFile(vpaths[0]), cropZoom);
     g_capture_meta_path = outPath.UTF8String;
     if (previewOut) *previewOut = UIImageFromPreview(preview);
     return YES;
@@ -698,6 +737,12 @@ static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_
         Rcam84KeepBaseFromFrame(frames[MergedBaseIndex(frames.count)], cfg.scale, cfg.input_crop_zoom, std::string(outPath.UTF8String));
     }
 
+    {
+        // a 2x-mode frame is itself a centred crop of the sensor ("captureCrop")
+        NSNumber *cc = [frames.firstObject isKindOfClass:NSDictionary.class] ? frames.firstObject[@"captureCrop"] : nil;
+        const float capture_crop = [cc isKindOfClass:NSNumber.class] ? std::max(1.f, cc.floatValue) : 1.f;
+        SetLookLens(outPath, g_capture_meta.lens_model, capture_crop * std::max(1.f, cropZoom));
+    }
     // The capture succeeded and wrote `outPath`; let the JPEG exporter attach this shot's EXIF (matched by path in
     // BuildJpegExportOpts).
     g_capture_meta_path = outPath.UTF8String;
@@ -812,7 +857,7 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
 
     hhsr::Pixels8 srgb;
     int W = 0, H = 0, orientation = 1;
-    if (!hhsr::finish_hdr_from_dng(std::string(dngPath.UTF8String), g_hdr,
+    if (!hhsr::photo_look_from_dng(std::string(dngPath.UTF8String), LookParamsFor(dngPath),
                                    srgb, W, H, orientation)) {
         return NO;
     }
@@ -948,11 +993,11 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
     if (dngPath.length == 0) return nil;
     if (maxSide < 256) maxSide = 256;
 
-    // The SAME render as the JPG export (finish_hdr), downscaled: the preview Photos shows for a DNG-only asset
+    // The SAME render as the JPG export (photo_look), downscaled: the preview Photos shows for a DNG-only asset
     // (ImageIO cannot decode a LinearRaw IFD0 itself), the in-app thumbnail and a JPG export of the same capture agree.
     hhsr::Pixels8 full;
     int W = 0, H = 0, orientation = 1;
-    if (!hhsr::finish_hdr_from_dng(std::string(dngPath.UTF8String), g_hdr,
+    if (!hhsr::photo_look_from_dng(std::string(dngPath.UTF8String), LookParamsFor(dngPath),
                                    full, W, H, orientation) ||
         W <= 0 || H <= 0) {
         return nil;

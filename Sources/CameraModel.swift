@@ -139,15 +139,14 @@ struct TuningParams: Equatable, Codable {
     /// (tuning "rcam61_wr_k_denoise", 0 ... 4, default 1.0): the merge kernel size. Used only with Wronski Merge.
     var rcam61_wr_k_detail: Float = 0.17
     var rcam61_wr_k_denoise: Float = 1.0
-    // JPG finish (core/finish_hdr.cpp), the render behind the JPG export and the DNG's Photos preview (Settings > JPG
-    // Look). Fraction of sampled pixels the render puts on pure black -- the black level.
-    var hdr_black_percentile: Float = 0.050
-    // Saturation boost weighted toward muted colours and faded out in the brightest tones.
-    var hdr_vibrance: Float = 0.50
+    // JPG Look (core/photo_look.cpp), the render behind the JPG export and the DNG's Photos preview (Settings > JPG
+    // Look). Exposure in stops, applied before the lifted shadows and pulled-down highlights.
+    var look_exposure: Float = -1.0
+    /// Correct Dark Corners: brighten the corners the lens leaves dark. iPhone 15 main camera only.
+    var look_corners: Bool = true
     /// RCam 8.4 Finishing (Settings > RCam 8.4 Finishing): with the 8.4 library imported and JPG export, every JPEG is
-    /// made by our reproduction of the 8.4 finishing (denoise off) from the merged DNG. Default on; nothing happens
-    /// until the library is imported.
-    var rcam84_finish: Bool = true
+    /// made by our reproduction of the 8.4 finishing (denoise off) from the merged DNG instead of the JPG Look. Default off.
+    var rcam84_finish: Bool = false
 
     /// App defaults — also applied by the settings Reset button.
     static let appDefaults = TuningParams()
@@ -155,7 +154,7 @@ struct TuningParams: Equatable, Codable {
     enum CodingKeys: String, CodingKey {
         case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
-        case hdr_black_percentile, hdr_vibrance
+        case look_exposure, look_corners
         case rcam84_finish
     }
 
@@ -181,8 +180,8 @@ struct TuningParams: Equatable, Codable {
         rcam61_wr_k_detail = try c.decodeIfPresent(Float.self, forKey: .rcam61_wr_k_detail) ?? rcam61_wr_k_detail
         rcam61_wr_k_denoise = try c.decodeIfPresent(Float.self, forKey: .rcam61_wr_k_denoise) ?? rcam61_wr_k_denoise
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
-        hdr_black_percentile = try c.decodeIfPresent(Float.self, forKey: .hdr_black_percentile) ?? hdr_black_percentile
-        hdr_vibrance = try c.decodeIfPresent(Float.self, forKey: .hdr_vibrance) ?? hdr_vibrance
+        look_exposure = try c.decodeIfPresent(Float.self, forKey: .look_exposure) ?? look_exposure
+        look_corners = try c.decodeIfPresent(Bool.self, forKey: .look_corners) ?? look_corners
         rcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam84_finish) ?? rcam84_finish
     }
 }
@@ -386,6 +385,7 @@ final class CameraModel: NSObject, ObservableObject {
             // A fresh preset already has Save Robustness Mask off: the one-time switch-off below must not undo a
             // choice made from here on.
             UserDefaults.standard.set(true, forKey: "TuningParamsSaveMaskOffOnce")
+            UserDefaults.standard.set(true, forKey: "TuningParamsRcam84FinishOffOnce")
             let params = TuningParams.appDefaults
             if let data = try? JSONEncoder().encode(params) {
                 UserDefaults.standard.set(data, forKey: "TuningParams")
@@ -402,6 +402,18 @@ final class CameraModel: NSObject, ObservableObject {
                 UserDefaults.standard.set(true, forKey: maskOffKey)
                 if params.robustness_save_mask {
                     params.robustness_save_mask = false
+                    if let repaired = try? JSONEncoder().encode(params) {
+                        UserDefaults.standard.set(repaired, forKey: "TuningParams")
+                    }
+                }
+            }
+            // RCam 8.4 Finishing used to be on by default, and it takes the place of the JPG Look. Switch it off once,
+            // and only it; turning it on afterwards sticks.
+            let finishOffKey = "TuningParamsRcam84FinishOffOnce"
+            if !UserDefaults.standard.bool(forKey: finishOffKey) {
+                UserDefaults.standard.set(true, forKey: finishOffKey)
+                if params.rcam84_finish {
+                    params.rcam84_finish = false
                     if let repaired = try? JSONEncoder().encode(params) {
                         UserDefaults.standard.set(repaired, forKey: "TuningParams")
                     }
@@ -2861,8 +2873,8 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_wr_k_detail": NSNumber(value: tuningParams.rcam61_wr_k_detail),
             "rcam61_wr_k_denoise": NSNumber(value: tuningParams.rcam61_wr_k_denoise),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
-            "hdr_black_percentile": NSNumber(value: tuningParams.hdr_black_percentile),
-            "hdr_vibrance": NSNumber(value: tuningParams.hdr_vibrance),
+            "look_exposure": NSNumber(value: tuningParams.look_exposure),
+            "look_corners": NSNumber(value: tuningParams.look_corners),
         ]
     }
 
@@ -3017,9 +3029,9 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-    /// HDR finish from the SR DNG (core/finish_hdr): shadows lifted, highlights
+    /// JPG Look from the SR DNG (core/photo_look): shadows lifted, highlights
     /// compressed, sensor-clipped highlights rendered neutral instead of pink,
-    /// black level measured from the image, no sharpening. Uses our own Deflate
+    /// no sharpening. Uses our own Deflate
     /// LinearRaw decoder (ImageIO cannot read these DNGs).
     private static func renderExportJPEG(fromDNG dngURL: URL) -> URL? {
         let outURL = FileManager.default.temporaryDirectory

@@ -48,7 +48,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable NSDictionary<NSString *, id> *)planNightShot:(NSDictionary<NSString *, NSNumber *> *)input
                                                      why:(NSString * _Nullable * _Nullable)why;
 
-/// JPG finish (core/finish_hdr): decode the LinearRaw DNG in its own camera space and write a tone-mapped sRGB JPEG
+/// JPG look (core/photo_look): decode the LinearRaw DNG in its own camera space and write a tone-mapped sRGB JPEG
 /// -- shadows lifted, highlights compressed, sensor-clipped highlights rendered neutral rather than pink, and no
 /// sharpening of any kind. The JPEG is tagged with the DNG's own orientation.
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath

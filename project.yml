@@ -37,14 +37,14 @@ targets:
       - path: Sources
       - path: Resources
       # Portable core: the burst entry points (pipeline_paths.cpp -> RCam 6.1 MFM), raw loading (LibRaw), DNG
-      # reading / writing and the JPG finish (finish_hdr.cpp: the JPG export and the DNG's Photos preview).
+      # reading / writing and the JPG look (photo_look.cpp: the JPG export and the DNG's Photos preview).
       - path: core
         includes:
           - "pipeline_paths.cpp"
           - "raw_io.cpp"
           - "dng_writer.cpp"
           - "ljpeg.cpp"
-          - "finish_hdr.cpp"
+          - "photo_look.cpp"
         # -O3 (Release is -Os): the per-pixel loops are written to be vectorised. No effect on the results.
         compilerFlags: ["-O3"]
       # RCam 6.1 MFM (core/rcam61/rcam61_pipeline.h): the app's only merge engine. Every capture (normal photos, night

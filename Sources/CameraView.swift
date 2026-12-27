@@ -1118,7 +1118,7 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("RCam 8.4 Finishing", isOn: $cam.tuningParams.rcam84_finish)
                         .disabled(!cam.rcam84LibraryInstalled)
-                    Text("On by default once the 8.4 library is imported (version 8.4.167: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only). JPG export only: every JPEG (normal photos, Night mode, Astrophotography, imported DNGs, the reference frame) is finished from the merged DNG by our reproduction of the 8.4 finishing, its denoise off. DNG export is unchanged. When it cannot run on a shot, the standard JPG render is saved and the status line says why.")
+                    Text("Off by default. Replaces the JPG Look once the 8.4 library is imported (version 8.4.167: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only). JPG export only: every JPEG (normal photos, Night mode, Astrophotography, imported DNGs, the reference frame) is finished from the merged DNG by our reproduction of the 8.4 finishing, its denoise off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 .onAppear { cam.refreshRcam84LibraryStatus() }
@@ -1200,21 +1200,23 @@ private struct JPGLookView: View {
     var body: some View {
         Form {
             Section {
-                lookSliderRow("Black Level", $cam.tuningParams.hdr_black_percentile, 0...0.05, "%.3f")
-                lookSliderRow("Vibrance", $cam.tuningParams.hdr_vibrance, 0...1)
+                lookSliderRow("Exposure", $cam.tuningParams.look_exposure, -3...1, "%+.2f")
+                Toggle("Correct Dark Corners", isOn: $cam.tuningParams.look_corners)
             }
             Section {
                 Button("Reset JPG Look") {
-                    cam.tuningParams.hdr_black_percentile = TuningParams.appDefaults.hdr_black_percentile
-                    cam.tuningParams.hdr_vibrance = TuningParams.appDefaults.hdr_vibrance
+                    cam.tuningParams.look_exposure = TuningParams.appDefaults.look_exposure
+                    cam.tuningParams.look_corners = TuningParams.appDefaults.look_corners
                 }
             }
             Section {
                 Text("""
-                     Black Level sets how deep the shadows render \u{2014} higher crushes \
-                     more of the darkest tones to pure black. Vibrance lifts muted colours \
-                     without over-saturating skin or blown highlights. Both apply to the \
-                     JPG export and the DNG's in-app/Photos preview.
+                     Every JPG gets lifted shadows, pulled-down highlights and no \
+                     sharpening. Exposure is in stops and defaults to -1.00. Correct \
+                     Dark Corners evens out the light the lens loses towards the \
+                     corners (iPhone 15 main camera only). Both apply to the JPG export \
+                     and the DNG's in-app/Photos preview; the DNG itself is unchanged. \
+                     RCam 8.4 Finishing, when on, replaces this look in the JPG export.
                      """)
                     .font(.footnote).foregroundColor(.secondary)
             }
