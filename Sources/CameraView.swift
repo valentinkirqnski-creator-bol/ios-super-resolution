@@ -1336,15 +1336,6 @@ struct CameraView: View {
                         }
                     }
                 }
-
-                Section {
-                    NavigationLink(destination: JPGLookView(cam: cam)) {
-                        settingsRowLabel("JPG Look") {
-                            Image(systemName: "photo.on.rectangle.angled")
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -1371,55 +1362,6 @@ private func settingsRowLabel<Icon: View>(_ title: String,
     HStack(spacing: 12) {
         icon().frame(width: 26, height: 22)
         Text(title)
-    }
-}
-
-// MARK: - Settings sub-pages
-
-/// A labelled slider row, matching `CameraView.ispRow`, for the Look sub-pages.
-private func lookSliderRow(_ title: String, _ value: Binding<Float>,
-                          _ range: ClosedRange<Float>, _ fmt: String = "%.2f") -> some View {
-    VStack(alignment: .leading, spacing: 2) {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(String(format: fmt, value.wrappedValue))
-                .foregroundColor(.secondary)
-                .monospacedDigit()
-        }
-        Slider(value: value, in: range)
-    }
-}
-
-/// JPG Look controls, pushed from Settings (system back button returns).
-private struct JPGLookView: View {
-    @ObservedObject var cam: CameraModel
-
-    var body: some View {
-        Form {
-            Section {
-                lookSliderRow("Black Level", $cam.tuningParams.hdr_black_percentile, 0...0.05, "%.3f")
-                lookSliderRow("Vibrance", $cam.tuningParams.hdr_vibrance, 0...1)
-            }
-            Section {
-                Button("Reset JPG Look") {
-                    cam.tuningParams.hdr_black_percentile = TuningParams.appDefaults.hdr_black_percentile
-                    cam.tuningParams.hdr_vibrance = TuningParams.appDefaults.hdr_vibrance
-                }
-            }
-            Section {
-                Text("""
-                     Black Level sets how deep the shadows render \u{2014} higher crushes \
-                     more of the darkest tones to pure black. Vibrance lifts muted colours \
-                     without over-saturating skin or blown highlights. Both apply to the \
-                     JPG export and the DNG's in-app/Photos preview.
-                     """)
-                    .font(.footnote).foregroundColor(.secondary)
-            }
-        }
-        .navigationTitle("JPG Look")
-        .navigationBarTitleDisplayMode(.inline)
-        .md3FormChrome()
     }
 }
 

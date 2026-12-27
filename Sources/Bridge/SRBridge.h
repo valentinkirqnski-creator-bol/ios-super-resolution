@@ -70,7 +70,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)exportJPEGFromLinearDNG:(NSString *)dngPath
                          toPath:(NSString *)jpgPath;
 
-/// HDR finish (core/finish_hdr): decode the LinearRaw DNG in its own camera
+/// JPG look (core/photo_look): decode the LinearRaw DNG in its own camera
 /// space and write a tone-mapped sRGB JPEG -- shadows lifted, highlights
 /// compressed, sensor-clipped highlights rendered neutral rather than pink, and
 /// no sharpening of any kind. Independent of exportJPEGFromLinearDNG, which

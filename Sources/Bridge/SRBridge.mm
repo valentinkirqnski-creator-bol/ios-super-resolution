@@ -16,7 +16,7 @@
 #include "core/mps_fft.h"
 #include "core/preset_lut.h"
 #include "core/render_isp.h"
-#include "core/finish_hdr.h"
+#include "core/photo_look.h"
 #include "core/dng_writer.h"
 #include "core/parallel.h"
 #include "core/raw_io.h"
@@ -269,12 +269,30 @@ static hhsr::IspParams g_isp;
 // Lightroom-fitted path. Parked here like g_isp (the export entry points take
 // only a path).
 static bool g_jpeg_match_14 = false;
-// Parameters for the HDR JPG export (core/finish_hdr). Parked here for the same
-// reason as g_isp: the export entry points are handed a path and nothing else.
-static hhsr::FinishHdrParams g_hdr;
+// The JPG look (core/photo_look) behind the JPG export, the DNG's Photos preview and HDR mode's render: fixed settings,
+// exposure -1.0. The export entry points are handed a path and nothing else, so the lens of the last merge (for the
+// corner correction) is kept here, by the path of its DNG: `zoom` = sensor width / width of the merged window (1 = all
+// of it), 0 = a lens the fall-off is not known for.
+static std::string g_look_dng;
+static float g_look_zoom = 0.f;
 
-// HDR+ mode tone-map knobs (core/hdrplus finish). Distinct from g_hdr, which is
-// the normal pipeline's finish_hdr. Defaults match the HDR+ CLI, but the app
+// Known: the iPhone 15 / 15 Plus main camera, by its EXIF LensModel ("iPhone 15 back dual wide camera 5.96mm f/1.6";
+// the 15 Pro's is 6.765 mm).
+static void SetLookLens(NSString *outPath, NSString *lens, float zoom) {
+    const bool known = [lens isKindOfClass:NSString.class] && [lens containsString:@"iPhone 15"] && [lens containsString:@"5.96mm"];
+    g_look_dng = outPath.UTF8String;
+    g_look_zoom = known ? std::max(1.f, zoom) : 0.f;
+}
+
+static hhsr::PhotoLookParams LookParamsFor(const std::string &dng) {
+    hhsr::PhotoLookParams p;
+    // the merged DNG, or the reference frame saved next to it (<stem>_reference.dng)
+    const bool ref = g_look_dng.size() > 4 && dng == g_look_dng.substr(0, g_look_dng.size() - 4) + "_reference.dng";
+    if (!g_look_dng.empty() && (dng == g_look_dng || ref)) p.corner_zoom = g_look_zoom;
+    return p;
+}
+
+// HDR+ mode tone-map knobs (core/hdrplus finish). Defaults match the HDR+ CLI, but the app
 // overrides them from the "HDR Look" settings with lower values suited to a
 // normally-exposed burst (HDR+'s defaults assume an under-exposed one).
 static float g_hdrplus_gain = 0.69f;
@@ -295,7 +313,7 @@ static std::string g_capture_meta_path;
 
 // HDR+ finished render, stashed by the HDR capture path so the JPEG export and
 // the DNG Photos-preview can reuse it (the merged output is a Bayer DNG, which
-// finish_hdr_from_dng cannot decode — the HDR+ finish IS the render here).
+// photo_look_from_dng cannot decode — the HDR+ finish IS the render here).
 static std::vector<uint8_t> g_hdr_rgb;     // sRGB8 interleaved, g_hdr_w*g_hdr_h*3
 static int g_hdr_w = 0, g_hdr_h = 0, g_hdr_orientation = 1;
 static std::string g_hdr_path;             // the DNG path this render belongs to
@@ -596,20 +614,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"isp_enabled"])        cfg.isp.enabled = tuning[@"isp_enabled"].boolValue;
     if (tuning[@"isp_exposure_ev"])    cfg.isp.exposure_ev = tuning[@"isp_exposure_ev"].floatValue;
     if (tuning[@"isp_highlight_knee"]) cfg.isp.highlight_knee = tuning[@"isp_highlight_knee"].floatValue;
-    if (tuning[@"hdr_shadow_lift"])       g_hdr.shadow_lift       = tuning[@"hdr_shadow_lift"].floatValue;
-    if (tuning[@"hdr_highlight_rolloff"]) g_hdr.highlight_rolloff = tuning[@"hdr_highlight_rolloff"].floatValue;
-    if (tuning[@"hdr_local_strength"])    g_hdr.local_strength    = tuning[@"hdr_local_strength"].floatValue;
-    if (tuning[@"hdr_contrast"])          g_hdr.contrast          = tuning[@"hdr_contrast"].floatValue;
-    if (tuning[@"hdr_vibrance"])          g_hdr.vibrance          = tuning[@"hdr_vibrance"].floatValue;
-    // Clamped to the range the render itself honours, so a stored preset from a
-    // future build cannot push it somewhere finish_hdr would just clamp anyway.
-    if (tuning[@"hdr_black_percentile"])
-        g_hdr.display_black_percentile =
-            std::min(0.05f, std::max(0.f, tuning[@"hdr_black_percentile"].floatValue));
-    if (tuning[@"hdr_exposure_ev"])       g_hdr.exposure_ev       = tuning[@"hdr_exposure_ev"].floatValue;
     if (tuning[@"hdrplus_gain"])          g_hdrplus_gain          = tuning[@"hdrplus_gain"].floatValue;
     if (tuning[@"hdrplus_compression"])   g_hdrplus_compression   = tuning[@"hdrplus_compression"].floatValue;
-    if (tuning[@"hdr_chroma_denoise"])    g_hdr.chroma_denoise    = tuning[@"hdr_chroma_denoise"].floatValue;
     if (tuning[@"isp_local_strength"]) cfg.isp.local_strength = tuning[@"isp_local_strength"].floatValue;
     if (tuning[@"isp_highlight"])      cfg.isp.highlight_rolloff = tuning[@"isp_highlight"].floatValue;
     if (tuning[@"isp_shadow"])         cfg.isp.shadow_lift = tuning[@"isp_shadow"].floatValue;
@@ -1427,8 +1433,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
 // sRGB preview Image (empty on failure).
 
 // ColorMatrix1 (XYZ->cam) -> camera->sRGB for WHITE-BALANCED input, transposed
-// into HDR+ ccm layout (out_c = sum_r ccm[r*3+c] * in_r). Mirrors finish_hdr's
-// build_render_matrix with total_gain = the WB gains HDR+ applies.
+// into HDR+ ccm layout (out_c = sum_r ccm[r*3+c] * in_r), with the WB gains HDR+ applies divided out.
 static bool BuildHdrCcm(const Config& cfg, float wb_r, float wb_b, float ccm[9]) {
     // identity fallback
     for (int i = 0; i < 9; ++i) ccm[i] = (i % 4 == 0) ? 1.f : 0.f;
@@ -1507,10 +1512,10 @@ static bool GatherRawU16(NSDictionary* frame, int w0, int h0,
     return true;
 }
 
-// Bilinear CFA demosaic of a raw Bayer frame into finish_hdr's input domain:
+// Bilinear CFA demosaic of a raw Bayer frame into photo_look's input domain:
 // camera-native linear RGB16, black-subtracted and white-normalized to
 // [0,65535], PRE white balance -- exactly what the Wronski LinearRaw DNG stores
-// and finish_hdr renders. Lets the HDR+ merge go through the same DNG->JPEG
+// and photo_look renders. Lets the HDR+ merge go through the same DNG->JPEG
 // finish as the Wronski path. The same-colour 3x3 average IS the bilinear
 // Bayer reconstruction (G at an R/B site averages its 4 orthogonal G neighbours;
 // R at a B site its 4 diagonal R neighbours; etc.).
@@ -1562,7 +1567,7 @@ static void DemosaicHdrBayerToLinearRGB16(const uint16_t* bayer, int W, int H,
 
 // Shared HDR+ merge tail: build Params from cfg, run the HDR+ pipeline on the
 // given raw-u16 Bayer frames, write the merged Bayer DNG, render the JPEG/preview
-// through the Wronski finish (finish_hdr), stash it, and return a small sRGB
+// through the Wronski finish (photo_look), stash it, and return a small sRGB
 // preview. Used by both the capture path (RunHdrPlusFromRawFrames) and the import
 // path (RunHdrPlusFromDNGPaths), so the two produce identical output.
 static Image FinishHdrPlusMerge(const std::vector<const uint16_t*>& ptrs,
@@ -1614,11 +1619,11 @@ static Image FinishHdrPlusMerge(const std::vector<const uint16_t*>& ptrs,
                           cfg.camera_model.empty() ? std::string("HandheldSR-HDR") : cfg.camera_model);
 
     // Render the JPEG/preview through the SAME finish as the Wronski DNG->JPEG
-    // path (finish_hdr / the "JPG Look" settings) rather than HDR+'s own
+    // path (photo_look) rather than HDR+'s own
     // exposure-fusion tone-map, so the two match. Demosaic the merged Bayer into
-    // finish_hdr's camera-native linear domain and build the colour info the way
+    // photo_look's camera-native linear domain and build the colour info the way
     // the Wronski DNG read would (camera-native pre-WB samples; renderer applies
-    // WB + ColorMatrix1). Falls back to HDR+'s own render if finish_hdr fails.
+    // WB + ColorMatrix1). Falls back to HDR+'s own render if photo_look fails.
     std::vector<uint16_t> lin;
     DemosaicHdrBayerToLinearRGB16(merged.data(), OW, OH, cfg, lin);
     hhsr::LinearDngColorInfo info;
@@ -1640,7 +1645,7 @@ static Image FinishHdrPlusMerge(const std::vector<const uint16_t*>& ptrs,
     info.orientation = cfg.orientation;
 
     std::vector<uint8_t> jpg_rgb;
-    if (hhsr::finish_hdr_from_linear_rgb16(lin, OW, OH, info, g_hdr, jpg_rgb) &&
+    if (hhsr::photo_look_from_rgb16(lin.data(), OW, OH, info, LookParamsFor(outPath), jpg_rgb) &&
         jpg_rgb.size() == (size_t)OW * (size_t)OH * 3u) {
         g_hdr_rgb = std::move(jpg_rgb);
     } else {
@@ -1859,6 +1864,25 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     if (!wrote) { std::remove(jp.c_str()); g_rcam84_finish_note = "could not write the RCam 8.4 JPEG"; }
 }
 
+// EXIF LensModel of a captured frame / of a DNG file (nil when it has none).
+static NSString *LensOfFrame(NSDictionary *frame) {
+    if (![frame isKindOfClass:NSDictionary.class]) return nil;
+    return EXIFMetadata(DictValue(frame, @"metadata"))[(__bridge NSString *)kCGImagePropertyExifLensModel];
+}
+static NSString *LensOfFile(const std::string &path) {
+    NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path.c_str()]];
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!src) return nil;
+    NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+    CFRelease(src);
+    return DictValue(props, (__bridge NSString *)kCGImagePropertyExifDictionary)[(__bridge NSString *)kCGImagePropertyExifLensModel];
+}
+// How much of the sensor's width a captured frame covers: a 2x-mode frame is itself a centred crop ("captureCrop").
+static float CaptureCropOfFrame(NSDictionary *frame) {
+    NSNumber *n = [frame isKindOfClass:NSDictionary.class] ? frame[@"captureCrop"] : nil;
+    return [n isKindOfClass:NSNumber.class] ? std::max(1.f, n.floatValue) : 1.f;
+}
+
 @implementation SRBridge
 
 + (NSString *)importRcam84LibraryFromPath:(NSString *)path {
@@ -1928,6 +1952,7 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
 
     ApplyTuningParams(tuning, cfg);
     ApplyMfmProfile(cfg);   // the 81860f1 algorithm with the fixed settings (MfmProfile)
+    SetLookLens(outPath, LensOfFile(vpaths.front()), cfg.input_crop_zoom);
 
     // HDR mode: stack the imported DNGs with the HDR+ pipeline instead of the
     // super-resolution path, matching what the shutter does in HDR mode. Native
@@ -1995,6 +2020,7 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     cfg.stream_comp_raw_from_loader = true;
     ApplyTuningParams(tuning, cfg);
     ApplyMfmProfile(cfg);   // the 81860f1 algorithm with the fixed settings (MfmProfile)
+    SetLookLens(outPath, LensOfFrame(frames.firstObject), CaptureCropOfFrame(frames.firstObject) * cfg.input_crop_zoom);
     // RCam robustness (core/rob63s): RCam's exposure normalisation divides every frame's ISO by the burst's lowest
     if (cfg.robustness_enabled && cfg.robustness_rcam_enabled) {
         double mn = 0.0;
@@ -2141,6 +2167,7 @@ static void RunRcam84Finishing(NSDictionary<NSString *, NSNumber *> *tuning, con
     // RCam robustness: the burst's lowest ISO. An astro capture runs at one locked exposure, so frame 0's ISO.
     NSDictionary *first = provider(0);
     if (![first isKindOfClass:NSDictionary.class]) return NO;
+    SetLookLens(outPath, LensOfFrame(first), CaptureCropOfFrame(first) * cfg.input_crop_zoom);
     if (cfg.robustness_enabled && cfg.robustness_rcam_enabled) {
         NSDictionary *fx = EXIFMetadata(DictValue(first, @"metadata"));
         const double iso = (double)std::lround((double)FirstNumber(FirstValueForKeys(fx, @[
@@ -2362,12 +2389,12 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
 
     std::vector<uint8_t> srgb;
     int W = 0, H = 0, orientation = 1;
-    // HDR capture: the DNG is a Bayer mosaic that finish_hdr_from_dng cannot
+    // HDR capture: the DNG is a Bayer mosaic that photo_look_from_dng cannot
     // decode -- the HDR+ finish IS the render, stashed by the capture path.
     if (!g_hdr_path.empty() && g_hdr_path == std::string(dngPath.UTF8String) &&
         !g_hdr_rgb.empty() && g_hdr_w > 0 && g_hdr_h > 0) {
         srgb = g_hdr_rgb; W = g_hdr_w; H = g_hdr_h; orientation = g_hdr_orientation;
-    } else if (!hhsr::finish_hdr_from_dng(std::string(dngPath.UTF8String), g_hdr,
+    } else if (!hhsr::photo_look_from_dng(std::string(dngPath.UTF8String), LookParamsFor(dngPath.UTF8String),
                                           srgb, W, H, orientation)) {
         return NO;
     }
@@ -2429,14 +2456,14 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
     // library. It used to be the older render_isp / python-1.4 path, which meant
     // one shot previewed with one look while a JPG shot of the same scene showed
     // another. Now the app thumbnail, the Photos preview and a JPG export of the
-    // same capture all come from finish_hdr and agree.
+    // same capture all come from photo_look and agree.
     std::vector<uint8_t> full;
     int W = 0, H = 0, orientation = 1;
     // HDR capture: use the stashed HDR+ render (Bayer DNG is not decodable here).
     if (!g_hdr_path.empty() && g_hdr_path == std::string(dngPath.UTF8String) &&
         !g_hdr_rgb.empty() && g_hdr_w > 0 && g_hdr_h > 0) {
         full = g_hdr_rgb; W = g_hdr_w; H = g_hdr_h; orientation = g_hdr_orientation;
-    } else if (!hhsr::finish_hdr_from_dng(std::string(dngPath.UTF8String), g_hdr,
+    } else if (!hhsr::photo_look_from_dng(std::string(dngPath.UTF8String), LookParamsFor(dngPath.UTF8String),
                                           full, W, H, orientation) ||
                W <= 0 || H <= 0) {
         return nil;

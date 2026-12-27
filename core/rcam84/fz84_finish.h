@@ -1,5 +1,5 @@
 // fz84_finish.h - JPEG output of this app through the RCam 8.4.167 finishing reproduction (core/rcam84/finish, the
-// same finishing the FuzeFrame RCam 8.4 MFM replica uses), instead of finish_hdr / render_isp.
+// same finishing the FuzeFrame RCam 8.4 MFM replica uses), instead of photo_look / render_isp.
 //
 // Input: this app's merged LinearRaw DNG (dng_writer: camera RGB, 0..65535 = (raw - black) / (white - black), pixels
 // possibly pre-white-balanced with the gains in AnalogBalance) and the merge's REFERENCE frame (frame 0) -- either its

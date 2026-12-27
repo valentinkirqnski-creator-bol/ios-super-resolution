@@ -67,7 +67,7 @@ targets:
           - "snr_tuning.cpp"
           - "preset_lut.cpp"
           - "render_isp.cpp"
-          - "finish_hdr.cpp"
+          - "photo_look.cpp"
           # RCam 8.4.167 finishing for JPG output (core/rcam84: the FuzeFrame MFM replica's finishing + library import)
           - "rcam84/finish/*.cpp"
           - "rcam84/fz84_finish.cpp"

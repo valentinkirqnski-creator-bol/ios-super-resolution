@@ -260,22 +260,7 @@ struct TuningParams: Equatable, Codable {
     /// sees; defaulting it to true while the gate also demands the decimate grey
     /// made it read "on" while being inert, which is worse than off.
     var robustness_raw_resolution_enabled: Bool = true
-    // HDR JPG finish (core/finish_hdr.cpp), the render behind the JPG export and
-    // the DNG's Photos preview. Defaults mirror FinishHdrParams; keep them in
-    // step or Settings will show one value and the render use another.
-    //
-    // Fraction of sampled pixels the render puts on pure black -- the black
-    // level. A percentile rather than a fixed offset, so one setting behaves the
-    // same on a flat scene and a contrasty one; the subtraction is still capped
-    // by display_black_max so a low-key shot cannot have its shadows crushed.
-    var hdr_black_percentile: Float = 0.050
-    // Saturation boost weighted (1 - sat)^2 toward muted colours and faded out in
-    // the brightest tones, so it lifts the picture without re-saturating a
-    // highlight.
-    var hdr_vibrance: Float = 0.50
-
-    // HDR+ mode tone map (core/hdrplus finish). Separate from the hdr_* params
-    // above, which drive the NORMAL pipeline's finish_hdr; these reach only the
+    // HDR+ mode tone map (core/hdrplus finish). These reach only the
     // HDR+ JPG. HDR+'s own CLI defaults (gain 1.1 / compression 3.8) are tuned
     // for deliberately UNDER-exposed bursts; this app captures at normal
     // exposure, so those defaults render too bright. Lowered here so the HDR JPG
@@ -344,7 +329,6 @@ struct TuningParams: Equatable, Codable {
         case use_neural_robustness
         case robustness_refine_nn_enabled, robustness_refine_max_reduction
         case robustness_refine_deadzone
-        case hdr_black_percentile, hdr_vibrance
         case hdrplus_gain, hdrplus_compression
         case jpeg_match_python14
         case rcam84_finish = "gcam84_finish", rcam84_lowlight = "gcam84_nightsight"
@@ -445,8 +429,6 @@ struct TuningParams: Equatable, Codable {
         robustness_refine_nn_enabled = try c.decodeIfPresent(Bool.self, forKey: .robustness_refine_nn_enabled) ?? robustness_refine_nn_enabled
         robustness_refine_max_reduction = try c.decodeIfPresent(Float.self, forKey: .robustness_refine_max_reduction) ?? robustness_refine_max_reduction
         robustness_refine_deadzone = try c.decodeIfPresent(Float.self, forKey: .robustness_refine_deadzone) ?? robustness_refine_deadzone
-        hdr_black_percentile = try c.decodeIfPresent(Float.self, forKey: .hdr_black_percentile) ?? hdr_black_percentile
-        hdr_vibrance = try c.decodeIfPresent(Float.self, forKey: .hdr_vibrance) ?? hdr_vibrance
         hdrplus_gain = try c.decodeIfPresent(Float.self, forKey: .hdrplus_gain) ?? hdrplus_gain
         hdrplus_compression = try c.decodeIfPresent(Float.self, forKey: .hdrplus_compression) ?? hdrplus_compression
     }
@@ -3120,8 +3102,6 @@ final class CameraModel: NSObject, ObservableObject {
             "robustness_refine_nn_enabled": NSNumber(value: tuningParams.robustness_refine_nn_enabled),
             "robustness_refine_max_reduction": NSNumber(value: tuningParams.robustness_refine_max_reduction),
             "robustness_refine_deadzone": NSNumber(value: tuningParams.robustness_refine_deadzone),
-            "hdr_black_percentile": NSNumber(value: tuningParams.hdr_black_percentile),
-            "hdr_vibrance": NSNumber(value: tuningParams.hdr_vibrance),
             "hdrplus_gain": NSNumber(value: tuningParams.hdrplus_gain),
             "hdrplus_compression": NSNumber(value: tuningParams.hdrplus_compression),
             "hdr_mode": NSNumber(value: hdrMode),
@@ -3328,9 +3308,9 @@ final class CameraModel: NSObject, ObservableObject {
         return UIImage(cgImage: cg)
     }
 
-    /// HDR finish from the SR DNG (core/finish_hdr): shadows lifted, highlights
+    /// JPG look from the SR DNG (core/photo_look): shadows lifted, highlights
     /// compressed, sensor-clipped highlights rendered neutral instead of pink,
-    /// black level measured from the image, no sharpening. Uses our own Deflate
+    /// no sharpening. Uses our own Deflate
     /// LinearRaw decoder (ImageIO cannot read these DNGs).
     private static func renderExportJPEG(fromDNG dngURL: URL) -> URL? {
         let outURL = FileManager.default.temporaryDirectory
