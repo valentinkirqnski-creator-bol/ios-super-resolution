@@ -946,6 +946,22 @@ struct CameraView: View {
         }
     }
 
+    /// Learned Robustness: turning it on also sets what it needs (one of the merges that keep the sensor values, and
+    /// robustness itself).
+    private var learnedRobustness: Binding<Bool> {
+        Binding(
+            get: { cam.tuningParams.rcam61_learned_rob },
+            set: { on in
+                var p = cam.tuningParams
+                p.rcam61_learned_rob = on
+                if on {
+                    if !p.rcam61_hhsr_merge && !p.rcam61_sr_merge { p.rcam61_hhsr_merge = true }
+                    p.rcam61_robustness_off = false
+                }
+                cam.tuningParams = p
+            })
+    }
+
     private var tuningSettingsView: some View {
         NavigationView {
             Form {
@@ -1081,9 +1097,8 @@ struct CameraView: View {
                     Toggle("Robustness Off", isOn: $cam.tuningParams.rcam61_robustness_off)
                     Text("Off by default. Turns robustness off: nothing is rejected, every frame is merged with full weight wherever it covers the photo, with either merge. Misaligned or moving areas will ghost.")
                         .font(.footnote).foregroundColor(.secondary)
-                    Toggle("Learned Robustness", isOn: $cam.tuningParams.rcam61_learned_rob)
-                        .disabled(cam.tuningParams.rcam61_robustness_off || !(cam.tuningParams.rcam61_hhsr_merge || cam.tuningParams.rcam61_sr_merge))
-                    Text("Experimental, off by default. A small neural network decides what is merged instead of the RCam 6.1 robustness. It lets fewer small misalignments through and keeps more of the well-aligned pixels, but can be too strict on very sharp edges. Works with Wronski Merge or SR Merge. Runs on the Neural Engine, needs iOS 16 and takes longer; if it cannot run, the normal robustness is used. Green Difference Impact has no effect on it.")
+                    Toggle("Learned Robustness", isOn: learnedRobustness)
+                    Text("Experimental, off by default. A small neural network decides what is merged instead of the RCam 6.1 robustness. It lets fewer small misalignments through and keeps more of the well-aligned pixels, but can be too strict on very sharp edges. Works with Wronski Merge or SR Merge: turning it on also turns on Wronski Merge if neither is on, and turns off Robustness Off. Runs on the Neural Engine, needs iOS 16 and takes longer; if it cannot run, the normal robustness is used. Green Difference Impact has no effect on it.")
                         .font(.footnote).foregroundColor(.secondary)
                     lookSliderRow("Green Difference Impact", $cam.tuningParams.rcam61_green_impact, 0...20, "%.1f")
                     Button("Reset to 10") { cam.tuningParams.rcam61_green_impact = 10 }
