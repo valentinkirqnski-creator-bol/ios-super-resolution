@@ -52,7 +52,7 @@ std::string ns_text(NSString *s) {
 
 class MetalDevice61 : public MfmDevice61 {
 public:
-    bool init(std::string *why, bool wronski) {
+    bool init(std::string *why, bool wronski, bool learned) {
         dev_ = MTLCreateSystemDefaultDevice();
         if (!dev_) { if (why) *why = "no Metal device (MTLCreateSystemDefaultDevice returned nil)"; return false; }
         const std::string gpu = ns_text(dev_.name);
@@ -62,6 +62,7 @@ public:
         NSMutableString *src = [NSMutableString string];
         [src appendString:@"#define SB61_FAST 1\n"];
         if (!wronski) [src appendString:@"#define SB61_NO_WRONSKI 1\n"];
+        if (learned) [src appendString:@"#define SB61_LEARNED 1\n"];
         for (int i = 0; kMfm61MetalSrc[i]; ++i) [src appendString:[NSString stringWithUTF8String:kMfm61MetalSrc[i]]];
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.languageVersion = MTLLanguageVersion2_4;
@@ -107,8 +108,12 @@ public:
             k_[16] = pso(@"sb61_k_sr_sums");
             k_[17] = pso(@"sb61_k_sr_encode");
         }
-        for (int i = 0; i < (wronski ? kKernels : 7); ++i)
-            if (!k_[i]) {
+        if (learned) {
+            NSString *const lr[kLearned] = {@"sb61_k_lr_load", @"sb61_k_lr_sh", @"sb61_k_lr_sv", @"sb61_k_lr_base", @"sb61_k_lr_lh", @"sb61_k_lr_lv", @"sb61_k_lr_rh", @"sb61_k_lr_rv", @"sb61_k_lr_ph", @"sb61_k_lr_pv", @"sb61_k_lr_qh", @"sb61_k_lr_qv", @"sb61_k_lr_point"};
+            for (int i = 0; i < kLearned; ++i) k_[kFirstLearned + i] = pso(lr[i]);
+        }
+        for (int i = 0; i < kKernels; ++i)
+            if (!k_[i] && (i < 7 || (i < kFirstLearned ? wronski : learned))) {
                 if (why) *why = "6.1 MFM pipeline creation failed on " + gpu + ": " + pso_err;
                 return false;
             }
@@ -267,6 +272,32 @@ public:
         bind(e, {y, out});
         dispatch(e, k_[17], p.w.ow, p.outn);
     }
+    bool learned_inputs(const Sb61LrP &p0, SbBuf61 dr, SbBuf61 dc, SbBuf61 flow, SbBuf61 tv, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 rc,
+                        SbBuf61 work, SbBuf61 out) override {
+        if (!k_[kFirstLearned]) return false;
+        Sb61LrP p = p0;
+        auto pass = [&](int i, std::initializer_list<SbBuf61> bufs) {
+            id<MTLComputeCommandEncoder> e = enc(kFirstLearned + i, &p, sizeof p);
+            bind(e, bufs);
+            dispatch(e, k_[kFirstLearned + i], p.w, p.h);
+        };
+        pass(0, {dr, dc, flow, tcx, tcy, rc});
+        pass(1, {rc, work});
+        pass(2, {rc, work});
+        pass(3, {rc, work});
+        pass(4, {work});
+        pass(5, {work, out});
+        pass(6, {work});
+        pass(7, {work, out});
+        for (p.k = 5; p.k <= 17; p.k += 12) {
+            pass(8, {work});
+            pass(9, {rc, work, out});
+            pass(10, {work});
+            pass(11, {work, out});
+        }
+        pass(12, {rc, work, flow, tv, tcx, tcy, out});
+        return true;
+    }
     void commit() override {
         if (!cb_) return;
         if (ce_) [ce_ endEncoding];
@@ -389,7 +420,8 @@ private:
                 "guide + kernel covariance", "rejection", "dilate", "accumulated weights", "per-frame merge", "base-frame merge",
                 "denoise + final pass", "Wronski kernel covariance", "Wronski merge", "SR merge: green", "SR merge: colour",
                 "SR merge: enlarge", "SR merge: gradient", "SR merge: smooth x", "SR merge: smooth y", "SR merge: step",
-                "SR merge: step length", "SR merge: encoding"};
+                "SR merge: step length", "SR merge: encoding",
+                "learned robustness: fetch", "learned robustness: brightness x", "learned robustness: brightness y", "learned robustness: gradients", "learned robustness: shift x", "learned robustness: shift y", "learned robustness: leftover x", "learned robustness: leftover y", "learned robustness: colour shift x", "learned robustness: colour shift y", "learned robustness: colour leftover x", "learned robustness: colour leftover y", "learned robustness: small neighbourhoods"};
             for (size_t i = 0; i < segs.size(); ++i) kernels.add(names[segs[i].kernel], seconds * ticks[i] / sum, segs[i].n);
         }
     }
@@ -456,16 +488,16 @@ private:
     long dispatches_ = 0, cbs_ = 0;
     double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;
     size_t cur_ = 0, peak_ = 0;
-    static constexpr int kKernels = 18;
+    static constexpr int kFirstLearned = 18, kLearned = 13, kKernels = kFirstLearned + kLearned;
     id<MTLComputePipelineState> k_[kKernels] = {};   // nil
     std::string wr_err_;
 };
 
 }  // namespace
 
-std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why, bool wronski) {
+std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why, bool wronski, bool learned) {
     std::unique_ptr<MetalDevice61> d(new MetalDevice61());
-    if (!d->init(why, wronski)) return nullptr;
+    if (!d->init(why, wronski, learned)) return nullptr;
     return std::unique_ptr<MfmDevice61>(d.release());
 }
 

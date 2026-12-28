@@ -43,6 +43,10 @@ struct EngineOptions {
     // which then works on the frame resampled by it; composed into the flow, with or without rigid_flow
     bool prealign = false;
     bool robustness_off = false;   // no rejection: every comparison frame's weight 1 (the outside-the-frame test stays)
+    // Learned Robustness (learnedrob61.h): a network's weights replace the 6.1 rejection's. With the Wronski or SR merge
+    // only (its inputs are the sensor values these keep); ignored otherwise and with robustness_off
+    bool learned_rob = false;
+    std::string learned_rob_path;  // its network file
     float green_impact = 10.0f;    // guide's green-difference impact (merge parameter 10; 10 = the reference), 0 .. 20
     // the Wronski merge replaces the per-frame merge, base merge and denoise passes (alignment and robustness stay the
     // 6.1 passes'); k_detail 0.17 and k_denoise 1.0 by default (wr_k_detail, wr_k_denoise), k_stretch 3, k_shrink 1, D_th 0.76, D_tr 1.12 fixed. The device must
@@ -96,6 +100,9 @@ struct EngineResult {
     float sr_a[2] = {0, 0};        // SR merge: its two step lengths
     double resolve_share = -1;     // resolve: share of the image's tiles it ran on (-1: not run)
     double few_frame_share = -1;   // Few-Frame Clean-Up: share of the image it worked on (-1: not run)
+    int learned_tiles = -1;        // Learned Robustness: tiles its network did (-1: not asked for)
+    double learned_net_s = 0;      // seconds inside the network (overlapped with the device passes)
+    std::string learned_note;      // why it did not run, or not everywhere
     int layout[6] = {0, 0, 0, 0, 0, 0};   // tw, th, tile, stride, ox, oy
     // seconds per stage: 0 read / view / pack / setup (LUT, unblocker), 1 alignment (wall, overlapped with 2),
     // 2 per-frame device passes (wait), 3 merge + denoise + final (bands), 4 DNG + preview + masks

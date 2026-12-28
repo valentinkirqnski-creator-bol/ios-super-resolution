@@ -119,14 +119,19 @@ bool resources_ok(const Config& c, std::string* why) {
     return true;
 }
 
-// wronski: the Metal device also compiles the Wronski merge kernels (Config::rcam61_hhsr_merge)
-std::unique_ptr<mfm61::MfmDevice61> make_device(bool fast, bool wronski, std::string* err) {
+// Learned Robustness: reads the sensor values the Wronski and SR merges keep
+bool use_learned(const Config& c) { return c.rcam61_learned_rob && !c.rcam61_robustness_off && use_wr(c); }
+
+// wronski: the Metal device also compiles the Wronski merge kernels (Config::rcam61_hhsr_merge); learned: those of the
+// Learned Robustness inputs
+std::unique_ptr<mfm61::MfmDevice61> make_device(bool fast, bool wronski, bool learned, std::string* err) {
 #if defined(__APPLE__)
-    if (fast) return mfm61::make_metal_device61(err, wronski);
+    if (fast) return mfm61::make_metal_device61(err, wronski, learned);
 #else
     (void)err;
     (void)fast;
     (void)wronski;
+    (void)learned;
 #endif
     return std::unique_ptr<mfm61::MfmDevice61>(new mfm61::CpuDevice61());
 }
@@ -180,6 +185,7 @@ std::string software_text(const Config& c, bool reference_alone) {
     if (c.rcam61_prealign && !reference_alone) s += ", global pre-alignment";
     if (c.rcam61_rigid_flow && !reference_alone) s += ", rigid flow";
     if (c.rcam61_robustness_off && !reference_alone) s += ", robustness off";
+    if (use_learned(c) && !reference_alone) s += ", learned robustness";
     if (c.rcam61_green_impact != 10.0f && !reference_alone) {
         char b[64];
         std::snprintf(b, sizeof b, ", green difference impact %.1f", (double)c.rcam61_green_impact);
@@ -279,6 +285,8 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.prealign = cfg.rcam61_prealign;
     o.rigid_flow = cfg.rcam61_rigid_flow;
     o.robustness_off = cfg.rcam61_robustness_off;
+    o.learned_rob = cfg.rcam61_learned_rob;
+    o.learned_rob_path = cfg.rcam61_learned_rob_path;
     o.green_impact = cfg.rcam61_green_impact;
     o.wronski_merge = use_wr(cfg);
     o.sr_merge = use_sr(cfg);
@@ -295,7 +303,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.progress = [&](const std::string& s, float f) { if (progress) progress("RCam 6.1 MFM: " + s, 0.05f + 0.9f * f); };
     std::string err;
     const double t_dev = mfm61::prof_now();
-    std::unique_ptr<mfm61::MfmDevice61> dev = make_device(o.fast, o.wronski_merge, &err);
+    std::unique_ptr<mfm61::MfmDevice61> dev = make_device(o.fast, o.wronski_merge, use_learned(cfg) && cfg.rcam61_enabled, &err);
     report_add(report_ms(o.fast ? "Device setup + shader compilation" : "Device setup", mfm61::prof_now() - t_dev));
     if (!dev) return fail("Metal: " + err);
     mfm61::EngineResult r;
@@ -331,6 +339,8 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
                   r.t[ER::kTFrames], o.sr_merge ? "SR merge" : o.wronski_merge ? "Wronski merge" : "merge + denoise", r.t[ER::kTMerge],
                   r.t[ER::kTWrite], o.fast ? "" : ", exact");
     if (progress) progress(line, 0.97f);
+    if (r.learned_tiles >= 0 && !r.learned_note.empty() && progress)
+        progress("Learned Robustness did not run" + std::string(r.learned_tiles > 0 ? " everywhere" : "") + " (" + r.learned_note + "): RCam 6.1 robustness used", 0.97f);
     Image preview(r.PH, r.PW, 3);
     for (size_t i = 0; i < preview.data.size() && i < r.preview.size(); ++i) preview.data[i] = (f32)r.preview[i] / 255.0f;
     if (cfg.rcam61_save_reference) {
@@ -348,6 +358,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
             if (ok) {
                 mfm61::EngineOptions ro = o;
                 ro.max_frames = 1;
+                ro.learned_rob = false;
                 ro.few_frame = false;   // the saved reference stays the plain one-frame merge
                 ro.dng_path = ref_dng;
                 ro.mask_prefix.clear();
@@ -355,7 +366,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
                 ro.progress = [&](const std::string& s, float f) { if (progress) progress("Reference frame: " + s, f); };
                 std::vector<std::string> files1;
                 if (!files.empty()) files1.push_back(files[0]);
-                std::unique_ptr<mfm61::MfmDevice61> d2 = make_device(ro.fast, ro.wronski_merge, &e2);
+                std::unique_ptr<mfm61::MfmDevice61> d2 = make_device(ro.fast, ro.wronski_merge, false, &e2);
                 mfm61::EngineResult r2;
                 WrDng wd2;
                 if (wr_dng) {

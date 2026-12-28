@@ -97,6 +97,8 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         if (alu) cfg.rcam61_alu_path = alu.UTF8String;
         NSString *few = [[NSBundle mainBundle] pathForResource:@"few_frame_clean" ofType:@"bin"];   // Few-Frame Clean-Up's network
         if (few) cfg.rcam61_few_frame_path = few.UTF8String;
+        NSString *lrn = [[NSBundle mainBundle] pathForResource:@"learned_rob_fast" ofType:@"bin"];   // Learned Robustness' network
+        if (lrn) cfg.rcam61_learned_rob_path = lrn.UTF8String;
     }
     if (!tuning) return;
     // RCam 6.1 MFM (Settings > RCam 6.1 MFM)
@@ -110,6 +112,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_prealign"]) cfg.rcam61_prealign = tuning[@"rcam61_prealign"].boolValue;
     if (tuning[@"rcam61_rigid_flow"]) cfg.rcam61_rigid_flow = tuning[@"rcam61_rigid_flow"].boolValue;
     if (tuning[@"rcam61_robustness_off"]) cfg.rcam61_robustness_off = tuning[@"rcam61_robustness_off"].boolValue;
+    if (tuning[@"rcam61_learned_rob"]) cfg.rcam61_learned_rob = tuning[@"rcam61_learned_rob"].boolValue;
     if (tuning[@"rcam61_green_impact"]) cfg.rcam61_green_impact = tuning[@"rcam61_green_impact"].floatValue;
     if (tuning[@"rcam61_hhsr_merge"]) cfg.rcam61_hhsr_merge = tuning[@"rcam61_hhsr_merge"].boolValue;
     if (tuning[@"rcam61_sr_merge"]) cfg.rcam61_sr_merge = tuning[@"rcam61_sr_merge"].boolValue;

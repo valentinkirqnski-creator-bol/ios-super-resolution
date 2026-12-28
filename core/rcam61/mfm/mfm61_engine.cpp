@@ -19,6 +19,8 @@
 #include "cpu/align61.h"
 #include "cpu/shot61.h"
 #include "fewframe61.h"
+#include "learnedrob61.h"
+#include "learnedrob61_stage.h"
 #include "resolve61.h"
 #include "mfm61_alu.h"
 
@@ -206,6 +208,19 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     // Wronski merge: no 6.1 kernel covariance, the u16 view and the DN table instead)
     const bool wr = opt.wronski_merge;
     const bool sr = opt.sr_merge && wr && S == 2;
+    // Learned Robustness: its network loads while the frames are prepared
+    const bool learned_want = opt.learned_rob && !opt.robustness_off && N > 1;
+    std::string learned_why = "its network file is missing";
+    std::future<std::unique_ptr<LearnedNet61>> learned_load;
+    if (learned_want) {
+        res.learned_tiles = 0;
+        if (!wr) {
+            learned_why = "it needs the Wronski or SR merge";
+        } else if (!opt.learned_rob_path.empty()) {
+            learned_why.clear();
+            learned_load = std::async(std::launch::async, [&learned_why, path = opt.learned_rob_path] { return make_learned_net(path, &learned_why); });
+        }
+    }
     // Few-Frame Clean-Up: its network loads while the frames are aligned
     const bool clean_want = opt.few_frame && wr && S == 2 && !sr;
     std::string clean_why = "its network file is missing";
@@ -460,6 +475,45 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         for (int c = 0; c < 3; ++c) res.wr_sg[c] = WP.sg[c];
     }
     if (wr) T.step("Wronski merge tables");
+    // ---- Learned Robustness: what its inputs need of the shot; per frame the black levels and scales
+    std::unique_ptr<LearnedNet61> learned_net;
+    std::unique_ptr<LearnedStage61> learned;
+    Sb61LrP LP;
+    std::memset(&LP, 0, sizeof LP);
+    std::vector<std::array<float, 8>> learned_level((size_t)N);   // black levels x 4, scales x 4
+    if (learned_want) {
+        if (learned_load.valid()) learned_net = learned_load.get();
+        if (learned_net) {
+            LP.W = W; LP.GW = GW; LP.GH = GH; LP.tw = L.tw; LP.th = L.th;
+            LP.na = (float)f0.noise_s;
+            LP.nb = (float)f0.noise_o;
+            int min_iso_l = fm[0].iso;
+            for (const Frame61 &f : fm) min_iso_l = std::min(min_iso_l, f.iso);
+            for (int q = 0; q < 4; ++q) {   // place in the quad -> plane: R, G in R's row, G in B's row, B
+                const int row = q >> 1, c = WP.cfa[q], plane = c == 0 ? 0 : (c == 2 ? 3 : (WP.cfa[q ^ 1] == 0 ? 1 : 2));
+                const int site = ((row + cy0) & 1) * 2 + (((q & 1) + cx0) & 1);
+                LP.site[plane] = q;
+                LP.wb[plane] = 1.0f / WP.sg[c];
+                for (int k = 0; k < N; ++k) {
+                    const float bl = frames[(size_t)k].black[site];
+                    const float gain = k == 0 ? 1.0f : x_exposure61(fm[0], min_iso_l) / x_exposure61(fm[(size_t)k], min_iso_l);
+                    learned_level[(size_t)k][(size_t)plane] = bl;
+                    learned_level[(size_t)k][(size_t)(4 + plane)] = LP.wb[plane] * gain / ((float)f0.white - bl);
+                }
+            }
+            for (int c = 0; c < 4; ++c) {
+                LP.br[c] = learned_level[0][(size_t)c];
+                LP.sr[c] = learned_level[0][(size_t)(4 + c)];
+            }
+            learned.reset(new LearnedStage61(dev, *learned_net, GW, GH));
+            if (!learned->init((size_t)L.tw * L.th)) {
+                learned.reset();
+                learned_why = "not enough memory";
+            }
+        }
+        if (!learned) res.learned_note = learned_why.empty() ? "it cannot be loaded" : learned_why;
+        T.step("learned robustness: loading");
+    }
     lap(EngineResult::kTSetup);
 
     // ------------------------------------------------------------ alignment (worker threads)
@@ -603,10 +657,37 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                        rej);
             dev.dilate(dilate_params61(s), b_alu, rej, b_tcx, b_tcy, b_dil[(size_t)k]);
         }
-        dev.accum(accum_params61(s), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
+        if (!learned) dev.accum(accum_params61(s), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
         dev.commit();
+        if (learned) {
+            T.step("per-frame passes: submitting");
+            Sb61LrP p = LP;
+            fso61(s, gx, gy, p.fso);
+            rg61(s, gx, gy, p.rg);
+            for (int c = 0; c < 4; ++c) {
+                p.bc[c] = learned_level[(size_t)k][(size_t)c];
+                p.sc[c] = learned_level[(size_t)k][(size_t)(4 + c)];
+            }
+            std::string why;
+            if (!learned->frame(p, b_dn[0], b_dn[(size_t)k], b_flow[(size_t)k], b_tcx, b_tcy, b_dil[(size_t)k], &why)) {
+                join_workers();
+                return fail("GPU: " + why);
+            }
+            T.step("learned robustness");
+        }
     }
     join_workers();
+    if (learned) {   // all weights are final: accumulate them
+        learned->finish();
+        res.learned_tiles = learned->tiles();
+        res.learned_net_s = learned->seconds();
+        if (learned->failed()) res.learned_note = learned->why();
+        learned.reset();
+        learned_net.reset();
+        for (int k = 1; k < N; ++k) dev.accum(accum_params61(s), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
+        dev.commit();
+        T.step("learned robustness");
+    }
     res.align_cpu = align_cpu;
     if (!wr) dev.guide(guide_params61(s, 0, 2), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, b_cov[0]);
     T.step("per-frame passes: submitting");
@@ -1140,6 +1221,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                           (double)res.wr_k_detail, (double)res.wr_k_denoise, (double)res.wr_alpha, (double)res.wr_beta, (double)res.wr_sg[0], (double)res.wr_sg[2],
                           res.wr_window_rows);
             res.diag += b;
+        }
+        if (res.learned_tiles >= 0) {
+            std::snprintf(b, sizeof b, "  learned robustness: %d tiles, %.0f ms in the network%s", res.learned_tiles, res.learned_net_s * 1000.0,
+                          res.learned_note.empty() ? "\n" : "; ");
+            res.diag += b;
+            if (!res.learned_note.empty()) res.diag += "NOT RUN EVERYWHERE, 6.1 robustness instead (" + res.learned_note + ")\n";
         }
         if (resolve) {
             res.resolve_share = resolve->changed_fraction();

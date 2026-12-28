@@ -119,6 +119,9 @@ struct TuningParams: Equatable, Codable {
     /// Robustness Off (tuning "rcam61_robustness_off"): no rejection, every comparison frame merged with full weight
     /// wherever it covers the output, whichever merge runs. Default off.
     var rcam61_robustness_off: Bool = false
+    /// Learned Robustness (tuning "rcam61_learned_rob"): a small network decides what is merged instead of the RCam 6.1
+    /// robustness. Wronski or SR Merge only. Default off.
+    var rcam61_learned_rob: Bool = false
     /// Green Difference Impact (tuning "rcam61_green_impact", 0 ... 20): the robustness guide's blend toward green-only
     /// luma where the two greens of a Bayer quad differ. Default 10 = the reference value.
     var rcam61_green_impact: Float = 10
@@ -152,7 +155,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
+        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
         case rcam84_finish
@@ -172,6 +175,7 @@ struct TuningParams: Equatable, Codable {
         rcam61_prealign = try c.decodeIfPresent(Bool.self, forKey: .rcam61_prealign) ?? rcam61_prealign
         rcam61_rigid_flow = try c.decodeIfPresent(Bool.self, forKey: .rcam61_rigid_flow) ?? rcam61_rigid_flow
         rcam61_robustness_off = try c.decodeIfPresent(Bool.self, forKey: .rcam61_robustness_off) ?? rcam61_robustness_off
+        rcam61_learned_rob = try c.decodeIfPresent(Bool.self, forKey: .rcam61_learned_rob) ?? rcam61_learned_rob
         rcam61_green_impact = try c.decodeIfPresent(Float.self, forKey: .rcam61_green_impact) ?? rcam61_green_impact
         rcam61_sr_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam61_sr_merge) ?? rcam61_sr_merge
         rcam61_resolve = try c.decodeIfPresent(Bool.self, forKey: .rcam61_resolve) ?? rcam61_resolve
@@ -2865,6 +2869,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_prealign": NSNumber(value: tuningParams.rcam61_prealign),
             "rcam61_rigid_flow": NSNumber(value: tuningParams.rcam61_rigid_flow),
             "rcam61_robustness_off": NSNumber(value: tuningParams.rcam61_robustness_off),
+            "rcam61_learned_rob": NSNumber(value: tuningParams.rcam61_learned_rob),
             "rcam61_green_impact": NSNumber(value: tuningParams.rcam61_green_impact),
             "rcam61_sr_merge": NSNumber(value: tuningParams.rcam61_sr_merge),
             "rcam61_resolve": NSNumber(value: tuningParams.rcam61_resolve),

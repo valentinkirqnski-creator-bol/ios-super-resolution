@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string>
 
+#include "gpu/mfm61_learned.h"
 #include "gpu/mfm61_srmerge.h"
 #include "gpu/mfm61_wronski.h"
 #include "prof61.h"
@@ -71,6 +72,12 @@ public:
     virtual void sr_step(const Sb61SrP &p, SbBuf61 s, SbBuf61 y) = 0;
     virtual void sr_sums(const Sb61SrP &p, SbBuf61 a, SbBuf61 b, SbBuf61 c, SbBuf61 out) = 0;
     virtual void sr_encode(const Sb61SrP &p, SbBuf61 y, SbBuf61 out) = 0;
+    // Learned Robustness (gpu/mfm61_learned.h): the network's inputs of one window into `out` (planes of p.on x p.on half
+    // floats). rc: p.w p.h 8 half floats, work: p.w p.h SB61_LR_WORK floats, both overwritten. false: not on this device
+    virtual bool learned_inputs(const Sb61LrP &, SbBuf61 /*dn_ref*/, SbBuf61 /*dn*/, SbBuf61 /*flow*/, SbBuf61 /*tv*/, SbBuf61 /*tcx*/,
+                                SbBuf61 /*tcy*/, SbBuf61 /*rc*/, SbBuf61 /*work*/, SbBuf61 /*out*/) {
+        return false;
+    }
     // submit the enqueued work (non-blocking) / wait for all submitted work; false if the GPU reported an error
     virtual void commit() = 0;
     virtual bool wait(std::string *why) = 0;

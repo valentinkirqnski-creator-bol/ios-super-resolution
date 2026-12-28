@@ -11,6 +11,7 @@ namespace mfm61 {
 // tables); nullptr + why on failure (no Metal, compile error, Apple GPU older than family 4). The exact path is the CPU
 // device (mfm61_cpu.h): it needs double precision in the base merge's blend rule, which Metal has not.
 // wronski: also compile the Wronski merge kernels (EngineOptions::wronski_merge); off = the 6.1 kernels alone.
-std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why, bool wronski = false);
+// learned: also compile the Learned Robustness inputs (EngineOptions::learned_rob).
+std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why, bool wronski = false, bool learned = false);
 
 }  // namespace mfm61

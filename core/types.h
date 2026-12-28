@@ -98,6 +98,11 @@ struct Config {
     // "Robustness Off" (tuning "rcam61_robustness_off", default off): no rejection; every comparison frame is merged
     // with weight 1 wherever it covers the output (both merges), as if its rejection mask were empty.
     bool  rcam61_robustness_off      = false;
+    // "Learned Robustness" (tuning "rcam61_learned_rob", default off): a small network decides what is merged instead of the
+    // RCam 6.1 rejection. Wronski or SR Merge only; Robustness Off wins over it.
+    bool  rcam61_learned_rob         = false;
+    // Resources/learned_rob/learned_rob_fast.bin (its network, a Core ML model; set by the bridge, not a setting)
+    std::string rcam61_learned_rob_path;
     // "Green Difference Impact" (tuning "rcam61_green_impact", 0 .. 20, default 10 = the reference): how fast the
     // robustness guide moves from full colour to green-only luma where the two greens of a Bayer quad differ.
     float rcam61_green_impact        = 10.0f;

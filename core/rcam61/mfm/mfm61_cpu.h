@@ -269,6 +269,31 @@ public:
             }
         });
     }
+    bool learned_inputs(const Sb61LrP &p0, SbBuf61 dr, SbBuf61 dc, SbBuf61 flow, SbBuf61 tv, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 rc_,
+                        SbBuf61 work_, SbBuf61 out_) override {
+        Timer61 timer(kernels, "learned robustness: inputs");
+        Sb61LrP p = p0;
+        sb61_u16 *rc = (sb61_u16 *)rc_.cpu, *out = (sb61_u16 *)out_.cpu;
+        float *w = (float *)work_.cpu;
+        const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
+        auto all = [&](const std::function<void(int, int)> &f) { rows(p.h, [&](int y) { for (int x = 0; x < p.w; ++x) f(x, y); }); };
+        all([&](int x, int y) { sb61_lr_load(p, (const sb61_u16 *)dr.cpu, (const sb61_u16 *)dc.cpu, (const sb61_u16 *)flow.cpu, tx, ty, x, y, rc); });
+        all([&](int x, int y) { sb61_lr_sh(p, rc, x, y, w); });
+        all([&](int x, int y) { sb61_lr_sv(p, rc, x, y, w); });
+        all([&](int x, int y) { sb61_lr_base(p, rc, x, y, w); });
+        all([&](int x, int y) { sb61_lr_lh(p, x, y, w); });
+        all([&](int x, int y) { sb61_lr_lv(p, x, y, w, out); });
+        all([&](int x, int y) { sb61_lr_rh(p, x, y, w); });
+        all([&](int x, int y) { sb61_lr_rv(p, x, y, w, out); });
+        for (p.k = 5; p.k <= 17; p.k += 12) {
+            all([&](int x, int y) { sb61_lr_ph(p, x, y, w); });
+            all([&](int x, int y) { sb61_lr_pv(p, rc, x, y, w, out); });
+            all([&](int x, int y) { sb61_lr_qh(p, x, y, w); });
+            all([&](int x, int y) { sb61_lr_qv(p, x, y, w, out); });
+        }
+        all([&](int x, int y) { sb61_lr_point(p, rc, w, (const sb61_u16 *)flow.cpu, (const float *)tv.cpu, tx, ty, x, y, out); });
+        return true;
+    }
     void commit() override {}
     bool wait(std::string *) override { return true; }
     size_t allocated_bytes() const override { return cur_; }

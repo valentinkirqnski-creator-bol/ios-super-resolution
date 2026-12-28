@@ -262,3 +262,106 @@ kernel void sb61_k_sr_encode(constant Sb61SrP &p [[buffer(0)]], device const flo
     for (int c = 0; c < 3; ++c) out[i + c] = (ushort)v[c];
 }
 #endif
+
+#if defined(SB61_LEARNED)
+// ------------------------------------------------------------------ Learned Robustness (EngineOptions::learned_rob)
+// mfm61_learned.h: the network's inputs for one window. Compiled only for a device made for it
+#include "mfm61_learned.h"
+kernel void sb61_k_lr_load(constant Sb61LrP &p [[buffer(0)]], device const ushort *dr [[buffer(1)]],
+                         device const ushort *dc [[buffer(2)]],
+                         device const ushort *flow [[buffer(3)]],
+                         device const float *tcx [[buffer(4)]],
+                         device const float *tcy [[buffer(5)]],
+                         device ushort *rc [[buffer(6)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_load(q, dr, dc, flow, tcx, tcy, x, y, rc);
+}
+kernel void sb61_k_lr_sh(constant Sb61LrP &p [[buffer(0)]], device const ushort *rc [[buffer(1)]],
+                         device float *work [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_sh(q, rc, x, y, work);
+}
+kernel void sb61_k_lr_sv(constant Sb61LrP &p [[buffer(0)]], device const ushort *rc [[buffer(1)]],
+                         device float *work [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_sv(q, rc, x, y, work);
+}
+kernel void sb61_k_lr_base(constant Sb61LrP &p [[buffer(0)]], device const ushort *rc [[buffer(1)]],
+                         device float *work [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_base(q, rc, x, y, work);
+}
+kernel void sb61_k_lr_lh(constant Sb61LrP &p [[buffer(0)]], device float *work [[buffer(1)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_lh(q, x, y, work);
+}
+kernel void sb61_k_lr_lv(constant Sb61LrP &p [[buffer(0)]], device float *work [[buffer(1)]],
+                         device ushort *out [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_lv(q, x, y, work, out);
+}
+kernel void sb61_k_lr_rh(constant Sb61LrP &p [[buffer(0)]], device float *work [[buffer(1)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_rh(q, x, y, work);
+}
+kernel void sb61_k_lr_rv(constant Sb61LrP &p [[buffer(0)]], device float *work [[buffer(1)]],
+                         device ushort *out [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_rv(q, x, y, work, out);
+}
+kernel void sb61_k_lr_ph(constant Sb61LrP &p [[buffer(0)]], device float *work [[buffer(1)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_ph(q, x, y, work);
+}
+kernel void sb61_k_lr_pv(constant Sb61LrP &p [[buffer(0)]], device const ushort *rc [[buffer(1)]],
+                         device float *work [[buffer(2)]],
+                         device ushort *out [[buffer(3)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_pv(q, rc, x, y, work, out);
+}
+kernel void sb61_k_lr_qh(constant Sb61LrP &p [[buffer(0)]], device float *work [[buffer(1)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_qh(q, x, y, work);
+}
+kernel void sb61_k_lr_qv(constant Sb61LrP &p [[buffer(0)]], device float *work [[buffer(1)]],
+                         device ushort *out [[buffer(2)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_qv(q, x, y, work, out);
+}
+kernel void sb61_k_lr_point(constant Sb61LrP &p [[buffer(0)]], device const ushort *rc [[buffer(1)]],
+                         device const float *work [[buffer(2)]],
+                         device const ushort *flow [[buffer(3)]],
+                         device const float *tv [[buffer(4)]],
+                         device const float *tcx [[buffer(5)]],
+                         device const float *tcy [[buffer(6)]],
+                         device ushort *out [[buffer(7)]],
+                         uint2 gid [[thread_position_in_grid]]) {
+    const Sb61LrP q = p;
+    const int x = (int)gid.x, y = (int)gid.y;
+    if (x < q.w && y < q.h) sb61_lr_point(q, rc, work, flow, tv, tcx, tcy, x, y, out);
+}
+#endif
