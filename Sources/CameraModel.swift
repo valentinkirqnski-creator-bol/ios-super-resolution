@@ -150,6 +150,9 @@ struct TuningParams: Equatable, Codable {
     /// RCam 8.4 Finishing (Settings > RCam 8.4 Finishing): with the 8.4 library imported and JPG export, every JPEG is
     /// made by our reproduction of the 8.4 finishing (with its noise reduction) from the merged DNG instead of the JPG Look. Default off.
     var rcam84_finish: Bool = false
+    /// RCam 7.1 Night Finishing (Settings): the same with the 7.1.015 library and its night finishing (own white balance,
+    /// lifted shadows, sky treatment). Takes the place of the 8.4 finishing when both are on. Default off.
+    var rcam71_finish: Bool = false
 
     /// App defaults — also applied by the settings Reset button.
     static let appDefaults = TuningParams()
@@ -158,7 +161,7 @@ struct TuningParams: Equatable, Codable {
         case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
-        case rcam84_finish
+        case rcam84_finish, rcam71_finish
     }
 
     init() {}
@@ -187,6 +190,7 @@ struct TuningParams: Equatable, Codable {
         look_exposure = try c.decodeIfPresent(Float.self, forKey: .look_exposure) ?? look_exposure
         look_corners = try c.decodeIfPresent(Bool.self, forKey: .look_corners) ?? look_corners
         rcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam84_finish) ?? rcam84_finish
+        rcam71_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam71_finish) ?? rcam71_finish
     }
 }
 
@@ -228,6 +232,8 @@ final class CameraModel: NSObject, ObservableObject {
     /// Settings > RCam 8.4 Finishing: the imported 8.4 library's file is present, and its status line (md5 checked).
     @Published var rcam84LibraryInstalled: Bool = SRBridge.rcam84LibraryInstalled()
     @Published var rcam84LibraryStatus: String = ""
+    @Published var rcam71LibraryInstalled: Bool = SRBridge.rcam71LibraryInstalled()
+    @Published var rcam71LibraryStatus: String = ""
     /// Zero Shutter Lag (Settings): while the viewfinder runs, RAW frames are taken continuously into a buffer in memory
     /// and the shutter merges the ones from just before the press, the newest as the reference. Persisted; default off.
     @Published var zslEnabled: Bool = UserDefaults.standard.bool(forKey: "ZSLEnabled") {
@@ -2512,7 +2518,7 @@ final class CameraModel: NSObject, ObservableObject {
             beginDebugLog(streamIsNight ? "Night mode" : "Astrophotography", frames: frames.count, scale: scale,
                           cropZoom: cropZoom, tuning: tuning, note: "planned long capture")
             AstroCrashLog.note("merge started (\(frames.count) of \(taken) frames captured, \(planned) planned)")
-            SRBridge.setRcam84JPEGRequested(wantsRcam84JPEG)
+            SRBridge.setRcam84JPEGRequested(jpegFinishing != .look)
             ok = SRBridge.processRawFrames(
                 frames,
                 toPath: outURL.path,
@@ -2987,7 +2993,7 @@ final class CameraModel: NSObject, ObservableObject {
             }
         }
         let ok: Bool
-        SRBridge.setRcam84JPEGRequested(wantsRcam84JPEG)
+        SRBridge.setRcam84JPEGRequested(jpegFinishing != .look)
         if !usingDocDNGs && rawFrames.count >= 2 {
             ok = SRBridge.processRawFrames(
                 rawFrames,
@@ -3047,22 +3053,35 @@ final class CameraModel: NSObject, ObservableObject {
         return nil
     }
 
-    /// RCam 8.4 Finishing applies to this shot's JPEGs: JPG export, the Settings toggle on and the 8.4 library imported.
-    /// Asked before every merge (SRBridge.setRcam84JPEGRequested), so the bridge keeps the burst's base frame.
-    private var wantsRcam84JPEG: Bool {
-        exportFormat == .jpg && tuningParams.rcam84_finish && SRBridge.rcam84LibraryInstalled()
+    /// What makes a shot's JPEGs: the JPG Look, or one of the finishings that read an imported library.
+    private enum JPEGFinishing: String {
+        case look = "JPG Look"
+        case rcam84 = "RCam 8.4 Finishing"
+        case night71 = "RCam 7.1 Night Finishing"
     }
 
-    /// The JPEG of one merged DNG: through the RCam 8.4 finishing when `rcam84`, else (or when it cannot run on this
-    /// shot) the standard JPG render. `note`: why the 8.4 finishing was not used (empty when it was, or not asked for).
-    private static func exportJPEG(fromDNG dngURL: URL, rcam84: Bool) -> (url: URL?, note: String) {
-        guard rcam84 else { return (renderExportJPEG(fromDNG: dngURL), "") }
+    /// The finishing of this shot's JPEGs: JPG export, its Settings toggle on and its library imported.
+    /// Asked before every merge (SRBridge.setRcam84JPEGRequested), so the bridge keeps the burst's base frame.
+    private var jpegFinishing: JPEGFinishing {
+        guard exportFormat == .jpg else { return .look }
+        if tuningParams.rcam71_finish && SRBridge.rcam71LibraryInstalled() { return .night71 }
+        if tuningParams.rcam84_finish && SRBridge.rcam84LibraryInstalled() { return .rcam84 }
+        return .look
+    }
+
+    /// The JPEG of one merged DNG through `finishing`; the standard JPG render when that cannot run on this shot.
+    /// `note`: why the finishing was not used (empty when it was, or none was asked for).
+    private static func exportJPEG(fromDNG dngURL: URL, finishing: JPEGFinishing) -> (url: URL?, note: String) {
+        guard finishing != .look else { return (renderExportJPEG(fromDNG: dngURL), "") }
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
-        if SRBridge.exportRcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path) { return (outURL, "") }
+        let ok = finishing == .night71
+            ? SRBridge.exportRcam71JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
+            : SRBridge.exportRcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
+        if ok { return (outURL, "") }
         try? FileManager.default.removeItem(at: outURL)
         let why = SRBridge.rcam84LastJPEGNote()
-        return (renderExportJPEG(fromDNG: dngURL), "RCam 8.4 Finishing not used (\(why)): standard JPG")
+        return (renderExportJPEG(fromDNG: dngURL), "\(finishing.rawValue) not used (\(why)): standard JPG")
     }
 
     /// Settings > RCam 8.4 Finishing > Import: the picked .so / APK / .apkm, md5-checked and installed.
@@ -3091,6 +3110,31 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
+    /// Settings > RCam 7.1 Night Finishing > Import, as for the 8.4 library.
+    func importRcam71Library(from url: URL) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            let status = SRBridge.importRcam71Library(fromPath: url.path)
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            let installed = SRBridge.rcam71LibraryInstalled()
+            DispatchQueue.main.async {
+                self.rcam71LibraryStatus = status
+                self.rcam71LibraryInstalled = installed
+            }
+        }
+    }
+
+    func refreshRcam71LibraryStatus() {
+        DispatchQueue.global(qos: .utility).async {
+            let status = SRBridge.rcam71LibraryStatus()
+            let installed = SRBridge.rcam71LibraryInstalled()
+            DispatchQueue.main.async {
+                self.rcam71LibraryStatus = status
+                self.rcam71LibraryInstalled = installed
+            }
+        }
+    }
+
     /// Downscaled thumbnail of an on-disk image, decoded straight to `maxSide`
     /// via ImageIO so a 48MP JPEG is not fully decoded just to show a thumbnail.
     private static func thumbnailImage(fromFile url: URL, maxSide: Int) -> UIImage? {
@@ -3110,7 +3154,7 @@ final class CameraModel: NSObject, ObservableObject {
     private func saveToPhotos(url: URL, robustnessMasks: [URL], extraDNGs: [URL] = [], preview: UIImage?,
                               burstDir: URL?) {
         let format = exportFormat
-        let use84 = format == .jpg && wantsRcam84JPEG
+        let finishing = jpegFinishing
         HHSRDebugLog.stage("waiting for Photos access")
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -3127,7 +3171,7 @@ final class CameraModel: NSObject, ObservableObject {
 
             var saveURL = url
             var tempJPEG: URL?
-            var jpegNote = ""   // why the RCam 8.4 finishing was not used (shown in the status line)
+            var jpegNote = ""   // why the chosen finishing was not used (shown in the status line)
             // The tone-mapped image shown in-app. Rendered from the SAME ISP
             // path Apple Photos (the embedded preview) and the exported JPEG
             // use, so the in-app preview, the Photos preview and the JPEG all
@@ -3136,14 +3180,14 @@ final class CameraModel: NSObject, ObservableObject {
             // in-app `preview` was a flatter, non-tone-mapped pipeline render).
             var ispThumb: UIImage? = preview
             HHSRDebugLog.stage(format == .dng ? "embedding the JPG preview in the DNG"
-                               : (use84 ? "JPG export (RCam 8.4 finishing)" : "JPG export"))
+                               : (finishing != .look ? "JPG export (\(finishing.rawValue))" : "JPG export"))
             if format == .dng {
                 // DNG-only asset: embed tone-mapped JPEG SubIFD so Photos can
                 // thumbnail (ImageIO cannot decode Deflate LinearRaw IFD0), and
                 // reuse that exact render as the in-app thumbnail.
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
-                let exported = Self.exportJPEG(fromDNG: url, rcam84: use84)
+                let exported = Self.exportJPEG(fromDNG: url, finishing: finishing)
                 jpegNote = exported.note
                 if let jpg = exported.url {
                     saveURL = jpg
@@ -3188,7 +3232,7 @@ final class CameraModel: NSObject, ObservableObject {
                     _ = SRBridge.embedJPEGPreview(inDNG: dng.path, maxSide: 4096)
                     extraFiles.append((dng, true))
                 } else if format == .jpg {
-                    let exported = Self.exportJPEG(fromDNG: dng, rcam84: use84)
+                    let exported = Self.exportJPEG(fromDNG: dng, finishing: finishing)
                     if jpegNote.isEmpty { jpegNote = exported.note }
                     if let jpg = exported.url { extraFiles.append((jpg, false)) }
                 }

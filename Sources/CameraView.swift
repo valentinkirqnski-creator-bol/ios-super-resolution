@@ -17,6 +17,7 @@ struct CameraView: View {
     /// viewfinder. Collapsible so the preview can fill the screen.
     @State private var showImporter = false
     @State private var showLibraryImporter = false   // Settings > RCam 8.4 Finishing > Import
+    @State private var showLibrary71Importer = false // Settings > RCam 7.1 Night Finishing > Import
     @State private var showGallery = false
 
     var body: some View {
@@ -962,6 +963,29 @@ struct CameraView: View {
             })
     }
 
+    /// RCam 8.4 Finishing and RCam 7.1 Night Finishing: only one makes the JPEGs, so turning one on turns the other off.
+    private var finishing84: Binding<Bool> {
+        Binding(
+            get: { cam.tuningParams.rcam84_finish },
+            set: { on in
+                var p = cam.tuningParams
+                p.rcam84_finish = on
+                if on { p.rcam71_finish = false }
+                cam.tuningParams = p
+            })
+    }
+
+    private var finishing71: Binding<Bool> {
+        Binding(
+            get: { cam.tuningParams.rcam71_finish },
+            set: { on in
+                var p = cam.tuningParams
+                p.rcam71_finish = on
+                if on { p.rcam84_finish = false }
+                cam.tuningParams = p
+            })
+    }
+
     private var tuningSettingsView: some View {
         NavigationView {
             Form {
@@ -1135,12 +1159,32 @@ struct CameraView: View {
                          ? (cam.rcam84LibraryInstalled ? "Library: checking…" : "Library: not installed")
                          : cam.rcam84LibraryStatus)
                         .font(.footnote).foregroundColor(.secondary)
-                    Toggle("RCam 8.4 Finishing", isOn: $cam.tuningParams.rcam84_finish)
+                    Toggle("RCam 8.4 Finishing", isOn: finishing84)
                         .disabled(!cam.rcam84LibraryInstalled)
                     Text("Off by default. Replaces the JPG Look once the 8.4 library is imported (version 8.4.167: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only). JPG export only: every JPEG (normal photos, Night mode, Astrophotography, imported DNGs, the reference frame) is finished from the merged DNG by our reproduction of the 8.4 finishing, including its own luminance and colour noise reduction. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 .onAppear { cam.refreshRcam84LibraryStatus() }
+
+                Section(header: Text("RCam 7.1 Night Finishing")) {
+                    Button("Import 7.1 Library…") { showLibrary71Importer = true }
+                        .fileImporter(isPresented: $showLibrary71Importer,
+                                      allowedContentTypes: [.item],
+                                      allowsMultipleSelection: false) { result in
+                            if case .success(let urls) = result, let url = urls.first {
+                                cam.importRcam71Library(from: url)
+                            }
+                        }
+                    Text(cam.rcam71LibraryStatus.isEmpty
+                         ? (cam.rcam71LibraryInstalled ? "Library: checking…" : "Library: not installed")
+                         : cam.rcam71LibraryStatus)
+                        .font(.footnote).foregroundColor(.secondary)
+                    Toggle("RCam 7.1 Night Finishing", isOn: finishing71)
+                        .disabled(!cam.rcam71LibraryInstalled)
+                    Text("Off by default. JPG export only. Once the 7.1 library is imported (version 7.1.015: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only), every JPEG, day or night, at any zoom, is finished from the merged DNG by our reproduction of the 7.1 night finishing: its own white balance, lifted shadows, noise reduction and a separate treatment of the sky. Turning it on turns RCam 8.4 Finishing off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+                .onAppear { cam.refreshRcam71LibraryStatus() }
 
                 Section(header: Text("Viewfinder")) {
                     Toggle(isOn: $cam.gridEnabled) {

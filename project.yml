@@ -79,6 +79,14 @@ targets:
           - "rcam84_libimport.cpp"
           - "finish/*.cpp"
         compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+      # RCam 7.1 Night Finishing (core/rcam71_jpeg.h, Settings > RCam 7.1 Night Finishing): the same for the 7.1.015 night
+      # finishing (core/rcam71/finish), with the user-imported 7.1.015 library. Strict FP: byte-exact only like this.
+      - path: core/rcam71_jpeg.cpp
+        compilerFlags: ["-O2", "-ffp-contract=off", "-fno-fast-math"]
+      - path: core/rcam71
+        includes:
+          - "finish/*.cpp"
+        compilerFlags: ["-O2", "-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split
       # implementations and cause duplicate-symbol link errors.

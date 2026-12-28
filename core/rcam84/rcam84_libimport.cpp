@@ -12,10 +12,11 @@
 namespace rcam84 {
 
 namespace {
-// the library inside an APK: the arm64 .so entry of exactly the 8.4.167 library's size (its md5 is checked after)
+// the library inside an APK: the arm64 .so entry of exactly the wanted library's size (its md5 is checked after)
 const char *kLibDir = "lib/arm64-v8a/";
-constexpr uint32_t kLibSize = 99141544u;
-constexpr const char *kLibMd5 = "f5e5c600084a1f5cbd2214ad9884e179";   // = f84_lib.cpp kLibMd5
+struct Build { const char *name; uint32_t size; const char *md5; };
+constexpr Build kLib84 = {"8.4.167", 99141544u, "f5e5c600084a1f5cbd2214ad9884e179"};   // = f84_lib.cpp kLibMd5
+constexpr Build kLib71 = {"7.1.015", 37564528u, "7c27ee64010d96106f4673ebcb68b5b1"};   // = f71_lib.cpp kLibMd5
 constexpr uint32_t kMaxEntry = 512u << 20;                             // sanity cap of one inflated entry
 
 uint32_t le16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
@@ -97,16 +98,16 @@ bool ends_with(const std::string &s, const char *suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
-bool is_library(const Entry &e) {
-    return e.usize == kLibSize && e.name.compare(0, std::strlen(kLibDir), kLibDir) == 0 && ends_with(e.name, ".so");
+bool is_library(const Entry &e, const Build &b) {
+    return e.usize == b.size && e.name.compare(0, std::strlen(kLibDir), kLibDir) == 0 && ends_with(e.name, ".so");
 }
 
 // the library out of an APK (directly) or an APKM (an APK inside: base.apk first, then the other *.apk)
-bool extract_library(const Src &s, std::vector<uint8_t> &lib, std::string *why) {
+bool extract_library(const Src &s, const Build &b, std::vector<uint8_t> &lib, std::string *why) {
     std::vector<Entry> ents;
     if (!zip_list(s, ents, why)) return false;
     for (const Entry &e : ents)
-        if (is_library(e)) return zip_extract(s, e, lib, why);
+        if (is_library(e, b)) return zip_extract(s, e, lib, why);
     std::vector<const Entry *> apks;
     for (const Entry &e : ents)
         if (e.name == "base.apk") apks.push_back(&e);
@@ -122,9 +123,9 @@ bool extract_library(const Src &s, std::vector<uint8_t> &lib, std::string *why) 
         std::string w2;
         if (!zip_list(inner, in_ents, &w2)) continue;
         for (const Entry &ie : in_ents)
-            if (is_library(ie)) return zip_extract(inner, ie, lib, why);
+            if (is_library(ie, b)) return zip_extract(inner, ie, lib, why);
     }
-    if (why) *why = std::string("no 8.4.167 library (arm64 .so of 99141544 bytes) in the archive") + (apks.empty() ? "" : " or its APKs");
+    if (why) *why = std::string("no ") + b.name + " library (arm64 .so of " + std::to_string(b.size) + " bytes) in the archive" + (apks.empty() ? "" : " or its APKs");
     return false;
 }
 
@@ -140,19 +141,18 @@ bool read_file(const std::string &path, std::vector<uint8_t> &b) {
     std::fclose(f);
     return ok;
 }
-}  // namespace
 
-std::string library_status(const std::string &path, bool *ok) {
+std::string build_status(const std::string &path, const Build &want, bool *ok) {
     if (ok) *ok = false;
     std::vector<uint8_t> b;
     if (!read_file(path, b)) return "not installed";
     const std::string m = f84::md5_hex(b.data(), b.size());
-    if (m != kLibMd5) return "wrong file (md5 " + m + ")";
+    if (m != want.md5) return "wrong file (md5 " + m + ")";
     if (ok) *ok = true;
     return "installed (md5 OK)";
 }
 
-LibImportResult import_library(const std::string &src, const std::string &dst, std::string *status) {
+LibImportResult import_build(const std::string &src, const std::string &dst, const Build &want, std::string *status) {
     auto st = [&](const std::string &s) { if (status) *status = s; };
     FILE *f = std::fopen(src.c_str(), "rb");
     if (!f) { st("not imported: cannot open the file"); return LibImportResult::Error; }
@@ -167,7 +167,7 @@ LibImportResult import_library(const std::string &src, const std::string &dst, s
         std::fseek(f, 0, SEEK_END);
         const long n = std::ftell(f);
         s.size = n > 0 ? (uint64_t)n : 0;
-        ok = extract_library(s, lib, &why);
+        ok = extract_library(s, want, lib, &why);
         std::fclose(f);
     } else {
         std::fclose(f);
@@ -176,8 +176,8 @@ LibImportResult import_library(const std::string &src, const std::string &dst, s
     }
     if (!ok) { st("not imported: " + why); return why.rfind("no ", 0) == 0 ? LibImportResult::NotFound : LibImportResult::Error; }
     const std::string m = f84::md5_hex(lib.data(), lib.size());
-    if (m != kLibMd5) {
-        st("wrong file (md5 " + m + ", expected the 8.4.167 library " + kLibMd5 + ")");
+    if (m != want.md5) {
+        st("wrong file (md5 " + m + ", expected the " + want.name + " library " + want.md5 + ")");
         return LibImportResult::WrongFile;
     }
     const std::string tmp = dst + ".tmp";
@@ -191,6 +191,16 @@ LibImportResult import_library(const std::string &src, const std::string &dst, s
     }
     st("installed (md5 OK)");
     return LibImportResult::Installed;
+}
+}  // namespace
+
+std::string library_status(const std::string &path, bool *ok) { return build_status(path, kLib84, ok); }
+std::string library71_status(const std::string &path, bool *ok) { return build_status(path, kLib71, ok); }
+LibImportResult import_library(const std::string &src, const std::string &dst, std::string *status) {
+    return import_build(src, dst, kLib84, status);
+}
+LibImportResult import_library71(const std::string &src, const std::string &dst, std::string *status) {
+    return import_build(src, dst, kLib71, status);
 }
 
 }  // namespace rcam84

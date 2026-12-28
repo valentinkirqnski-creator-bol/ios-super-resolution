@@ -18,8 +18,12 @@ enum class LibImportResult { Installed, WrongFile, NotFound, Error };
 
 // src_path: a .so, .apk, .apkm or .zip. status: "installed (md5 OK)" / "wrong file (md5 ...)" / "not imported: ...".
 LibImportResult import_library(const std::string &src_path, const std::string &dst_path, std::string *status);
+// The same for the 7.1.015 library (md5 7c27ee64010d96106f4673ebcb68b5b1), which the RCam 7.1 night finishing
+// (core/rcam71_jpeg.h) reads its tables from.
+LibImportResult import_library71(const std::string &src_path, const std::string &dst_path, std::string *status);
 
 // status of an installed library: "installed (md5 OK)", "not installed" or "wrong file (md5 ...)"
 std::string library_status(const std::string &path, bool *ok = nullptr);
+std::string library71_status(const std::string &path, bool *ok = nullptr);
 
 }  // namespace rcam84

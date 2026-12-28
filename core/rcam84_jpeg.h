@@ -38,6 +38,7 @@ struct RcamBaseFrame {
     f84::MergeMode mode = f84::MergeMode::k1x;
     std::vector<uint16_t> raw;      // meta.base_raw.data points here
     std::string source;             // "DNG <name>" / "captured frame 1" (status / provenance)
+    std::string why84;              // not empty: the 8.4 finishing has no mode for this zoom (the 7.1 one needs none)
     RcamBaseFrame() = default;
     RcamBaseFrame(const RcamBaseFrame&) = delete;            // meta.base_raw points into raw: moves only
     RcamBaseFrame& operator=(const RcamBaseFrame&) = delete;
@@ -47,6 +48,7 @@ struct RcamBaseFrame {
         mode = o.mode;
         raw = std::move(o.raw);
         source = std::move(o.source);
+        why84 = std::move(o.why84);
         meta.base_raw.data = raw.empty() ? nullptr : raw.data();
         o.clear();
         return *this;
@@ -57,6 +59,7 @@ struct RcamBaseFrame {
         mode = f84::MergeMode::k1x;
         std::vector<uint16_t>().swap(raw);
         source.clear();
+        why84.clear();
     }
 };
 
@@ -69,13 +72,14 @@ struct RcamMergeView {
     int x0 = 0, y0 = 0, w = 0, h = 0; // the merged region on the sensor
     int scale = 1;                    // merge grid / raw grid
     f84::MergeMode mode = f84::MergeMode::k1x;
+    std::string why84;                // not empty: no 8.4 finishing mode for this crop zoom
 };
 
 // window (win_x0, win_y0, win_w x win_h): the frame buffer on the sensor (the whole sensor, or a capture-time centre
 // crop: window_zoom = its zoom, 1 = none); cfa: colours at the window's origin (0 R, 1 G, 2 B, row-major 2x2);
 // pre_crop_zoom: the bridge's even-aligned centre crop of the window before the merge (captured frames); engine_zoom:
-// the merge engine's own crop (DNG input); scale: Config::scale (>= 1.5 = the 2x grid). false (why) when the 8.4
-// finishing has no mode for it.
+// the merge engine's own crop (DNG input); scale: Config::scale (>= 1.5 = the 2x grid). A zoom the 8.4 finishing has no
+// mode for only sets v.why84.
 bool rcam_merge_view(int sensor_w, int sensor_h, int win_x0, int win_y0, int win_w, int win_h, const int cfa[4],
                      float window_zoom, float pre_crop_zoom, float engine_zoom, float scale, RcamMergeView& v,
                      std::string* why);

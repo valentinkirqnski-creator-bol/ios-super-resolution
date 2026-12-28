@@ -22,6 +22,7 @@
 #include "core/rcam61/rcam61_pipeline.h"
 #include "core/rcam84/rcam84_libimport.h"
 #include "core/rcam84_jpeg.h"
+#include "core/rcam71_jpeg.h"
 
 using namespace hhsr;
 
@@ -498,16 +499,21 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
 // metadata + raw) is taken right after the merge returns -- while its DNG file / capture buffer still exists -- when
 // +setRcam84JPEGRequested: asked for it, and kept until the JPEGs are written (+releaseRcam84BaseFrame).
 
-static NSString *Rcam84LibraryPath(BOOL create_dir) {
+// RCam 7.1 Night Finishing (core/rcam71_jpeg.h) works the same way with the 7.1.015 library (Application Support/rcam71/)
+// and shares the base frame, the request and the note below.
+
+static NSString *FinishLibraryPath(NSString *name, BOOL create_dir) {
     NSURL *dir = [[NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask]
-                     .firstObject URLByAppendingPathComponent:@"rcam84" isDirectory:YES];
+                     .firstObject URLByAppendingPathComponent:name isDirectory:YES];
     if (!dir) return nil;
     if (create_dir) {
         [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
         [dir setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     }
-    return [dir URLByAppendingPathComponent:@"rcam84_library.so"].path;
+    return [dir URLByAppendingPathComponent:[name stringByAppendingString:@"_library.so"]].path;
 }
+static NSString *Rcam84LibraryPath(BOOL create_dir) { return FinishLibraryPath(@"rcam84", create_dir); }
+static NSString *Rcam71LibraryPath(BOOL create_dir) { return FinishLibraryPath(@"rcam71", create_dir); }
 
 static std::mutex g_rcam84_mu;
 static bool g_rcam84_requested = false;        // +setRcam84JPEGRequested:, consumed by the next process call
@@ -654,6 +660,74 @@ static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_
         }
     }
     Rcam84StoreBase(base, ok, why, out_dng);
+}
+
+// The JPEG of one merged DNG through the 8.4 finishing, or (night71) the 7.1 night finishing. NO: g_rcam84_note says why.
+static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night71) {
+    std::lock_guard<std::mutex> lk(g_rcam84_mu);
+    g_rcam84_note.clear();
+    if (dngPath.length == 0 || jpgPath.length == 0) { g_rcam84_note = "no file"; return NO; }
+    NSString *lib = night71 ? Rcam71LibraryPath(NO) : Rcam84LibraryPath(NO);
+    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
+        g_rcam84_note = night71 ? "the 7.1 library is not imported (Settings > RCam 7.1 Night Finishing)"
+                                : "the 8.4 library is not imported (Settings > RCam 8.4 Finishing)";
+        return NO;
+    }
+    const std::string dng = dngPath.UTF8String;
+    if (!g_rcam84_base.valid() || (dng != g_rcam84_base_dng && dng != Rcam84ReferenceSibling(g_rcam84_base_dng))) {
+        g_rcam84_note = (g_rcam84_base_dng == dng && !g_rcam84_base_why.empty()) ? g_rcam84_base_why
+                                                                                 : std::string("no base frame for this shot");
+        return NO;
+    }
+    hhsr::RcamJpegOptions opt;   // LumaDenoise / ChromaDenoise at the finishing's own strength (nr 1), quality 95, no RAISR
+    // Exif: ISO / shutter of the base frame itself; for a captured burst also the capture's camera, lens and date
+    // (g_capture_meta is filled only from captured frames, so it is not used for DNG input).
+    opt.exif_fields.iso = (float)g_rcam84_base.meta.iso;
+    opt.exif_fields.exposure_s = (float)g_rcam84_base.meta.exposure_time_s;
+    const bool captured = g_rcam84_base.source.rfind("DNG ", 0) != 0;
+    if (captured && !g_capture_meta_path.empty() &&
+        (g_capture_meta_path == dng || Rcam84ReferenceSibling(g_capture_meta_path) == dng)) {
+        const CaptureMetaCache &m = g_capture_meta;
+        opt.exif_fields.make = m.make;
+        opt.exif_fields.model = m.model;
+        opt.exif_fields.datetime = m.datetime;
+        opt.exif_fields.lens_model = m.lens_model;
+        opt.exif_fields.f_number = m.f_number;
+        opt.exif_fields.focal_mm = m.focal_length_mm;
+    }
+    std::vector<uint8_t> jpeg;
+    int out_w = 0, out_h = 0;
+    double seconds = 0;
+    std::string why;
+    bool ok = false;
+    try {
+        if (night71) {
+            hhsr::Rcam71Stats st;
+            ok = hhsr::rcam71_finish_linear_dng(lib.UTF8String, g_rcam84_base, dng, opt, jpeg, &st, &why);
+            out_w = st.out_w; out_h = st.out_h; seconds = st.ms_total / 1000.0;
+        } else {
+            f84::FinishStats st;
+            ok = hhsr::rcam_finish_linear_dng(lib.UTF8String, g_rcam84_base, dng, opt, jpeg, &st, &why);
+            out_w = st.out_w; out_h = st.out_h; seconds = st.ms_total / 1000.0;
+        }
+    } catch (const std::exception &e) {
+        ok = false;
+        why = std::string(night71 ? "7.1 finishing: " : "8.4 finishing: ") + e.what();
+    }
+    if (!ok || jpeg.empty()) {
+        g_rcam84_note = why.empty() ? std::string("the finishing failed") : why;
+        return NO;
+    }
+    NSData *d = [NSData dataWithBytes:jpeg.data() length:jpeg.size()];
+    std::vector<uint8_t>().swap(jpeg);
+    if (![d writeToFile:jpgPath atomically:YES]) {
+        g_rcam84_note = "cannot write the JPEG";
+        return NO;
+    }
+    char b[200];
+    std::snprintf(b, sizeof b, "RCam %s finishing (%dx%d, %.1f s)", night71 ? "7.1 night" : "8.4", out_w, out_h, seconds);
+    g_rcam84_note = b;
+    return YES;
 }
 
 @implementation SRBridge
@@ -918,6 +992,28 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
     return p && [NSFileManager.defaultManager fileExistsAtPath:p];
 }
 
++ (NSString *)importRcam71LibraryFromPath:(NSString *)path {
+    NSString *dst = Rcam71LibraryPath(YES);
+    if (!dst || path.length == 0) return @"Library: not installed";
+    std::string status;
+    if (rcam84::import_library71(path.UTF8String, dst.UTF8String, &status) == rcam84::LibImportResult::Installed) {
+        NSURL *u = [NSURL fileURLWithPath:dst];
+        [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+    return [NSString stringWithFormat:@"Library: %s", status.c_str()];
+}
+
++ (NSString *)rcam71LibraryStatus {
+    NSString *p = Rcam71LibraryPath(NO);
+    if (!p) return @"Library: not installed";
+    return [NSString stringWithFormat:@"Library: %s", rcam84::library71_status(p.UTF8String).c_str()];
+}
+
++ (BOOL)rcam71LibraryInstalled {
+    NSString *p = Rcam71LibraryPath(NO);
+    return p && [NSFileManager.defaultManager fileExistsAtPath:p];
+}
+
 + (void)setRcam84JPEGRequested:(BOOL)requested {
     std::lock_guard<std::mutex> lk(g_rcam84_mu);
     g_rcam84_requested = requested;
@@ -936,60 +1032,11 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
 }
 
 + (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
-    std::lock_guard<std::mutex> lk(g_rcam84_mu);
-    g_rcam84_note.clear();
-    if (dngPath.length == 0 || jpgPath.length == 0) { g_rcam84_note = "no file"; return NO; }
-    NSString *lib = Rcam84LibraryPath(NO);
-    if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) {
-        g_rcam84_note = "the 8.4 library is not imported (Settings > RCam 8.4 Finishing)";
-        return NO;
-    }
-    const std::string dng = dngPath.UTF8String;
-    if (!g_rcam84_base.valid() || (dng != g_rcam84_base_dng && dng != Rcam84ReferenceSibling(g_rcam84_base_dng))) {
-        g_rcam84_note = (g_rcam84_base_dng == dng && !g_rcam84_base_why.empty()) ? g_rcam84_base_why
-                                                                                 : std::string("no base frame for this shot");
-        return NO;
-    }
-    hhsr::RcamJpegOptions opt;   // LumaDenoise / ChromaDenoise at the finishing's own strength (nr 1), quality 95, no RAISR
-    // Exif: ISO / shutter of the base frame itself; for a captured burst also the capture's camera, lens and date
-    // (g_capture_meta is filled only from captured frames, so it is not used for DNG input).
-    opt.exif_fields.iso = (float)g_rcam84_base.meta.iso;
-    opt.exif_fields.exposure_s = (float)g_rcam84_base.meta.exposure_time_s;
-    const bool captured = g_rcam84_base.source.rfind("DNG ", 0) != 0;
-    if (captured && !g_capture_meta_path.empty() &&
-        (g_capture_meta_path == dng || Rcam84ReferenceSibling(g_capture_meta_path) == dng)) {
-        const CaptureMetaCache &m = g_capture_meta;
-        opt.exif_fields.make = m.make;
-        opt.exif_fields.model = m.model;
-        opt.exif_fields.datetime = m.datetime;
-        opt.exif_fields.lens_model = m.lens_model;
-        opt.exif_fields.f_number = m.f_number;
-        opt.exif_fields.focal_mm = m.focal_length_mm;
-    }
-    std::vector<uint8_t> jpeg;
-    f84::FinishStats st;
-    std::string why;
-    bool ok = false;
-    try {
-        ok = hhsr::rcam_finish_linear_dng(lib.UTF8String, g_rcam84_base, dng, opt, jpeg, &st, &why);
-    } catch (const std::exception &e) {
-        ok = false;
-        why = std::string("8.4 finishing: ") + e.what();
-    }
-    if (!ok || jpeg.empty()) {
-        g_rcam84_note = why.empty() ? std::string("the 8.4 finishing failed") : why;
-        return NO;
-    }
-    NSData *d = [NSData dataWithBytes:jpeg.data() length:jpeg.size()];
-    std::vector<uint8_t>().swap(jpeg);
-    if (![d writeToFile:jpgPath atomically:YES]) {
-        g_rcam84_note = "cannot write the JPEG";
-        return NO;
-    }
-    char b[200];
-    std::snprintf(b, sizeof b, "RCam 8.4 finishing (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
-    g_rcam84_note = b;
-    return YES;
+    return ExportFinishedJPEG(dngPath, jpgPath, false);
+}
+
++ (BOOL)exportRcam71JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
+    return ExportFinishedJPEG(dngPath, jpgPath, true);
 }
 
 + (nullable UIImage *)embedJPEGPreviewInDNG:(NSString *)dngPath maxSide:(NSInteger)maxSide {

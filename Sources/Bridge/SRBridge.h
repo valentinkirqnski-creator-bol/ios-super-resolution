@@ -72,6 +72,15 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath
                                toPath:(NSString *)jpgPath;
 + (NSString *)rcam84LastJPEGNote;
+
+// ---- RCam 7.1 Night Finishing (core/rcam71_jpeg.h): JPG export through our reproduction of the 7.1.015 night
+// finishing, reading its tables from the user-imported 7.1.015 library (never bundled). The same base frame
+// (setRcam84JPEGRequested, releaseRcam84BaseFrame) and note (rcam84LastJPEGNote) as the 8.4 finishing.
++ (NSString *)importRcam71LibraryFromPath:(NSString *)path;
++ (NSString *)rcam71LibraryStatus;
++ (BOOL)rcam71LibraryInstalled;
++ (BOOL)exportRcam71JPEGFromLinearDNG:(NSString *)dngPath
+                               toPath:(NSString *)jpgPath;
 // Frees the kept base frame (once the shot's JPEGs are written).
 + (void)releaseRcam84BaseFrame;
 

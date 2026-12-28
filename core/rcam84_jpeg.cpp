@@ -85,7 +85,7 @@ bool rcam_merge_view(int sensor_w, int sensor_h, int win_x0, int win_y0, int win
     else {
         char b[160];
         std::snprintf(b, sizeof b, "the 8.4 finishing has no mode for a %.2fx crop merged at %dx", (double)zoom, S);
-        return set_why(why, b);
+        v.why84 = b;
     }
     // the bridge's centre crop of the window (SRBridge DecodeRawFrameDictionary): extents and origin even
     int px0 = 0, py0 = 0, pw = win_w, ph = win_h;
@@ -158,6 +158,7 @@ bool rcam_base_from_raw(const uint16_t* raw, size_t stride, const RcamRawMeta& m
     m.final_w = 0;
     m.final_h = 0;
     out.mode = v.mode;
+    out.why84 = v.why84;
     out.source = source;
     return true;
 }
@@ -444,6 +445,7 @@ bool rcam_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& ba
                             std::string* why) {
     jpeg.clear();
     if (!base.valid()) return set_why(why, "no base frame");
+    if (!base.why84.empty()) return set_why(why, base.why84);
     std::vector<uint16_t> rgb;
     int W = 0, H = 0;
     LinearDngColorInfo info;
