@@ -54,8 +54,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
                             toPath:(NSString *)jpgPath;
 
-// ---- RCam 8.4 Finishing (core/rcam84_jpeg.h): JPG export through our reproduction of the 8.4 finishing, its
-// denoisers off, reading its tables from the user-imported 8.4 library (never bundled).
+// ---- RCam 8.4 Finishing (core/rcam84_jpeg.h): JPG export through our reproduction of the 8.4 finishing, with
+// its own noise reduction, reading its tables from the user-imported 8.4 library (never bundled).
 // Imports the library from a .so, the 8.4.167 APK or an .apkm bundle (md5-checked; kept in Application Support,
 // excluded from backup). Returns the status line ("Library: installed (md5 OK)" / "Library: wrong file ..." / ...).
 + (NSString *)importRcam84LibraryFromPath:(NSString *)path;

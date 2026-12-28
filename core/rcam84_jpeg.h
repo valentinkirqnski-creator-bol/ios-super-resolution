@@ -2,7 +2,8 @@
 //
 // JPEG output through our clean-room reproduction of the RCam 8.4.167 finishing (core/rcam84/finish,
 // f84::finish84_to_jpeg) applied to THIS app's merged image (RCam 6.1 MFM or the Wronski merge), with the finishing's
-// two denoisers off (LumaDenoise and ChromaDenoise see zero noise: ShotMeta::nr_luma = nr_chroma = 0). Every table
+// own noise reduction (LumaDenoise and ChromaDenoise at their own strength, from the base frame's noise profile:
+// ShotMeta::nr_luma = nr_chroma = 1; 0 switches one off). Every table
 // the finishing needs is read at run time from the user-imported 8.4 library (the 8.4.167 library, md5
 // f5e5c600...; core/rcam84/rcam84_libimport.h); nothing of the library is in this code.
 //
@@ -122,8 +123,8 @@ struct RcamJpegExif {
 };
 
 struct RcamJpegOptions {
-    float nr_luma = 0.f;     // 0 = the finishing's LumaDenoise off, 1 = its own strength
-    float nr_chroma = 0.f;   // 0 = the finishing's ChromaDenoise off, 1 = its own strength
+    float nr_luma = 1.f;     // 1 = the finishing's own LumaDenoise strength, 0 = off
+    float nr_chroma = 1.f;   // 1 = the finishing's own ChromaDenoise strength, 0 = off
     int quality = 95;        // the finishing's
     bool exif = true;        // add an Exif APP1 (exif_fields); false = the finishing's bytes untouched
     RcamJpegExif exif_fields;

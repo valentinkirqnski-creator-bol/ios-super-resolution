@@ -148,7 +148,7 @@ struct TuningParams: Equatable, Codable {
     /// Correct Dark Corners: brighten the corners the lens leaves dark. iPhone 15 main camera only.
     var look_corners: Bool = true
     /// RCam 8.4 Finishing (Settings > RCam 8.4 Finishing): with the 8.4 library imported and JPG export, every JPEG is
-    /// made by our reproduction of the 8.4 finishing (denoise off) from the merged DNG instead of the JPG Look. Default off.
+    /// made by our reproduction of the 8.4 finishing (with its noise reduction) from the merged DNG instead of the JPG Look. Default off.
     var rcam84_finish: Bool = false
 
     /// App defaults — also applied by the settings Reset button.

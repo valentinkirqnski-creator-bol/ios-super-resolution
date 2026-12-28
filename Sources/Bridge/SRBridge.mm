@@ -492,7 +492,7 @@ static Image DecodeRawFrameDictionary(NSDictionary *frame, Config& cfg,
 
 // ---------------------------------------------------------------------------------------------------------------
 // RCam 8.4 Finishing for JPG export (core/rcam84_jpeg.h): our clean-room reproduction of the 8.4 finishing
-// (core/rcam84/finish) applied to this app's merged DNG, its two denoisers off. The 8.4 library is never bundled: the
+// (core/rcam84/finish) applied to this app's merged DNG, with its own noise reduction. The 8.4 library is never bundled: the
 // user imports it once in Settings (the .so, the 8.4.167 APK or an .apkm bundle; core/rcam84/rcam84_libimport.h), it is
 // md5-checked and kept in Application Support/rcam84/ (excluded from backup). The base frame (frame 0 of the burst: its
 // metadata + raw) is taken right after the merge returns -- while its DNG file / capture buffer still exists -- when
@@ -950,7 +950,7 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
                                                                                  : std::string("no base frame for this shot");
         return NO;
     }
-    hhsr::RcamJpegOptions opt;   // LumaDenoise / ChromaDenoise off (nr 0), quality 95, no RAISR
+    hhsr::RcamJpegOptions opt;   // LumaDenoise / ChromaDenoise at the finishing's own strength (nr 1), quality 95, no RAISR
     // Exif: ISO / shutter of the base frame itself; for a captured burst also the capture's camera, lens and date
     // (g_capture_meta is filled only from captured frames, so it is not used for DNG input).
     opt.exif_fields.iso = (float)g_rcam84_base.meta.iso;
@@ -987,7 +987,7 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
         return NO;
     }
     char b[200];
-    std::snprintf(b, sizeof b, "RCam 8.4 finishing, denoise off (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
+    std::snprintf(b, sizeof b, "RCam 8.4 finishing (%dx%d, %.1f s)", st.out_w, st.out_h, st.ms_total / 1000.0);
     g_rcam84_note = b;
     return YES;
 }
