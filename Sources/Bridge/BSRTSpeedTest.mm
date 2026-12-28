@@ -16,17 +16,22 @@ namespace {
 
 std::atomic<bool> g_started{false}, g_cancel{false};
 
-const int kFrames = 8;
-// one network: its input tile in packed raw pixels (planes: R, G1, G2, B and, for the compact ones, the noise level),
-// and how many overlapping tiles cover the picture
-struct Net { const char *name, *what; int planes, h, w, tiles; };
+// one network or a part of one: its input (n x planes x h x w) and how often it runs for the whole picture
+struct Net { const char *name, *what; int n, planes, h, w, runs; };
+// The stages of BSRT small with the light alignment block, 3 MP crop (2x zoom) in 90 tiles of 96 x 128 packed raw pixels.
+// Together: motion + features + pyramid + align + body + enlarge2 (or enlarge4).
 const Net kNets[] = {
-    {"light", "BSRT small with the light alignment block; 3 MP crop (2x zoom), 4x output", 4, 96, 128, 90},
-    {"light_2x", "the same with 2x output", 4, 96, 128, 90},
-    {"fast", "compact network, UNTRAINED; full 12 MP, 2x output", 5, 288, 320, 42},
-    {"base", "larger compact network, UNTRAINED; full 12 MP, 2x output", 5, 288, 320, 42},
+    {"enlarge2", "last stage, 2x output: plain convolutions", 1, 60, 192, 256, 90},
+    {"enlarge4", "last stage, 4x output: plain convolutions", 1, 60, 192, 256, 90},
+    {"pyramid", "features at three sizes, 8 frames: plain convolutions", 8, 256, 96, 128, 90},
+    {"features", "transformer on each of the 8 frames", 8, 4, 96, 128, 90},
+    {"body", "transformer on the merged frames; one of 4 equal groups, counted 4 times", 1, 60, 192, 256, 360},
+    {"motion", "motion network: convolutions and image warps", 8, 4, 96, 128, 90},
+    {"align", "light alignment block: convolutions and image warps", 8, 66, 192, 256, 90},
+    {"fast", "compact network, UNTRAINED; full 12 MP, 2x output", 8, 5, 288, 320, 42},
+    {"base", "larger compact network, UNTRAINED; full 12 MP, 2x output", 8, 5, 288, 320, 42},
 };
-const int kMaxTiles = 30;   // timed tiles; the time of the whole picture is projected from them
+const int kMaxTiles = 30;   // timed runs; the time of the whole picture is projected from them
 
 float half_to_float(uint16_t h) {
     const int e = (h >> 10) & 31, m = h & 1023;
@@ -130,7 +135,7 @@ void remember_crash(NSMutableString *log) {
     NSProcessInfo *pi = NSProcessInfo.processInfo;
     [log appendFormat:@"Burst super-resolution networks, speed only: made-up input, no photo is changed\n"
                        "%@\nLow Power Mode: %@, thermal state %ld (0 = normal)\n"
-                       "8 raw frames in. Network alone, without preparing its input or writing the DNG.\n",
+                       "Network alone, without preparing its input or writing the DNG.\n",
                       pi.operatingSystemVersionString, pi.lowPowerModeEnabled ? @"on" : @"off", (long)pi.thermalState];
     for (const Net &n : kNets) {
         @autoreleasepool {
@@ -146,14 +151,14 @@ void remember_crash(NSMutableString *log) {
     NSString *name = @(net.name);
     [log appendFormat:@"\n=== %s: %s ===\n", net.name, net.what];
     NSError *err = nil;
-    MLMultiArray *x = [[MLMultiArray alloc] initWithShape:@[ @(kFrames), @(net.planes), @(net.h), @(net.w) ]
+    MLMultiArray *x = [[MLMultiArray alloc] initWithShape:@[ @(net.n), @(net.planes), @(net.h), @(net.w) ]
                                                  dataType:MLMultiArrayDataTypeFloat16 error:&err];
     if (!x) {
         [log appendFormat:@"input failed: %@\n", err.localizedDescription];
         return YES;
     }
     uint16_t *q = (uint16_t *)x.dataPointer;
-    for (uint32_t i = 0; i < (uint32_t)(kFrames * net.planes * net.h * net.w); ++i) {   // made-up numbers, 0.5 .. 1
+    for (uint32_t i = 0; i < (uint32_t)(net.n * net.planes * net.h * net.w); ++i) {   // made-up numbers, 0.5 .. 1
         uint32_t h = i * 2654435761u;
         h ^= h >> 15;
         h *= 2246822519u;
@@ -182,11 +187,7 @@ void remember_crash(NSMutableString *log) {
         return YES;
     }
     end_step(log);
-    if (begin_step([name stringByAppendingString:@" layer placement"], log)) {
-        [self placement:url log:log];
-        end_step(log);
-    }
-    const BOOL go = [self run:url name:name input:in tiles:net.tiles log:log];
+    const BOOL go = [self run:url name:name input:in tiles:net.runs log:log];
     [NSFileManager.defaultManager removeItemAtURL:url error:nil];
     return go;
 }
@@ -223,37 +224,6 @@ void remember_crash(NSMutableString *log) {
     return root;
 }
 
-/// Which layers Core ML intends to run off the Neural Engine.
-+ (void)placement:(NSURL *)url log:(NSMutableString *)log API_AVAILABLE(ios(16.0)) {
-    if (@available(iOS 17.4, *)) {
-        MLModelConfiguration *c = [[MLModelConfiguration alloc] init];
-        c.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        __block MLComputePlan *plan = nil;
-        [MLComputePlan loadContentsOfURL:url configuration:c completionHandler:^(MLComputePlan *p, NSError *e) {
-            plan = p;
-            dispatch_semaphore_signal(done);
-        }];
-        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC));
-        MLModelStructureProgramFunction *fn = plan.modelStructure.program.functions[@"main"];
-        if (!fn) {
-            [log appendString:@"layer placement not available\n"];
-            return;
-        }
-        int ne = 0;
-        NSCountedSet *off = [NSCountedSet set];
-        for (MLModelStructureProgramOperation *op in fn.block.operations) {
-            MLComputePlanDeviceUsage *u = [plan computeDeviceUsageForMLProgramOperation:op];
-            if (!u) continue;   // constants
-            if ([(NSObject *)u.preferredComputeDevice isKindOfClass:[MLNeuralEngineComputeDevice class]]) ++ne;
-            else [off addObject:op.operatorName];
-        }
-        [log appendFormat:@"layers on the Neural Engine: %d, elsewhere:", ne];
-        for (NSString *k in off) [log appendFormat:@" %@ x%lu", k, (unsigned long)[off countForObject:k]];
-        [log appendString:off.count ? @"\n" : @" none\n"];
-    }
-}
-
 /// NO: cancelled.
 + (BOOL)run:(NSURL *)url name:(NSString *)name input:(MLDictionaryFeatureProvider *)in tiles:(int)total log:(NSMutableString *)log API_AVAILABLE(ios(16.0)) {
     struct Unit { const char *name; MLComputeUnits u; int tiles; };
@@ -279,7 +249,7 @@ void remember_crash(NSMutableString *log) {
                 continue;
             }
             const std::vector<float> got = read_picture(o);
-            [log appendFormat:@"%s: loading %.0f ms, first tile %.0f ms", u.name, load * 1000.0, first * 1000.0];
+            [log appendFormat:@"%s: loading %.0f ms, first run %.0f ms", u.name, load * 1000.0, first * 1000.0];
             save_log(log);
             std::vector<double> ms;
             t = CACurrentMediaTime();
@@ -298,7 +268,7 @@ void remember_crash(NSMutableString *log) {
                 continue;
             }
             std::sort(ms.begin(), ms.end());
-            [log appendFormat:@"; per tile %.1f ms (middle), %.1f (slowest) -> %.2f s for all %d tiles (projected)\n", ms[ms.size() / 2], ms.back(),
+            [log appendFormat:@"; per run %.1f ms (middle), %.1f (slowest) -> %.2f s for all %d runs (projected)\n", ms[ms.size() / 2], ms.back(),
                               all / u.tiles * total, total];
             if (!ref.empty() && ref.size() == got.size()) {
                 float e = 0;

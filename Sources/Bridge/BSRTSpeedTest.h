@@ -3,7 +3,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /// Speed test of burst super-resolution networks on this phone (Resources/bsrt): BSRT small (MIT, see BSRT_LICENSE.txt)
-/// with our light alignment block, and two UNTRAINED compact networks. It changes no photo: once per app start, some
+/// with our light alignment block, stage by stage, and two UNTRAINED compact networks. It changes no photo: once per app start, some
 /// seconds after the first photo is saved, it runs each network on made-up numbers and writes the times to
 /// Documents/HHSR Debug Logs/"BSRT speed test <date>.txt".
 @interface BSRTSpeedTest : NSObject
