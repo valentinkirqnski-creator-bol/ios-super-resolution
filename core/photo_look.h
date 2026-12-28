@@ -9,7 +9,8 @@
 //   2. a brightness map in stops: the exposure (0 = half a stop over the stored samples), plus a strong local lift of the shadows and pull on the highlights.
 //      It is looked up from the picture split into large steps and fine detail at three strengths (local Laplacian
 //      pyramids), so it follows strong edges and draws no halos. Computed on a picture of about 1000 pixels and brought
-//      back to full size along the edges of the full-size brightness.
+//      back to full size along the edges of the full-size brightness. A small network (48 + 48) refines it from the
+//      surroundings of each pixel and the dark, middle and bright ends of the whole picture.
 //   3. a light clean-up of colour noise (5 x 5, guided by brightness; brightness itself is not touched)
 //   4. colour: matrix, tone curve and a small smooth correction table
 // The numbers (photo_look_tables.h) are fitted on the iPhone 15 main camera in daylight; other cameras and lamp light
