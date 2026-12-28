@@ -20,7 +20,8 @@ constexpr float kYr = .25f, kYg = .65f, kYb = .10f;   // brightness of white-bal
 constexpr int kMapSide = 1008;                        // long side of the picture the brightness map is computed on
 constexpr float kBaseline = .5f;                      // stops at exposure 0
 constexpr float kFall[3] = {4.16f, -3.12f, 2.23f};    // light lost to the corners: 1 + a r2 + b r4 + c r6, r = 1 there
-constexpr float kCrisp = .08f;                        // fine detail the 5 x 5 colour clean-up and the map take away
+constexpr float kCrisp = .4f;                         // fine contrast that the brightness map takes away, given back
+constexpr float kCore = .05f, kEdge = .75f;           // ... except faint noise (stops), and no more than this at strong edges
 
 inline float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 
@@ -224,13 +225,20 @@ struct Look {
         k = std::max(1, (int)std::lround((double)std::max(W, H) / kMapSide));
         w = (W + k - 1) / k;
         h = (H + k - 1) / k;
-        Plane y((size_t)w * h), ys, tmp;
+        Plane y((size_t)w * h), ys, tmp, cr(y.size()), cg(y.size()), cb(y.size());
         parallel_rows(h, 0, [&](int j) {
             Plane r(W), g(W), b(W), s((size_t)w, 0.f);
+            float *sr = cr.data() + (size_t)j * w, *sg = cg.data() + (size_t)j * w, *sb = cb.data() + (size_t)j * w;
             const int y0 = j * k, y1 = std::min(H, y0 + k);
             for (int q = y0; q < y1; ++q) {
                 row(q, r.data(), g.data(), b.data());
-                for (int x = 0; x < W; ++x) s[(size_t)(x / k)] += kYr * r[x] + kYg * g[x] + kYb * b[x];
+                for (int x = 0; x < W; ++x) {
+                    const int i = x / k;
+                    s[i] += kYr * r[x] + kYg * g[x] + kYb * b[x];
+                    sr[i] += r[x];
+                    sg[i] += g[x];
+                    sb[i] += b[x];
+                }
             }
             for (int x = 0; x < w; ++x) {
                 const float m = s[x] / (float)((y1 - y0) * (std::min(W, (x + 1) * k) - x * k));
@@ -250,6 +258,18 @@ struct Look {
             large_steps(P, ys, sig[t], big);
             for (size_t i = 0; i < y.size(); ++i) m[i] += local_table(T[t], big[i] + ev, y[i] - big[i]);
         }
+        // the local lift also depends on the colour: reds come out darker, yellow-greens brighter
+        Plane sr, sg, sb;
+        box(cr, w, h, 1, sr);
+        box(cg, w, h, 1, sg);
+        box(cb, w, h, 1, sb);
+        const float lo = (float)(k * k) / 2048.f;
+        for (size_t i = 0; i < y.size(); ++i) {
+            const float lg = flog2(std::max(sg[i], lo));
+            const float a = clampf(flog2(std::max(sr[i], lo)) - lg, -1.25f, 1.25f) / 1.25f;
+            const float b = clampf(flog2(std::max(sb[i], lo)) - lg, -1.5f, .75f) / 1.125f;
+            m[i] += kHue[0] * a + kHue[1] * b + kHue[2] * a * a + kHue[3] * a * b + kHue[4] * b * b;
+        }
         // the map as a line in the brightness of the small picture, so that it can follow the full-size edges
         const size_t n = y.size();
         Plane c(n), mi, mp, ip, ii;
@@ -261,7 +281,7 @@ struct Look {
         box(c, w, h, 2, ii);
         Plane a(n), b(n);
         for (size_t i = 0; i < n; ++i) {
-            a[i] = (ip[i] - mi[i] * mp[i]) / (std::max(ii[i] - mi[i] * mi[i], 0.f) + .02f);
+            a[i] = (ip[i] - mi[i] * mp[i]) / (std::max(ii[i] - mi[i] * mi[i], 0.f) + .005f);
             b[i] = mp[i] - a[i] * mi[i];
         }
         box(a, w, h, 1, A);
@@ -285,7 +305,7 @@ struct Look {
 // Linear light after the brightness map -> display sRGB
 void paint(const float* r, const float* g, const float* b, int n, uint8_t* o) {
     constexpr int kN = 256;
-    float xr[kN], xg[kN], xb[kN], S[kN], cu[kN], cv[kN], lv[kN], lr[kN], lg[kN], lb[kN];
+    float xr[kN], xg[kN], xb[kN], S[kN], cu[kN], cv[kN], lv[kN], fade[kN], lr[kN], lg[kN], lb[kN];
     static const float P2S[9] = {2.0341926f, -.7274198f, -.3067655f, -.2288108f, 1.2317292f, -.0029216f,
                                  -.0085649f, -.1532726f, 1.1618390f};   // ProPhoto primaries -> sRGB primaries
     const float* M = kMatrix;
@@ -300,11 +320,13 @@ void paint(const float* r, const float* g, const float* b, int n, uint8_t* o) {
                         d = std::max(P2S[6] * p + P2S[7] * q + P2S[8] * t, 1e-7f);
             S[i] = a + c + d;
             const float u = (a - c) / S[i], v = (d - c) / S[i];
-            const float pu = fexp2(.6f * flog2(std::max(std::fabs(u), 1e-12f))),
-                        pv = fexp2(.6f * flog2(std::max(std::fabs(v), 1e-12f)));
-            cu[i] = clampf((u < 0.f ? -pu : pu) * .62f + .5f, 0.f, 1.f) * 16.f;
-            cv[i] = clampf((v < 0.f ? -pv : pv) * .62f + .5f, 0.f, 1.f) * 16.f;
-            lv[i] = clampf((flog2(S[i] * (1.f / 3.f)) + 8.5f) / 10.5f, 0.f, 1.f) * 6.f;
+            // hue / purity scale, smooth at neutral so that colour noise on grey things stays invisible
+            const float pu = u * fexp2(-.2f * flog2(u * u + .0625f)), pv = v * fexp2(-.2f * flog2(v * v + .0625f));
+            cu[i] = clampf(pu * .62f + .5f, 0.f, 1.f) * 16.f;
+            cv[i] = clampf(pv * .62f + .5f, 0.f, 1.f) * 16.f;
+            const float ls = flog2(S[i] * (1.f / 3.f)), fd = clampf((ls + 7.5f) * (1.f / 1.5f), 0.f, 1.f);
+            lv[i] = clampf((ls + 8.5f) / 10.5f, 0.f, 1.f) * 6.f;
+            fade[i] = fd * fd * (3.f - 2.f * fd);   // near black the colour is mostly noise: no correction there
             constexpr float ks = 1024.f / 13.5f;
             lr[i] = clampf((flog2(std::max(p, 1e-6f)) + 11.f) * ks, 0.f, 1023.999f);
             lg[i] = clampf((flog2(std::max(q, 1e-6f)) + 11.f) * ks, 0.f, 1023.999f);
@@ -330,7 +352,7 @@ void paint(const float* r, const float* g, const float* b, int n, uint8_t* o) {
             const float fa = cu[i] - (float)a, fc = cv[i] - (float)c, fd = lv[i] - (float)d;
             float t[3] = {0.f, 0.f, 0.f};
             for (int q = 0; q < 8; ++q) {
-                const float wq = ((q & 1) ? fa : 1.f - fa) * ((q & 2) ? fc : 1.f - fc) * ((q & 4) ? fd : 1.f - fd);
+                const float wq = ((q & 1) ? fa : 1.f - fa) * ((q & 2) ? fc : 1.f - fc) * ((q & 4) ? fd : 1.f - fd) * fade[i];
                 const float* e = kColour + (((a + (q & 1)) * 17 + c + ((q >> 1) & 1)) * 7 + d + (q >> 2)) * 3;
                 t[0] += wq * e[0];
                 t[1] += wq * e[1];
@@ -346,7 +368,7 @@ void paint(const float* r, const float* g, const float* b, int n, uint8_t* o) {
 
 // Rows j0 .. j1 of the finished picture
 void strip(const Look& K, int j0, int j1, uint8_t* out) {
-    constexpr int kM = 8;   // rows needed above and below
+    constexpr int kM = 12;   // rows needed above and below
     const int W = K.W, H = K.H, n = j1 - j0 + 2 * kM;
     const size_t N = (size_t)n * W;
     // chroma as red and blue minus brightness; green follows from the two
@@ -407,7 +429,7 @@ void strip(const Look& K, int j0, int j1, uint8_t* out) {
 
     float gk[kM + 1], gs = 0.f;
     for (int q = 0; q <= kM; ++q) {
-        gk[q] = std::exp(-(float)(q * q) / 8.f);
+        gk[q] = std::exp(-(float)(q * q) / 32.f);
         gs += q ? 2.f * gk[q] : gk[q];
     }
     for (float& v : gk) v /= gs;
@@ -437,7 +459,8 @@ void strip(const Look& K, int j0, int j1, uint8_t* out) {
         const float *L = at(Y, j), *s = at(I, j), *ar = at(ir, j), *br = at(II, j), *ab = at(ib, j), *bb = at(mi, j);
         for (int x = 0; x < W; ++x) {
             const float cr = ar[x] * s[x] + br[x], cb = ab[x] * s[x] + bb[x], cg = -(kYr * cr + kYb * cb) * (1.f / kYg);
-            const float e = fexp2(A[x] * l[x] + B[x] + kCrisp * (l[x] - s2[x]));
+            const float d0 = l[x] - s2[x], d2 = d0 * d0, dc = clampf(d0, -kEdge, kEdge) * d2 / (d2 + kCore * kCore);
+            const float e = fexp2(A[x] * l[x] + B[x] + kCrisp * dc);
             R[x] = std::max(L[x] + cr, 0.f) * e;
             G[x] = std::max(L[x] + cg, 0.f) * e;
             Bl[x] = std::max(L[x] + cb, 0.f) * e;
