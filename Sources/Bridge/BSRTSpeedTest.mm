@@ -4,6 +4,7 @@
 
 #import <CoreML/CoreML.h>
 #import <QuartzCore/QuartzCore.h>
+#include <os/proc.h>
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +52,47 @@ std::vector<float> read_picture(MLMultiArray *a) {
     return v;
 }
 
+NSString *g_logPath = nil;
+
+// The log is written before every step, so that a crash leaves it behind.
+void save_log(NSString *log) {
+    if (g_logPath) [log writeToFile:g_logPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+// Two small files: the step under way, and the steps the app did not survive on earlier starts. Those are skipped.
+NSString *state_file(NSString *name) {
+    NSString *d = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
+    return [d stringByAppendingPathComponent:name];
+}
+NSArray<NSString *> *skipped_steps() {
+    NSString *t = [NSString stringWithContentsOfFile:state_file(@"bsrt_test_skip.txt") encoding:NSUTF8StringEncoding error:nil];
+    return t.length ? [t componentsSeparatedByString:@"\n"] : @[];
+}
+bool begin_step(NSString *step, NSMutableString *log) {
+    if ([skipped_steps() containsObject:step]) {
+        [log appendFormat:@"%@: SKIPPED, the app ended during this step on an earlier start\n", step];
+        save_log(log);
+        return false;
+    }
+    [step writeToFile:state_file(@"bsrt_test_step.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [log appendFormat:@"[%@, free memory %.0f MB]\n", step, os_proc_available_memory() / 1048576.0];
+    save_log(log);
+    return true;
+}
+void end_step(NSMutableString *log) {
+    [NSFileManager.defaultManager removeItemAtPath:state_file(@"bsrt_test_step.txt") error:nil];
+    save_log(log);
+}
+void remember_crash(NSMutableString *log) {
+    NSString *step = [NSString stringWithContentsOfFile:state_file(@"bsrt_test_step.txt") encoding:NSUTF8StringEncoding error:nil];
+    if (!step.length) return;
+    NSArray *all = [skipped_steps() arrayByAddingObject:step];
+    [[all componentsJoinedByString:@"\n"] writeToFile:state_file(@"bsrt_test_skip.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:state_file(@"bsrt_test_step.txt") error:nil];
+    [log appendFormat:@"Last time the app ended during: %@\n", step];
+}
+
 }  // namespace
 
 @implementation BSRTSpeedTest
@@ -66,17 +108,18 @@ std::vector<float> read_picture(MLMultiArray *a) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
                 NSMutableString *log = [NSMutableString string];
-                if (![self measure:log]) {   // interrupted by a new shot: again after it
-                    g_started.store(false);
-                    return;
-                }
                 NSDateFormatter *f = [[NSDateFormatter alloc] init];
                 f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
                 f.dateFormat = @"yyyy-MM-dd HH-mm-ss";
                 NSString *dir = [HHSRDebugLog directoryPath];
                 [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-                NSString *name = [NSString stringWithFormat:@"BSRT speed test %@.txt", [f stringFromDate:[NSDate date]]];
-                [log writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                g_logPath = [dir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"BSRT speed test %@.txt", [f stringFromDate:[NSDate date]]]];
+                remember_crash(log);
+                const BOOL whole = [self measure:log];
+                if (!whole) [log appendString:@"\ninterrupted by a new shot: starts again after it\n"];
+                end_step(log);
+                if (!whole) g_started.store(false);
             }
         });
     }
@@ -123,6 +166,7 @@ std::vector<float> read_picture(MLMultiArray *a) {
         [log appendFormat:@"input failed: %@\n", err.localizedDescription];
         return YES;
     }
+    if (!begin_step([name stringByAppendingString:@" compiling"], log)) return YES;
     NSString *pkg = [self package:name error:&err];
     NSURL *url = nil;
     if (pkg) {
@@ -134,10 +178,15 @@ std::vector<float> read_picture(MLMultiArray *a) {
     }
     if (!url) {
         [log appendFormat:@"compiling failed: %@\n", err];
+        end_step(log);
         return YES;
     }
-    [self placement:url log:log];
-    const BOOL go = [self run:url input:in tiles:net.tiles log:log];
+    end_step(log);
+    if (begin_step([name stringByAppendingString:@" layer placement"], log)) {
+        [self placement:url log:log];
+        end_step(log);
+    }
+    const BOOL go = [self run:url name:name input:in tiles:net.tiles log:log];
     [NSFileManager.defaultManager removeItemAtURL:url error:nil];
     return go;
 }
@@ -206,17 +255,16 @@ std::vector<float> read_picture(MLMultiArray *a) {
 }
 
 /// NO: cancelled.
-+ (BOOL)run:(NSURL *)url input:(MLDictionaryFeatureProvider *)in tiles:(int)total log:(NSMutableString *)log API_AVAILABLE(ios(16.0)) {
++ (BOOL)run:(NSURL *)url name:(NSString *)name input:(MLDictionaryFeatureProvider *)in tiles:(int)total log:(NSMutableString *)log API_AVAILABLE(ios(16.0)) {
     struct Unit { const char *name; MLComputeUnits u; int tiles; };
-    // the processor gives the picture the others are compared with; it is not timed for a whole photo
-    const Unit units[] = {{"processor", MLComputeUnitsCPUOnly, 1},
-                          {"Neural Engine", MLComputeUnitsCPUAndNeuralEngine, kMaxTiles},
+    const Unit units[] = {{"Neural Engine", MLComputeUnitsCPUAndNeuralEngine, kMaxTiles},
                           {"GPU", MLComputeUnitsCPUAndGPU, 8}};
     std::vector<float> ref;
     for (const Unit &u : units) {
         @autoreleasepool {
             if (g_cancel.load()) return NO;
             NSError *err = nil;
+            if (!begin_step([NSString stringWithFormat:@"%@ on the %s", name, u.name], log)) continue;
             MLModelConfiguration *c = [[MLModelConfiguration alloc] init];
             c.computeUnits = u.u;
             CFTimeInterval t = CACurrentMediaTime();
@@ -227,15 +275,12 @@ std::vector<float> read_picture(MLMultiArray *a) {
             const double first = CACurrentMediaTime() - t;
             if (!o) {
                 [log appendFormat:@"%s: failed: %@\n", u.name, err];
+                end_step(log);
                 continue;
             }
             const std::vector<float> got = read_picture(o);
             [log appendFormat:@"%s: loading %.0f ms, first tile %.0f ms", u.name, load * 1000.0, first * 1000.0];
-            if (u.u == MLComputeUnitsCPUOnly) {
-                ref = got;
-                [log appendString:@"\n"];
-                continue;
-            }
+            save_log(log);
             std::vector<double> ms;
             t = CACurrentMediaTime();
             for (int i = 0; i < u.tiles; ++i) {
@@ -249,6 +294,7 @@ std::vector<float> read_picture(MLMultiArray *a) {
             const double all = CACurrentMediaTime() - t;
             if (ms.size() != (size_t)u.tiles) {
                 [log appendString:@"; a later tile FAILED\n"];
+                end_step(log);
                 continue;
             }
             std::sort(ms.begin(), ms.end());
@@ -262,8 +308,10 @@ std::vector<float> read_picture(MLMultiArray *a) {
                     if (!(d <= e)) e = d;   // a NaN sticks out too
                     sum += d;
                 }
-                [log appendFormat:@"    difference from the processor's picture: average %.5f, largest %.4f\n", sum / ref.size(), e];
+                [log appendFormat:@"    difference from the Neural Engine's picture: average %.5f, largest %.4f\n", sum / ref.size(), e];
             }
+            if (ref.empty()) ref = got;
+            end_step(log);
         }
     }
     return YES;
