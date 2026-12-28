@@ -19,7 +19,7 @@ using Plane = std::vector<float>;
 constexpr float kYr = .25f, kYg = .65f, kYb = .10f;   // brightness of white-balanced camera RGB
 constexpr int kMapSide = 1008;                        // long side of the picture the brightness map is computed on
 constexpr float kBaseline = .5f;                      // stops at exposure 0
-constexpr float kFall[3] = {4.16f, -3.12f, 2.23f};    // light lost to the corners: 1 + a r2 + b r4 + c r6, r = 1 there
+constexpr float kFall[3] = {2.77f, -.48f, .40f};    // light lost to the corners: 1 + a r2 + b r4 + c r6, r = 1 there
 constexpr float kCrisp = .4f;                         // fine contrast that the brightness map takes away, given back
 constexpr float kCore = .05f, kEdge = .75f;           // ... except faint noise (stops), and no more than this at strong edges
 
@@ -195,6 +195,26 @@ float local_table(const float* T, float u, float v) {   // u: exposed level, v: 
     return (1.f - f) * ((1.f - e) * p[0] + e * p[1]) + f * ((1.f - e) * p[13] + e * p[14]);
 }
 
+// The network of the brightness map: 20 inputs, two hidden layers of 48 with x / (1 + e^-x), one output in stops
+constexpr int kIn = 20, kHid = 48;
+float map_net(const float* in) {
+    float x[kIn], a[kHid], b[kHid];
+    for (int i = 0; i < kIn; ++i) x[i] = clampf((in[i] - kNetMean[i]) * kNetScale[i], -4.f, 4.f);
+    auto layer = [](const float* w, const float* bias, const float* v, int n, float* o) {
+        for (int j = 0; j < kHid; ++j) {
+            const float* p = w + j * n;
+            float s = bias[j];
+            for (int i = 0; i < n; ++i) s += p[i] * v[i];
+            o[j] = s / (1.f + fexp2(-1.44269504f * s));
+        }
+    };
+    layer(kNetW0, kNetB0, x, kIn, a);
+    layer(kNetW1, kNetB1, a, kHid, b);
+    float s = kNetB2[0];
+    for (int i = 0; i < kHid; ++i) s += kNetW2[i] * b[i];
+    return s;
+}
+
 struct Look {
     const uint16_t* rgb = nullptr;
     int W = 0, H = 0, k = 1, w = 0, h = 0;   // k: full-size pixels per map pixel
@@ -254,9 +274,41 @@ struct Look {
         Plane m(y.size(), ev), big;
         const float sig[3] = {5.f, 1.5f, .5f};
         const float* T[3] = {kLocal0, kLocal1, kLocal2};
+        std::vector<Plane> in(11);   // what the network sees of each pixel: level, detail at 3 strengths, 7 surrounds
+        in[0].resize(y.size());
+        for (size_t i = 0; i < y.size(); ++i) in[0][i] = y[i] + ev;
         for (int t = 0; t < 3; ++t) {
             large_steps(P, ys, sig[t], big);
-            for (size_t i = 0; i < y.size(); ++i) m[i] += local_table(T[t], big[i] + ev, y[i] - big[i]);
+            in[1 + t].resize(y.size());
+            for (size_t i = 0; i < y.size(); ++i) {
+                m[i] += local_table(T[t], big[i] + ev, y[i] - big[i]);
+                in[1 + t][i] = y[i] - big[i];
+            }
+        }
+        {
+            Plane G[Pyramid::kLevels + 1], a, t;
+            G[0] = y;
+            for (int l = 0; l < Pyramid::kLevels; ++l) P.reduce(G[l], l, G[l + 1], a, t);
+            parallel_rows(Pyramid::kLevels, 0, [&](int l) {
+                Plane s = G[l + 1], d, a2, t2;
+                for (int q = l; q >= 0; --q) {
+                    P.expand(s, q, d, a2, t2);
+                    s.swap(d);
+                }
+                for (size_t i = 0; i < y.size(); ++i) s[i] -= y[i];
+                in[4 + l].swap(s);
+            });
+        }
+        // the look depends on the whole picture too: its dark, middle and bright ends
+        float ends[4];
+        {
+            Plane s = in[0];
+            const float at[4] = {.05f, .25f, .75f, .95f};
+            for (int q = 0; q < 4; ++q) {
+                auto it = s.begin() + (std::ptrdiff_t)((float)(s.size() - 1) * at[q]);
+                std::nth_element(s.begin(), it, s.end());
+                ends[q] = *it;
+            }
         }
         // the local lift also depends on the colour: reds come out darker, yellow-greens brighter
         Plane sr, sg, sb;
@@ -264,12 +316,22 @@ struct Look {
         box(cg, w, h, 1, sg);
         box(cb, w, h, 1, sb);
         const float lo = (float)(k * k) / 2048.f;
-        for (size_t i = 0; i < y.size(); ++i) {
+        parallel_rows(h, 0, [&](int j) {
+          float f[kIn];
+          for (int q = 0; q < 4; ++q) f[16 + q] = ends[q];
+          for (size_t i = (size_t)j * w, e = i + w; i < e; ++i) {
             const float lg = flog2(std::max(sg[i], lo));
             const float a = clampf(flog2(std::max(sr[i], lo)) - lg, -1.25f, 1.25f) / 1.25f;
             const float b = clampf(flog2(std::max(sb[i], lo)) - lg, -1.5f, .75f) / 1.125f;
-            m[i] += kHue[0] * a + kHue[1] * b + kHue[2] * a * a + kHue[3] * a * b + kHue[4] * b * b;
-        }
+            for (int q = 0; q < 11; ++q) f[q] = in[q][i];
+            f[11] = a;
+            f[12] = b;
+            f[13] = a * a;
+            f[14] = a * b;
+            f[15] = b * b;
+            m[i] += kHue[0] * a + kHue[1] * b + kHue[2] * a * a + kHue[3] * a * b + kHue[4] * b * b + map_net(f);
+          }
+        });
         // the map as a line in the brightness of the small picture, so that it can follow the full-size edges
         const size_t n = y.size();
         Plane c(n), mi, mp, ip, ii;
