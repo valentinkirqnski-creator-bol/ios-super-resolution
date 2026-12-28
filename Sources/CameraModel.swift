@@ -370,6 +370,12 @@ final class CameraModel: NSObject, ObservableObject {
     private var astroFrameCrop = 1
     // Main-thread state of the Night mode progress ring.
     private var nightPlannedUI = 0
+    /// The running Night mode shot is a tripod shot (long frames): the shutter shows an X and a tap stops it.
+    @Published var nightTripodShot = false
+    /// The plan of the last Night mode shot, for the debug log. Set before its merge starts.
+    private var nightPlanNote = ""
+    /// The running metering photo's delegate (AVFoundation keeps none itself). sessionQueue only.
+    private var nightMeterPhoto: AVCapturePhotoCaptureDelegate?
     private var nightFrameSecondsUI: Double = 0.3
     private var nightLastFrameDate: Date?
     // Gyro (device motion, bias-corrected): the planner's motion input = mean angular speed over the last 0.5 s.
@@ -381,7 +387,8 @@ final class CameraModel: NSObject, ObservableObject {
         return q
     }()
     private let nightMotionLock = NSLock()
-    private var nightGyroSamples: [(t: TimeInterval, w: Double)] = []
+    // The last 2 s; x, y, z = the rotation rate, w = its size (rad/s).
+    private var nightGyroSamples: [(t: TimeInterval, x: Double, y: Double, z: Double, w: Double)] = []
 
     @Published var zslBufferReady = 0
     /// Why the zero-shutter-lag buffer is not filling (empty = it is).
@@ -2143,9 +2150,15 @@ final class CameraModel: NSObject, ObservableObject {
         nightLastFrameDate = nil
         statusText = ""
         UIApplication.shared.isIdleTimerDisabled = true
-        let tuning = makeTuningDict()
+        // Night mode: the sharpest frame of the whole burst is the reference, whatever the Sharpest Reference Frame switch.
+        let tuning = makeTuningDict().merging([
+            "rcam61_sharp_base": NSNumber(value: true),
+            "rcam61_sharp_base_frames": NSNumber(value: Self.streamMaxFrames),
+        ]) { $1 }
         let saveMask = tuningParams.robustness_save_mask
         let gyro = nightGyroSpeed()
+        let still = nightTripodState()
+        nightTripodShot = still.tripod
         let ois = nightOIS
         // 2x mode (the 2x lens button): the frames are cropped to the centre 3 MP as they arrive, like a 2x burst. With
         // 48MP selected, and only in 2x mode, the 3 MP burst is merged onto the 2x grid (12 MP picture); otherwise Night
@@ -2156,6 +2169,7 @@ final class CameraModel: NSObject, ObservableObject {
             "OIS: " + (ois ? "on" : "off"),
             nightCrop == 2 ? String(format: "2x mode: 3 MP frames, merged at %.0fx", nightScale) : "1x",
             "Gyro (mean over 0.5 s): " + String(format: "%.4f", gyro) + " rad/s",
+            still.note,
         ].joined(separator: "\n"))
 
         sessionQueue.async(qos: .userInteractive) {
@@ -2174,7 +2188,7 @@ final class CameraModel: NSObject, ObservableObject {
             // Metering: what the auto exposure is doing right now (before the exposure is locked for the shot).
             let fov = Double(d.activeFormat.videoFieldOfView) * .pi / 180.0
             let focalPx = fov > 0.01 && fov < 3.1 ? 2016.0 / tan(fov / 2.0) : 0.0
-            let input: [String: NSNumber] = [
+            var input: [String: NSNumber] = [
                 "exposure_s": NSNumber(value: CMTimeGetSeconds(d.exposureDuration)),
                 "iso": NSNumber(value: d.iso),
                 "target_offset_ev": NSNumber(value: d.exposureTargetOffset),
@@ -2184,38 +2198,127 @@ final class CameraModel: NSObject, ObservableObject {
                 "max_iso": NSNumber(value: d.activeFormat.maxISO),
                 "focal_px": NSNumber(value: focalPx),
                 "gyro_rad_s": NSNumber(value: gyro),
+                "tripod": NSNumber(value: still.tripod),
             ]
-            var why: NSString?
-            guard let plan = SRBridge.planNightShot(input, why: &why),
-                  let n = (plan["frames"] as? NSNumber)?.intValue, n >= 1,
-                  let e = (plan["exposure_s"] as? NSNumber)?.doubleValue, e > 0,
-                  let iso = (plan["iso"] as? NSNumber)?.floatValue, iso > 0 else {
-                self.astroAbortBeforeStart("Night mode: " + ((why as String?) ?? "no plan"))
-                return
+            self.meterNightHighlights(device: d) { short, note in
+                input["short_tet_ms"] = NSNumber(value: short)
+                self.nightCaptureMetered(device: d, input: input, meterNote: note, gyro: gyro, stillNote: still.note,
+                                         ois: ois, tuning: tuning, saveMask: saveMask, nightCrop: nightCrop,
+                                         nightScale: nightScale)
             }
-            if let note = plan["note"] as? String {
-                NSLog("%@", note)
-                AstroCrashLog.note(note)
-            }
-            self.ensureReadyBurstDir()
-            guard let dir = self.readyBurstDir else {
-                self.astroAbortBeforeStart("Could not create capture folder")
-                return
-            }
-            self.burstDir = dir
-            self.readyBurstDir = nil
-            self.capturedRawFrames.removeAll()
-            self.capturedDNGs.removeAll()
-            // The merge needs 2 frames (the planner asks for at least 6) and takes at most streamMaxFrames.
-            let planned = min(Self.streamMaxFrames, max(2, n))
-            DispatchQueue.main.async {
-                self.nightPlannedUI = planned
-                self.nightFrameSecondsUI = max(0.05, e + 0.1)
-            }
-            self.streamCaptureBegin(device: d, dir: dir, exposure: e, iso: iso, planned: planned,
-                                    timeLimit: nil, ois: ois, tuning: tuning, saveMask: saveMask,
-                                    frameCrop: nightCrop, mergeScale: nightScale)
         }
+    }
+
+    /// The Night mode metering photo's delegate: hands the RAW photo (nil = failed) to `done`, once.
+    private final class NightMeterPhoto: NSObject, AVCapturePhotoCaptureDelegate {
+        private let done: (AVCapturePhoto?) -> Void
+        init(done: @escaping (AVCapturePhoto?) -> Void) { self.done = done }
+        func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+            done(error == nil && photo.isRawPhoto ? photo : nil)
+        }
+    }
+
+    /// sessionQueue: measures the bright lights before a Night mode shot. One RAW frame 3 stops below what the auto
+    /// exposure asks for (same shutter where possible, a lower ISO) shows the lights unclipped; from it comes the
+    /// exposure that keeps them, in ms at the lowest ISO. `done` runs on sessionQueue, once, with 0 when the frame could
+    /// not be taken in time (the shot is then exposed for the metering, as without this step).
+    private func meterNightHighlights(device d: AVCaptureDevice, done: @escaping (Double, String) -> Void) {
+        let minISO = Double(d.activeFormat.minISO)
+        let offset = min(4.0, max(-4.0, Double(d.exposureTargetOffset)))
+        let expNow = CMTimeGetSeconds(d.exposureDuration), isoNow = Double(d.iso)
+        guard minISO > 0, expNow.isFinite, expNow > 0, isoNow > 0, let format = cachedRawPixelFormat,
+              d.isExposureModeSupported(.custom) else {
+            done(0, "highlights: not measured")
+            return
+        }
+        let metered = expNow * isoNow / minISO * pow(2.0, -offset)   // seconds at the lowest ISO
+        let want = metered / 8.0
+        let maxS = CMTimeGetSeconds(d.activeFormat.maxExposureDuration)
+        let e = CMTimeGetSeconds(clampedExposure(min(expNow, want, maxS), d))
+        let iso = clampedISO(Float(want / max(e, 1e-6) * minISO), d)
+        let frameExposure = e * Double(iso) / minISO
+
+        var finished = false
+        let finish: (Double, String) -> Void = { [weak self] short, note in   // sessionQueue
+            if finished { return }
+            finished = true
+            self?.nightMeterPhoto = nil
+            done(short, note)
+        }
+        var requested = false
+        let shoot: () -> Void = { [weak self] in   // sessionQueue
+            guard let self, !requested, !finished else { return }
+            requested = true
+            let meter = NightMeterPhoto { [weak self] photo in
+                var short = 0.0
+                var note = "highlights: the metering frame failed"
+                if let self, let photo, let frame = self.rawFrameDictionary(from: photo) {
+                    var level: Float = -1
+                    if let v = SRBridge.nightProtectedExposure(frame, metered: metered, frameExposure: frameExposure,
+                                                               level: &level)?.doubleValue {
+                        short = v * 1000.0
+                        note = String(format: "highlights: level %.2f in a %.1f ms ISO %.0f frame", level, e * 1000.0, iso)
+                    }
+                }
+                self?.sessionQueue.async { finish(short, note) }
+            }
+            self.nightMeterPhoto = meter
+            if let why = SRBridge.capturePhotoCatchingException(self.photoOutput, settings: self.makeRawSettings(format),
+                                                                delegate: meter) {
+                finish(0, "highlights: not measured (\(why))")
+            }
+        }
+        guard (try? d.lockForConfiguration()) != nil else {
+            finish(0, "highlights: not measured (camera busy)")
+            return
+        }
+        d.setExposureModeCustom(duration: clampedExposure(e, d), iso: iso) { [weak self] _ in
+            self?.sessionQueue.async { shoot() }
+        }
+        d.unlockForConfiguration()
+        sessionQueue.asyncAfter(deadline: .now() + 2.0) { finish(0, "highlights: not measured (timeout)") }
+    }
+
+    /// sessionQueue: the rest of captureNight once the metering is complete: plan, then capture.
+    private func nightCaptureMetered(device d: AVCaptureDevice, input: [String: NSNumber], meterNote: String,
+                                     gyro: Float, stillNote: String, ois: Bool, tuning baseTuning: [String: NSNumber],
+                                     saveMask: Bool, nightCrop: Int, nightScale: Float) {
+        var why: NSString?
+        guard let plan = SRBridge.planNightShot(input, why: &why),
+              let n = (plan["frames"] as? NSNumber)?.intValue, n >= 1,
+              let e = (plan["exposure_s"] as? NSNumber)?.doubleValue, e > 0,
+              let iso = (plan["iso"] as? NSNumber)?.floatValue, iso > 0 else {
+            self.unlockAfterBurst()
+            self.astroAbortBeforeStart("Night mode: " + ((why as String?) ?? "no plan"))
+            return
+        }
+        if let note = plan["note"] as? String {
+            NSLog("%@", note)
+            AstroCrashLog.note(note)
+            AstroCrashLog.note(meterNote)
+            self.nightPlanNote = note + String(format: "; gyro %.4f rad/s; ", gyro) + stillNote + "; " + meterNote
+        }
+        // The frames are this much darker than the metering: the DNG and the JPG look make up for it.
+        let tuning = baseTuning.merging(["night_ev": (plan["under_ev"] as? NSNumber) ?? NSNumber(value: 0)]) { $1 }
+        self.ensureReadyBurstDir()
+        guard let dir = self.readyBurstDir else {
+            self.unlockAfterBurst()
+            self.astroAbortBeforeStart("Could not create capture folder")
+            return
+        }
+        self.burstDir = dir
+        self.readyBurstDir = nil
+        self.capturedRawFrames.removeAll()
+        self.capturedDNGs.removeAll()
+        // The merge needs 2 frames (the planner asks for at least 6) and takes at most streamMaxFrames.
+        let planned = min(Self.streamMaxFrames, max(2, n))
+        DispatchQueue.main.async {
+            self.nightPlannedUI = planned
+            self.nightFrameSecondsUI = max(0.05, e + 0.1)
+        }
+        self.streamCaptureBegin(device: d, dir: dir, exposure: e, iso: iso, planned: planned,
+                                timeLimit: nil, ois: ois, tuning: tuning, saveMask: saveMask,
+                                frameCrop: nightCrop, mergeScale: nightScale)
     }
 
     /// Starts / stops the gyro with the Night mode toggle.
@@ -2228,8 +2331,8 @@ final class CameraModel: NSObject, ObservableObject {
                 let r = m.rotationRate
                 let w = (r.x * r.x + r.y * r.y + r.z * r.z).squareRoot()
                 self.nightMotionLock.lock()
-                self.nightGyroSamples.append((t: m.timestamp, w: w))
-                let cutoff = m.timestamp - 0.5
+                self.nightGyroSamples.append((t: m.timestamp, x: r.x, y: r.y, z: r.z, w: w))
+                let cutoff = m.timestamp - 2.0
                 if let k = self.nightGyroSamples.firstIndex(where: { $0.t >= cutoff }), k > 0 {
                     self.nightGyroSamples.removeFirst(k)
                 }
@@ -2250,8 +2353,30 @@ final class CameraModel: NSObject, ObservableObject {
         defer { nightMotionLock.unlock() }
         guard let last = nightGyroSamples.last,
               ProcessInfo.processInfo.systemUptime - last.t < 0.5 else { return -1 }
-        let sum = nightGyroSamples.reduce(0.0) { $0 + $1.w }
-        return Float(sum / Double(nightGyroSamples.count))
+        let recent = nightGyroSamples.filter { $0.t >= last.t - 0.5 }
+        let sum = recent.reduce(0.0) { $0 + $1.w }
+        return Float(sum / Double(recent.count))
+    }
+
+    /// Whether the phone stands on a tripod or another firm support: over the last 2 s it neither shook (mean angular
+    /// speed; a resting gyro still reads a little noise) nor turned steadily (size of the mean rotation rate).
+    /// False until 2 s of samples are there.
+    private func nightTripodState() -> (tripod: Bool, note: String) {
+        let maxShake = 0.006, maxDrift = 0.0025   // rad/s
+        nightMotionLock.lock()
+        defer { nightMotionLock.unlock() }
+        guard let first = nightGyroSamples.first, let last = nightGyroSamples.last, nightGyroSamples.count >= 50,
+              last.t - first.t >= 1.8, ProcessInfo.processInfo.systemUptime - last.t < 0.5 else {
+            return (false, "tripod: no (not enough gyro samples)")
+        }
+        let n = Double(nightGyroSamples.count)
+        var x = 0.0, y = 0.0, z = 0.0, w = 0.0
+        for s in nightGyroSamples { x += s.x; y += s.y; z += s.z; w += s.w }
+        let shake = w / n
+        let drift = (x * x + y * y + z * z).squareRoot() / n
+        let tripod = shake < maxShake && drift < maxDrift
+        let numbers = String(format: " (2 s: shake %.4f, drift %.4f rad/s)", shake, drift)
+        return (tripod, "tripod: " + (tripod ? "yes" : "no") + numbers)
     }
 
     /// Second shutter tap during an astro shot: no new frames; the one being exposed finishes, then everything
@@ -2516,7 +2641,7 @@ final class CameraModel: NSObject, ObservableObject {
         var ok = false
         if frames.count >= 2 {
             beginDebugLog(streamIsNight ? "Night mode" : "Astrophotography", frames: frames.count, scale: scale,
-                          cropZoom: cropZoom, tuning: tuning, note: "planned long capture")
+                          cropZoom: cropZoom, tuning: tuning, note: streamIsNight ? nightPlanNote : "planned long capture")
             AstroCrashLog.note("merge started (\(frames.count) of \(taken) frames captured, \(planned) planned)")
             SRBridge.setRcam84JPEGRequested(jpegFinishing != .look)
             ok = SRBridge.processRawFrames(

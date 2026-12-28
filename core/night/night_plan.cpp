@@ -424,7 +424,7 @@ PlanResult plan(const PlanTuning& t, const PlanInput& in) {
 
 
 // ------------------------------------------------------------------------------------------------ the app side
-Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s) {
+Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool tripod) {
     Shot s;
     if (!(dev.min_iso > 0) || !(dev.max_iso >= dev.min_iso) || !(dev.max_exposure_s > 0) ||
         !(dev.max_exposure_s >= dev.min_exposure_s)) {
@@ -443,15 +443,17 @@ Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s) {
     s.tet_ms = (float)tet;
 
     PlanInput in;
-    in.short_tet = s.tet_ms;
+    in.short_tet = m.short_tet_ms > 0.0f ? std::min(m.short_tet_ms, s.tet_ms) : s.tet_ms;
     in.long_tet = s.tet_ms;
     in.md_exposure_ms = (float)(m.exposure_s * 1000.0);
     in.ux_mode = 4;
-    in.allow_mfm = true;            // merged with the multi-frame merge: 11 frames kept
+    in.allow_mfm = true;            // merged with the multi-frame merge
+    in.opt_max_frames = kNightMaxFrames;
     in.night_factor = -1.0f;
     in.min_iso = dev.min_iso;
     in.max_analog_iso = dev.max_iso;
-    in.tripod = false;              // a Low Light shot is never a tripod shot (only astro sets the flag)
+    in.tripod = tripod;
+    in.tripod_max_total_ms = kNightTripodTotalMs;
     // motion: RCam's filtered motion speed is in px / ms of the 64 x 48 motion image; from the gyro: angular speed x
     // focal length (px of the 4032-wide frame) / 1000 = px / ms at full size, x hypot(64, 48) / hypot(4032, 3024)
     if (gyro_rad_s >= 0.0f && dev.focal_px > 0.0f) {
@@ -459,7 +461,9 @@ Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s) {
         s.motion = (float)(full * std::hypot(64.0, 48.0) / std::hypot(4032.0, 3024.0));
     }
     in.motion_speed = s.motion;
-    const PlanResult r = plan(default_tuning(), in);
+    PlanTuning t = default_tuning();
+    t.max_exp_ms = std::min(tripod ? kNightTripodMaxMs : kNightHandheldMaxMs, (float)(dev.max_exposure_s * 1000.0));
+    const PlanResult r = plan(t, in);
     if (!r.ok || r.frames.empty()) {
         s.why = r.note.empty() ? "the planner produced no frames" : r.note;
         return s;
@@ -476,13 +480,54 @@ Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s) {
     s.exposure_s = e;
     s.iso = (float)iso_c;
     s.frames = (int)r.frames.size();
-    char b[256];
-    std::snprintf(b, sizeof b, "Night plan: %d x %.1f ms at ISO %.0f%s (TET %.1f ms, %s, %.0f ms max capture)",
+    s.under_ev = (float)std::max(0.0, std::log2(tet / (e * 1000.0 * iso_c / (double)dev.min_iso)));
+    if (!(s.under_ev > 0.05f)) s.under_ev = 0.0f;
+    char b[320];
+    std::snprintf(b, sizeof b, "Night plan: %d x %.1f ms at ISO %.0f%s (TET %.1f ms, %s, %.0f ms max capture), %.1f EV below the metering%s",
                   s.frames, e * 1000.0, iso_c, s.clamped ? " (device-capped)" : "", (double)s.tet_ms,
-                  r.motion >= 0 ? "gyro motion" : "no motion input", (double)r.max_capture_ms);
+                  tripod ? "tripod" : r.motion >= 0 ? "gyro motion" : "no motion input", (double)r.max_capture_ms,
+                  (double)s.under_ev, m.short_tet_ms > 0.0f ? "" : " (highlights not measured)");
     s.note = b;
     s.ok = true;
     return s;
+}
+
+float highlight_level(const uint16_t* raw, int w, int h, int stride, const float black[4], int white) {
+    if (!raw || w < 64 || h < 64 || stride < w || white <= 0) return -1.0f;
+    float inv[4];
+    for (int i = 0; i < 4; ++i) {
+        if (!((float)white - black[i] > 1.0f)) return -1.0f;
+        inv[i] = 1.0f / (16.0f * ((float)white - black[i]));
+    }
+    constexpr int kBins = 1024;
+    std::vector<uint32_t> hist(kBins, 0);
+    uint32_t n = 0;
+    for (int y = 0; y + 8 <= h; y += 8)
+        for (int x = 0; x + 8 <= w; x += 8) {
+            uint32_t s[4] = {0, 0, 0, 0};
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t* p = raw + (size_t)(y + j) * stride + x;
+                uint32_t* q = s + 2 * (j & 1);
+                for (int i = 0; i < 8; i += 2) { q[0] += p[i]; q[1] += p[i + 1]; }
+            }
+            float m = 0.0f;
+            for (int i = 0; i < 4; ++i) m = std::max(m, ((float)s[i] - 16.0f * black[i]) * inv[i]);
+            ++hist[std::min(kBins - 1, (int)(m * (float)(kBins - 1) + 0.5f))];
+            ++n;
+        }
+    const uint32_t above = n / 1000;
+    uint32_t c = 0;
+    for (int b = kBins - 1; b >= 0; --b)
+        if ((c += hist[b]) > above) return (float)b / (float)(kBins - 1);
+    return 0.0f;
+}
+
+double protected_exposure(double metered, double frame, float level) {
+    if (!(metered > 0.0)) return metered;
+    const double lo = metered / 8.0;
+    if (!(frame > 0.0) || level < 0.0f) return metered;        // not measured
+    if (level >= 0.98f) return lo;                             // clipped: the real level is unknown
+    return std::min(metered, std::max(lo, frame * 0.9 / std::max((double)level, 1e-3)));
 }
 
 }  // namespace nightmode

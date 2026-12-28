@@ -546,6 +546,8 @@ static std::vector<uint8_t> build_dng_prefix(int W, int H,
             }
         }
         ifd.shortv(50831, 1);          // ColorimetricReference = scene referred
+        if (exif && exif->baseline_ev != 0.f)   // BaselineExposure
+            ifd.srational(50730, {(int32_t)std::lround(exif->baseline_ev * 100.f), 100});
     }
 
     if (wb || jpeg_cam_to_srgb) {

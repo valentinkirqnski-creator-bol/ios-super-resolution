@@ -44,9 +44,18 @@ NS_ASSUME_NONNULL_BEGIN
 // Night mode: how many frames to take and at which exposure time / ISO (the lowlight shot planner,
 // core/night/night_plan.h). Input keys: exposure_s, iso, target_offset_ev (the camera's auto exposure),
 // min_exposure_s, max_exposure_s, min_iso, max_iso, focal_px (a 4032-wide frame), gyro_rad_s (< 0 = unknown).
-// Returns frames (NSNumber int), exposure_s, iso, tet_ms, clamped (BOOL), note (NSString); nil + *why on failure.
+// Also: tripod (BOOL), short_tet_ms (the exposure that keeps the bright lights, ms at min_iso; 0 = not measured).
+// Returns frames (NSNumber int), exposure_s, iso, tet_ms, under_ev, clamped (BOOL), note (NSString); nil + *why on failure.
 + (nullable NSDictionary<NSString *, id> *)planNightShot:(NSDictionary<NSString *, NSNumber *> *)input
                                                      why:(NSString * _Nullable * _Nullable)why;
+
+// Night mode: the level (0 .. 1) of the bright lights in a RAW frame dictionary (as processRawFrames takes them), and
+// the exposure that keeps them, given the metered one and the frame's own (all exposures in the same unit). nil: the
+// frame cannot be read.
++ (nullable NSNumber *)nightProtectedExposure:(NSDictionary<NSString *, id> *)frame
+                                      metered:(double)metered
+                                frameExposure:(double)frameExposure
+                                        level:(nullable float *)level;
 
 /// JPG look (core/photo_look): decode the LinearRaw DNG in its own camera space and write a tone-mapped sRGB JPEG
 /// -- shadows lifted, highlights compressed, sensor-clipped highlights rendered neutral rather than pink, and no

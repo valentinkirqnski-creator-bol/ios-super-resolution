@@ -219,6 +219,14 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     for (int i = 0; i < 4; ++i) ai.black[i] = (float)((double)in.black[i] / (double)(1 << sh));
     AwbResult awb;
     if (!run_awb(lib, ai, &awb, &e)) return fail(err, "AWB: " + e);
+    if (in.camera_colours) {
+        awb.gains[0] = in.camera_gains[0];
+        awb.gains[1] = awb.gains[2] = in.camera_gains[1];
+        awb.gains[3] = in.camera_gains[2];
+        std::memcpy(awb.rgb2rgb, in.camera_rgb2rgb, sizeof awb.rgb2rgb);
+        std::memcpy(awb.awb_info + 0x04, awb.gains, sizeof awb.gains);
+        std::memcpy(awb.awb_info + 0x14, awb.rgb2rgb, sizeof awb.rgb2rgb);
+    }
     raw10.clear();
     raw10.shrink_to_fit();
     std::memcpy(inf.awb_gains, awb.gains, sizeof awb.gains);

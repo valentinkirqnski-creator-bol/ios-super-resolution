@@ -1,7 +1,8 @@
 #pragma once
 //
 // RCam 7.1 Night Finishing for JPG export: our reproduction of the 7.1.015 night finishing (core/rcam71/finish) applied
-// to this app's merged DNG. It meters and white-balances on the base frame itself (its own AWB, not the camera's), then
+// to this app's merged DNG. It meters on the base frame itself, takes the camera's white balance and colour matrix (its own are
+// calibrated for the reference phone's sensor; they are used only when the frame has none), then
 // denoises, fuses exposures, dehazes, finds and treats the sky (a small network) and writes a quality 95 JPEG. The same
 // base frame and DNG -> merge mapping as the 8.4 finishing (core/rcam84_jpeg.h); any crop zoom, 1x and 2x grid.
 //

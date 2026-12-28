@@ -13,6 +13,7 @@
 //
 // Pure functions: no state, no image data, microseconds per call.
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,7 @@ PlanResult plan(const PlanTuning& t, const PlanInput& in);
 struct Metering {
     double exposure_s = 0;       // the camera's current (auto) exposure time
     float iso = 0;               // and ISO
+    float short_tet_ms = 0;      // exposure that keeps the bright lights (ms at the lowest ISO; 0 = not measured)
     float target_offset_ev = 0;  // AVCaptureDevice.exposureTargetOffset (negative = darker than the AE target)
 };
 struct Device {
@@ -101,12 +103,25 @@ struct Shot {
     int frames = 0;              // frames to capture
     double exposure_s = 0;       // per frame (all frames equal)
     float iso = 0;
-    float tet_ms = 0;            // the planner's TET (ms at the lowest ISO)
+    float tet_ms = 0;            // what the metering asks for (ms at the lowest ISO)
+    float under_ev = 0;          // stops the frames are darker than that (the highlights are protected)
     float motion = -1;           // the planner's motion input (px / ms, 64 x 48)
     float plan_exposure_ms = 0, plan_gain = 0;
     bool clamped = false;        // the device could not take the planned exposure / ISO
 };
-// gyro_rad_s: mean angular speed over the last ~0.5 s (< 0 = unknown).
-Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s);
+// Up to 15 frames; the longest frame is 333 ms handheld, 1 s on a tripod (both at most the device's longest); a shot
+// takes at most 6 s handheld, 15 s on a tripod. These limits replace the tuning's 11 frames / 200 ms.
+constexpr int kNightMaxFrames = 15;
+constexpr float kNightHandheldMaxMs = 333.0f, kNightTripodMaxMs = 1000.0f, kNightTripodTotalMs = 15000.0f;
+// gyro_rad_s: mean angular speed over the last ~0.5 s (< 0 = unknown). tripod: the phone has been still for a while.
+Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool tripod);
+
+// The bright lights of a RAW frame (one Bayer plane, `stride` pixels per row, black per CFA site row-major 2x2): the
+// level (0 .. 1 of the sensor's range) that all but 0.1 % of the picture stays below, measured on 8 x 8 pixel blocks so
+// that noise and hot pixels do not count. A block's level is its strongest colour's. < 0: no usable frame.
+float highlight_level(const uint16_t* raw, int w, int h, int stride, const float black[4], int white);
+// The exposure (same unit as `metered`) at which that level lands at 90 % of the range, from a frame exposed at `frame`;
+// between 1/8 of the metered exposure and the metered exposure itself.
+double protected_exposure(double metered, double frame, float level);
 
 }  // namespace nightmode

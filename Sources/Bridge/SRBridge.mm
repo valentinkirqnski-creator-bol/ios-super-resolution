@@ -67,6 +67,8 @@ static bool g_look_corners = true;   // JPG Look > Correct Dark Corners
 // (1 = all of it), 0 = a lens the fall-off is not known for. Written by the merge entry points, read by path.
 static std::string g_look_dng;
 static float g_look_zoom = 0.f;
+// Night mode: how many stops darker than the metering that merge's frames were taken (tuning "night_ev"); the look adds them.
+static float g_look_night_ev = 0.f;
 
 // The iPhone 15 / 15 Plus main camera, the one lens core/photo_look knows the fall-off of, by its EXIF LensModel
 // ("iPhone 15 back dual wide camera 5.96mm f/1.6"; the 15 Pro's is 6.765 mm).
@@ -101,7 +103,9 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         NSString *lrn = [[NSBundle mainBundle] pathForResource:@"learned_rob_fast" ofType:@"bin"];   // Learned Robustness' network
         if (lrn) cfg.rcam61_learned_rob_path = lrn.UTF8String;
     }
+    g_look_night_ev = 0.f;
     if (!tuning) return;
+    if (tuning[@"night_ev"]) cfg.night_ev = g_look_night_ev = std::min(5.f, std::max(0.f, tuning[@"night_ev"].floatValue));
     // RCam 6.1 MFM (Settings > RCam 6.1 MFM)
     if (tuning[@"rcam61"]) cfg.rcam61_enabled = tuning[@"rcam61"].boolValue;
     if (tuning[@"rcam61_exact"]) cfg.rcam61_exact = tuning[@"rcam61_exact"].boolValue;
@@ -110,6 +114,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_grid_offset_fix3"]) cfg.rcam61_grid_offset_fix3 = tuning[@"rcam61_grid_offset_fix3"].boolValue;
     if (tuning[@"rcam61_centred_lookup"]) cfg.rcam61_centred_lookup = tuning[@"rcam61_centred_lookup"].boolValue;
     if (tuning[@"rcam61_sharp_base"]) cfg.rcam61_sharp_base = tuning[@"rcam61_sharp_base"].boolValue;
+    if (tuning[@"rcam61_sharp_base_frames"]) cfg.rcam61_sharp_base_frames = std::min(15, std::max(1, tuning[@"rcam61_sharp_base_frames"].intValue));
     if (tuning[@"rcam61_prealign"]) cfg.rcam61_prealign = tuning[@"rcam61_prealign"].boolValue;
     if (tuning[@"rcam61_rigid_flow"]) cfg.rcam61_rigid_flow = tuning[@"rcam61_rigid_flow"].boolValue;
     if (tuning[@"rcam61_robustness_off"]) cfg.rcam61_robustness_off = tuning[@"rcam61_robustness_off"].boolValue;
@@ -560,6 +565,7 @@ static hhsr::PhotoLookParams LookParamsFor(NSString *dngPath) {
     const std::string dng = dngPath.UTF8String;
     const bool known = !g_look_dng.empty() && (dng == g_look_dng || dng == Rcam84ReferenceSibling(g_look_dng));
     p.corner_zoom = (g_look_corners && known) ? g_look_zoom : 0.f;
+    if (known) p.exposure_ev += g_look_night_ev;
     return p;
 }
 
@@ -839,6 +845,27 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
     }
 }
 
++ (NSNumber *)nightProtectedExposure:(NSDictionary<NSString *, id> *)frame
+                             metered:(double)metered
+                       frameExposure:(double)frameExposure
+                               level:(float *)level {
+    @autoreleasepool {
+        NSData *data = frame[@"data"];
+        NSNumber *wn = frame[@"width"], *hn = frame[@"height"], *bn = frame[@"bytesPerRow"];
+        if (![data isKindOfClass:NSData.class] || ![wn isKindOfClass:NSNumber.class] ||
+            ![hn isKindOfClass:NSNumber.class] || ![bn isKindOfClass:NSNumber.class]) return nil;
+        const int w = wn.intValue, h = hn.intValue, bpr = bn.intValue;
+        if (w <= 0 || h <= 0 || bpr < w * 2 || (bpr & 1) || data.length < (NSUInteger)((size_t)bpr * (size_t)h)) return nil;
+        hhsr::RcamRawMeta md;
+        std::string why;
+        if (!Rcam84RawMetaFromFrame(frame, md, why)) return nil;
+        const float v = nightmode::highlight_level((const uint16_t *)data.bytes, w, h, bpr / 2, md.black_level, md.white_level);
+        if (v < 0.f) return nil;
+        if (level) *level = v;
+        return @(nightmode::protected_exposure(metered, frameExposure, v));
+    }
+}
+
 + (NSDictionary<NSString *, id> *)planNightShot:(NSDictionary<NSString *, NSNumber *> *)input
                                             why:(NSString * _Nullable * _Nullable)why {
     auto num = [&](NSString* k, double d) -> double {
@@ -849,13 +876,14 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
     m.exposure_s = num(@"exposure_s", 0);
     m.iso = (float)num(@"iso", 0);
     m.target_offset_ev = (float)num(@"target_offset_ev", 0);
+    m.short_tet_ms = (float)num(@"short_tet_ms", 0);
     nightmode::Device d;
     d.min_exposure_s = num(@"min_exposure_s", 0);
     d.max_exposure_s = num(@"max_exposure_s", 0);
     d.min_iso = (float)num(@"min_iso", 0);
     d.max_iso = (float)num(@"max_iso", 0);
     d.focal_px = (float)num(@"focal_px", 0);
-    const nightmode::Shot s = nightmode::plan_shot(m, d, (float)num(@"gyro_rad_s", -1));
+    const nightmode::Shot s = nightmode::plan_shot(m, d, (float)num(@"gyro_rad_s", -1), num(@"tripod", 0) > 0.5);
     if (!s.ok || s.frames < 1) {
         if (why) *why = [NSString stringWithUTF8String:(s.why.empty() ? "no plan" : s.why.c_str())];
         return nil;
@@ -865,6 +893,7 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
         @"exposure_s": @(s.exposure_s),
         @"iso": @(s.iso),
         @"tet_ms": @(s.tet_ms),
+        @"under_ev": @(s.under_ev),
         @"clamped": @(s.clamped),
         @"note": [NSString stringWithUTF8String:s.note.c_str()] ?: @"",
     };

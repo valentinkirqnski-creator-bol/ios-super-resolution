@@ -179,7 +179,7 @@ struct CameraView: View {
                             .animation(.linear(duration: 0.1), value: cam.astroProgress)
                     }
                     .frame(width: 96, height: 96)
-                    Text("Hold still")
+                    Text(cam.nightTripodShot ? "Tripod: don't touch the phone" : "Hold still")
                         .font(.system(size: 17, weight: .semibold))
                 }
                 .foregroundColor(.white)
@@ -764,7 +764,7 @@ struct CameraView: View {
             // A tap during the self-timer countdown cancels it.
             if cam.isCountingDown { cam.cancelSelfTimer(); return }
             // A tap during an astro capture (the X) stops it; what was captured is merged and saved.
-            if cam.astroActive { cam.stopAstro(); return }
+            if cam.astroActive || (cam.nightActive && cam.nightTripodShot) { cam.stopAstro(); return }
             if cam.isBusy { return }
             // Out of free captures: don't shoot, offer the unlock instead.
             if outOfFreeCaptures { showPaywall = true; return }
@@ -807,6 +807,11 @@ struct CameraView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.black.opacity(0.75))
+                } else if cam.nightActive && cam.nightTripodShot {
+                    // A tripod Night mode shot can take 15 s: the X ends it early, like astro.
+                    Image(systemName: "xmark")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundColor(.black.opacity(0.75))
                 } else if cam.astroEnabled && !cam.isBusy && !outOfFreeCaptures {
                     Image(systemName: "moon.stars.fill")
                         .font(.system(size: 20, weight: .semibold))
@@ -830,8 +835,8 @@ struct CameraView: View {
         }
         // Kept tappable when out of free captures so the tap can open the paywall;
         // it will not start a capture in that state (handled in the action).
-        // Kept tappable during an astro capture: the tap is the stop.
-        .disabled(cam.isBusy && !cam.astroActive)
+        // Kept tappable during an astro capture and a tripod Night mode capture: the tap is the stop.
+        .disabled(cam.isBusy && !cam.astroActive && !(cam.nightActive && cam.nightTripodShot))
     }
 
     /// Free-tier status: remaining count, or an unlock prompt once the daily
@@ -1049,7 +1054,7 @@ struct CameraView: View {
                     }
                     Toggle("Optical Image Stabilization", isOn: $cam.nightOIS)
                         .disabled(!cam.nightEnabled)
-                    Text("The lowlight planner picks the frame count (at most 15), the exposure time and the ISO from the metering and the hand shake; the frames are merged when the capture ends.")
+                    Text("The lowlight planner picks the frame count (at most 15), the exposure time (at most 0.33 s, 1 s on a tripod) and the ISO from the metering and the hand shake; a short frame before the shot measures the bright lights, so that they keep their detail; the sharpest frame is the reference. On a tripod, leave the phone still for 2 seconds before you press the shutter, or use the self-timer.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
@@ -1181,7 +1186,7 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("RCam 7.1 Night Finishing", isOn: finishing71)
                         .disabled(!cam.rcam71LibraryInstalled)
-                    Text("Off by default. JPG export only. Once the 7.1 library is imported (version 7.1.015: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only), every JPEG, day or night, at any zoom, is finished from the merged DNG by our reproduction of the 7.1 night finishing: its own white balance, lifted shadows, noise reduction and a separate treatment of the sky. Turning it on turns RCam 8.4 Finishing off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
+                    Text("Off by default. JPG export only. Once the 7.1 library is imported (version 7.1.015: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only), every JPEG, day or night, at any zoom, is finished from the merged DNG by our reproduction of the 7.1 night finishing: the camera's white balance and colours, lifted shadows, noise reduction and a separate treatment of the sky. Turning it on turns RCam 8.4 Finishing off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 .onAppear { cam.refreshRcam71LibraryStatus() }

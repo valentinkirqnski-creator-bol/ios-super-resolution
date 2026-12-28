@@ -46,11 +46,12 @@ std::string report_ms(const char* what, double seconds) {
 
 // Sharpest Reference Frame: RCam 6.3's base frame rule over the burst's first 4 frames, frame 0 being the one nearest the
 // shutter press (also in a zero-shutter-lag burst, newest first). RCam lets only frames within 205 ms of that one compete;
-// these bursts are slower than that, so the rule gets the frames' order as their time: all 4 compete and the distance
+// these bursts are slower than that, so the rule gets the frames' order as their time: all of them (4; Night mode: the
+// whole burst) compete and the distance
 // weight counts frames, as it does at RCam's own steady frame rate. Reads the pixels, black / white levels, CFA, noise
 // model, exposure and ISO of the frames.
 int choose_base(const std::vector<mfm61::RawFrame>& frames, const Config& cfg) {
-    const int n = (int)std::min<size_t>(frames.size(), 4);
+    const int n = (int)std::min<size_t>(frames.size(), (size_t)std::max(1, cfg.rcam61_sharp_base_frames));
     if (!cfg.rcam61_sharp_base || n < 2) return 0;
     const double t0 = mfm61::prof_now();
     int min_iso = frames[0].iso;
@@ -75,7 +76,7 @@ int choose_base(const std::vector<mfm61::RawFrame>& frames, const Config& cfg) {
         o.analog_gain = min_iso > 0 ? (float)((double)f.iso / (double)min_iso) : 1.f;
         o.ts_ns = (int64_t)k * 1000000;
         return true;
-    }, true, false, 0, 4);
+    }, true, false, 0, n);
     const int base = s.ok && s.base >= 0 && s.base < n ? s.base : 0;
     std::string r = "Reference: frame " + std::to_string(base + 1) + " of the burst, the sharpest of the first " + std::to_string(n) + " (score:";
     char b[48];
@@ -571,6 +572,7 @@ Image process_burst_rcam61_loader(int frame_count, const RawFrameLoaderFn& loade
         }
         tags.push_back(mfm61::dng_tag_rational(50728, nn));
     }
+    if (work.night_ev != 0.f) tags.push_back(mfm61::dng_tag_srational(50730, {(int32_t)std::lround(work.night_ev * 100.f), 100}));   // BaselineExposure
     tags.push_back(mfm61::dng_tag_short(50831, {1}));   // ColorimetricReference
     // the reference pass: the base frame's pixels again (the engine consumed them)
     const ReloadFn reload = [&](mfm61::RawFrame& f, std::string* e) {

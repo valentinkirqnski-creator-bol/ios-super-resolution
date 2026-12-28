@@ -2,6 +2,7 @@
 #include "rcam71_jpeg.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 
 #include "rcam71/finish/f71_finish.h"
@@ -13,6 +14,36 @@ namespace {
 bool set_why(std::string* why, const std::string& s) {
     if (why) *why = s;
     return false;
+}
+
+// The camera's own colours from its AsShotNeutral and ColorMatrix (XYZ D65 -> camera): gains = green / neutral, matrix
+// = the inverse of (linear sRGB -> camera) with white kept white. false: no usable values (the finishing's own AWB runs).
+bool camera_colours(const f84::ShotMeta& m, float gains[3], float a[9]) {
+    static const double kXyz[9] = {0.4124564, 0.3575761, 0.1804375, 0.2126729, 0.7151522, 0.0721750, 0.0193339, 0.1191920, 0.9503041};
+    const double* n = m.as_shot_neutral;
+    for (int c = 0; c < 3; ++c)
+        if (!std::isfinite(n[c]) || !(n[c] > 0.02) || n[c] > 50.0) return false;
+    if (n[0] == 1.0 && n[1] == 1.0 && n[2] == 1.0) return false;   // not set
+    double p[9];
+    for (int i = 0; i < 3; ++i) {
+        double s = 0;
+        for (int j = 0; j < 3; ++j) {
+            p[3 * i + j] = 0;
+            for (int k = 0; k < 3; ++k) p[3 * i + j] += m.color_matrix2[3 * i + k] * kXyz[3 * k + j];
+            s += p[3 * i + j];
+        }
+        if (!std::isfinite(s) || !(s > 0.05)) return false;
+        for (int j = 0; j < 3; ++j) p[3 * i + j] /= s;
+    }
+    const double c0 = p[4] * p[8] - p[5] * p[7], c1 = p[5] * p[6] - p[3] * p[8], c2 = p[3] * p[7] - p[4] * p[6];
+    const double det = p[0] * c0 + p[1] * c1 + p[2] * c2;
+    if (!std::isfinite(det) || std::fabs(det) < 0.02) return false;
+    const double q[9] = {c0, p[2] * p[7] - p[1] * p[8], p[1] * p[5] - p[2] * p[4],
+                         c1, p[0] * p[8] - p[2] * p[6], p[2] * p[3] - p[0] * p[5],
+                         c2, p[1] * p[6] - p[0] * p[7], p[0] * p[4] - p[1] * p[3]};
+    for (int i = 0; i < 9; ++i) a[i] = (float)(q[i] / det);
+    for (int c = 0; c < 3; ++c) gains[c] = (float)(n[1] / n[c]);
+    return true;
 }
 }  // namespace
 
@@ -46,6 +77,7 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
     s.merge_white = meta.merge_white;
     s.nr_luma = meta.nr_luma;
     s.nr_chroma = meta.nr_chroma;
+    s.camera_colours = camera_colours(meta, s.camera_gains, s.camera_rgb2rgb);
     f71::NightInfo71 info;
     if (!f71::night71_to_jpeg(lib, s, &jpeg, &err, &info)) {
         jpeg.clear();
@@ -56,7 +88,7 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
         stats->out_h = meta.merge_h;
         stats->ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         char b[200];
-        std::snprintf(b, sizeof b, "MSL %.4f, AWB R %.3f B %.3f, net gain %.2f, HDR %.2f, sky %s (%.1f%%)", (double)info.msl,
+        std::snprintf(b, sizeof b, "MSL %.4f, %s R %.3f B %.3f, net gain %.2f, HDR %.2f, sky %s (%.1f%%)", (double)info.msl, s.camera_colours ? "camera WB" : "AWB",
                       (double)info.awb_gains[0], (double)info.awb_gains[3], (double)info.net_gain, (double)info.hdr_ratio,
                       info.sky_ok ? "on" : "off", 100.0 * (double)info.sky_ratio);
         stats->note = b;

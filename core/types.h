@@ -95,6 +95,8 @@ struct Config {
     // "Sharpest Reference Frame" (tuning "rcam61_sharp_base", default off = the burst's first frame): the sharpest of
     // the first 4 frames (RCam 6.3's sharpness score and base frame rule) becomes the reference.
     bool  rcam61_sharp_base          = false;
+    // how many of the burst's first frames compete for it (tuning "rcam61_sharp_base_frames"; Night mode: all of them)
+    int   rcam61_sharp_base_frames   = 4;
     // "Robustness Off" (tuning "rcam61_robustness_off", default off): no rejection; every comparison frame is merged
     // with weight 1 wherever it covers the output (both merges), as if its rejection mask were empty.
     bool  rcam61_robustness_off      = false;
@@ -131,6 +133,10 @@ struct Config {
     // "Save Robustness Mask" (tuning "robustness_save_mask", default off): the engine also writes its robustness PNGs
     // beside the DNG (<stem>_robustness_*.png).
     bool  robustness_save_mask = false;
+
+    // How many stops darker than the camera's metering the frames were taken (Night mode protects the highlights;
+    // tuning "night_ev", 0 = not at all): written to the DNG as BaselineExposure, so it opens at normal brightness.
+    float night_ev = 0.f;
 
     // Total frames in the burst (set by the engine's loader path; 0 = unknown).
     int   burst_frame_count = 0;

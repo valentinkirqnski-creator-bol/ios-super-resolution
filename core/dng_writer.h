@@ -18,6 +18,7 @@ struct CaptureExif {
     float focal_length_mm = 0.f;
     std::string lens_model;
     std::string datetime;  // "YYYY:MM:DD HH:MM:SS"; empty = use file time
+    float baseline_ev = 0.f;   // BaselineExposure (IFD0) in stops; 0 = no tag
 };
 
 bool write_linear_dng(const std::string& path, const Image& rgb,
@@ -147,6 +148,7 @@ public:
         e.focal_length_mm = cfg.capture_focal_length_mm;
         e.lens_model = cfg.capture_lens_model;
         e.datetime = cfg.capture_datetime;
+        e.baseline_ev = cfg.night_ev;
         return e;
     }
 
