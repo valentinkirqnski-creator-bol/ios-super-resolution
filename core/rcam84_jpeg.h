@@ -15,8 +15,8 @@
 //     g = max(16384 / (white + 1), 1): 2112 / 16380 for 12-bit input), camera space, NOT white balanced (the
 //     finishing applies the base frame's AsShotNeutral itself).
 //   * the merge geometry (f84::MergeMode): the whole sensor at 1x = k1x, on the 2x grid = kFull2x, the 2x lens crop on
-//     the 2x grid = kZoom2x2xGrid. Other combinations (a crop merged at 1x, other zooms) have no 8.4 mode: the caller
-//     uses its own JPEG and says why.
+//     the 2x grid = kZoom2x2xGrid, the same crop at 1x = kZoom2x (kept at the crop's size, no upscale). Other zooms
+//     have no 8.4 mode: the caller uses its own JPEG and says why.
 //
 // The merged LinearRaw DNG, as load_linear_dng_rgb16_info returns it (both writers: RCam 6.1's 16-bit SubIFD,
 // black 1024 / white 16383, and the Wronski merge's LinearRaw IFD0), is camera RGB in [0, 65535] with black 0:

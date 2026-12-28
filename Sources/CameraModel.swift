@@ -2949,11 +2949,11 @@ final class CameraModel: NSObject, ObservableObject {
         // Frames cropped at capture (2x mode) already carry frameCrop of the zoom; the merge crops only the rest.
         let capturedCrop: Float = (usingDocDNGs || rawFrames.count < 2) ? 1 : Float(frameCrop)
         let cropZoomForCapture: Float = max(1, viewCrop / capturedCrop)
-        // The output-resolution choice only means anything when nothing is
-        // cropped away; any zoom is realised as crop-then-2x, which is what the
-        // 2x lens button always did and is now what every magnification does
-        // (2x mode: the 3 MP burst merged at 2x, a 12 MP picture).
-        let useSelectedOutputScale = !usingDocDNGs && viewCrop <= 1.0001 && capturedCrop <= 1.0001
+        // 48MP: always the 2x grid. 12MP with JPG: always the 1x grid, zoomed, imported or not (a zoomed picture then
+        // has the crop's own pixel count, 3 MP at 2x). 12MP with DNG: 1x when nothing is cropped away; a zoom or an
+        // import is merged at 2x (2x mode: the 3 MP burst becomes a 12 MP picture).
+        let useSelectedOutputScale = exportFormat == .jpg
+            || (!usingDocDNGs && viewCrop <= 1.0001 && capturedCrop <= 1.0001)
         let algorithmScale: Float = useSelectedOutputScale ? outputResolutionMode.algorithmScale : 2.0
         let outputName = algorithmScale <= 1.01 ? "handheld_sr_x1.dng" : "handheld_sr_x2.dng"
         let outURL = (burstDir ?? FileManager.default.temporaryDirectory)

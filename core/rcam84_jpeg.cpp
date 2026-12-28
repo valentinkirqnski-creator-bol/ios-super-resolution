@@ -81,7 +81,7 @@ bool rcam_merge_view(int sensor_w, int sensor_h, int win_x0, int win_y0, int win
     const int S = scale >= 1.5f ? 2 : 1;   // rcam61_pipeline.cpp out_scale
     const bool zoom1 = !(zoom > 1.0001f), zoom2 = std::fabs(zoom - 2.f) < 1e-3f;
     if (zoom1) v.mode = S == 2 ? f84::MergeMode::kFull2x : f84::MergeMode::k1x;
-    else if (zoom2 && S == 2) v.mode = f84::MergeMode::kZoom2x2xGrid;
+    else if (zoom2) v.mode = S == 2 ? f84::MergeMode::kZoom2x2xGrid : f84::MergeMode::kZoom2x;   // never upscaled here
     else {
         char b[160];
         std::snprintf(b, sizeof b, "the 8.4 finishing has no mode for a %.2fx crop merged at %dx", (double)zoom, S);
