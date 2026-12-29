@@ -97,6 +97,8 @@ struct CaptureMetaCache {
 static CaptureMetaCache g_capture_meta;
 static std::string g_capture_meta_path;
 
+static NSString *Rcam71LibraryPath(BOOL create_dir);
+
 // The tuning dictionary (CameraModel.makeTuningDict) -> Config. Every burst entry point calls this.
 static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Config& cfg) {
     // RCam 6.1 MFM's mask tables (Resources/rcam61/mfm61_mask.bin, copied to the bundle root)
@@ -147,7 +149,6 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
 }
 
 // The Config every burst starts from: the output scale, the digital-zoom crop and the tuning.
-static NSString *Rcam71LibraryPath(BOOL create_dir);
 static Config BurstConfig(float scale, float cropZoom, NSDictionary<NSString *, NSNumber *> *tuning) {
     Config cfg;
     cfg.scale = scale;
