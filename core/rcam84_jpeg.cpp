@@ -79,14 +79,8 @@ bool rcam_merge_view(int sensor_w, int sensor_h, int win_x0, int win_y0, int win
         return set_why(why, "the frame is not inside the sensor");
     const float zoom = std::max(1.f, window_zoom) * std::max(1.f, pre_crop_zoom) * std::max(1.f, engine_zoom);
     const int S = scale >= 1.5f ? 2 : 1;   // rcam61_pipeline.cpp out_scale
-    const bool zoom1 = !(zoom > 1.0001f), zoom2 = std::fabs(zoom - 2.f) < 1e-3f;
-    if (zoom1) v.mode = S == 2 ? f84::MergeMode::kFull2x : f84::MergeMode::k1x;
-    else if (zoom2) v.mode = S == 2 ? f84::MergeMode::kZoom2x2xGrid : f84::MergeMode::kZoom2x;   // never upscaled here
-    else {
-        char b[160];
-        std::snprintf(b, sizeof b, "the 8.4 finishing has no mode for a %.2fx crop merged at %dx", (double)zoom, S);
-        v.why84 = b;
-    }
+    if (!(zoom > 1.0001f)) v.mode = S == 2 ? f84::MergeMode::kFull2x : f84::MergeMode::k1x;
+    else v.mode = S == 2 ? f84::MergeMode::kZoom2x2xGrid : f84::MergeMode::kZoom2x;   // any crop zoom
     // the bridge's centre crop of the window (SRBridge DecodeRawFrameDictionary): extents and origin even
     int px0 = 0, py0 = 0, pw = win_w, ph = win_h;
     if (pre_crop_zoom > 1.f) {
@@ -158,7 +152,6 @@ bool rcam_base_from_raw(const uint16_t* raw, size_t stride, const RcamRawMeta& m
     m.final_w = 0;
     m.final_h = 0;
     out.mode = v.mode;
-    out.why84 = v.why84;
     out.source = source;
     return true;
 }
@@ -445,7 +438,6 @@ bool rcam_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& ba
                             std::string* why) {
     jpeg.clear();
     if (!base.valid()) return set_why(why, "no base frame");
-    if (!base.why84.empty()) return set_why(why, base.why84);
     std::vector<uint16_t> rgb;
     int W = 0, H = 0;
     LinearDngColorInfo info;
@@ -455,8 +447,11 @@ bool rcam_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& ba
     if (!rcam_merge_from_linear_dng16(rgb, W, H, info, base.meta, why, levels ? sb : nullptr, levels ? sw : nullptr))
         return false;
     f84::ShotMeta meta = base.meta;
-    meta.final_w = 0;    // finished at the merge size, no RAISR
-    meta.final_h = 0;
+    // finished at the merge size; RAISR doubles it when asked for
+    const size_t up = (size_t)W * 2 * (size_t)H * 2;
+    const bool raisr = opt.raisr && up <= opt.raisr_max_pixels;
+    meta.final_w = raisr ? 2 * W : 0;
+    meta.final_h = raisr ? 2 * H : 0;
     meta.nr_luma = opt.nr_luma;
     meta.nr_chroma = opt.nr_chroma;
     meta.jpeg_quality = opt.quality;
@@ -466,6 +461,7 @@ bool rcam_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& ba
         return set_why(why, err.empty() ? std::string("the 8.4 finishing failed") : err);
     }
     std::vector<uint16_t>().swap(rgb);
+    if (stats && opt.raisr) stats->note = (raisr ? "RAISR 2x; " : "RAISR skipped (the picture is too large for it); ") + stats->note;
     if (opt.exif) {
         RcamJpegExif e = opt.exif_fields;
         if (e.orientation == 0) e.orientation = info.orientation;

@@ -3,6 +3,7 @@
 #import <UIKit/UIKit.h>
 #import <ImageIO/ImageIO.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <os/proc.h>
 
 #include <algorithm>
 #include <string>
@@ -70,6 +71,7 @@ static float g_look_zoom = 0.f;
 // Night mode: how many stops darker than the metering that merge's frames were taken (tuning "night_ev"); the look adds them.
 static float g_look_night_ev = 0.f;
 // RCam 7.1 Night Finishing's look (Settings): vibrance, contrast, noise reduction (1 = the finishing's own).
+static bool g_rcam84_raisr = false;   // RCam 8.4 Finishing > RAISR Upscale (tuning "rcam84_raisr")
 static float g_night71_vibrance = 1.f, g_night71_contrast = 1.f, g_night71_nr = 1.f;
 
 // The iPhone 15 / 15 Plus main camera, the one lens core/photo_look knows the fall-off of, by its EXIF LensModel
@@ -129,6 +131,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_wr_k_detail"]) cfg.rcam61_wr_k_detail = tuning[@"rcam61_wr_k_detail"].floatValue;
     if (tuning[@"rcam61_wr_k_denoise"]) cfg.rcam61_wr_k_denoise = tuning[@"rcam61_wr_k_denoise"].floatValue;
     if (tuning[@"robustness_save_mask"]) cfg.robustness_save_mask = tuning[@"robustness_save_mask"].boolValue;
+    if (tuning[@"rcam84_raisr"]) g_rcam84_raisr = tuning[@"rcam84_raisr"].boolValue;
     if (tuning[@"night71_vibrance"]) g_night71_vibrance = std::min(2.f, std::max(0.5f, tuning[@"night71_vibrance"].floatValue));
     if (tuning[@"night71_contrast"]) g_night71_contrast = std::min(1.5f, std::max(0.7f, tuning[@"night71_contrast"].floatValue));
     if (tuning[@"night71_nr"]) g_night71_nr = std::min(1.5f, std::max(0.f, tuning[@"night71_nr"].floatValue));
@@ -710,7 +713,7 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
     int out_w = 0, out_h = 0;
     double seconds = 0;
     std::string why;
-    bool ok = false;
+    bool ok = false, raisr_skipped = false;
     try {
         if (night71) {
             hhsr::Rcam71Stats st;
@@ -721,7 +724,12 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
             out_w = st.out_w; out_h = st.out_h; seconds = st.ms_total / 1000.0;
         } else {
             f84::FinishStats st;
+            opt.raisr = g_rcam84_raisr;
+            // it needs about 40 bytes per output pixel (1.8 GB for 48 MP); keep 300 MB free
+            const double room = ((double)os_proc_available_memory() - 300e6) / 40.0;
+            opt.raisr_max_pixels = std::min(opt.raisr_max_pixels, (size_t)std::max(0.0, room));
             ok = hhsr::rcam_finish_linear_dng(lib.UTF8String, g_rcam84_base, dng, opt, jpeg, &st, &why);
+            raisr_skipped = ok && opt.raisr && st.out_w == g_rcam84_base.meta.merge_w;
             out_w = st.out_w; out_h = st.out_h; seconds = st.ms_total / 1000.0;
         }
     } catch (const std::exception &e) {
@@ -740,7 +748,7 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
     }
     char b[200];
     std::snprintf(b, sizeof b, "RCam %s finishing (%dx%d, %.1f s)", night71 ? "7.1 night" : "8.4", out_w, out_h, seconds);
-    g_rcam84_note = b;
+    g_rcam84_note = raisr_skipped ? "RAISR skipped: the picture is too large or memory is short" : b;
     return YES;
 }
 

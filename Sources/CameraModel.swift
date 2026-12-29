@@ -150,6 +150,9 @@ struct TuningParams: Equatable, Codable {
     /// RCam 8.4 Finishing (Settings > RCam 8.4 Finishing): with the 8.4 library imported and JPG export, every JPEG is
     /// made by our reproduction of the 8.4 finishing (with its noise reduction) from the merged DNG instead of the JPG Look. Default off.
     var rcam84_finish: Bool = false
+    /// RAISR Upscale (tuning "rcam84_raisr"): the 8.4 finishing's own upscaler makes its JPEG twice as wide and high,
+    /// up to 48 MP. Default off.
+    var rcam84_raisr: Bool = false
     /// RCam 7.1 Night Finishing (Settings): the same with the 7.1.015 library and its night finishing (own white balance,
     /// lifted shadows, sky treatment). Takes the place of the 8.4 finishing when both are on. Default off.
     var rcam71_finish: Bool = false
@@ -166,7 +169,7 @@ struct TuningParams: Equatable, Codable {
         case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
-        case rcam84_finish, rcam71_finish
+        case rcam84_finish, rcam84_raisr, rcam71_finish
         case night71_vibrance, night71_contrast, night71_nr
     }
 
@@ -196,6 +199,7 @@ struct TuningParams: Equatable, Codable {
         look_exposure = try c.decodeIfPresent(Float.self, forKey: .look_exposure) ?? look_exposure
         look_corners = try c.decodeIfPresent(Bool.self, forKey: .look_corners) ?? look_corners
         rcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam84_finish) ?? rcam84_finish
+        rcam84_raisr = try c.decodeIfPresent(Bool.self, forKey: .rcam84_raisr) ?? rcam84_raisr
         rcam71_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam71_finish) ?? rcam71_finish
         night71_vibrance = try c.decodeIfPresent(Float.self, forKey: .night71_vibrance) ?? night71_vibrance
         night71_contrast = try c.decodeIfPresent(Float.self, forKey: .night71_contrast) ?? night71_contrast
@@ -3019,6 +3023,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_wr_k_denoise": NSNumber(value: tuningParams.rcam61_wr_k_denoise),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "look_exposure": NSNumber(value: tuningParams.look_exposure),
+            "rcam84_raisr": NSNumber(value: tuningParams.rcam84_raisr),
             "night71_vibrance": NSNumber(value: tuningParams.night71_vibrance),
             "night71_contrast": NSNumber(value: tuningParams.night71_contrast),
             "night71_nr": NSNumber(value: tuningParams.night71_nr),
@@ -3207,7 +3212,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     /// The JPEG of one merged DNG through `finishing`; the standard JPG render when that cannot run on this shot.
-    /// `note`: why the finishing was not used (empty when it was, or none was asked for).
+    /// `note`: why the finishing was not used, or that RAISR was skipped (else empty).
     private static func exportJPEG(fromDNG dngURL: URL, finishing: JPEGFinishing) -> (url: URL?, note: String) {
         guard finishing != .look else { return (renderExportJPEG(fromDNG: dngURL), "") }
         let outURL = FileManager.default.temporaryDirectory
@@ -3215,9 +3220,9 @@ final class CameraModel: NSObject, ObservableObject {
         let ok = finishing == .night71
             ? SRBridge.exportRcam71JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
             : SRBridge.exportRcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
-        if ok { return (outURL, "") }
-        try? FileManager.default.removeItem(at: outURL)
         let why = SRBridge.rcam84LastJPEGNote()
+        if ok { return (outURL, why.hasPrefix("RAISR skipped") ? why : "") }
+        try? FileManager.default.removeItem(at: outURL)
         return (renderExportJPEG(fromDNG: dngURL), "\(finishing.rawValue) not used (\(why)): standard JPG")
     }
 

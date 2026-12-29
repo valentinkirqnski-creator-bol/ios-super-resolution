@@ -15,8 +15,8 @@
 //     g = max(16384 / (white + 1), 1): 2112 / 16380 for 12-bit input), camera space, NOT white balanced (the
 //     finishing applies the base frame's AsShotNeutral itself).
 //   * the merge geometry (f84::MergeMode): the whole sensor at 1x = k1x, on the 2x grid = kFull2x, the 2x lens crop on
-//     the 2x grid = kZoom2x2xGrid, the same crop at 1x = kZoom2x (kept at the crop's size, no upscale). Other zooms
-//     have no 8.4 mode: the caller uses its own JPEG and says why.
+//     the 2x grid = kZoom2x2xGrid, the same crop at 1x = kZoom2x (kept at the crop's size). Any other
+//     crop zoom is finished the same way: the finishing takes only the merged region and its size.
 //
 // The merged LinearRaw DNG, as load_linear_dng_rgb16_info returns it (both writers: RCam 6.1's 16-bit SubIFD,
 // black 1024 / white 16383, and the Wronski merge's LinearRaw IFD0), is camera RGB in [0, 65535] with black 0:
@@ -38,7 +38,6 @@ struct RcamBaseFrame {
     f84::MergeMode mode = f84::MergeMode::k1x;
     std::vector<uint16_t> raw;      // meta.base_raw.data points here
     std::string source;             // "DNG <name>" / "captured frame 1" (status / provenance)
-    std::string why84;              // not empty: the 8.4 finishing has no mode for this zoom (the 7.1 one needs none)
     RcamBaseFrame() = default;
     RcamBaseFrame(const RcamBaseFrame&) = delete;            // meta.base_raw points into raw: moves only
     RcamBaseFrame& operator=(const RcamBaseFrame&) = delete;
@@ -48,7 +47,6 @@ struct RcamBaseFrame {
         mode = o.mode;
         raw = std::move(o.raw);
         source = std::move(o.source);
-        why84 = std::move(o.why84);
         meta.base_raw.data = raw.empty() ? nullptr : raw.data();
         o.clear();
         return *this;
@@ -59,7 +57,6 @@ struct RcamBaseFrame {
         mode = f84::MergeMode::k1x;
         std::vector<uint16_t>().swap(raw);
         source.clear();
-        why84.clear();
     }
 };
 
@@ -72,14 +69,12 @@ struct RcamMergeView {
     int x0 = 0, y0 = 0, w = 0, h = 0; // the merged region on the sensor
     int scale = 1;                    // merge grid / raw grid
     f84::MergeMode mode = f84::MergeMode::k1x;
-    std::string why84;                // not empty: no 8.4 finishing mode for this crop zoom
 };
 
 // window (win_x0, win_y0, win_w x win_h): the frame buffer on the sensor (the whole sensor, or a capture-time centre
 // crop: window_zoom = its zoom, 1 = none); cfa: colours at the window's origin (0 R, 1 G, 2 B, row-major 2x2);
 // pre_crop_zoom: the bridge's even-aligned centre crop of the window before the merge (captured frames); engine_zoom:
-// the merge engine's own crop (DNG input); scale: Config::scale (>= 1.5 = the 2x grid). A zoom the 8.4 finishing has no
-// mode for only sets v.why84.
+// the merge engine's own crop (DNG input); scale: Config::scale (>= 1.5 = the 2x grid).
 bool rcam_merge_view(int sensor_w, int sensor_h, int win_x0, int win_y0, int win_w, int win_h, const int cfa[4],
                      float window_zoom, float pre_crop_zoom, float engine_zoom, float scale, RcamMergeView& v,
                      std::string* why);
@@ -130,6 +125,10 @@ struct RcamJpegOptions {
     float nr_luma = 1.f;     // 1 = the finishing's own LumaDenoise strength, 0 = off
     float nr_chroma = 1.f;   // 1 = the finishing's own ChromaDenoise strength, 0 = off
     float look_vibrance = 1.f, look_contrast = 1.f;   // the 7.1 night finishing's look (NightShot71; 1 = untouched)
+    // The 8.4 finishing's own upscaler (RAISR) after it: the JPEG twice as wide and high. Skipped, with the reason in
+    // the stats' note, when the result would have more than raisr_max_pixels (48 MP: the largest checked).
+    bool raisr = false;
+    size_t raisr_max_pixels = (size_t)8064 * 6048;
     int quality = 95;        // the finishing's
     bool exif = true;        // add an Exif APP1 (exif_fields); false = the finishing's bytes untouched
     RcamJpegExif exif_fields;

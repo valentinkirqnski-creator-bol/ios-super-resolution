@@ -1166,7 +1166,10 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("RCam 8.4 Finishing", isOn: finishing84)
                         .disabled(!cam.rcam84LibraryInstalled)
-                    Text("Off by default. Replaces the JPG Look once the 8.4 library is imported (version 8.4.167: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only). JPG export only: every JPEG (normal photos, Night mode, Astrophotography, imported DNGs, the reference frame) is finished from the merged DNG by our reproduction of the 8.4 finishing, including its own luminance and colour noise reduction. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
+                    if cam.tuningParams.rcam84_finish {
+                        Toggle("RAISR Upscale (2x)", isOn: $cam.tuningParams.rcam84_raisr)
+                    }
+                    Text("Off by default. Replaces the JPG Look once the 8.4 library is imported (version 8.4.167: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only). JPG export only: every JPEG (normal photos, Night mode, Astrophotography, imported DNGs, the reference frame) is finished from the merged DNG by our reproduction of the 8.4 finishing, including its own luminance and colour noise reduction, at any zoom. RAISR Upscale makes the finished JPEG twice as wide and high with the finishing's own upscaler (at most 48 MP; skipped for larger pictures or when memory is short). DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 .onAppear { cam.refreshRcam84LibraryStatus() }

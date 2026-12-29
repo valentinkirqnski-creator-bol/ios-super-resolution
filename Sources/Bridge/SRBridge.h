@@ -77,7 +77,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (void)setRcam84JPEGRequested:(BOOL)requested;
 // The JPEG of the merged DNG (or its <stem>_reference.dng) through the 8.4 finishing. NO = not written:
 // rcam84LastJPEGNote says why (the caller then uses its own JPG render and shows the reason). On success the note
-// describes what ran.
+// describes what ran, or says "RAISR skipped: ...".
 + (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath
                                toPath:(NSString *)jpgPath;
 + (NSString *)rcam84LastJPEGNote;
