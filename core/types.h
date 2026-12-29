@@ -70,8 +70,8 @@ struct Config {
     // "RCam 6.1 Merge" (tuning "rcam61", default on): off = the output is the base frame alone through the same engine
     // (no other frame merged).
     bool  rcam61_enabled             = true;
-    // "Exact" (tuning "rcam61_exact", default off): the bit-exact CPU path (needs rcam61_alu_path); off = the fast GPU
-    // kernels.
+    // Not a setting (PC tests; the app always leaves it off): the bit-exact CPU path (needs rcam61_alu_path); off = the GPU: the
+    // robustness mask by the same exact rules (rcam61_mask_path), the merges fast.
     bool  rcam61_exact               = false;
     // "Save Reference Frame" (tuning "rcam61_save_reference", default off): also <stem>_reference.dng, the base frame
     // alone through the same engine and settings.
@@ -131,7 +131,10 @@ struct Config {
     // default 1.0): the Wronski merge's kernel size, k = k_detail * ((1 - D) * k_edge + D * k_denoise). Wronski Merge only.
     float rcam61_wr_k_detail         = 0.17f;
     float rcam61_wr_k_denoise        = 1.0f;
-    // Resources/rcam61/mfm61_alu.bin (the exact path's GPU-model tables; set by the bridge, not a setting)
+    // Resources/rcam61/mfm61_mask.bin (the rounding tables of the GPU's exact robustness mask; set by the bridge, not a
+    // setting; without it the mask is the fast kernels')
+    std::string rcam61_mask_path;
+    // Resources/rcam61/mfm61_alu.bin (the CPU path's GPU-model tables; PC tests, not in the app)
     std::string rcam61_alu_path;
     // "Save Robustness Mask" (tuning "robustness_save_mask", default off): the engine also writes its robustness PNGs
     // beside the DNG (<stem>_robustness_*.png).

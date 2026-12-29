@@ -39,6 +39,10 @@ class MfmDevice61 {
 public:
     virtual ~MfmDevice61() {}
     virtual const char *name() const = 0;
+    // the fast device's mask passes (guide, reject, dilate, accum) follow the reference's exact rules: they read the ALU
+    // tables, which the engine loads. drop_exact_masks(): no tables, use the fast kernels for them too
+    virtual bool exact_masks() const { return false; }
+    virtual void drop_exact_masks(const std::string & /*why*/) {}
     // host-visible buffer (zero-filled); an empty SbBuf61 when out of memory
     virtual SbBuf61 alloc(size_t bytes) = 0;             // zero-filled
     virtual SbBuf61 alloc_uncleared(size_t bytes) = 0;   // any contents: for buffers written completely before they are read

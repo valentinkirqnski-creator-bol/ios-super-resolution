@@ -98,10 +98,10 @@ static std::string g_capture_meta_path;
 
 // The tuning dictionary (CameraModel.makeTuningDict) -> Config. Every burst entry point calls this.
 static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Config& cfg) {
-    // RCam 6.1 MFM's exact-path tables (Resources/rcam61/mfm61_alu.bin, copied to the bundle root)
+    // RCam 6.1 MFM's mask tables (Resources/rcam61/mfm61_mask.bin, copied to the bundle root)
     {
-        NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm61_alu" ofType:@"bin"];
-        if (alu) cfg.rcam61_alu_path = alu.UTF8String;
+        NSString *mask = [[NSBundle mainBundle] pathForResource:@"mfm61_mask" ofType:@"bin"];
+        if (mask) cfg.rcam61_mask_path = mask.UTF8String;
         NSString *few = [[NSBundle mainBundle] pathForResource:@"few_frame_clean" ofType:@"bin"];   // Few-Frame Clean-Up's network
         if (few) cfg.rcam61_few_frame_path = few.UTF8String;
         NSString *lrn = [[NSBundle mainBundle] pathForResource:@"learned_rob_fast" ofType:@"bin"];   // Learned Robustness' network
@@ -112,7 +112,6 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"night_ev"]) cfg.night_ev = g_look_night_ev = std::min(5.f, std::max(0.f, tuning[@"night_ev"].floatValue));
     // RCam 6.1 MFM (Settings > RCam 6.1 MFM)
     if (tuning[@"rcam61"]) cfg.rcam61_enabled = tuning[@"rcam61"].boolValue;
-    if (tuning[@"rcam61_exact"]) cfg.rcam61_exact = tuning[@"rcam61_exact"].boolValue;
     if (tuning[@"rcam61_save_reference"]) cfg.rcam61_save_reference = tuning[@"rcam61_save_reference"].boolValue;
     if (tuning[@"rcam61_grid_offset"]) cfg.rcam61_grid_offset = tuning[@"rcam61_grid_offset"].boolValue;
     if (tuning[@"rcam61_grid_offset_fix3"]) cfg.rcam61_grid_offset_fix3 = tuning[@"rcam61_grid_offset_fix3"].boolValue;

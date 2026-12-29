@@ -19,7 +19,7 @@
 //                                 settings (no other frame merged). A stale file from an earlier run is removed first.
 // Config::rcam61_enabled off: the output itself is the base frame alone through the engine (as the reference DNG).
 // Device: Metal on Apple, the CPU elsewhere. Config::rcam61_exact: the exact path (the CPU, bit-identical to the
-// reference implementation; needs Resources/rcam61/mfm61_alu.bin = Config::rcam61_alu_path); off = the fast GPU kernels.
+// reference implementation; needs Resources/rcam61/mfm61_alu.bin = Config::rcam61_alu_path); off = the GPU, mask exact, merges fast.
 // Config::rcam61_grid_offset: per-frame tile-grid offset of the aligner (off = the reference behaviour).
 // Config::rcam61_sharp_base: the sharpest of the burst's first 4 frames is the base frame (it is also the one
 // <stem>_reference.dng, the output's metadata and tags come from); off = frame 0.

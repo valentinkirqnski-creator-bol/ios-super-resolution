@@ -3,7 +3,10 @@
 //
 // This file is NOT compiled by Xcode into the default library: mfm61_metal.mm compiles mfm61_metal_src.h (this file with
 // its headers inlined, core/rcam61 generator) at run time with "#define SB61_FAST 1" prepended (native math, float
-// filtering, hardware fp16 conversions, no ALU tables).
+// filtering, hardware fp16 conversions, no ALU tables). The four passes that make the robustness mask (guide, rejection,
+// dilate, accumulated weights) are compiled a second time with "#define SB61_MASKS_ONLY 1" instead and fast math off: the
+// reference's exact rounding rules, with the ALU tables. In them no product shares a statement with a sum it goes into,
+// so the compiler has nothing to fuse.
 //
 // Binding convention: buffer(0) = parameters (setBytes), buffer(1) = ALU blob (unused by the fast kernels: any buffer),
 // then the data buffers in argument order. Grids are 2-D (x = column, y = row), dispatched with dispatchThreads.
@@ -12,6 +15,9 @@
 using namespace metal;
 #endif
 
+#if defined(SB61_FP_CONTRACT_OFF)
+#pragma METAL fp contract(off)
+#endif
 #include "mfm61_passes.h"
 
 // guide (mode 0 / 1) and / or kernel covariance (mode 1 / 2) of one frame: GW x GH
@@ -22,7 +28,7 @@ kernel void sb61_k_guide(constant Sb61GuideP &p [[buffer(0)]], device const ucha
                          uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
     float o0[4], o1[3];
-    sb61_guide_pixel(alu, p, pk, lut, tcx[gid.x], tcy[gid.y], o0, o1);
+    sb61_guide_pixel(alu, p, pk, lut, (int)gid.x, (int)gid.y, tcx[gid.x], tcy[gid.y], o0, o1);
     const sb61_i64 i = (sb61_i64)gid.y * p.GW + gid.x;
     if (p.mode != 2)
         for (int c = 0; c < 4; ++c) guide[i * 4 + c] = (ushort)sb61_h(o0[c]);
@@ -38,7 +44,8 @@ kernel void sb61_k_reject(constant Sb61RejectP &p [[buffer(0)]], device const uc
                           device const float *tcy [[buffer(8)]], device uchar *rej [[buffer(9)]],
                           uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
-    rej[(sb61_i64)gid.y * p.GW + gid.x] = (uchar)sb61_to_unorm8(sb61_reject_pixel(alu, p, bg, ag, flow, unb, lut, tcx[gid.x], tcy[gid.y]));
+    rej[(sb61_i64)gid.y * p.GW + gid.x] = (uchar)sb61_reject_pixel(alu, p, bg, ag, flow, unb, lut, tcx[gid.x], tcy[gid.y],
+                                                                                          tcx + p.GW + 4 * (int)gid.x, tcy + p.GH + 4 * (int)gid.y);
 }
 
 // dilate: GW x GH
@@ -60,6 +67,7 @@ kernel void sb61_k_accum(constant Sb61AccumP &p [[buffer(0)]], device const ucha
     accw[i] = (uchar)sb61_accum_pixel(alu, p, dil, tcx[gid.x], tcy[gid.y], (uint)accw[i]);
 }
 
+#if !defined(SB61_MASKS_ONLY)   // the exact mask library (mfm61_metal.mm) ends here
 // one comparison frame into the six fp16 accumulators of a band: viewport columns x rows [y0, y0 + rows)
 kernel void sb61_k_merge(constant Sb61MergeP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
                          device const uchar *pk [[buffer(2)]], device const ushort *cov [[buffer(3)]],
@@ -365,3 +373,4 @@ kernel void sb61_k_lr_point(constant Sb61LrP &p [[buffer(0)]], device const usho
     if (x < q.w && y < q.h) sb61_lr_point(q, rc, work, flow, tv, tcx, tcy, x, y, out);
 }
 #endif
+#endif   // !SB61_MASKS_ONLY

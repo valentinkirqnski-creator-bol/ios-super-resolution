@@ -31,8 +31,9 @@ namespace mfm61 {
 struct EngineOptions {
     int scale = 1;                 // output grid scale S: 1 or 2
     double crop_zoom = 1.0;        // > 1: the centred crop of sensor / zoom (digital zoom); 1 = the full frame
-    bool fast = false;             // the device runs the fast kernels (no ALU tables); false = exact (needs alu_path)
+    bool fast = false;             // the device runs the fast kernels, its mask passes exact if it can; false = all exact
     std::string alu_path;          // mfm61_alu.bin (exact path only)
+    std::string mask_path;         // mfm61_mask.bin (fast path: the mask tables of its exact mask passes)
     bool grid_offset = false;      // per-frame tile-grid offset of the aligner (off = the reference)
     bool grid_offset_fix3 = false; // with grid_offset: frame 3's vertical offset -0.375 stride (off = the table's +0.46)
     bool centred_lookup = false;   // every flow lookup takes the tile whose centre is nearest (fso61); off = the reference

@@ -280,6 +280,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.crop_zoom = crop_zoom;
     o.fast = use_fast(cfg);
     o.alu_path = cfg.rcam61_alu_path;
+    o.mask_path = cfg.rcam61_mask_path;
     o.grid_offset = cfg.rcam61_grid_offset;
     o.grid_offset_fix3 = cfg.rcam61_grid_offset_fix3;
     o.centred_lookup = cfg.rcam61_centred_lookup;

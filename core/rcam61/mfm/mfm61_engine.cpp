@@ -322,27 +322,96 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
 
     T.step("unblocker map");
     // ------------------------------------------------------------ device buffers
-    AluBlob61 alu_blob;
-    if (!opt.fast) {
-        std::string why;
-        if (!alu_blob.open(opt.alu_path, &why)) return fail(why);
-    }
-    SbBuf61 b_alu = alloc(opt.fast ? 16 : alu_blob.raw_bytes());   // fast: bound but never read
-    if (!b_alu) return fail("out of GPU memory (ALU tables)");
-    if (!opt.fast) {
-        std::string why;
-        if (!alu_blob.inflate_into(b_alu.cpu, b_alu.bytes, &why)) return fail(why);
-    }
-    auto host_buf = [&](const void *src, size_t bytes) -> SbBuf61 {
-        SbBuf61 b = alloc(bytes);
-        if (b && src) std::memcpy(b.cpu, src, bytes);
-        return b;
-    };
     std::vector<float> tcx((size_t)GW), tcy((size_t)GH), tox((size_t)VW), toy((size_t)VH);
     for (int x = 0; x < GW; ++x) tcx[(size_t)x] = frag_tc61(x, GW);
     for (int y = 0; y < GH; ++y) tcy[(size_t)y] = frag_tc61(y, GH);
     for (int x = 0; x < VW; ++x) tox[(size_t)x] = frag_tc61(x, VW);
     for (int y = 0; y < VH; ++y) toy[(size_t)y] = frag_tc61(y, VH);
+    // the exact path's ALU tables, or the fast path's small mask tables (released after the masks)
+    SbBuf61 b_alu;
+    std::vector<uint8_t> root_tab;   // the mask tables' square roots: for the per-frame table below only
+    auto load_tables = [&](std::string *why) {
+        AluBlob61 blob;
+        if (!blob.open(opt.fast ? opt.mask_path : opt.alu_path, why)) return false;
+        if (opt.fast) {
+            if (blob.raw_bytes() != SB61_MT_FILE) { *why = "mfm61_mask.bin: wrong size"; return false; }
+            root_tab.resize(SB61_MT_FILE);
+            if (!blob.inflate_into(root_tab.data(), root_tab.size(), why)) return false;
+            b_alu = alloc(SB61_MT_TOTAL);
+            if (b_alu) std::memcpy(b_alu.cpu, root_tab.data(), SB61_MT_TOTAL);
+        } else {
+            b_alu = alloc(blob.raw_bytes());
+            if (b_alu && !blob.inflate_into(b_alu.cpu, b_alu.bytes, why)) return false;
+        }
+        if (!b_alu) *why = "out of GPU memory (rounding tables)";
+        return (bool)b_alu;
+    };
+    if (!opt.fast || dev.exact_masks()) {
+        std::string why;
+        if (!load_tables(&why)) {
+            if (!opt.fast) return fail(why);
+            free_buf(b_alu);
+            dev.drop_exact_masks(why);
+        }
+    }
+    const bool exact_masks = !opt.fast || dev.exact_masks();
+    const int mask_tables = opt.fast && exact_masks ? 1 : 0;
+    if (!b_alu) b_alu = alloc(16);   // fast kernels: bound but never read
+    if (!b_alu) return fail("out of GPU memory");
+    if (exact_masks) {               // what the mask passes would compute again and again (gpu/mfm61_passes.h)
+        const sb61_alu_t A = (sb61_alu_t)b_alu.cpu;
+        // the guide's square roots, per frame; the noise LUT's row 0 at every position
+        lut.resize((size_t)(80 + N * SB61_QT_FLOATS + SB61_LT_N * 4));
+        for (int k = 0; k < N; ++k)
+            for (int c = 0; c < 4; ++c)
+                for (int r = 0; r < 1024; ++r) {
+                    float *t = &lut[(size_t)(80 + k * SB61_QT_FLOATS + (c * 1024 + r) * 2)];
+                    if (mask_tables) {
+                        t[0] = sb61_max(0.0f, sb61_mad((float)r, s.gains[k][c], s.blt[k][c]));
+                        t[1] = sb61_mt_sqrt(root_tab.data() + SB61_MT_TOTAL, t[0]);
+                    } else {
+                        sb61_raw_sqrt(A, (float)r, s.gains[k][c], s.blt[k][c], t[0], t[1]);
+                    }
+                }
+        std::vector<uint8_t>().swap(root_tab);
+        float nsb[4];
+        nsb61(nsb);
+        for (int q = 0; q < SB61_LT_N; ++q) {
+            Sb61Fix fx;
+            fx.i0 = (q - 256) >> 8;
+            fx.k = (q - 256) & 255;
+            sb61_sample_lut_at(lut.data(), fx, sb61_mad(0.0f, nsb[1], nsb[3]), &lut[(size_t)(80 + N * SB61_QT_FLOATS + 4 * q)]);
+        }
+        // the rejection's reference sample: its weights and positions per column and row, behind the coordinates
+        const Sb61DilateP d = dilate_params61(s);
+        tcx.resize((size_t)GW * 5);
+        tcy.resize((size_t)GH * 5);
+        for (int x = 0; x < GW; ++x) sb61_bicubic_axis(A, mask_tables != 0, tcx[(size_t)x], d.ts[0], d.ts[2], &tcx[(size_t)(GW + 4 * x)]);
+        for (int y = 0; y < GH; ++y) sb61_bicubic_axis(A, mask_tables != 0, tcy[(size_t)y], d.ts[1], d.ts[3], &tcy[(size_t)(GH + 4 * y)]);
+    }
+    auto reject_params = [&](int gx, int gy) {
+        Sb61RejectP r = reject_params61(s, gx, gy, uw, uh);
+        r.ax = exact_masks ? 1 : 0;
+        r.lt = exact_masks ? 80 + N * SB61_QT_FLOATS : 0;
+        r.mt = mask_tables;
+        return r;
+    };
+    auto accum_params = [&]() {
+        Sb61AccumP a = accum_params61(s);
+        a.mt = mask_tables;
+        return a;
+    };
+    auto guide_params = [&](int k, int mode) {
+        Sb61GuideP g = guide_params61(s, k, mode);
+        g.qt = exact_masks ? 80 + k * SB61_QT_FLOATS : 0;
+        g.mt = mask_tables;
+        return g;
+    };
+    auto host_buf = [&](const void *src, size_t bytes) -> SbBuf61 {
+        SbBuf61 b = alloc(bytes);
+        if (b && src) std::memcpy(b.cpu, src, bytes);
+        return b;
+    };
     SbBuf61 b_lut = host_buf(lut.data(), lut.size() * 4), b_unb = host_buf(unb.data(), unb.size()),
             b_tcx = host_buf(tcx.data(), tcx.size() * 4), b_tcy = host_buf(tcy.data(), tcy.size() * 4),
             b_tox = host_buf(tox.data(), tox.size() * 4), b_toy = host_buf(toy.data(), toy.size() * 4);
@@ -618,8 +687,9 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     };
 
     // ------------------------------------------------------------ per-frame passes
+    std::string mask_diag;
     const double tf0 = now_s();
-    dev.guide(guide_params61(s, 0, 0), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, wr ? b_lut : b_cov[0]);
+    dev.guide(guide_params(0, 0), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, wr ? b_lut : b_cov[0]);
     dev.commit();
     for (int k = 1; k < N; ++k) {
         {
@@ -643,9 +713,9 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         }
         SbBuf61 &ga = b_ga[k & 1], &rej = b_rej[keep_rej ? (size_t)k : (size_t)(k & 1)];
         if (wr)   // the guide only (the kernel covariance is read by the 6.1 merges alone; mode 0 = the same guide)
-            dev.guide(guide_params61(s, k, 0), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_lut);
+            dev.guide(guide_params(k, 0), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_lut);
         else
-            dev.guide(guide_params61(s, k, 1), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_cov[(size_t)k]);
+            dev.guide(guide_params(k, 1), b_alu, b_pk[(size_t)k], b_lut, b_tcx, b_tcy, ga, b_cov[(size_t)k]);
         if (opt.robustness_off) {
             // Robustness off: nothing rejected. The frame weight is what the dilation writes for an all-zero rejection
             // (1 - 0 / 3 = 1, stored 255), so accumulation and both merges see every frame fully kept. Host-visible
@@ -653,11 +723,11 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             std::memset(rej.cpu, 0, gpx);
             std::memset(b_dil[(size_t)k].cpu, 255, gpx);
         } else {
-            dev.reject(reject_params61(s, gx, gy, uw, uh), b_alu, b_g0, ga, b_flow[(size_t)k], b_unb, b_lut, b_tcx, b_tcy,
+            dev.reject(reject_params(gx, gy), b_alu, b_g0, ga, b_flow[(size_t)k], b_unb, b_lut, b_tcx, b_tcy,
                        rej);
             dev.dilate(dilate_params61(s), b_alu, rej, b_tcx, b_tcy, b_dil[(size_t)k]);
         }
-        if (!learned) dev.accum(accum_params61(s), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
+        if (!learned) dev.accum(accum_params(), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
         dev.commit();
         if (learned) {
             T.step("per-frame passes: submitting");
@@ -684,12 +754,12 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         if (learned->failed()) res.learned_note = learned->why();
         learned.reset();
         learned_net.reset();
-        for (int k = 1; k < N; ++k) dev.accum(accum_params61(s), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
+        for (int k = 1; k < N; ++k) dev.accum(accum_params(), b_alu, b_dil[(size_t)k], b_tcx, b_tcy, b_accw);
         dev.commit();
         T.step("learned robustness");
     }
     res.align_cpu = align_cpu;
-    if (!wr) dev.guide(guide_params61(s, 0, 2), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, b_cov[0]);
+    if (!wr) dev.guide(guide_params(0, 2), b_alu, b_pk[0], b_lut, b_tcx, b_tcy, b_g0, b_cov[0]);
     T.step("per-frame passes: submitting");
     {
         std::string why;
@@ -701,6 +771,59 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         res.t[EngineResult::kTAlign] = N > 1 ? align_end - tf0 : 0.0;
         res.t[EngineResult::kTFrames] = t - tf0;   // wall: alignment overlapped with the passes
         tl = t;
+    }
+#ifndef SB61_FAST
+    // the GPU's mask against the same rules on the CPU, on a few rows of the last frame's passes and of the sum of all
+    // frames: each pass is checked on the GPU's own inputs, so one wrong value is counted where it arises
+    if (opt.fast && exact_masks && N > 1 && dev.gpu_seconds >= 0.0) {
+        const int k = N - 1, rows = 6;
+        const sb61_alu_t A = (sb61_alu_t)b_alu.cpu;
+        const Sb61GuideP gp = guide_params(k, 0);
+        const Sb61RejectP rp = reject_params(gox[(size_t)k], goy[(size_t)k]);
+        const Sb61DilateP dp = dilate_params61(s);
+        const Sb61AccumP ap = accum_params();
+        const uint16_t *g0 = (const uint16_t *)b_g0.cpu, *gk = (const uint16_t *)b_ga[k & 1].cpu;
+        const uint8_t *rj = (const uint8_t *)b_rej[keep_rej ? (size_t)k : (size_t)(k & 1)].cpu;
+        const uint8_t *dl = (const uint8_t *)b_dil[(size_t)k].cpu, *aw = (const uint8_t *)b_accw.cpu;
+        const float *lt = (const float *)b_lut.cpu;
+        std::atomic<int> bad[4];
+        for (auto &b : bad) b = 0;
+        const bool own = !opt.robustness_off && res.learned_tiles < 0;   // the 6.1 rejection made the weights
+        par61::rows(rows * 16, 1, [&](int a, int b) {
+            for (int j = a; j < b; ++j) {
+                const int y = (GH - 1) * (2 * (j / 16) + 1) / (2 * rows);
+                for (int x = GW * (j % 16) / 16; x < GW * (j % 16 + 1) / 16; ++x) {
+                    const size_t i = (size_t)y * GW + x;
+                    float o0[4], o1[3];
+                    sb61_guide_pixel(A, gp, (const uint8_t *)b_pk[(size_t)k].cpu, lt, x, y, tcx[(size_t)x], tcy[(size_t)y], o0, o1);
+                    for (int c = 0; c < 4; ++c)
+                        if (gk[i * 4 + c] != (uint16_t)sb61_h(o0[c])) { ++bad[0]; break; }
+                    if (own) {
+                        const sb61_u32 r = sb61_reject_pixel(A, rp, g0, gk, (const uint16_t *)b_flow[(size_t)k].cpu,
+                                                          (const uint8_t *)b_unb.cpu, lt, tcx[(size_t)x], tcy[(size_t)y],
+                                                          &tcx[(size_t)(GW + 4 * x)], &tcy[(size_t)(GH + 4 * y)]);
+                        if (rj[i] != (uint8_t)r) ++bad[1];
+                        if (dl[i] != (uint8_t)sb61_to_unorm8(sb61_dilate_pixel(A, dp, rj, tcx[(size_t)x], tcy[(size_t)y]))) ++bad[2];
+                    }
+                    sb61_u32 sum = 0;
+                    for (int f = 1; f < N; ++f)
+                        sum = sb61_accum_pixel(A, ap, (const uint8_t *)b_dil[(size_t)f].cpu, tcx[(size_t)x], tcy[(size_t)y], sum);
+                    if (aw[i] != (uint8_t)sum) ++bad[3];
+                }
+            }
+        });
+        char b[256];
+        std::snprintf(b, sizeof b,
+                      "  robustness mask, GPU against the exact rules (%d of %d rows): %d comparison image, %d rejection, %d dilated, "
+                      "%d summed values differ of %d each\n", rows, GH, bad[0].load(), bad[1].load(), bad[2].load(), bad[3].load(), rows * GW);
+        mask_diag = b;
+        T.step("robustness mask self-check");
+    }
+#endif
+    if (opt.fast) {   // the merges use the fast kernels: the tables' memory goes before theirs is needed
+        free_buf(b_alu);
+        b_alu = alloc(16);
+        if (!b_alu) return fail("out of GPU memory");
     }
     free_buf(b_g0);
     free_buf(b_ga[0]);
@@ -1210,6 +1333,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         res.diag = b;
         std::snprintf(b, sizeof b, "  fingerprint of the merged pixels: %016llx\n", (unsigned long long)out_hash);
         res.diag += b;
+        res.diag += mask_diag;
         if (sr) {
             std::snprintf(b, sizeof b, "  SR merge: 2 steps, lengths %.4f %.4f, DNG rows x (%.9g, 1, %.9g) in [0, 65535]%s\n",
                           (double)res.sr_a[0], (double)res.sr_a[1], (double)res.wr_sg[0], (double)res.wr_sg[2],

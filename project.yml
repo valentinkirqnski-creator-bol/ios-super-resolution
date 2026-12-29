@@ -36,6 +36,8 @@ targets:
       # App (Swift) + Objective-C++ bridge.
       - path: Sources
       - path: Resources
+        excludes:
+          - "rcam61/mfm61_alu.bin"   # the CPU path's tables: PC tests only
       # Portable core: the burst entry points (pipeline_paths.cpp -> RCam 6.1 MFM), raw loading (LibRaw), DNG
       # reading / writing and the JPG look (photo_look.cpp: the JPG export and the DNG's Photos preview).
       - path: core
@@ -50,7 +52,7 @@ targets:
       # RCam 6.1 MFM (core/rcam61/rcam61_pipeline.h): the app's only merge engine. Every capture (normal photos, night
       # mode, astrophotography; 12 / 48 MP; all CFAs; DNG imports) goes through it. The Metal kernels
       # (mfm/gpu/*.metal) are NOT target sources: the Metal device (mfm/*.mm) compiles them at run time from a
-      # generated header. The exact path reads Resources/rcam61/mfm61_alu.bin (bundled with Resources above). Strict
+      # generated header. The robustness mask reads Resources/rcam61/mfm61_mask.bin (bundled with Resources above). Strict
       # FP: the exact path needs IEEE float without contraction of a*b+c. The Wronski Merge option is
       # mfm/gpu/mfm61_wronski.h (in the generated header; its CPU twin runs from the same header).
       - path: core/rcam61

@@ -52,7 +52,7 @@ public:
         rows(p.GH, [&](int y) {
             for (int x = 0; x < p.GW; ++x) {
                 float o0[4], o1[3];
-                sb61_guide_pixel(A, p, (const sb61_u8 *)pk.cpu, (const float *)lut.cpu, tx[x], ty[y], o0, o1);
+                sb61_guide_pixel(A, p, (const sb61_u8 *)pk.cpu, (const float *)lut.cpu, x, y, tx[x], ty[y], o0, o1);
                 const size_t i = (size_t)y * p.GW + x;
                 if (p.mode != 2)
                     for (int c = 0; c < 4; ++c) G[i * 4 + c] = (uint16_t)sb61_h(o0[c]);
@@ -68,9 +68,10 @@ public:
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
         rows(p.GH, [&](int y) {
             for (int x = 0; x < p.GW; ++x)
-                ((uint8_t *)rej.cpu)[(size_t)y * p.GW + x] = (uint8_t)sb61_to_unorm8(
+                ((uint8_t *)rej.cpu)[(size_t)y * p.GW + x] = (uint8_t)
                     sb61_reject_pixel(A, p, (const sb61_u16 *)bg.cpu, (const sb61_u16 *)ag.cpu, (const sb61_u16 *)flow.cpu,
-                                      (const sb61_u8 *)unb.cpu, (const float *)lut.cpu, tx[x], ty[y]));
+                                      (const sb61_u8 *)unb.cpu, (const float *)lut.cpu, tx[x], ty[y],
+                                      tx + p.GW + 4 * x, ty + p.GH + 4 * y);
         });
     }
     void dilate(const Sb61DilateP &p, SbBuf61 alu, SbBuf61 rej, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 dil) override {

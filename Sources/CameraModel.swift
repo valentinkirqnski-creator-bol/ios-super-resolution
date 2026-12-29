@@ -89,8 +89,6 @@ struct TuningParams: Equatable, Codable {
     /// RCam 6.1 Merge (tuning "rcam61", Config::rcam61_enabled): off = the output is the base frame alone through the
     /// same engine, nothing merged. Default on.
     var rcam61: Bool = true
-    /// Exact (tuning "rcam61_exact"): the bit-exact CPU path, slower; off = the fast GPU kernels. Default off.
-    var rcam61_exact: Bool = false
     /// Save Robustness Mask: the engine's accumulated robustness mask (<stem>_robustness_fraction_of_frames_merged.png,
     /// whichever merge ran) is saved to Photos as a JPEG next to the photo. Default off.
     var robustness_save_mask: Bool = false
@@ -169,7 +167,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_few_frame_all, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
+        case rcam61, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_few_frame_all, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
         case rcam84_finish, rcam84_raisr, rcam71_finish
@@ -181,7 +179,6 @@ struct TuningParams: Equatable, Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         rcam61 = try c.decodeIfPresent(Bool.self, forKey: .rcam61) ?? rcam61
-        rcam61_exact = try c.decodeIfPresent(Bool.self, forKey: .rcam61_exact) ?? rcam61_exact
         rcam61_save_reference = try c.decodeIfPresent(Bool.self, forKey: .rcam61_save_reference) ?? rcam61_save_reference
         rcam61_grid_offset = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset) ?? rcam61_grid_offset
         rcam61_grid_offset_fix3 = try c.decodeIfPresent(Bool.self, forKey: .rcam61_grid_offset_fix3) ?? rcam61_grid_offset_fix3
@@ -3008,7 +3005,6 @@ final class CameraModel: NSObject, ObservableObject {
     private func makeTuningDict() -> [String: NSNumber] {
         return [
             "rcam61": NSNumber(value: tuningParams.rcam61),
-            "rcam61_exact": NSNumber(value: tuningParams.rcam61_exact),
             "rcam61_save_reference": NSNumber(value: tuningParams.rcam61_save_reference),
             "rcam61_grid_offset": NSNumber(value: tuningParams.rcam61_grid_offset),
             "rcam61_grid_offset_fix3": NSNumber(value: tuningParams.rcam61_grid_offset_fix3),

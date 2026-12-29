@@ -5,6 +5,9 @@
 // fp16 conversions, float texture filtering with the reference's 8-bit sub-texel weights) and fast math on. The Wronski
 // merge kernels (gpu/mfm61_wronski.h) are compiled only for a device made with them (wronski); otherwise
 // "#define SB61_NO_WRONSKI 1" leaves the source the 6.1 kernels alone.
+// The robustness mask's four passes (guide, rejection, dilate, accumulated weights) run from a second library, compiled
+// with SB61_MASKS_ONLY and fast math off: the reference's exact rules (ALU tables), the same bits as the CPU device.
+// Without it (compile error, no tables) the fast kernels take their place, noted in info().
 // Buffers: shared storage (unified memory: the CPU writes inputs and reads outputs in place), default hazard tracking.
 // All dispatches go to one serial compute encoder per command buffer, so each dispatch sees the previous one's writes;
 // command buffers of the one queue run in commit order. commit() ends and commits the command buffer; wait() waits for
@@ -20,6 +23,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -70,6 +74,28 @@ public:
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opt.fastMathEnabled = YES;
 #pragma clang diagnostic pop
+        // the exact mask kernels: compiled beside the main library
+        // (tried with fused arithmetic also switched off by a pragma, which not every Metal version may know; without it
+        // the code still leaves nothing to fuse)
+        NSMutableString *msrc = [NSMutableString stringWithString:@"#define SB61_MASKS_ONLY 1\n#define SB61_NO_WRONSKI 1\n"];
+        for (int i = 0; kMfm61MetalSrc[i]; ++i) [msrc appendString:[NSString stringWithUTF8String:kMfm61MetalSrc[i]]];
+        NSError *mask_ns = nil;
+        id<MTLDevice> mdev = dev_;
+        std::future<id<MTLLibrary>> masks = std::async(std::launch::async, [mdev, msrc, &mask_ns]() -> id<MTLLibrary> {
+            @autoreleasepool {
+                MTLCompileOptions *mo = [MTLCompileOptions new];
+                mo.languageVersion = MTLLanguageVersion2_4;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                mo.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+                NSError *e = nil;
+                id<MTLLibrary> l = [mdev newLibraryWithSource:[@"#define SB61_FP_CONTRACT_OFF 1\n" stringByAppendingString:msrc] options:mo error:&e];
+                if (!l) l = [mdev newLibraryWithSource:msrc options:mo error:&e];
+                if (!l) mask_ns = e;
+                return l;
+            }
+        });
         NSError *err = nil;
         id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:opt error:&err];
         if (!lib) {
@@ -77,8 +103,9 @@ public:
             return false;
         }
         std::string pso_err;
+        id<MTLLibrary> from = lib;
         auto pso = [&](NSString *name) -> id<MTLComputePipelineState> {
-            id<MTLFunction> f = [lib newFunctionWithName:name];
+            id<MTLFunction> f = [from newFunctionWithName:name];
             if (!f) {
                 if (pso_err.empty()) pso_err = "kernel function missing: " + ns_text(name);
                 return nil;
@@ -117,6 +144,19 @@ public:
                 if (why) *why = "6.1 MFM pipeline creation failed on " + gpu + ": " + pso_err;
                 return false;
             }
+        // the four mask passes again, with the reference's exact rounding: IEEE operations only, nothing fused
+        std::string mask_err;
+        if (id<MTLLibrary> ml = masks.get()) {
+            from = ml;
+            pso_err.clear();
+            NSString *const mk[4] = {@"sb61_k_guide", @"sb61_k_reject", @"sb61_k_dilate", @"sb61_k_accum"};
+            for (int i = 0; i < 4; ++i) mask_[i] = pso(mk[i]);
+            mask_err = pso_err;
+        } else {
+            mask_err = ns_error_text(mask_ns);
+        }
+        exact_masks_ = mask_[0] && mask_[1] && mask_[2] && mask_[3];
+        if (!exact_masks_) note("the exact mask kernels are not available, fast ones used: " + mask_err.substr(0, 600));
         make_samples();
         gpu_seconds = 0.0;
         return true;
@@ -125,7 +165,12 @@ public:
         std::string w;
         wait(&w);
     }
-    const char *name() const override { return "Metal (fast)"; }
+    const char *name() const override { return exact_masks_ ? "Metal (fast, exact robustness mask)" : "Metal (fast)"; }
+    bool exact_masks() const override { return exact_masks_; }
+    void drop_exact_masks(const std::string &why) override {
+        exact_masks_ = false;
+        note("fast robustness mask: " + why);
+    }
 
     // the engine relies on zero-filled buffers (accumulated weights)
     SbBuf61 alloc(size_t bytes) override {
@@ -166,23 +211,23 @@ public:
     void guide(const Sb61GuideP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 lut, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 g, SbBuf61 cov) override {
         id<MTLComputeCommandEncoder> e = enc(0, &p, sizeof p);
         bind(e, {alu, pk, lut, tcx, tcy, g, cov});
-        dispatch(e, k_[0], p.GW, p.GH);
+        dispatch(e, pipe(0), p.GW, p.GH);
     }
     void reject(const Sb61RejectP &p, SbBuf61 alu, SbBuf61 bg, SbBuf61 ag, SbBuf61 flow, SbBuf61 unb, SbBuf61 lut, SbBuf61 tcx,
                 SbBuf61 tcy, SbBuf61 rej) override {
         id<MTLComputeCommandEncoder> e = enc(1, &p, sizeof p);
         bind(e, {alu, bg, ag, flow, unb, lut, tcx, tcy, rej});
-        dispatch(e, k_[1], p.GW, p.GH);
+        dispatch(e, pipe(1), p.GW, p.GH);
     }
     void dilate(const Sb61DilateP &p, SbBuf61 alu, SbBuf61 rej, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 dil) override {
         id<MTLComputeCommandEncoder> e = enc(2, &p, sizeof p);
         bind(e, {alu, rej, tcx, tcy, dil});
-        dispatch(e, k_[2], p.GW, p.GH);
+        dispatch(e, pipe(2), p.GW, p.GH);
     }
     void accum(const Sb61AccumP &p, SbBuf61 alu, SbBuf61 dil, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 accw) override {
         id<MTLComputeCommandEncoder> e = enc(3, &p, sizeof p);
         bind(e, {alu, dil, tcx, tcy, accw});
-        dispatch(e, k_[3], p.GW, p.GH);
+        dispatch(e, pipe(3), p.GW, p.GH);
     }
     void merge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov, SbBuf61 dil, SbBuf61 flow, SbBuf61 tox, SbBuf61 toy,
                SbBuf61 acc) override {
@@ -449,7 +494,7 @@ private:
             ce_kernel_ = ki;
         }
         if (!segs_.empty()) ++segs_.back().n;
-        [ce_ setComputePipelineState:k_[ki]];
+        [ce_ setComputePipelineState:pipe(ki)];
         [ce_ setBytes:params length:(NSUInteger)n atIndex:0];
         return ce_;
     }
@@ -490,6 +535,9 @@ private:
     size_t cur_ = 0, peak_ = 0;
     static constexpr int kFirstLearned = 18, kLearned = 13, kKernels = kFirstLearned + kLearned;
     id<MTLComputePipelineState> k_[kKernels] = {};   // nil
+    id<MTLComputePipelineState> mask_[4] = {};       // guide, reject, dilate, accum with the exact rules
+    bool exact_masks_ = false;
+    id<MTLComputePipelineState> pipe(int ki) const { return ki < 4 && exact_masks_ ? mask_[ki] : k_[ki]; }
     std::string wr_err_;
 };
 
