@@ -131,8 +131,11 @@ struct TuningParams: Equatable, Codable {
     /// 6.1 or the Wronski merge. 2x output only. Default off.
     var rcam61_sr_merge: Bool = false
     /// RCam 7.1 Merge (tuning "rcam71_merge"): the whole 7.1 merge (alignment, robustness, merge, resolve) instead of RCam
-    /// 6.1's; needs the imported 7.1 library. Default off.
+    /// 6.1's, for normal photos and imports; needs the imported 7.1 library. Default off.
     var rcam71_merge: Bool = false
+    /// The same for Night mode and Astrophotography, independent of rcam71_merge (nightTuningDict). Default on; without the
+    /// 7.1 library RCam 6.1 merges them.
+    var rcam71_merge_night: Bool = true
     /// RCam 9.8 Resolve (tuning "rcam61_resolve"): 9.8's resolve after the merge (RCam 6.1 or Wronski), only where 3 frames
     /// or fewer were merged, blended out up to 4. Default off.
     var rcam61_resolve: Bool = false
@@ -173,7 +176,7 @@ struct TuningParams: Equatable, Codable {
         case rcam61, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_few_frame_all, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
-        case rcam84_finish, rcam84_raisr, rcam71_finish, rcam71_merge
+        case rcam84_finish, rcam84_raisr, rcam71_finish, rcam71_merge, rcam71_merge_night
         case night71_vibrance, night71_contrast, night71_nr
     }
 
@@ -206,6 +209,7 @@ struct TuningParams: Equatable, Codable {
         rcam84_raisr = try c.decodeIfPresent(Bool.self, forKey: .rcam84_raisr) ?? rcam84_raisr
         rcam71_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam71_finish) ?? rcam71_finish
         rcam71_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam71_merge) ?? rcam71_merge
+        rcam71_merge_night = try c.decodeIfPresent(Bool.self, forKey: .rcam71_merge_night) ?? rcam71_merge_night
         night71_vibrance = try c.decodeIfPresent(Float.self, forKey: .night71_vibrance) ?? night71_vibrance
         night71_contrast = try c.decodeIfPresent(Float.self, forKey: .night71_contrast) ?? night71_contrast
         night71_nr = try c.decodeIfPresent(Float.self, forKey: .night71_nr) ?? night71_nr
@@ -2000,7 +2004,7 @@ final class CameraModel: NSObject, ObservableObject {
         // A manual shutter / ISO is the user's own per-frame exposure; on auto the frames are planned from metering.
         let manualShutter: Double? = shutterIsAuto ? nil : durationFromSlider(shutterSlider)
         let manualISO: Float? = isoIsAuto ? nil : isoValue
-        let tuning = makeTuningDict()
+        let tuning = nightTuningDict()
         let saveMask = tuningParams.robustness_save_mask
         let ois = astroOIS
         let maxAll = astroMaxAll
@@ -2169,7 +2173,7 @@ final class CameraModel: NSObject, ObservableObject {
         statusText = ""
         UIApplication.shared.isIdleTimerDisabled = true
         // Night mode: the sharpest frame of the whole burst is the reference, whatever the Sharpest Reference Frame switch.
-        let tuning = makeTuningDict().merging([
+        let tuning = nightTuningDict().merging([
             "rcam61_sharp_base": NSNumber(value: true),
             "rcam61_sharp_base_frames": NSNumber(value: Self.streamMaxFrames),
         ]) { $1 }
@@ -3005,6 +3009,13 @@ final class CameraModel: NSObject, ObservableObject {
             self?.processBurst()
         }
         return true
+    }
+
+    /// makeTuningDict for Night mode and Astrophotography, which have their own RCam 7.1 Merge switch.
+    private func nightTuningDict() -> [String: NSNumber] {
+        var d = makeTuningDict()
+        d["rcam71_merge"] = NSNumber(value: tuningParams.rcam71_merge_night && rcam71LibraryInstalled)
+        return d
     }
 
     /// The tuning dictionary every merge sends to the bridge (bursts, Night mode, astrophotography and imports).

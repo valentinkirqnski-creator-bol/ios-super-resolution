@@ -1164,9 +1164,11 @@ struct CameraView: View {
                 Section(header: Text("RCam 7.1 MFM")) {
                     Toggle("RCam 7.1 Merge", isOn: $cam.tuningParams.rcam71_merge)
                         .disabled(!cam.rcam71LibraryInstalled)
+                    Toggle("Night Mode and Astro", isOn: $cam.tuningParams.rcam71_merge_night)
+                        .disabled(!cam.rcam71LibraryInstalled)
                     Text(cam.rcam71LibraryInstalled
-                         ? "Off by default. Replaces the whole RCam 6.1 merge with our reproduction of the 7.1 one: its alignment, robustness, merge and resolve, for every photo, Night mode and Astrophotography. 12MP merges on the 1x grid like the original; 48MP uses exactly the same merge on the 2x grid, where edges can show small steps. Save Robustness Mask, Save Reference Frame and Sharpest Reference Frame work with it; every other RCam 6.1 option is ignored. If it cannot run on a shot, RCam 6.1 merges it and the status line says why."
-                         : "Needs the 7.1 library: import it under RCam 7.1 Night Finishing below.")
+                         ? "Replaces the whole RCam 6.1 merge with our reproduction of the 7.1 one: its alignment, robustness, merge and resolve. RCam 7.1 Merge is for normal photos and imported DNGs, off by default. Night Mode and Astro is for those two modes only, on by default. 12MP merges on the 1x grid like the original; 48MP uses exactly the same merge on the 2x grid, where edges can show small steps. Save Robustness Mask, Save Reference Frame and Sharpest Reference Frame work with it; every other RCam 6.1 option is ignored. If it cannot run on a shot, RCam 6.1 merges it and the status line says why."
+                         : "Needs the 7.1 library: import it under RCam 7.1 Night Finishing below. Until then RCam 6.1 merges every photo.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
