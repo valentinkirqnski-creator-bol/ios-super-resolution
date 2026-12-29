@@ -496,4 +496,23 @@ bool resample_raisr2020(const Lib& lib, const uint8_t* rgb, int w, int h, int& o
     return resample_raisr2020(k, rgb, w, h, out_w, out_h, out, err);
 }
 
+bool enlarge_rgb8(const Lib* lib, bool raisr, const uint8_t* rgb, int w, int h, int out_w, int out_h,
+                  std::vector<uint8_t>& out, std::string& err, bool* raisr_used) {
+    if (raisr_used) *raisr_used = false;
+    if (!rgb || w <= 0 || h <= 0 || out_w < w || out_h < h) { err = "enlarge: bad sizes"; return false; }
+    std::vector<uint8_t> twice;
+    if (raisr && lib && out_w >= 2 * w && out_h >= 2 * h) {
+        int tw = 2 * w, th = 2 * h;
+        if (!resample_raisr2020(*lib, rgb, w, h, tw, th, twice, err)) return false;
+        if (raisr_used) *raisr_used = true;
+        if (tw == out_w && th == out_h) { out.swap(twice); return true; }
+        rgb = twice.data();
+        w = tw;
+        h = th;
+    }
+    out.assign((size_t)out_w * out_h * 3, 0);
+    raisr_lanczos3(rgb, w, h, 3, out.data(), out_w, out_h);
+    return true;
+}
+
 }  // namespace f84

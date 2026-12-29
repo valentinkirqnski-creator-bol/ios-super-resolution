@@ -53,6 +53,12 @@ bool resample_raisr2020(const Lib& lib, const uint8_t* rgb, int w, int h, int& o
 bool resample_raisr2020(const RaisrConsts& k, const uint8_t* rgb, int w, int h, int& out_w, int& out_h,
                         std::vector<uint8_t>& out, std::string& err);
 
+// Our own driver for any enlargement of a finished picture (w x h -> out_w x out_h, neither side smaller): the exact
+// 2x case is resample_raisr2020 itself; above it, that 2x picture is enlarged to the rest with the Lanczos-3
+// resampler; below 2x, or with raisr = false or no library (lib = nullptr), Lanczos-3 alone.
+bool enlarge_rgb8(const Lib* lib, bool raisr, const uint8_t* rgb, int w, int h, int out_w, int out_h,
+                  std::vector<uint8_t>& out, std::string& err, bool* raisr_used = nullptr);
+
 // ---- individual stages (exported for the tests) ----
 void raisr_luma(const RaisrConsts& k, const uint8_t* rgb, int w, int h, uint8_t* y);
 // rcam Resample with LanczosKernel<3> (resample.cc generic path), nc interleaved channels.

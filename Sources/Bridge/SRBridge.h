@@ -60,8 +60,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// JPG look (core/photo_look): decode the LinearRaw DNG in its own camera space and write a tone-mapped sRGB JPEG
 /// -- shadows lifted, highlights compressed, sensor-clipped highlights rendered neutral rather than pink, and no
 /// sharpening of any kind. The JPEG is tagged with the DNG's own orientation.
+/// fullWidth x fullHeight (all three JPEG exports; 0 = off): a smaller picture (a zoomed 12 MP photo) is enlarged to
+/// this size after the finishing: with RAISR from 2x on (the 8.4 finishing, and the 7.1 one when the 8.4 library is
+/// imported), else with Lanczos-3.
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
-                            toPath:(NSString *)jpgPath;
+                            toPath:(NSString *)jpgPath
+                         fullWidth:(NSInteger)fullWidth
+                        fullHeight:(NSInteger)fullHeight;
 
 // ---- RCam 8.4 Finishing (core/rcam84_jpeg.h): JPG export through our reproduction of the 8.4 finishing, with
 // its own noise reduction, reading its tables from the user-imported 8.4 library (never bundled).
@@ -79,7 +84,9 @@ NS_ASSUME_NONNULL_BEGIN
 // rcam84LastJPEGNote says why (the caller then uses its own JPG render and shows the reason). On success the note
 // describes what ran, or says "RAISR skipped: ...".
 + (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath
-                               toPath:(NSString *)jpgPath;
+                               toPath:(NSString *)jpgPath
+                            fullWidth:(NSInteger)fullWidth
+                           fullHeight:(NSInteger)fullHeight;
 + (NSString *)rcam84LastJPEGNote;
 
 // ---- RCam 7.1 Night Finishing (core/rcam71_jpeg.h): JPG export through our reproduction of the 7.1.015 night
@@ -89,7 +96,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)rcam71LibraryStatus;
 + (BOOL)rcam71LibraryInstalled;
 + (BOOL)exportRcam71JPEGFromLinearDNG:(NSString *)dngPath
-                               toPath:(NSString *)jpgPath;
+                               toPath:(NSString *)jpgPath
+                            fullWidth:(NSInteger)fullWidth
+                           fullHeight:(NSInteger)fullHeight;
 // Frees the kept base frame (once the shot's JPEGs are written).
 + (void)releaseRcam84BaseFrame;
 

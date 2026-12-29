@@ -31,7 +31,8 @@ struct ShotMeta {
     int merge_w = 0, merge_h = 0;
     int merge_black = 2112, merge_white = 16380;   // MFM output levels for 12-bit input (g = 4: black*g, white*g)
     // ---- output
-    int final_w = 0, final_h = 0;               // 0 = no upscale (finish at merge size); else ResampleRAISR2020
+    int final_w = 0, final_h = 0;               // 0 = no upscale (finish at merge size); else enlarged to this (enlarge_rgb8)
+    bool final_raisr = true;                    // false: Lanczos-3 only
     int jpeg_quality = 95;
     // ---- FuzeFrame JPEG look (NOT RCam; every value 1 = RCam's finishing byte for byte)
     float look_saturation = 1.0f;   // U / V of the 3D colour LUT scaled about neutral (0 = grey, 2 = double)

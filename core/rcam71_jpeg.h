@@ -16,6 +16,8 @@
 
 namespace hhsr {
 
+// size (optional): full_w / full_h / raisr_max_pixels as in RcamJpegOptions; RAISR needs lib84 (the 8.4 library's
+// path; empty or unreadable = Lanczos-3).
 struct Rcam71Stats {
     int out_w = 0, out_h = 0;
     double ms_total = 0;
@@ -27,10 +29,10 @@ struct Rcam71Stats {
 bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta, const uint16_t* rgb,
                          std::vector<uint8_t>& jpeg, Rcam71Stats* stats, std::string* why,
                          std::vector<uint16_t>* merge_free = nullptr, float look_vibrance = 1.f,
-                         float look_contrast = 1.f);
+                         float look_contrast = 1.f, const RcamJpegOptions* size = nullptr);
 
 // Reads the merged LinearRaw DNG, converts it and runs the finishing. opt: nr_luma / nr_chroma (1 = its own strength),
-// Exif fields (the quality is the finishing's own 95).
+// full_w / full_h, Exif fields (the quality is the finishing's own 95).
 bool rcam71_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& base, const std::string& dng_path,
                               const RcamJpegOptions& opt, std::vector<uint8_t>& jpeg, Rcam71Stats* stats,
                               std::string* why);

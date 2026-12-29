@@ -27,6 +27,7 @@ enum class MergeMode { kZoom2x, kZoom2x2xGrid, k1x, kFull2x };
 struct FinishStats {
     double ms_ae = 0, ms_params = 0, ms_processraw = 0, ms_raisr = 0, ms_jpeg = 0, ms_total = 0;
     int out_w = 0, out_h = 0;          // JPEG size
+    bool raisr = false;                // enlarged with RAISR
     std::string note;                  // provenance / key per-shot values
 };
 
@@ -41,7 +42,7 @@ bool shot_meta_from_dng(const std::string& base_dng, MergeMode mode, int merge_w
                         std::vector<uint16_t>& raw_storage, std::string& err);
 
 // The whole finishing. merge_rgb: interleaved RGB u16 (merge_w x merge_h, stride 3*merge_w), MFM levels
-// (black meta.merge_black, white meta.merge_white). meta.final_w/h = 0: no upscale; else RAISR 2x to that size.
+// (black meta.merge_black, white meta.merge_white). meta.final_w/h = 0: no upscale; else enlarged to that size.
 bool finish84_to_jpeg(const std::string& lib_path, const ShotMeta& meta, const uint16_t* merge_rgb,
                       std::vector<uint8_t>& jpeg, std::string& err, FinishStats* stats = nullptr,
                       std::vector<uint8_t>* rgb8_out = nullptr /* optional: final RGB before JPEG */,

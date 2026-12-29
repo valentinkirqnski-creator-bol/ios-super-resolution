@@ -88,6 +88,11 @@ targets:
       - path: core/rcam71
         includes:
           - "finish/*.cpp"
+          # RCam 7.1 Merge (mfm/mfm71.h, Settings > RCam 7.1 MFM). Its kernels (mfm/gpu) are compiled at run time by
+          # mfm71_metal.mm from a generated header.
+          - "mfm/*.cpp"
+          - "mfm/*.mm"
+          - "mfm/cpu/*.cpp"
         compilerFlags: ["-O2", "-ffp-contract=off", "-fno-fast-math"]
       # LibRaw (fetched by scripts/fetch_libraw.sh before generating).
       # Exclude the *_ph.cpp aggregator units — they re-include the split

@@ -18,6 +18,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 #include "f71_lib.h"
@@ -64,6 +65,8 @@ struct NightShot71 {
     // to this factor, fully for pale colours and less the stronger a colour already is. Contrast: an S-curve on Y with
     // this slope at mid-grey (0.46) and fixed ends.
     float look_vibrance = 1.0f, look_contrast = 1.0f;
+    // Called with the finished RGB just before the JPEG is written; may enlarge it and change w, h. Empty: nothing.
+    std::function<void(std::vector<uint8_t>& rgb, int& w, int& h)> resize;
     // Colours of the camera that took the frames (NOT RCam's): its white balance gains and the matrix balanced camera
     // RGB -> linear sRGB (row-major) instead of the own AWB's, whose calibration and matrix belong to the reference
     // phone's sensor. The AWB still measures the scene brightness. false = the reference's (byte-identical).
@@ -78,6 +81,7 @@ struct NightInfo71 {
     float awb_lsb = 0;
     float short_tet = 0, long_tet = 0, net_gain = 0, hdr_ratio = 0;
     int n_exp = 0;
+    int out_w = 0, out_h = 0;   // the JPEG's size
     bool sky_ok = false;
     float sky_ratio = 0;
     double ms_params = 0, ms_stages = 0, ms_jpeg = 0;

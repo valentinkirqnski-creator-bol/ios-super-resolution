@@ -67,5 +67,7 @@ void dng_render_preview(const std::vector<DngTag> &tags, const float neutral[3],
 void dng_preview_size(int W, int H, int max_side, int &PW, int &PH);
 
 bool write_png_gray8(const std::string &path, const uint8_t *px, int w, int h);
+// a GW x GH mask, turned by the photo's TIFF orientation
+bool write_mask_png(const std::string &path, const std::vector<uint8_t> &m, int GW, int GH, int orientation);
 
 }  // namespace mfm61

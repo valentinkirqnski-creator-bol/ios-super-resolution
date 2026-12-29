@@ -82,7 +82,7 @@ bool finish84_to_jpeg(const std::string& lib_path, const ShotMeta& meta, const u
         std::vector<uint8_t> up;
         ow = meta.final_w;
         oh = meta.final_h;
-        if (!resample_raisr2020(*lib, rgb8.data(), W, H, ow, oh, up, err)) { err = "RAISR2020: " + err; return false; }
+        if (!enlarge_rgb8(lib, meta.final_raisr, rgb8.data(), W, H, ow, oh, up, err, &st.raisr)) { err = "enlarging: " + err; return false; }
         rgb8.swap(up);
         st.ms_raisr = ms_since(t);
     }

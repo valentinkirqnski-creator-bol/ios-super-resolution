@@ -129,6 +129,11 @@ struct RcamJpegOptions {
     // the stats' note, when the result would have more than raisr_max_pixels (48 MP: the largest checked).
     bool raisr = false;
     size_t raisr_max_pixels = (size_t)8064 * 6048;
+    // Both > 0: the JPEG gets exactly this size when the merge is smaller (a zoomed 12 MP photo), whatever `raisr`
+    // says. From 2x on with RAISR (and Lanczos-3 for what is left), otherwise, or beyond raisr_max_pixels, Lanczos-3.
+    int full_w = 0, full_h = 0;
+    bool enlarges(int w, int h) const { return full_w >= w && full_h >= h && (full_w > w || full_h > h) && w > 0 && h > 0; }
+    std::string lib84;       // for the 7.1 finishing: the 8.4 library whose RAISR enlarges to full_w x full_h (empty: Lanczos-3)
     int quality = 95;        // the finishing's
     bool exif = true;        // add an Exif APP1 (exif_fields); false = the finishing's bytes untouched
     RcamJpegExif exif_fields;

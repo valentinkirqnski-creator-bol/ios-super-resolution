@@ -17,6 +17,7 @@
 #include "core/types.h"
 #include "core/pipeline.h"
 #include "core/photo_look.h"
+#include "core/rcam84/finish/f84_raisr.h"
 #include "core/dng_writer.h"
 #include "core/parallel.h"
 #include "core/night/night_plan.h"
@@ -124,6 +125,11 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_learned_rob"]) cfg.rcam61_learned_rob = tuning[@"rcam61_learned_rob"].boolValue;
     if (tuning[@"rcam61_green_impact"]) cfg.rcam61_green_impact = tuning[@"rcam61_green_impact"].floatValue;
     if (tuning[@"rcam61_hhsr_merge"]) cfg.rcam61_hhsr_merge = tuning[@"rcam61_hhsr_merge"].boolValue;
+    if (tuning[@"rcam71_merge"].boolValue) {
+        cfg.rcam71_merge = true;
+        NSString *lib = Rcam71LibraryPath(NO);
+        if (lib && [NSFileManager.defaultManager fileExistsAtPath:lib]) cfg.rcam71_lib_path = lib.UTF8String;
+    }
     if (tuning[@"rcam61_sr_merge"]) cfg.rcam61_sr_merge = tuning[@"rcam61_sr_merge"].boolValue;
     if (tuning[@"rcam61_resolve"]) cfg.rcam61_resolve = tuning[@"rcam61_resolve"].boolValue;
     if (tuning[@"rcam61_few_frame"]) cfg.rcam61_few_frame = tuning[@"rcam61_few_frame"].boolValue;
@@ -141,6 +147,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
 }
 
 // The Config every burst starts from: the output scale, the digital-zoom crop and the tuning.
+static NSString *Rcam71LibraryPath(BOOL create_dir);
 static Config BurstConfig(float scale, float cropZoom, NSDictionary<NSString *, NSNumber *> *tuning) {
     Config cfg;
     cfg.scale = scale;
@@ -677,7 +684,8 @@ static void Rcam84KeepBaseFromFrame(NSDictionary *frame, float scale, float pre_
 }
 
 // The JPEG of one merged DNG through the 8.4 finishing, or (night71) the 7.1 night finishing. NO: g_rcam84_note says why.
-static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night71) {
+// full_w x full_h (0 = off): the size a smaller, zoomed picture is enlarged to.
+static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night71, int full_w, int full_h) {
     std::lock_guard<std::mutex> lk(g_rcam84_mu);
     g_rcam84_note.clear();
     if (dngPath.length == 0 || jpgPath.length == 0) { g_rcam84_note = "no file"; return NO; }
@@ -694,6 +702,12 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
         return NO;
     }
     hhsr::RcamJpegOptions opt;   // LumaDenoise / ChromaDenoise at the finishing's own strength (nr 1), quality 95, no RAISR
+    opt.full_w = full_w;
+    opt.full_h = full_h;
+    const bool full = opt.enlarges(g_rcam84_base.meta.merge_w, g_rcam84_base.meta.merge_h);
+    // RAISR needs about 40 bytes per output pixel (1.8 GB for 48 MP); keep 300 MB free
+    const double room = ((double)os_proc_available_memory() - 300e6) / 40.0;
+    opt.raisr_max_pixels = std::min(opt.raisr_max_pixels, (size_t)std::max(0.0, room));
     // Exif: ISO / shutter of the base frame itself; for a captured burst also the capture's camera, lens and date
     // (g_capture_meta is filled only from captured frames, so it is not used for DNG input).
     opt.exif_fields.iso = (float)g_rcam84_base.meta.iso;
@@ -720,16 +734,15 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
             opt.look_vibrance = g_night71_vibrance;
             opt.look_contrast = g_night71_contrast;
             opt.nr_luma = opt.nr_chroma = g_night71_nr;
+            NSString *lib84 = full ? Rcam84LibraryPath(NO) : nil;
+            if (lib84 && [NSFileManager.defaultManager fileExistsAtPath:lib84]) opt.lib84 = lib84.UTF8String;
             ok = hhsr::rcam71_finish_linear_dng(lib.UTF8String, g_rcam84_base, dng, opt, jpeg, &st, &why);
             out_w = st.out_w; out_h = st.out_h; seconds = st.ms_total / 1000.0;
         } else {
             f84::FinishStats st;
             opt.raisr = g_rcam84_raisr;
-            // it needs about 40 bytes per output pixel (1.8 GB for 48 MP); keep 300 MB free
-            const double room = ((double)os_proc_available_memory() - 300e6) / 40.0;
-            opt.raisr_max_pixels = std::min(opt.raisr_max_pixels, (size_t)std::max(0.0, room));
             ok = hhsr::rcam_finish_linear_dng(lib.UTF8String, g_rcam84_base, dng, opt, jpeg, &st, &why);
-            raisr_skipped = ok && opt.raisr && st.out_w == g_rcam84_base.meta.merge_w;
+            raisr_skipped = ok && !st.raisr && (full ? full_w >= 2 * g_rcam84_base.meta.merge_w : opt.raisr);
             out_w = st.out_w; out_h = st.out_h; seconds = st.ms_total / 1000.0;
         }
     } catch (const std::exception &e) {
@@ -974,7 +987,8 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
     return cg;
 }
 
-+ (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
++ (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath
+                         fullWidth:(NSInteger)fullWidth fullHeight:(NSInteger)fullHeight {
     if (dngPath.length == 0 || jpgPath.length == 0) return NO;
 
     hhsr::Pixels8 srgb;
@@ -982,6 +996,20 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
     if (!hhsr::photo_look_from_dng(std::string(dngPath.UTF8String), LookParamsFor(dngPath),
                                    srgb, W, H, orientation)) {
         return NO;
+    }
+
+    hhsr::RcamJpegOptions size;
+    size.full_w = (int)fullWidth;
+    size.full_h = (int)fullHeight;
+    if (size.enlarges(W, H)) {
+        // Lanczos-3 only: this look does no sharpening, and RAISR sharpens
+        std::vector<uint8_t> up;
+        std::string err;
+        if (f84::enlarge_rgb8(nullptr, false, srgb.data(), W, H, size.full_w, size.full_h, up, err)) {
+            srgb.assign(up.begin(), up.end());
+            W = size.full_w;
+            H = size.full_h;
+        }
     }
 
     CGImageRef cgOut = CGImageFromRGB8(std::move(srgb), W, H);
@@ -1076,12 +1104,14 @@ static CGImageRef CGImageFromRGB8(hhsr::Pixels8&& rgb, int W, int H) {
     return [NSString stringWithUTF8String:g_rcam84_note.c_str()] ?: @"";
 }
 
-+ (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
-    return ExportFinishedJPEG(dngPath, jpgPath, false);
++ (BOOL)exportRcam84JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath
+                            fullWidth:(NSInteger)fullWidth fullHeight:(NSInteger)fullHeight {
+    return ExportFinishedJPEG(dngPath, jpgPath, false, (int)fullWidth, (int)fullHeight);
 }
 
-+ (BOOL)exportRcam71JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
-    return ExportFinishedJPEG(dngPath, jpgPath, true);
++ (BOOL)exportRcam71JPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath
+                            fullWidth:(NSInteger)fullWidth fullHeight:(NSInteger)fullHeight {
+    return ExportFinishedJPEG(dngPath, jpgPath, true, (int)fullWidth, (int)fullHeight);
 }
 
 + (nullable UIImage *)embedJPEGPreviewInDNG:(NSString *)dngPath maxSide:(NSInteger)maxSide {

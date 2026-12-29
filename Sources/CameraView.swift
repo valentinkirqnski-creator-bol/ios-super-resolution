@@ -1161,6 +1161,15 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
+                Section(header: Text("RCam 7.1 MFM")) {
+                    Toggle("RCam 7.1 Merge", isOn: $cam.tuningParams.rcam71_merge)
+                        .disabled(!cam.rcam71LibraryInstalled)
+                    Text(cam.rcam71LibraryInstalled
+                         ? "Off by default. Replaces the whole RCam 6.1 merge with our reproduction of the 7.1 one: its alignment, robustness, merge and resolve, for every photo, Night mode and Astrophotography. 12MP merges on the 1x grid like the original; 48MP uses exactly the same merge on the 2x grid, where edges can show small steps. Save Robustness Mask, Save Reference Frame and Sharpest Reference Frame work with it; every other RCam 6.1 option is ignored. If it cannot run on a shot, RCam 6.1 merges it and the status line says why."
+                         : "Needs the 7.1 library: import it under RCam 7.1 Night Finishing below.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+
                 Section(header: Text("RCam 8.4 Finishing")) {
                     Button("Import 8.4 Library…") { showLibraryImporter = true }
                     Text(cam.rcam84LibraryStatus.isEmpty
@@ -1172,7 +1181,7 @@ struct CameraView: View {
                     if cam.tuningParams.rcam84_finish {
                         Toggle("RAISR Upscale (2x)", isOn: $cam.tuningParams.rcam84_raisr)
                     }
-                    Text("Off by default. Replaces the JPG Look once the 8.4 library is imported (version 8.4.167: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only). JPG export only: every JPEG (normal photos, Night mode, Astrophotography, imported DNGs, the reference frame) is finished from the merged DNG by our reproduction of the 8.4 finishing, including its own luminance and colour noise reduction, at any zoom. RAISR Upscale makes the finished JPEG twice as wide and high with the finishing's own upscaler (at most 48 MP; skipped for larger pictures or when memory is short). DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
+                    Text("Off by default. Replaces the JPG Look once the 8.4 library is imported (version 8.4.167: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only). JPG export only: every JPEG (normal photos, Night mode, Astrophotography, imported DNGs, the reference frame) is finished from the merged DNG by our reproduction of the 8.4 finishing, including its own luminance and colour noise reduction, at any zoom. With 12MP selected, a zoomed photo is always enlarged to 12 MP: from 2x zoom with the finishing's own upscaler (RAISR), below 2x with a plain one. RAISR Upscale makes all other JPEGs twice as wide and high (at most 48 MP; skipped for larger pictures or when memory is short). DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 .onAppear { cam.refreshRcam84LibraryStatus() }

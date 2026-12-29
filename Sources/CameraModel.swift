@@ -130,6 +130,9 @@ struct TuningParams: Equatable, Codable {
     /// SR Merge (tuning "rcam61_sr_merge"): the merge alone becomes a least-squares merge on the 2x grid, in place of the RCam
     /// 6.1 or the Wronski merge. 2x output only. Default off.
     var rcam61_sr_merge: Bool = false
+    /// RCam 7.1 Merge (tuning "rcam71_merge"): the whole 7.1 merge (alignment, robustness, merge, resolve) instead of RCam
+    /// 6.1's; needs the imported 7.1 library. Default off.
+    var rcam71_merge: Bool = false
     /// RCam 9.8 Resolve (tuning "rcam61_resolve"): 9.8's resolve after the merge (RCam 6.1 or Wronski), only where 3 frames
     /// or fewer were merged, blended out up to 4. Default off.
     var rcam61_resolve: Bool = false
@@ -170,7 +173,7 @@ struct TuningParams: Equatable, Codable {
         case rcam61, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_few_frame_all, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
-        case rcam84_finish, rcam84_raisr, rcam71_finish
+        case rcam84_finish, rcam84_raisr, rcam71_finish, rcam71_merge
         case night71_vibrance, night71_contrast, night71_nr
     }
 
@@ -202,6 +205,7 @@ struct TuningParams: Equatable, Codable {
         rcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam84_finish) ?? rcam84_finish
         rcam84_raisr = try c.decodeIfPresent(Bool.self, forKey: .rcam84_raisr) ?? rcam84_raisr
         rcam71_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam71_finish) ?? rcam71_finish
+        rcam71_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam71_merge) ?? rcam71_merge
         night71_vibrance = try c.decodeIfPresent(Float.self, forKey: .night71_vibrance) ?? night71_vibrance
         night71_contrast = try c.decodeIfPresent(Float.self, forKey: .night71_contrast) ?? night71_contrast
         night71_nr = try c.decodeIfPresent(Float.self, forKey: .night71_nr) ?? night71_nr
@@ -2637,6 +2641,8 @@ final class CameraModel: NSObject, ObservableObject {
         let frames: [[String: Any]] = astroFrames.keys.sorted().prefix(Self.streamMaxFrames).compactMap { astroFrames[$0] }
         astroCond.unlock()
 
+        let captured = (frames.first?["captureCrop"] as? NSNumber)?.floatValue ?? 1
+        jpegFullSize = zoomedJPEGSize(frame: frames.first, zoom: captured * cropZoom)
         var preview: UIImage?
         let stageLock = NSLock()
         var lastStage = ""
@@ -3016,6 +3022,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_learned_rob": NSNumber(value: tuningParams.rcam61_learned_rob),
             "rcam61_green_impact": NSNumber(value: tuningParams.rcam61_green_impact),
             "rcam61_sr_merge": NSNumber(value: tuningParams.rcam61_sr_merge),
+            "rcam71_merge": NSNumber(value: tuningParams.rcam71_merge),
             "rcam61_resolve": NSNumber(value: tuningParams.rcam61_resolve),
             "rcam61_few_frame": NSNumber(value: tuningParams.rcam61_few_frame),
             "rcam61_few_frame_all": NSNumber(value: tuningParams.rcam61_few_frame_all),
@@ -3098,12 +3105,13 @@ final class CameraModel: NSObject, ObservableObject {
         // Frames cropped at capture (2x mode) already carry frameCrop of the zoom; the merge crops only the rest.
         let capturedCrop: Float = (usingDocDNGs || rawFrames.count < 2) ? 1 : Float(frameCrop)
         let cropZoomForCapture: Float = max(1, viewCrop / capturedCrop)
-        // 48MP: always the 2x grid. 12MP with JPG: always the 1x grid, zoomed, imported or not (a zoomed picture then
-        // has the crop's own pixel count, 3 MP at 2x). 12MP with DNG: 1x when nothing is cropped away; a zoom or an
+        // 48MP: always the 2x grid. 12MP with JPG: always the 1x grid, zoomed, imported or not (a zoomed picture is
+        // merged at the crop's own size, 3 MP at 2x, and its JPEG enlarged to 12 MP: jpegFullSize). 12MP with DNG: 1x when nothing is cropped away; a zoom or an
         // import is merged at 2x (2x mode: the 3 MP burst becomes a 12 MP picture).
         let useSelectedOutputScale = exportFormat == .jpg
             || (!usingDocDNGs && viewCrop <= 1.0001 && capturedCrop <= 1.0001)
         let algorithmScale: Float = useSelectedOutputScale ? outputResolutionMode.algorithmScale : 2.0
+        jpegFullSize = usingDocDNGs ? (0, 0) : zoomedJPEGSize(frame: rawFrames.last, zoom: viewCrop)
         let outputName = algorithmScale <= 1.01 ? "handheld_sr_x1.dng" : "handheld_sr_x2.dng"
         let outURL = (burstDir ?? FileManager.default.temporaryDirectory)
             .appendingPathComponent(outputName)
@@ -3187,13 +3195,28 @@ final class CameraModel: NSObject, ObservableObject {
     /// compressed, sensor-clipped highlights rendered neutral instead of pink,
     /// no sharpening. Uses our own Deflate
     /// LinearRaw decoder (ImageIO cannot read these DNGs).
-    private static func renderExportJPEG(fromDNG dngURL: URL) -> URL? {
+    private static func renderExportJPEG(fromDNG dngURL: URL, fullSize: JPEGSize) -> URL? {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
-        let ok = SRBridge.exportHDRJPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
+        let ok = SRBridge.exportHDRJPEG(fromLinearDNG: dngURL.path, toPath: outURL.path,
+                                        fullWidth: fullSize.w, fullHeight: fullSize.h)
         if ok { return outURL }
         try? FileManager.default.removeItem(at: outURL)
         return nil
+    }
+
+    /// The size a shot's JPEGs are enlarged to when the merge is smaller; 0 x 0 = as merged.
+    private typealias JPEGSize = (w: Int, h: Int)
+
+    /// Set for every shot before its merge and read when it is saved: with 12MP and JPG selected, a zoomed photo
+    /// merges only the crop, on the 1x grid (3 MP at 2x), and its finished JPEG is enlarged to the sensor's size.
+    private var jpegFullSize: JPEGSize = (0, 0)
+
+    private func zoomedJPEGSize(frame: [String: Any]?, zoom: Float) -> JPEGSize {
+        guard exportFormat == .jpg, outputResolutionMode == .native12mp, zoom > 1.0001, let f = frame,
+              let w = (f["sensorWidth"] ?? f["width"]) as? NSNumber,
+              let h = (f["sensorHeight"] ?? f["height"]) as? NSNumber else { return (0, 0) }
+        return (w.intValue, h.intValue)
     }
 
     /// What makes a shot's JPEGs: the JPG Look, or one of the finishings that read an imported library.
@@ -3214,17 +3237,20 @@ final class CameraModel: NSObject, ObservableObject {
 
     /// The JPEG of one merged DNG through `finishing`; the standard JPG render when that cannot run on this shot.
     /// `note`: why the finishing was not used, or that RAISR was skipped (else empty).
-    private static func exportJPEG(fromDNG dngURL: URL, finishing: JPEGFinishing) -> (url: URL?, note: String) {
-        guard finishing != .look else { return (renderExportJPEG(fromDNG: dngURL), "") }
+    private static func exportJPEG(fromDNG dngURL: URL, finishing: JPEGFinishing,
+                                   fullSize: JPEGSize) -> (url: URL?, note: String) {
+        guard finishing != .look else { return (renderExportJPEG(fromDNG: dngURL, fullSize: fullSize), "") }
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
         let ok = finishing == .night71
-            ? SRBridge.exportRcam71JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
-            : SRBridge.exportRcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
+            ? SRBridge.exportRcam71JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path,
+                                        fullWidth: fullSize.w, fullHeight: fullSize.h)
+            : SRBridge.exportRcam84JPEG(fromLinearDNG: dngURL.path, toPath: outURL.path,
+                                        fullWidth: fullSize.w, fullHeight: fullSize.h)
         let why = SRBridge.rcam84LastJPEGNote()
         if ok { return (outURL, why.hasPrefix("RAISR skipped") ? why : "") }
         try? FileManager.default.removeItem(at: outURL)
-        return (renderExportJPEG(fromDNG: dngURL), "\(finishing.rawValue) not used (\(why)): standard JPG")
+        return (renderExportJPEG(fromDNG: dngURL, fullSize: fullSize), "\(finishing.rawValue) not used (\(why)): standard JPG")
     }
 
     /// Settings > RCam 8.4 Finishing > Import: the picked .so / APK / .apkm, md5-checked and installed.
@@ -3298,6 +3324,7 @@ final class CameraModel: NSObject, ObservableObject {
                               burstDir: URL?) {
         let format = exportFormat
         let finishing = jpegFinishing
+        let fullSize = jpegFullSize
         HHSRDebugLog.stage("waiting for Photos access")
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -3330,7 +3357,7 @@ final class CameraModel: NSObject, ObservableObject {
                 // reuse that exact render as the in-app thumbnail.
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
-                let exported = Self.exportJPEG(fromDNG: url, finishing: finishing)
+                let exported = Self.exportJPEG(fromDNG: url, finishing: finishing, fullSize: fullSize)
                 jpegNote = exported.note
                 if let jpg = exported.url {
                     saveURL = jpg
@@ -3375,7 +3402,7 @@ final class CameraModel: NSObject, ObservableObject {
                     _ = SRBridge.embedJPEGPreview(inDNG: dng.path, maxSide: 4096)
                     extraFiles.append((dng, true))
                 } else if format == .jpg {
-                    let exported = Self.exportJPEG(fromDNG: dng, finishing: finishing)
+                    let exported = Self.exportJPEG(fromDNG: dng, finishing: finishing, fullSize: fullSize)
                     if jpegNote.isEmpty { jpegNote = exported.note }
                     if let jpg = exported.url { extraFiles.append((jpg, false)) }
                 }

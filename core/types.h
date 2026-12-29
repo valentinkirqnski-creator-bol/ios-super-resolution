@@ -116,6 +116,12 @@ struct Config {
     // grid, started from the demosaiced base frame; it takes the Wronski merge's place when both are on. 2x output only (at
     // 1x the other merge switches decide).
     bool  rcam61_sr_merge            = false;
+    // "RCam 7.1 Merge" (tuning "rcam71_merge", default off): RCam 7.1.015's alignment, robustness, merge and resolve in place
+    // of everything RCam 6.1 (core/rcam71/mfm), 1x or 2x grid; the rcam61_ options of the 6.1 engine then have no effect.
+    // Its tuning is read from the 7.1.015 library the user imported (rcam71_lib_path). RGGB / BGGR sensors; when it cannot
+    // run on a burst, the 6.1 merge does and the progress line says why.
+    bool  rcam71_merge               = false;
+    std::string rcam71_lib_path;
     // "RCam 9.8 Resolve" (tuning "rcam61_resolve", default off): RCam 9.8's resolve after the merge, the RCam 6.1 or the
     // Wronski one: where 3 frames or fewer were merged the merged image is demosaiced again, blended out up to 4 frames.
     bool  rcam61_resolve             = false;

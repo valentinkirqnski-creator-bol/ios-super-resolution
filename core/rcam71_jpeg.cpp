@@ -7,6 +7,8 @@
 
 #include "rcam71/finish/f71_finish.h"
 #include "rcam71/finish/f71_lib.h"
+#include "rcam84/finish/f84_lib.h"
+#include "rcam84/finish/f84_raisr.h"
 
 namespace hhsr {
 
@@ -49,7 +51,8 @@ bool camera_colours(const f84::ShotMeta& m, float gains[3], float a[9]) {
 
 bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta, const uint16_t* rgb,
                          std::vector<uint8_t>& jpeg, Rcam71Stats* stats, std::string* why,
-                         std::vector<uint16_t>* merge_free, float look_vibrance, float look_contrast) {
+                         std::vector<uint16_t>* merge_free, float look_vibrance, float look_contrast,
+                         const RcamJpegOptions* size) {
     jpeg.clear();
     if (!rgb || meta.merge_w <= 0 || meta.merge_h <= 0) return set_why(why, "no merge");
     if (!meta.base_raw.data || meta.base_raw.w <= 0 || meta.base_raw.h <= 0) return set_why(why, "no base frame");
@@ -80,14 +83,30 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
     s.look_vibrance = look_vibrance;
     s.look_contrast = look_contrast;
     s.camera_colours = camera_colours(meta, s.camera_gains, s.camera_rgb2rgb);
+    if (size && size->enlarges(meta.merge_w, meta.merge_h)) {
+        s.resize = [size](std::vector<uint8_t>& p, int& w, int& h) {
+            std::vector<uint8_t> up;
+            std::string e;
+            const f84::Lib* l84 = nullptr;
+            const bool raisr = !size->lib84.empty() && size->full_w >= 2 * w && size->full_h >= 2 * h &&
+                               (size_t)w * 2 * (size_t)h * 2 <= size->raisr_max_pixels;
+            if (raisr) l84 = f84::lib_get(size->lib84, e);
+            if (!f84::enlarge_rgb8(l84, raisr, p.data(), w, h, size->full_w, size->full_h, up, e) &&
+                !f84::enlarge_rgb8(nullptr, false, p.data(), w, h, size->full_w, size->full_h, up, e))
+                return;
+            p.swap(up);
+            w = size->full_w;
+            h = size->full_h;
+        };
+    }
     f71::NightInfo71 info;
     if (!f71::night71_to_jpeg(lib, s, &jpeg, &err, &info)) {
         jpeg.clear();
         return set_why(why, "7.1 finishing: " + (err.empty() ? std::string("failed") : err));
     }
     if (stats) {
-        stats->out_w = meta.merge_w;
-        stats->out_h = meta.merge_h;
+        stats->out_w = info.out_w;
+        stats->out_h = info.out_h;
         stats->ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         char b[200];
         std::snprintf(b, sizeof b, "MSL %.4f, %s R %.3f B %.3f, net gain %.2f, HDR %.2f, sky %s (%.1f%%)", (double)info.msl, s.camera_colours ? "camera WB" : "AWB",
@@ -114,7 +133,7 @@ bool rcam71_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& 
     f84::ShotMeta meta = base.meta;
     meta.nr_luma = opt.nr_luma;
     meta.nr_chroma = opt.nr_chroma;
-    if (!rcam71_finish_merge(lib_path, meta, rgb.data(), jpeg, stats, why, &rgb, opt.look_vibrance, opt.look_contrast)) return false;
+    if (!rcam71_finish_merge(lib_path, meta, rgb.data(), jpeg, stats, why, &rgb, opt.look_vibrance, opt.look_contrast, &opt)) return false;
     if (opt.exif) {
         RcamJpegExif e = opt.exif_fields;
         if (e.orientation == 0) e.orientation = info.orientation;

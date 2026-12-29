@@ -450,8 +450,11 @@ bool rcam_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& ba
     // finished at the merge size; RAISR doubles it when asked for
     const size_t up = (size_t)W * 2 * (size_t)H * 2;
     const bool raisr = opt.raisr && up <= opt.raisr_max_pixels;
-    meta.final_w = raisr ? 2 * W : 0;
-    meta.final_h = raisr ? 2 * H : 0;
+    const bool full = opt.enlarges(W, H);
+    meta.final_w = full ? opt.full_w : raisr ? 2 * W : 0;
+    meta.final_h = full ? opt.full_h : raisr ? 2 * H : 0;
+    // RAISR itself makes the 2x picture, so that is the size its memory limit counts
+    meta.final_raisr = up <= opt.raisr_max_pixels;
     meta.nr_luma = opt.nr_luma;
     meta.nr_chroma = opt.nr_chroma;
     meta.jpeg_quality = opt.quality;
@@ -461,7 +464,7 @@ bool rcam_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& ba
         return set_why(why, err.empty() ? std::string("the 8.4 finishing failed") : err);
     }
     std::vector<uint16_t>().swap(rgb);
-    if (stats && opt.raisr) stats->note = (raisr ? "RAISR 2x; " : "RAISR skipped (the picture is too large for it); ") + stats->note;
+    if (stats && opt.raisr && !full) stats->note = (raisr ? "RAISR 2x; " : "RAISR skipped (the picture is too large for it); ") + stats->note;
     if (opt.exif) {
         RcamJpegExif e = opt.exif_fields;
         if (e.orientation == 0) e.orientation = info.orientation;

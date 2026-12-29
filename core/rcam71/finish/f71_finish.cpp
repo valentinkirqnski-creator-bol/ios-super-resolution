@@ -464,12 +464,15 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     GuidedConsts* gc = nullptr;
     if (!guided_consts_load(lib, gc, e)) return fail(err, "guided consts: " + e);
     std::unique_ptr<GuidedConsts, void (*)(GuidedConsts*)> gcu(gc, guided_consts_free);
-    const int OW = A.out_w, OH = A.out_h;
+    int OW = A.out_w, OH = A.out_h;
     std::vector<uint8_t> fin((size_t)OW * OH * 3);
     const int rc = guided_upsample_to_8bit(ld0.data(), LW, LH, small.data(), out2.data(), SW, SH, A.guided_factor,
                                            A.guided_curves, fin.data(), OW, OH, 3, (ptrdiff_t)3 * OW, 1, *gc);
     if (rc) return fail(err, "GuidedUpsampleTo8Bit failed");
     inf.ms_stages = ms_since(t1);
+    if (in.resize) in.resize(fin, OW, OH);
+    inf.out_w = OW;
+    inf.out_h = OH;
     const auto t2 = Clock::now();
 
     // ---------------------------------------------------------------- JPEG

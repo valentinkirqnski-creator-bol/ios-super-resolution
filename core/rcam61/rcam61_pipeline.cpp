@@ -17,6 +17,10 @@
 #include "mfm/frame_select63.h"
 #include "mfm/mfm61_cpu.h"
 #include "mfm/mfm61_engine.h"
+#include "mfm/mfm61_io.h"
+#include "../rcam71/finish/f71_lib.h"
+#include "../rcam71/mfm/mfm71.h"
+#include "../rcam71/mfm/mfm71_device.h"
 #if defined(__APPLE__)
 #include "mfm/mfm61_metal.h"
 #endif
@@ -263,6 +267,120 @@ bool wr_finish(WrDng& d, bool run_ok, std::string* why) {
 // frame 0 again with its pixels (the engine consumed them): the Save Reference Frame pass
 using ReloadFn = std::function<bool(mfm61::RawFrame&, std::string*)>;
 
+// ---- RCam 7.1 Merge (Config::rcam71_merge)
+enum class Run71 { kNotUsed, kDone, kFailed };   // kNotUsed: the frames are untouched, RCam 6.1 merges them
+
+// the frames' centred crop for an engine zoom, as the 6.1 engine takes it
+void crop_frame(mfm61::RawFrame& f, double zoom) {
+    if (!(zoom > 1.0001)) return;
+    const int w = (int)std::nearbyint(f.w / zoom / 4.0) * 4, h = (int)std::nearbyint(f.h / zoom / 4.0) * 4;
+    const int x0 = (f.w - w) / 4 * 2, y0 = (f.h - h) / 4 * 2;
+    std::vector<uint16_t> p((size_t)w * h);
+    for (int y = 0; y < h; ++y) std::copy_n(&f.px[(size_t)(y + y0) * f.w + x0], w, &p[(size_t)y * w]);
+    f.px.swap(p);
+    f.w = w;
+    f.h = h;
+}
+
+// frames in merge order -> the DNG (camera RGB, black 1024, white 16383), the mask PNG, the preview
+Run71 run71(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& files, const std::vector<mfm61::DngTag>& tags_in,
+            double crop_zoom, const Config& cfg, const std::string& dng_path, const std::string& mask_path, bool reference_alone,
+            const std::function<void(const std::string&, float)>& progress, Image* preview, std::string* why, std::string* line) {
+    const auto unused = [&](const std::string& m) { *why = m; return Run71::kNotUsed; };
+    const mfm61::RawFrame& f0 = frames[0];
+    const int a = f0.cfa[0][0], b = f0.cfa[0][1], c = f0.cfa[1][0], d = f0.cfa[1][1];
+    const int bayer = b == 1 && c == 1 && a == 0 && d == 2 ? 1 : b == 1 && c == 1 && a == 2 && d == 0 ? 2 : 0;
+    if (cfg.rcam71_lib_path.empty()) return unused("the 7.1 library is not imported");
+    if (!bayer) return unused("it does not know this camera's sensor layout");
+    if (!(crop_zoom > 1.0001) && ((f0.w & 3) || (f0.h & 3))) return unused("unsupported frame size");
+    const double t_dev = mfm61::prof_now();
+    std::string err;
+    {   // md5-checked before its tuning is read by address
+        f71::Lib check;
+        if (!check.open(cfg.rcam71_lib_path, err)) return unused(err);
+    }
+    std::unique_ptr<mfm71::MfmDevice71> dev = mfm71::make_metal_device71(&err);
+    if (!dev) return unused("Metal: " + err);
+    report_add(report_ms("RCam 7.1: library check, shader compilation", mfm61::prof_now() - t_dev));
+
+    std::vector<mfm71::Frame> in(frames.size());
+    for (size_t k = 0; k < frames.size(); ++k) {
+        mfm61::RawFrame& f = frames[k];
+        crop_frame(f, crop_zoom);
+        mfm71::Frame& o = in[k];
+        o.raw = f.px.data();
+        o.width = f.w;
+        o.height = f.h;
+        for (int i = 0; i < 4; ++i) o.black[i] = f.black[i];
+        o.white = f.white;
+        o.bayer = bayer;
+        o.exposure_s = f.exp_s;
+        o.iso = f.iso;
+        for (int i = 0; i < 3; ++i) o.as_shot_neutral[i] = f.neutral[i];
+        o.noise_s = f.noise_s;
+        o.noise_o = f.noise_o;
+    }
+    const float neutral[3] = {(float)f0.neutral[0], (float)f0.neutral[1], (float)f0.neutral[2]};
+    const int orientation = f0.orientation;
+    std::vector<mfm61::DngTag> tags = tags_in;
+    if (tags.empty() && !files.empty()) tags = mfm61::dng_tags_from_source(files[0]);
+    mfm71::Options o;
+    o.lib_path = cfg.rcam71_lib_path;
+    o.scale = out_scale(cfg);
+    o.release_input = [&](int k) { std::vector<uint16_t>().swap(frames[(size_t)k].px); };
+    o.progress = progress;
+    mfm71::Result r;
+    mfm61::DngWriter61 dng;
+    int PW = 0, PH = 0;
+    std::vector<float> plin;
+    o.on_size = [&] {
+        mfm61::dng_preview_size(r.W, r.H, mfm61::EngineOptions().preview_max_side, PW, PH);
+        plin.assign((size_t)PW * PH * 3, 0.0f);
+        return dng.open(dng_path, r.W, r.H, PW, PH, tags, r.black, r.white,
+                        std::string("RCam 7.1 MFM, ") + (o.scale == 2 ? "2x" : "1x") + (reference_alone ? ", reference frame alone" : ""));
+    };
+    o.on_rows = [&](const uint16_t* rgb, int y0, int rows) {
+        for (int py = 0; py < PH; ++py) {
+            const int y = std::min(r.H - 1, (int)(((double)py + 0.5) * r.H / PH));
+            if (y < y0 || y >= y0 + rows) continue;
+            for (int px = 0; px < PW; ++px) {
+                const uint16_t* v = &rgb[((size_t)(y - y0) * r.W + (size_t)std::min(r.W - 1, (int)(((double)px + 0.5) * r.W / PW))) * 3];
+                for (int i = 0; i < 3; ++i)
+                    plin[((size_t)py * PW + px) * 3 + i] = std::max(0.0f, ((float)v[i] - (float)r.black) / (float)(r.white - r.black));
+            }
+        }
+        return dng.write_rows(rgb, rows);
+    };
+    if (!mfm71::merge(in, o, *dev, r, err)) {
+        dng.abort();
+        *why = err.empty() ? std::string("unknown error") : err;
+        return Run71::kFailed;
+    }
+    std::vector<uint8_t> prev(plin.size());
+    mfm61::dng_render_preview(tags, neutral, plin.data(), plin.size() / 3, prev.data());
+    if (!dng.close(prev.data())) {
+        *why = "cannot finish the DNG";
+        return Run71::kFailed;
+    }
+    if (preview) {
+        *preview = Image(PH, PW, 3);
+        for (size_t i = 0; i < preview->data.size() && i < prev.size(); ++i) preview->data[i] = (f32)prev[i] / 255.0f;
+    }
+    if (!mask_path.empty() && r.frames > 1) {
+        std::vector<uint8_t> m = r.accumulated;
+        for (uint8_t& v : m)
+            v = (uint8_t)std::lround(255.0f * std::min(1.0f, (float)v / 255.0f * r.weight_scale / (float)(r.frames - 1)));
+        mfm61::write_mask_png(mask_path, m, r.GW, r.GH, orientation);
+    }
+    char s[420];
+    std::snprintf(s, sizeof s, "RCam 7.1 MFM: %d frames -> %dx%d, SNR %.2f, %.1f s (setup %.2f, robustness %.2f of which waiting for the "
+                  "alignment %.2f, merge + resolve %.2f, write %.2f)",
+                  r.frames, r.W, r.H, (double)r.snr, r.t_total, r.t_setup, r.t_passes, r.t_wait_align, r.t_merge, r.t_rows);
+    if (line) *line = s;
+    report_add(std::string(s) + "\n  alignment tile " + std::to_string(r.align_tile) + ", " + r.info + "\n");
+    return Run71::kDone;
+}
+
 // frames: decoded raw frames in capture order (frame 0 = the base frame); files: their DNGs (empty for captured frames);
 // tags: IFD0 tags of the output (empty with files: the base DNG's own); crop_zoom: the engine's digital-zoom crop
 Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& files, const std::vector<mfm61::DngTag>& tags,
@@ -275,6 +393,32 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     const std::string ref_dng = with_suffix(dng_path, "_reference.dng");
     std::remove(ref_dng.c_str());   // never a file of an earlier run beside this output
     remove_old_masks(dng_path);
+    if (cfg.rcam71_merge) {
+        std::string w, line;
+        Image preview;
+        const std::string mask = cfg.robustness_save_mask && cfg.rcam61_enabled
+                                     ? with_suffix(dng_path, "_robustness_fraction_of_frames_merged.png") : std::string();
+        const Run71 how = run71(frames, files, tags, crop_zoom, cfg, dng_path, mask, !cfg.rcam61_enabled,
+                                [&](const std::string& s, float f) { if (progress) progress("RCam 7.1 MFM: " + s, 0.05f + 0.9f * f); },
+                                &preview, &w, &line);
+        if (how == Run71::kFailed) return fail("RCam 7.1 merge: " + w);
+        if (how == Run71::kDone) {
+            if (progress) progress(line, 0.97f);
+            if (cfg.rcam61_save_reference) {
+                std::vector<mfm61::RawFrame> one(1);
+                std::string e2;
+                const std::vector<std::string> files1(files.begin(), files.begin() + (files.empty() ? 0 : 1));
+                const bool ok = reload && reload(one[0], &e2) &&
+                                run71(one, files1, tags, crop_zoom, cfg, ref_dng, std::string(), true, nullptr, nullptr, &e2, nullptr) == Run71::kDone;
+                if (!ok) std::remove(ref_dng.c_str());
+                if (progress) progress(ok ? std::string("Wrote reference frame DNG") : "Reference frame DNG failed: " + e2, 0.99f);
+            }
+            if (progress) progress("Done", 1.f);
+            return preview;
+        }
+        report_add("RCam 7.1 merge not used: " + w + "\n");
+        if (progress) progress("RCam 7.1 merge not used (" + w + "): RCam 6.1 merged this photo", 0.05f);
+    }
     mfm61::EngineOptions o;
     o.scale = out_scale(cfg);
     o.crop_zoom = crop_zoom;
