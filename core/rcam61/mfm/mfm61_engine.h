@@ -59,6 +59,7 @@ struct EngineOptions {
     // Few-Frame Clean-Up (fewframe61.h): a network over the final merged rows where few frames were merged. wronski_merge at
     // scale 2 only; ignored otherwise
     bool few_frame = false;
+    bool few_frame_all = false;    // it works on the whole image, not only where few frames were merged
     std::string few_frame_path;    // its network file
     // RCam 9.8's resolve (resolve61.h) over the merged rows, with either merge at 1x or 2x: a demosaic of the merged mosaic
     // where 3 frames or fewer were merged, blended out up to 4. Runs before the Few-Frame Clean-Up

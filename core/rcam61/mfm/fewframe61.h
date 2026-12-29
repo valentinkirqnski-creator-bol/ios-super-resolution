@@ -1,7 +1,8 @@
 // fewframe61.h - Few-Frame Clean-Up (Config::rcam61_few_frame): a small convolutional network over the FINAL merged 2x image
 // of the Wronski merge, for the areas where only the reference or few frames were merged. No raw data and no demosaic: it
 // reads the merged rows, the number of frames merged at each pixel and the noise the noise model expects there, and adds a
-// correction that is full where up to 2 other frames were merged, fades out, and is exactly nothing from 4 on.
+// correction that is full where up to 2 other frames were merged, fades out, and is exactly nothing from 4 on. With
+// Setup::everywhere it is full on the whole image, however many frames were merged.
 //
 // The image is cut into 4 x 4 cells (one Bayer quad on the 2x grid): 48 samples + frame count + 3 noise levels -> 96
 // channels -> 8 residual blocks (5x5 per channel, 1x1 to 192, GELU, 1x1 to 96) -> 48 corrections. 404,496 weights, trained
@@ -38,6 +39,7 @@ public:
         float alpha = 0, beta = 0;      // noise model of one raw sample, values in [0, 1]
         float sg[3] = {1, 1, 1};        // stored value = white-balanced value x sg
         FewFrameNet61 *net = nullptr;   // required
+        bool everywhere = false;        // full strength on every pixel, not only where few frames were merged
         int bayer = 2;                  // the view's layout: 2 BGGR (as trained), 1 RGGB (the image turned by 180 degrees)
     };
     using Sink = std::function<bool(const uint16_t *rgb, int y0, int rows)>;

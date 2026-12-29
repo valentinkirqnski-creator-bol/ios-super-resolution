@@ -1145,8 +1145,14 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Few-Frame Clean-Up", isOn: $cam.tuningParams.rcam61_few_frame)
                         .disabled(!cam.tuningParams.rcam61_hhsr_merge || cam.tuningParams.rcam61_sr_merge)
-                    Text("Experimental, off by default. A small neural network cleans the finished photo where only the reference or a few frames were merged: smoother, thinner edges and fewer colour fringes. Runs on the Neural Engine and needs iOS 16; if it cannot run, the photo is saved without it. Areas with 5 or more frames are not touched. Works with Wronski Merge at 2x output only. The saved reference frame is never cleaned.")
+                    Text("Experimental, off by default. A small neural network cleans the finished photo where only the reference or a few frames were merged: smoother, thinner edges and fewer colour fringes. Runs on the Neural Engine and needs iOS 16; if it cannot run, the photo is saved without it. Areas with 5 or more frames are not touched, unless Clean Up Whole Photo is on. Works with Wronski Merge at 2x output only. The saved reference frame is never cleaned.")
                         .font(.footnote).foregroundColor(.secondary)
+                    if cam.tuningParams.rcam61_few_frame {
+                        Toggle("Clean Up Whole Photo", isOn: $cam.tuningParams.rcam61_few_frame_all)
+                            .disabled(!cam.tuningParams.rcam61_hhsr_merge || cam.tuningParams.rcam61_sr_merge)
+                        Text("Off by default. The clean-up works on every pixel, however many frames were merged. Less noise and fewer colour fringes everywhere, but fine, faint detail can get softer. Takes longer.")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                     lookSliderRow("k_detail", $cam.tuningParams.rcam61_wr_k_detail, 0.05...0.40, "%.2f")
                     lookSliderRow("k_denoise", $cam.tuningParams.rcam61_wr_k_denoise, 0...4, "%.2f")
                     Button("Reset to 0.17 / 1.0") {

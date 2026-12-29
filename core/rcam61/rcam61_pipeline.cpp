@@ -177,7 +177,7 @@ std::string software_text(const Config& c, bool reference_alone) {
         }
     }
     if (c.rcam61_resolve) s += ", 9.8 resolve";
-    if (c.rcam61_few_frame && c.rcam61_hhsr_merge && !use_sr(c) && out_scale(c) == 2 && !(reference_alone && c.rcam61_enabled)) s += ", few-frame clean-up";
+    if (c.rcam61_few_frame && c.rcam61_hhsr_merge && !use_sr(c) && out_scale(c) == 2 && !(reference_alone && c.rcam61_enabled)) s += c.rcam61_few_frame_all ? ", few-frame clean-up (whole photo)" : ", few-frame clean-up";
     if (!use_fast(c)) s += ", exact";
     if (c.rcam61_grid_offset && !reference_alone) s += ", tile grid offset";
     if (c.rcam61_grid_offset && c.rcam61_grid_offset_fix3 && !reference_alone) s += ", frame 3 grid separated";
@@ -292,6 +292,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.wronski_merge = use_wr(cfg);
     o.sr_merge = use_sr(cfg);
     o.few_frame = cfg.rcam61_few_frame;
+    o.few_frame_all = cfg.rcam61_few_frame_all;
     o.few_frame_path = cfg.rcam61_few_frame_path;
     o.resolve = cfg.rcam61_resolve;   // (the saved reference too: it is one frame everywhere)
     o.wr_k_detail = cfg.rcam61_wr_k_detail;

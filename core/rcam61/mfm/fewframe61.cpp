@@ -13,12 +13,15 @@ namespace {
 
 constexpr float kMaxChange = 0.3f;   // no correction larger than this (square root domain): a guard, never reached by the test bursts' edges
 
+// everywhere: the most other frames the network is told of. It was trained on 1 to 3; told more, it adds noise
+constexpr float kMaxCount = 3.0f;
+
 }  // namespace
 
 FewFrame61::FewFrame61(const Setup &s, Sink sink) : s_(s), sink_(std::move(sink)) {
     const size_t n = (size_t)(s.W / 4) * (s.H / 4);
     act_.resize(n);
-    for (size_t i = 0; i < n; ++i) act_[i] = std::min(1.0f, std::max(0.0f, (4.0f - (float)s.acc[i] / 255.0f * 25.0f) * 0.5f));
+    for (size_t i = 0; i < n; ++i) act_[i] = s.everywhere ? 1.0f : std::min(1.0f, std::max(0.0f, (4.0f - (float)s.acc[i] / 255.0f * 25.0f) * 0.5f));
 }
 
 double FewFrame61::changed_fraction() const { return (double)worked_ / std::max<double>(1.0, (double)act_.size()); }
@@ -104,7 +107,8 @@ bool FewFrame61::tile(int lane, int cx, int cy, int nx, int ny, uint16_t *out, i
                         at[(size_t)(c * 16 + v * 4 + u) * pl] = q - 0.5f;
                     }
             }
-            at[48 * pl] = (float)s_.acc[(size_t)gy * GW + gx] / 255.0f * 25.0f * 0.25f;
+            const float count = (float)s_.acc[(size_t)gy * GW + gx] / 255.0f * 25.0f;
+            at[48 * pl] = (s_.everywhere ? std::min(count, kMaxCount) : count) * 0.25f;
             for (int c = 0; c < 3; ++c) {
                 const float q = mean[c] * (1.0f / 16.0f), v = std::max(q * q * s_.sg[c], 1e-4f);
                 at[(size_t)(49 + c) * pl] = std::sqrt((s_.alpha * v + s_.beta) / (4.0f * v * s_.sg[c])) * 20.0f;

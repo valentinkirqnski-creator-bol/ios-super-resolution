@@ -1120,6 +1120,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
     if (clean_net) {
         FewFrame61::Setup c;
         c.net = clean_net.get();
+        c.everywhere = opt.few_frame_all;
         c.W = OW;
         c.H = OH;
         c.acc = (const uint8_t *)b_accw.cpu;
@@ -1235,7 +1236,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         }
         if (clean) {
             res.few_frame_share = clean->changed_fraction();
-            std::snprintf(b, sizeof b, "  few-frame clean-up: worked on %.1f %% of the image%s\n", 100.0 * res.few_frame_share,
+            std::snprintf(b, sizeof b, "  few-frame clean-up%s: worked on %.1f %% of the image%s\n", opt.few_frame_all ? " (everywhere)" : "", 100.0 * res.few_frame_share,
                           clean->failed() ? "; THE NETWORK FAILED, the rest is not cleaned" : "");
             res.diag += b;
         } else if (clean_want) {

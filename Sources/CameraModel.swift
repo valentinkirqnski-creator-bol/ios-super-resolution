@@ -138,6 +138,9 @@ struct TuningParams: Equatable, Codable {
     /// Few-Frame Clean-Up (tuning "rcam61_few_frame"): a small network over the final merged image, only where the reference
     /// alone or few frames were merged. Wronski Merge at 2x output only. Default off.
     var rcam61_few_frame: Bool = false
+    /// Clean Up Whole Photo (tuning "rcam61_few_frame_all"): the Few-Frame Clean-Up works on every pixel, however many
+    /// frames were merged there. Default off.
+    var rcam61_few_frame_all: Bool = false
     /// Wronski Merge k_detail (tuning "rcam61_wr_k_detail", 0.05 ... 0.40, default 0.17) and k_denoise
     /// (tuning "rcam61_wr_k_denoise", 0 ... 4, default 1.0): the merge kernel size. Used only with Wronski Merge.
     var rcam61_wr_k_detail: Float = 0.17
@@ -166,7 +169,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
-        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
+        case rcam61, rcam61_exact, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_few_frame_all, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
         case rcam84_finish, rcam84_raisr, rcam71_finish
@@ -192,6 +195,7 @@ struct TuningParams: Equatable, Codable {
         rcam61_sr_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam61_sr_merge) ?? rcam61_sr_merge
         rcam61_resolve = try c.decodeIfPresent(Bool.self, forKey: .rcam61_resolve) ?? rcam61_resolve
         rcam61_few_frame = try c.decodeIfPresent(Bool.self, forKey: .rcam61_few_frame) ?? rcam61_few_frame
+        rcam61_few_frame_all = try c.decodeIfPresent(Bool.self, forKey: .rcam61_few_frame_all) ?? rcam61_few_frame_all
         rcam61_hhsr_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam61_hhsr_merge) ?? rcam61_hhsr_merge
         rcam61_wr_k_detail = try c.decodeIfPresent(Float.self, forKey: .rcam61_wr_k_detail) ?? rcam61_wr_k_detail
         rcam61_wr_k_denoise = try c.decodeIfPresent(Float.self, forKey: .rcam61_wr_k_denoise) ?? rcam61_wr_k_denoise
@@ -3018,6 +3022,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_sr_merge": NSNumber(value: tuningParams.rcam61_sr_merge),
             "rcam61_resolve": NSNumber(value: tuningParams.rcam61_resolve),
             "rcam61_few_frame": NSNumber(value: tuningParams.rcam61_few_frame),
+            "rcam61_few_frame_all": NSNumber(value: tuningParams.rcam61_few_frame_all),
             "rcam61_hhsr_merge": NSNumber(value: tuningParams.rcam61_hhsr_merge),
             "rcam61_wr_k_detail": NSNumber(value: tuningParams.rcam61_wr_k_detail),
             "rcam61_wr_k_denoise": NSNumber(value: tuningParams.rcam61_wr_k_denoise),
