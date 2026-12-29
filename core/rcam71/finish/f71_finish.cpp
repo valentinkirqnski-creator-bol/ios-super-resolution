@@ -424,6 +424,24 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     std::vector<int16_t> lo(3 * SN), out2(3 * SN);
     f71lf::apply_lut3d(tm.data(), SW, SH, A.lut3d.data(), lo.data());
     f71lf::apply_color_matrix(lo.data(), SW, SH, A.cm1, A.cm1_lo, A.cm1_hi, out2.data());
+    if (in.look_vibrance != 1.0f || in.look_contrast != 1.0f) {
+        const float white = 4095.0f, pivot = 0.46f, full = 0.30f;   // full: the chroma from which nothing is added
+        std::vector<int16_t> curve(4096);
+        for (int i = 0; i < 4096; ++i) {
+            const float y = (float)i / white, c = in.look_contrast;
+            const float o = y < pivot ? pivot * std::pow(y / pivot, c)
+                                      : 1.0f - (1.0f - pivot) * std::pow((1.0f - y) / (1.0f - pivot), c);
+            curve[(size_t)i] = (int16_t)std::lround(std::min(1.0f, std::max(0.0f, o)) * white);
+        }
+        for (size_t p = 0; p < SN; ++p) {
+            int16_t &y = out2[p], &u = out2[SN + p], &v = out2[2 * SN + p];
+            y = curve[(size_t)std::min(4095, std::max(0, (int)y))];
+            const float fu = (float)u, fv = (float)v, ch = std::sqrt(fu * fu + fv * fv) / white;
+            const float g = 1.0f + (in.look_vibrance - 1.0f) * std::max(0.0f, 1.0f - ch / full);
+            u = (int16_t)std::lround(std::min(2047.0f, std::max(-2047.0f, fu * g)));
+            v = (int16_t)std::lround(std::min(2047.0f, std::max(-2047.0f, fv * g)));
+        }
+    }
     // full-resolution sky luma denoise + composite into the denoised luma (guide of the upsampling)
     if (in.sky && sst.ok && sky::sky_denoise_enabled(sk, sp)) {
         float s2[4], r2[4];

@@ -463,6 +463,7 @@ Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool trip
     in.motion_speed = s.motion;
     PlanTuning t = default_tuning();
     t.max_exp_ms = std::min(tripod ? kNightTripodMaxMs : kNightHandheldMaxMs, (float)(dev.max_exposure_s * 1000.0));
+    t.max_gain = std::max(t.max_gain, std::min(kNightMaxIso, dev.max_iso) / dev.min_iso);
     const PlanResult r = plan(t, in);
     if (!r.ok || r.frames.empty()) {
         s.why = r.note.empty() ? "the planner produced no frames" : r.note;

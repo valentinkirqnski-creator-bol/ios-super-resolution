@@ -110,8 +110,9 @@ struct Shot {
     bool clamped = false;        // the device could not take the planned exposure / ISO
 };
 // Up to 15 frames; the longest frame is 333 ms handheld, 1 s on a tripod (both at most the device's longest); a shot
-// takes at most 6 s handheld, 15 s on a tripod. These limits replace the tuning's 11 frames / 200 ms.
+// takes at most 6 s handheld, 15 s on a tripod. These limits replace the tuning's 11 frames / 200 ms / gain 102.
 constexpr int kNightMaxFrames = 15;
+constexpr float kNightMaxIso = 10000.0f;   // instead of the tuning's 102 x the lowest ISO; reached only at the longest frame
 constexpr float kNightHandheldMaxMs = 333.0f, kNightTripodMaxMs = 1000.0f, kNightTripodTotalMs = 15000.0f;
 // gyro_rad_s: mean angular speed over the last ~0.5 s (< 0 = unknown). tripod: the phone has been still for a while.
 Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool tripod);

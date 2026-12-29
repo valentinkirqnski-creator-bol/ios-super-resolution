@@ -129,6 +129,7 @@ struct RcamJpegExif {
 struct RcamJpegOptions {
     float nr_luma = 1.f;     // 1 = the finishing's own LumaDenoise strength, 0 = off
     float nr_chroma = 1.f;   // 1 = the finishing's own ChromaDenoise strength, 0 = off
+    float look_vibrance = 1.f, look_contrast = 1.f;   // the 7.1 night finishing's look (NightShot71; 1 = untouched)
     int quality = 95;        // the finishing's
     bool exif = true;        // add an Exif APP1 (exif_fields); false = the finishing's bytes untouched
     RcamJpegExif exif_fields;

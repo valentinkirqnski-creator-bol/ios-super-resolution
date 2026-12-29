@@ -60,6 +60,10 @@ struct NightShot71 {
     // FuzeFrame noise reduction (NOT RCam; Settings "Low Light Noise Reduction"): LumaDenoise / ChromaDenoise (and
     // the sky luma denoise) are told the noise is this fraction of RCam's model. 1 = RCam 7.1's own (byte-identical).
     float nr_luma = 1.0f, nr_chroma = 1.0f;
+    // JPEG look (NOT RCam's; 1 = untouched, byte-identical), applied after the tone mapping. Vibrance: U / V scaled by up
+    // to this factor, fully for pale colours and less the stronger a colour already is. Contrast: an S-curve on Y with
+    // this slope at mid-grey (0.46) and fixed ends.
+    float look_vibrance = 1.0f, look_contrast = 1.0f;
     // Colours of the camera that took the frames (NOT RCam's): its white balance gains and the matrix balanced camera
     // RGB -> linear sRGB (row-major) instead of the own AWB's, whose calibration and matrix belong to the reference
     // phone's sensor. The AWB still measures the scene brightness. false = the reference's (byte-identical).

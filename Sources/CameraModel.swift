@@ -153,6 +153,11 @@ struct TuningParams: Equatable, Codable {
     /// RCam 7.1 Night Finishing (Settings): the same with the 7.1.015 library and its night finishing (own white balance,
     /// lifted shadows, sky treatment). Takes the place of the 8.4 finishing when both are on. Default off.
     var rcam71_finish: Bool = false
+    /// Its look (1 = the finishing's own): vibrance (pale colours gain most), contrast around mid-grey, and the
+    /// strength of its noise reduction.
+    var night71_vibrance: Float = 1.4
+    var night71_contrast: Float = 1.12
+    var night71_nr: Float = 0.6
 
     /// App defaults — also applied by the settings Reset button.
     static let appDefaults = TuningParams()
@@ -162,6 +167,7 @@ struct TuningParams: Equatable, Codable {
         case robustness_save_mask
         case look_exposure, look_corners
         case rcam84_finish, rcam71_finish
+        case night71_vibrance, night71_contrast, night71_nr
     }
 
     init() {}
@@ -191,6 +197,9 @@ struct TuningParams: Equatable, Codable {
         look_corners = try c.decodeIfPresent(Bool.self, forKey: .look_corners) ?? look_corners
         rcam84_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam84_finish) ?? rcam84_finish
         rcam71_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam71_finish) ?? rcam71_finish
+        night71_vibrance = try c.decodeIfPresent(Float.self, forKey: .night71_vibrance) ?? night71_vibrance
+        night71_contrast = try c.decodeIfPresent(Float.self, forKey: .night71_contrast) ?? night71_contrast
+        night71_nr = try c.decodeIfPresent(Float.self, forKey: .night71_nr) ?? night71_nr
     }
 }
 
@@ -3010,6 +3019,9 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_wr_k_denoise": NSNumber(value: tuningParams.rcam61_wr_k_denoise),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "look_exposure": NSNumber(value: tuningParams.look_exposure),
+            "night71_vibrance": NSNumber(value: tuningParams.night71_vibrance),
+            "night71_contrast": NSNumber(value: tuningParams.night71_contrast),
+            "night71_nr": NSNumber(value: tuningParams.night71_nr),
             "look_corners": NSNumber(value: tuningParams.look_corners),
         ]
     }

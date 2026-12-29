@@ -26,7 +26,8 @@ struct Rcam71Stats {
 // vector holding `rgb`, freed as soon as the finishing has its own copy. jpeg: the finishing's bytes, no Exif.
 bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta, const uint16_t* rgb,
                          std::vector<uint8_t>& jpeg, Rcam71Stats* stats, std::string* why,
-                         std::vector<uint16_t>* merge_free = nullptr);
+                         std::vector<uint16_t>* merge_free = nullptr, float look_vibrance = 1.f,
+                         float look_contrast = 1.f);
 
 // Reads the merged LinearRaw DNG, converts it and runs the finishing. opt: nr_luma / nr_chroma (1 = its own strength),
 // Exif fields (the quality is the finishing's own 95).

@@ -1186,7 +1186,12 @@ struct CameraView: View {
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("RCam 7.1 Night Finishing", isOn: finishing71)
                         .disabled(!cam.rcam71LibraryInstalled)
-                    Text("Off by default. JPG export only. Once the 7.1 library is imported (version 7.1.015: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only), every JPEG, day or night, at any zoom, is finished from the merged DNG by our reproduction of the 7.1 night finishing: the camera's white balance and colours, lifted shadows, noise reduction and a separate treatment of the sky. Turning it on turns RCam 8.4 Finishing off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
+                    if cam.tuningParams.rcam71_finish {
+                        lookSliderRow("Vibrance", $cam.tuningParams.night71_vibrance, 0.5...2)
+                        lookSliderRow("Contrast", $cam.tuningParams.night71_contrast, 0.7...1.5)
+                        lookSliderRow("Noise Reduction", $cam.tuningParams.night71_nr, 0...1.5)
+                    }
+                    Text("Off by default. JPG export only. Once the 7.1 library is imported (version 7.1.015: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only), every JPEG, day or night, at any zoom, is finished from the merged DNG by our reproduction of the 7.1 night finishing: the camera's white balance and colours, lifted shadows, noise reduction and a separate treatment of the sky. Vibrance, Contrast and Noise Reduction adjust it; 1.00 is the finishing's own value. Turning it on turns RCam 8.4 Finishing off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 .onAppear { cam.refreshRcam71LibraryStatus() }

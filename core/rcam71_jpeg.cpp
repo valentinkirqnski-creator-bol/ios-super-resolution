@@ -49,7 +49,7 @@ bool camera_colours(const f84::ShotMeta& m, float gains[3], float a[9]) {
 
 bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta, const uint16_t* rgb,
                          std::vector<uint8_t>& jpeg, Rcam71Stats* stats, std::string* why,
-                         std::vector<uint16_t>* merge_free) {
+                         std::vector<uint16_t>* merge_free, float look_vibrance, float look_contrast) {
     jpeg.clear();
     if (!rgb || meta.merge_w <= 0 || meta.merge_h <= 0) return set_why(why, "no merge");
     if (!meta.base_raw.data || meta.base_raw.w <= 0 || meta.base_raw.h <= 0) return set_why(why, "no base frame");
@@ -77,6 +77,8 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
     s.merge_white = meta.merge_white;
     s.nr_luma = meta.nr_luma;
     s.nr_chroma = meta.nr_chroma;
+    s.look_vibrance = look_vibrance;
+    s.look_contrast = look_contrast;
     s.camera_colours = camera_colours(meta, s.camera_gains, s.camera_rgb2rgb);
     f71::NightInfo71 info;
     if (!f71::night71_to_jpeg(lib, s, &jpeg, &err, &info)) {
@@ -112,7 +114,7 @@ bool rcam71_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& 
     f84::ShotMeta meta = base.meta;
     meta.nr_luma = opt.nr_luma;
     meta.nr_chroma = opt.nr_chroma;
-    if (!rcam71_finish_merge(lib_path, meta, rgb.data(), jpeg, stats, why, &rgb)) return false;
+    if (!rcam71_finish_merge(lib_path, meta, rgb.data(), jpeg, stats, why, &rgb, opt.look_vibrance, opt.look_contrast)) return false;
     if (opt.exif) {
         RcamJpegExif e = opt.exif_fields;
         if (e.orientation == 0) e.orientation = info.orientation;
