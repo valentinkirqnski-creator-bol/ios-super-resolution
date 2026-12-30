@@ -572,4 +572,58 @@ bool photo_look_from_dng(const std::string& path, const PhotoLookParams& p, std:
     return photo_look_from_rgb16(rgb.data(), W, H, info, p, out);
 }
 
+void shrink_rgb8(std::vector<uint8_t>& rgb8, int& W, int& H, size_t max_pixels) {
+    if (W <= 0 || H <= 0 || max_pixels == 0 || (size_t)W * (size_t)H <= max_pixels) return;
+    const double s = std::sqrt((double)max_pixels / ((double)W * (double)H));
+    int nw = std::max(1, (int)std::lround(W * s)), nh = std::max(1, (int)std::lround(H * s));
+    if ((size_t)nw * (size_t)nh > max_pixels) nh = std::max(1, (int)(max_pixels / (size_t)nw));
+    // per output position: the first source position and its weights (n of them, summing to 1)
+    struct Axis { int n = 0; std::vector<int> first; std::vector<float> w; };
+    auto axis = [](int from, int to) {
+        const double step = (double)from / (double)to, reach = 2.0 * step, pi = 3.14159265358979323846;
+        Axis a;
+        a.n = std::min(from, (int)std::ceil(2.0 * reach) + 1);
+        a.first.resize((size_t)to);
+        a.w.resize((size_t)to * (size_t)a.n);
+        for (int i = 0; i < to; ++i) {
+            const double c = (i + 0.5) * step - 0.5;
+            const int f = std::min(from - a.n, std::max(0, (int)std::ceil(c - reach)));
+            float* w = &a.w[(size_t)i * (size_t)a.n];
+            double sum = 0.0;
+            a.first[(size_t)i] = f;
+            for (int k = 0; k < a.n; ++k) {
+                const double t = std::fabs((f + k - c) / step);
+                const double v = t < 1e-9 ? 1.0 : (t >= 2.0 ? 0.0 : 2.0 * std::sin(pi * t) * std::sin(pi * t * 0.5) / (pi * pi * t * t));
+                w[k] = (float)v;
+                sum += v;
+            }
+            for (int k = 0; k < a.n; ++k) w[k] = (float)(w[k] / sum);
+        }
+        return a;
+    };
+    const Axis ax = axis(W, nw), ay = axis(H, nh);
+    std::vector<uint8_t> out((size_t)nw * (size_t)nh * 3u);
+    const size_t row = (size_t)W * 3u;
+    parallel_rows(nh, 0, [&](int y) {
+        std::vector<float> v(row, 0.f);   // the source rows of this output row, weighted
+        const float* wy = &ay.w[(size_t)y * (size_t)ay.n];
+        for (int k = 0; k < ay.n; ++k) {
+            const uint8_t* r = rgb8.data() + (size_t)(ay.first[(size_t)y] + k) * row;
+            for (size_t i = 0; i < row; ++i) v[i] += wy[k] * (float)r[i];
+        }
+        uint8_t* o = out.data() + (size_t)y * (size_t)nw * 3u;
+        for (int x = 0; x < nw; ++x, o += 3) {
+            const float* wx = &ax.w[(size_t)x * (size_t)ax.n];
+            const float* p = v.data() + (size_t)ax.first[(size_t)x] * 3u;
+            float c[3] = {0.f, 0.f, 0.f};
+            for (int k = 0; k < ax.n; ++k, p += 3)
+                for (int q = 0; q < 3; ++q) c[q] += wx[k] * p[q];
+            for (int q = 0; q < 3; ++q) o[q] = (uint8_t)std::min(255.f, std::max(0.f, c[q] + 0.5f));
+        }
+    });
+    rgb8 = std::move(out);
+    W = nw;
+    H = nh;
+}
+
 }  // namespace hhsr

@@ -40,4 +40,8 @@ bool photo_look_from_dng(const std::string& dng_path, const PhotoLookParams& p, 
 bool photo_look_from_rgb16(const uint16_t* rgb, int W, int H, const LinearDngColorInfo& info, const PhotoLookParams& p,
                            std::vector<uint8_t>& out_rgb8);
 
+// Reduces a finished picture (interleaved 8-bit, W*H*3) of more than max_pixels to that size, same shape (Lanczos-2, widened
+// to the step so nothing aliases). A smaller picture is left as it is. W and H become the new size.
+void shrink_rgb8(std::vector<uint8_t>& rgb8, int& W, int& H, size_t max_pixels);
+
 }  // namespace hhsr

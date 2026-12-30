@@ -1819,9 +1819,21 @@ final class CameraModel: NSObject, ObservableObject {
         return max(1, zoomFactor / nativeZoom(cameraSelection))
     }
 
+    /// A magnification close to a lens button rests exactly on it. A pinch or the slider brought back to "1x" used to
+    /// stop at 1.01x or so: shown as 1x, but a crop for the pipeline, which merges every crop at 2x (47 MP with 12MP
+    /// selected).
+    private func snappedZoom(_ z: CGFloat) -> CGFloat {
+        var stops: [CGFloat] = [1, 2]
+        if availableCameras.contains(.ultraWide) { stops.append(ultraWideNativeZoom) }
+        if availableCameras.contains(.telephoto) { stops.append(telephotoNativeZoom) }
+        guard let stop = stops.min(by: { abs($0 - z) < abs($1 - z) }),
+              abs(stop - z) < 0.05 * min(1, stop) else { return z }
+        return stop
+    }
+
     func setZoom(_ requested: CGFloat, animated: Bool = false) {
         guard !isBusy else { return }
-        let z = min(maxZoom, max(minZoom, requested))
+        let z = min(maxZoom, max(minZoom, snappedZoom(requested)))
         let from = zoomFactor
         guard abs(z - from) > 1e-5 || lensFor(z) != cameraSelection else { return }
         let target = lensFor(z)
@@ -3151,8 +3163,11 @@ final class CameraModel: NSObject, ObservableObject {
         // The output-resolution choice only means anything when nothing is
         // cropped away; any zoom is realised as crop-then-2x, which is what the
         // 2x lens button always did and is now what every magnification does
-        // (2x mode: the 3 MP burst merged at 2x, a 12 MP picture).
-        let useSelectedOutputScale = !usingDocDNGs && viewCrop <= 1.0001 && capturedCrop <= 1.0001
+        // (2x mode: the 3 MP burst merged at 2x, a 12 MP picture). With 12MP and
+        // JPG selected a zoomed picture above 12 MP is reduced to 12 MP when its
+        // JPEG is written (saveToPhotos), and imported DNGs follow the choice too.
+        let useSelectedOutputScale = (!usingDocDNGs || exportFormat == .jpg)
+            && viewCrop <= 1.0001 && capturedCrop <= 1.0001
         // HDR mode runs the HDR+ pipeline at native resolution — the 12/48 choice
         // does not apply, so the scale is forced to 1 regardless.
         let algorithmScale: Float = hdrMode
@@ -3317,7 +3332,7 @@ final class CameraModel: NSObject, ObservableObject {
     /// compressed, sensor-clipped highlights rendered neutral instead of pink,
     /// no sharpening. Uses our own Deflate
     /// LinearRaw decoder (ImageIO cannot read these DNGs).
-    private static func renderExportJPEG(fromDNG dngURL: URL, preset: JPGPreset) -> URL? {
+    private static func renderExportJPEG(fromDNG dngURL: URL, preset: JPGPreset, maxPixels: Int) -> URL? {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
         // RCam 8.4 finishing, written by the bridge right after the merge (<stem>.rcam84.jpg)
@@ -3327,7 +3342,7 @@ final class CameraModel: NSObject, ObservableObject {
             return outURL
         }
         let ok = SRBridge.exportHDRJPEG(fromLinearDNG: dngURL.path, toPath: outURL.path,
-                                        filmPreset: preset.rawValue)
+                                        filmPreset: preset.rawValue, maxPixels: maxPixels)
         if ok { return outURL }
         try? FileManager.default.removeItem(at: outURL)
         return nil
@@ -3350,6 +3365,8 @@ final class CameraModel: NSObject, ObservableObject {
                               burstDir: URL?) {
         let format = exportFormat
         let preset = jpgPreset
+        // 12MP selected: no JPEG above 12 MP (4032 x 3024). 0 = no limit.
+        let maxPixels = outputResolutionMode == .native12mp ? 4032 * 3024 : 0
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
@@ -3377,7 +3394,7 @@ final class CameraModel: NSObject, ObservableObject {
                 // reuse that exact render as the in-app thumbnail.
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
-                if let jpg = Self.renderExportJPEG(fromDNG: url, preset: preset) {
+                if let jpg = Self.renderExportJPEG(fromDNG: url, preset: preset, maxPixels: maxPixels) {
                     saveURL = jpg
                     tempJPEG = jpg
                     // Decoded back from the JPEG that was actually written, so
@@ -3415,7 +3432,7 @@ final class CameraModel: NSObject, ObservableObject {
                 if format == .dng {
                     _ = SRBridge.embedJPEGPreview(inDNG: dng.path, maxSide: 4096)
                     extraFiles.append((dng, true))
-                } else if format == .jpg, let jpg = Self.renderExportJPEG(fromDNG: dng, preset: preset) {
+                } else if format == .jpg, let jpg = Self.renderExportJPEG(fromDNG: dng, preset: preset, maxPixels: maxPixels) {
                     extraFiles.append((jpg, false))
                 }
             }

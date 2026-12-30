@@ -76,9 +76,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// no sharpening of any kind. Independent of exportJPEGFromLinearDNG, which
 /// keeps the older calibrated look. The JPEG is tagged with the DNG's own
 /// orientation. filmPreset: 0 = this look alone, 1 ... 3 = a film preset on top of it (core/film_look).
+/// maxPixels: a larger picture is reduced to this many pixels (0 = no limit).
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
                             toPath:(NSString *)jpgPath
-                        filmPreset:(NSInteger)filmPreset;
+                        filmPreset:(NSInteger)filmPreset
+                         maxPixels:(NSInteger)maxPixels;
 
 /// A small picture through a film preset, for the cards in Settings > Presets.
 + (nullable UIImage *)filmPreviewOfImage:(UIImage *)image

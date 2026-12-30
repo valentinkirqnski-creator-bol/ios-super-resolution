@@ -2409,7 +2409,8 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
     return result;
 }
 
-+ (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath filmPreset:(NSInteger)filmPreset {
++ (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath filmPreset:(NSInteger)filmPreset
+                         maxPixels:(NSInteger)maxPixels {
     if (dngPath.length == 0 || jpgPath.length == 0) return NO;
 
     std::vector<uint8_t> srgb;
@@ -2423,6 +2424,7 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
                                           srgb, W, H, orientation)) {
         return NO;
     }
+    if (maxPixels > 0) hhsr::shrink_rgb8(srgb, W, H, (size_t)maxPixels);   // before the film look: its grain is made for the final size
     hhsr::film_look_rgb8(srgb.data(), W, H, (int)filmPreset);   // 0: nothing
 
     CGImageRef cgOut = CGImageFromRGB8(std::move(srgb), W, H);
