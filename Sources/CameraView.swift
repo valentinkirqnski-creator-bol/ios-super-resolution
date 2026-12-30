@@ -1092,7 +1092,7 @@ struct CameraView: View {
 
                 Section(header: Text("RCam 6.1 MFM")) {
                     Toggle("RCam 6.1 Merge", isOn: $cam.tuningParams.rcam61)
-                    Text("On by default. Every photo (normal, Night mode, Astrophotography, imported DNGs) is aligned and merged from its burst by the RCam 6.1 multi-frame merge. Off = the base frame alone, nothing merged.")
+                    Text("On by default. Every photo (normal, Night mode, Astrophotography, imported DNGs) is aligned and merged from its burst by the RCam 6.1 multi-frame merge. Off = the base frame alone, nothing merged. Photos merged by RCam 7.1 (below) do not depend on this switch.")
                         .font(.footnote).foregroundColor(.secondary)
                     Toggle("Save Robustness Mask", isOn: $cam.tuningParams.robustness_save_mask)
                     Text("Off by default. Also saves the merge's robustness images to Photos next to the photo: the accumulated mask, i.e. the fraction of the other frames merged at each pixel (white = all merged, black = reference only).")
@@ -1166,6 +1166,10 @@ struct CameraView: View {
                         .disabled(!cam.rcam71LibraryInstalled)
                     Toggle("Night Mode and Astro", isOn: $cam.tuningParams.rcam71_merge_night)
                         .disabled(!cam.rcam71LibraryInstalled)
+                    Toggle("Rigid Flow (7.1)", isOn: $cam.tuningParams.rcam71_rigid_flow)
+                        .disabled(!cam.rcam71LibraryInstalled)
+                    Text("Off by default. Not part of 7.1: finds how much the phone rolled between the frames and lets every tile rotate as well as shift, for all three kinds of 7.1 photos. Off = 7.1's own alignment.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Text(cam.rcam71LibraryInstalled
                          ? "Replaces the whole RCam 6.1 merge with our reproduction of the 7.1 one: its alignment, robustness, merge and resolve. RCam 7.1 Merge is for normal photos and imported DNGs, off by default. Night Mode and Astro is for those two modes only, on by default. 12MP merges on the 1x grid like the original; 48MP uses exactly the same merge on the 2x grid, where edges can show small steps. Save Robustness Mask, Save Reference Frame and Sharpest Reference Frame work with it; every other RCam 6.1 option is ignored. If it cannot run on a shot, RCam 6.1 merges it and the status line says why."
                          : "Needs the 7.1 library: import it under RCam 7.1 Night Finishing below. Until then RCam 6.1 merges every photo.")
@@ -1208,7 +1212,7 @@ struct CameraView: View {
                         lookSliderRow("Contrast", $cam.tuningParams.night71_contrast, 0.7...1.5)
                         lookSliderRow("Noise Reduction", $cam.tuningParams.night71_nr, 0...1.5)
                     }
-                    Text("Off by default. JPG export only. Once the 7.1 library is imported (version 7.1.015: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only), every JPEG, day or night, at any zoom, is finished from the merged DNG by our reproduction of the 7.1 night finishing: the camera's white balance and colours, lifted shadows, noise reduction and a separate treatment of the sky. Vibrance, Contrast and Noise Reduction adjust it; 1.00 is the finishing's own value. Turning it on turns RCam 8.4 Finishing off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
+                    Text("Off by default. JPG export only. Once the 7.1 library is imported (version 7.1.015: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only), every JPEG, day or night, at any zoom, is finished from the merged DNG by our reproduction of the 7.1 night finishing: the camera's white balance and colours, lifted shadows, noise reduction set by how many frames were merged and a separate treatment of the sky. Vibrance, Contrast and Noise Reduction adjust it; 1.00 is the finishing's own value. Turning it on turns RCam 8.4 Finishing off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
                 .onAppear { cam.refreshRcam71LibraryStatus() }

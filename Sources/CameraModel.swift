@@ -136,6 +136,9 @@ struct TuningParams: Equatable, Codable {
     /// The same for Night mode and Astrophotography, independent of rcam71_merge (nightTuningDict). Default on; without the
     /// 7.1 library RCam 6.1 merges them.
     var rcam71_merge_night: Bool = true
+    /// Rigid Flow for every RCam 7.1 merge (tuning "rcam71_rigid_flow"): each tile rotates as well as shifts. Default off
+    /// = 7.1's own alignment.
+    var rcam71_rigid_flow: Bool = false
     /// RCam 9.8 Resolve (tuning "rcam61_resolve"): 9.8's resolve after the merge (RCam 6.1 or Wronski), only where 3 frames
     /// or fewer were merged, blended out up to 4. Default off.
     var rcam61_resolve: Bool = false
@@ -167,7 +170,7 @@ struct TuningParams: Equatable, Codable {
     /// strength of its noise reduction.
     var night71_vibrance: Float = 1.4
     var night71_contrast: Float = 1.12
-    var night71_nr: Float = 0.6
+    var night71_nr: Float = 1.0
 
     /// App defaults — also applied by the settings Reset button.
     static let appDefaults = TuningParams()
@@ -176,7 +179,7 @@ struct TuningParams: Equatable, Codable {
         case rcam61, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_few_frame_all, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
-        case rcam84_finish, rcam84_raisr, rcam71_finish, rcam71_merge, rcam71_merge_night
+        case rcam84_finish, rcam84_raisr, rcam71_finish, rcam71_merge, rcam71_merge_night, rcam71_rigid_flow
         case night71_vibrance, night71_contrast, night71_nr
     }
 
@@ -210,6 +213,7 @@ struct TuningParams: Equatable, Codable {
         rcam71_finish = try c.decodeIfPresent(Bool.self, forKey: .rcam71_finish) ?? rcam71_finish
         rcam71_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam71_merge) ?? rcam71_merge
         rcam71_merge_night = try c.decodeIfPresent(Bool.self, forKey: .rcam71_merge_night) ?? rcam71_merge_night
+        rcam71_rigid_flow = try c.decodeIfPresent(Bool.self, forKey: .rcam71_rigid_flow) ?? rcam71_rigid_flow
         night71_vibrance = try c.decodeIfPresent(Float.self, forKey: .night71_vibrance) ?? night71_vibrance
         night71_contrast = try c.decodeIfPresent(Float.self, forKey: .night71_contrast) ?? night71_contrast
         night71_nr = try c.decodeIfPresent(Float.self, forKey: .night71_nr) ?? night71_nr
@@ -441,6 +445,18 @@ final class CameraModel: NSObject, ObservableObject {
                 UserDefaults.standard.set(true, forKey: maskOffKey)
                 if params.robustness_save_mask {
                     params.robustness_save_mask = false
+                    if let repaired = try? JSONEncoder().encode(params) {
+                        UserDefaults.standard.set(repaired, forKey: "TuningParams")
+                    }
+                }
+            }
+            // The 7.1 night finishing now knows how many frames were merged, so its own noise reduction is right again.
+            // The old default (0.6) only made up for that: set it to 1 once; another value was chosen and stays.
+            let night71NoiseKey = "TuningParamsNight71NoiseOnce"
+            if !UserDefaults.standard.bool(forKey: night71NoiseKey) {
+                UserDefaults.standard.set(true, forKey: night71NoiseKey)
+                if abs(params.night71_nr - 0.6) < 0.001 {
+                    params.night71_nr = 1.0
                     if let repaired = try? JSONEncoder().encode(params) {
                         UserDefaults.standard.set(repaired, forKey: "TuningParams")
                     }
@@ -3046,6 +3062,7 @@ final class CameraModel: NSObject, ObservableObject {
             "night71_vibrance": NSNumber(value: tuningParams.night71_vibrance),
             "night71_contrast": NSNumber(value: tuningParams.night71_contrast),
             "night71_nr": NSNumber(value: tuningParams.night71_nr),
+            "rcam71_rigid_flow": NSNumber(value: tuningParams.rcam71_rigid_flow),
             "look_corners": NSNumber(value: tuningParams.look_corners),
         ]
     }

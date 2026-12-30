@@ -15,6 +15,7 @@
 // like the Halide pipelines in the binary (which index with buffer mins).
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace rcam71m {  // app: the 7.1 merge internals (global names of the reference clash with rcam63 / rcam84)
@@ -87,12 +88,18 @@ struct AlignParams {
     // Output flow grid (pre-allocated by the caller in RCam).  When w/h <= 0 it
     // defaults to ceil(gray_w / S) x ceil(gray_h / S) at min (0,0).
     int out_x0 = 0, out_y0 = 0, out_w = 0, out_h = 0;
+    // Rigid Flow (not part of the reference): the frame's shift and roll are found first and taken out before the tiles
+    // are aligned (rcam61/mfm/cpu/prealign61.h); every tile of the flow grid is then refined with its own rotation
+    // (rcam61/mfm/cpu/rigid61.h). Off = the reference's translations.
+    bool rigid = false;
 };
 
 struct Flow {
     TileField field;                // planes 0,1 = dx,dy in level-0 gray px; plane 2 see SPEC
     int stride = 8;
     int gray_x0 = 0, gray_y0 = 0, gray_w = 0, gray_h = 0;
+    std::vector<float> theta;       // Rigid Flow: each tile's rotation (rad); empty = translations
+    float roll = 0;                 // Rigid Flow: the whole frame's roll (rad; diagnostics)
 };
 
 // --------------------------------------------------------------- pyramid ---
@@ -108,7 +115,9 @@ struct Entry {
     bool active;      // PrepareBase reached this entry (stops at the first empty box)
 };
 
+struct RigidBase;                           // Rigid Flow: what it reads of the base frame
 struct BasePyramid {
+    std::shared_ptr<const RigidBase> rigid;
     std::vector<Entry> ent;                 // finest first
     std::vector<Gray16> gray;               // base gray per level
     std::vector<Grad16> grad;               // base gradient per level (LK levels)

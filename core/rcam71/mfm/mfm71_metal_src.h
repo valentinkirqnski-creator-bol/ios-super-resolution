@@ -1006,6 +1006,7 @@ struct Sb71RejectP {
     float cdm[2];
     int GW, GH, tw, th, uw, uh;
     int frame;                // which frame of the flow buffer
+    float rg[4];              // Rigid Flow (sb71_flow_at)
 };
 struct Sb71DilateP {
     float ts[4];              // guide W, H, 1/W, 1/H
@@ -1026,6 +1027,7 @@ struct Sb71MergeP {
     int rggb;
     int y0, rows;             // band of output rows
     int OW;                   // output grid width (mfm71 Options::grid_scale x W; = W otherwise)
+    float rg[4];              // Rigid Flow (sb71_flow_at)
 };
 struct Sb71BandP {            // one strip of output rows: all frames merged and normalised in one go
     float a_scale, a_bias;    // alpha = accumulated mask x a_scale + a_bias
@@ -1107,13 +1109,13 @@ inline void sb71_guide_pixel(sb84_alu_t alu, Sb71GuideP P, SB84_DEV const sb84_u
             for (int c = 0; c < 3; ++c) m0[c] = m0[c] + rgb[c];
             m1[0] = m1[0] + lin[0];
             m1[1] = sb84_mad(rgb[1], rgb[1], m1[1]);
-            m1[2] = m1[2] + lin[3];
+            m1[2] = m1[2] + li)SB71",
+R"SB71(n[3];
             m0g = m0g + (q4[1] + q4[2]);
             m1g = m1g + (lin[1] + lin[2]);
         }
     }
-    float rg)SB71",
-R"SB71(bvar[3];
+    float rgbvar[3];
     for (int c = 0; c < 3; ++c) {
         m0[c] = m0[c] * SB84_K_1_9;
         m1[c] = m1[c] * SB84_K_1_9;
@@ -1220,13 +1222,34 @@ inline int sb71_nearest_index(float u, int n) {
     return sb84_clampi(i, 0, n - 1);
 }
 
+// the frame's flow (texture units) at the normalised coordinate (tcx, tcy); lfv = its local variation. rg[0] = 0: the
+// reference's translation. Rigid Flow: rg = {tile stride, centre of tile 0 x, y} in guide px, the texel's 4th value is
+// s = sin(theta) of the tile's rotation about its centre: at r px from there the tile moves by d + (R - I) r, with
+// 1 - cos(theta) = s^2 / 2 + s^4 / 8.
+inline void sb71_flow_at(SB84_DEV const sb84_u16 *flow, float tcx, float tcy, SB84_THREAD const float *fso, int tw, int th,
+                         int GW, int GH, SB84_THREAD const float *rg, SB84_THREAD float &f0, SB84_THREAD float &f1,
+                         SB84_THREAD float &lfv) {
+    const int fxi = sb71_nearest_index(sb84_mad(tcx, fso[0], fso[2]), tw);
+    const int fyi = sb71_nearest_index(sb84_mad(tcy, fso[1], fso[3]), th);
+    const sb84_i64 fo = ((sb84_i64)fyi * tw + fxi) * 4;
+    f0 = sb84_h2f(flow[fo]);
+    f1 = sb84_h2f(flow[fo + 1]);
+    lfv = sb84_h2f(flow[fo + 2]);
+    if (rg[0] > 0.0f) {
+        const float s = sb84_h2f(flow[fo + 3]), e8 = 0.125f * s * s;
+        const float c1 = s * s * (0.5f + e8);
+        const float rx = tcx * (float)GW - (rg[0] * (float)fxi + rg[1]);
+        const float ry = tcy * (float)GH - (rg[0] * (float)fyi + rg[2]);
+        f0 = f0 - (c1 * rx + s * ry) / (float)GW;
+        f1 = f1 + (s * rx - c1 * ry) / (float)GH;
+    }
+}
+
 inline sb84_u32 sb71_reject_pixel(sb84_alu_t alu, Sb71RejectP P, SB84_DEV const sb84_u16 *baseref, SB84_DEV const sb84_u16 *alt,
                                   SB84_DEV const sb84_u16 *flow, SB84_DEV const sb84_u8 *unb, SB84_DEV const float *lut,
                                   float tcx, float tcy) {
-    const int fxi = sb71_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fyi = sb71_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
-    const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
-    const float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]), fl2 = sb84_h2f(flow[fo + 2]);
+    float fl0, fl1, fl2;
+    sb71_flow_at(flow, tcx, tcy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, fl0, fl1, fl2);
     float wu = tcx + fl0, wv = tcy + fl1;
     sb84_mirror(wu, wv, P.border[0], P.border[1], P.border[2], P.border[3]);
     float unblocker = sb84_sample_u8(alu, unb, P.uw, P.uh, tcx * P.unb_scale[0], tcy * P.unb_scale[1]);
@@ -1305,7 +1328,8 @@ inline float sb71_kernel_weight(sb84_alu_t alu, float ox, float oy, float cx, fl
     return sb84_g_exp2(alu, -0.5f * kd) + SB84_K_5EM5;
 }
 // one frame into the six sums (colour rgb, weights rgb; fp16 values held as floats). The 3 x 3 taps fall into four classes
-// by their place relative to the centre pixel -- centre, left / right, above / below, corners -- and a class has one
+// by their place relative to the centre pixel -- centre, left / right, above / below, corners -- )SB71",
+R"SB71(and a class has one
 // colour and gain; every channel adds its taps in raster order, as the reference does.
 inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u16 *raw, SB84_DEV const sb84_u32 *cov,
                              SB84_DEV const sb84_u8 *dil, SB84_DEV const sb84_u16 *flow, float tcx, float tcy,
@@ -1313,10 +1337,9 @@ inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u
     float fw = 1.0f;
     if (P.frame_w != 0.0f) fw = sb84_sample_u8(alu, dil, P.GW, P.GH, tcx, tcy);
     if (fw == 0.0f) return;   // rejected here: every term would be 0
-    const int fxi = sb71_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fyi = sb71_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
-    const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
-    float su = tcx + sb84_h2f(flow[fo]), sv = tcy + sb84_h2f(flow[fo + 1]);
+    float fl0, fl1, fl2;
+    sb71_flow_at(flow, tcx, tcy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, fl0, fl1, fl2);
+    float su = tcx + fl0, sv = tcy + fl1;
     sb84_mirror(su, sv, P.border[0], P.border[1], P.border[2], P.border[3]);
     float cvs[3];
     sb84_sample_cov(alu, cov, P.GW, P.GH, su, sv, cvs);
@@ -1324,8 +1347,7 @@ inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u
     const float cy = sb84_mad(cvs[1], P.cov_rg[3], P.cov_rg[2]);
     const float cz = sb84_mad(cvs[2], P.cov_b[1], P.cov_b[0]);
     const float csx = su * P.ts[0] - 0.5f, csy = sv * P.ts[1] - 0.5f;
-    const floa)SB71",
-R"SB71(t rx = sb71_rne(csx), ry = sb71_rne(csy);
+    const float rx = sb71_rne(csx), ry = sb71_rne(csy);
     const float sx = rx - csx, sy = ry - csy;
     const int ix = (int)rx, iy = (int)ry;
     // CFA site of the centre: 0 red (blue), 1 / 2 the greens, 3 blue (red); the classes' sites follow
@@ -1504,7 +1526,8 @@ inline int sb71_res_cross(Sb71ResP p, Sb71Plane m, Sb71Plane g, int x, int y) {
     const int top2 = sb71_avg(sb71_avg(SB71_AT(g, x - 1, y - 2), SB71_AT(g, x + 1, y - 2)), Cn), bot2 = sb71_avg(sb71_avg(SB71_AT(g, x - 1, y + 2), SB71_AT(g, x + 1, y + 2)), Cs);
     const int left = sb71_avg(sb71_avg(Xnw, Xsw), Wg), right = sb71_avg(sb71_avg(Xne, Xse), Eg);
     const int left2 = sb71_avg(sb71_avg(SB71_AT(g, x - 2, y - 1), SB71_AT(g, x - 2, y + 1)), Cw), right2 = sb71_avg(sb71_avg(SB71_AT(g, x + 2, y - 1), SB71_AT(g, x + 2, y + 1)), Ce);
-    const int up = sb71_avg(sb71_avg(sb71_avg(top2, cen_h), top), sb71_avg(sb71_avg(cen_h, bot2), bot));
+    const int up = sb71_avg(sb71_avg(sb71)SB71",
+R"SB71(_avg(top2, cen_h), top), sb71_avg(sb71_avg(cen_h, bot2), bot));
     const int across = sb71_avg(sb71_avg(sb71_avg(left2, cen_v), left), sb71_avg(sb71_avg(cen_v, right2), right));
     const int tb = sb71_avg(top, bot), lr = sb71_avg(left, right);
     sb84_u32 gtb = ((sb71_ad(top, bot) >> 1) + (sb71_ad(cen_h, sb71_avg(top2, bot2)) >> 2)) & 0xffffu;
@@ -1518,8 +1541,7 @@ inline int sb71_res_rb(SB84_THREAD const Sb71ResP &p, Sb71Plane m, Sb71Plane g, 
     const int gc = SB71_AT(g, x, y);
     if (((x ^ y) & 1) != 0) {
         if ((y & 1) == own) return sb71_pair(gc, SB71_AT(m, x - 1, y), SB71_AT(m, x + 1, y), SB71_AT(g, x - 1, y), SB71_AT(g, x + 1, y));
-        return sb71_pair(gc, SB71_AT(m, x, y - 1), SB71_AT()SB71",
-R"SB71(m, x, y + 1), SB71_AT(g, x, y - 1), SB71_AT(g, x, y + 1));
+        return sb71_pair(gc, SB71_AT(m, x, y - 1), SB71_AT(m, x, y + 1), SB71_AT(g, x, y - 1), SB71_AT(g, x, y + 1));
     }
     const int c0 = SB71_AT(m, x, y);
     if ((y & 1) == own) return c0;

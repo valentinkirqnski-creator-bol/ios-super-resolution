@@ -127,6 +127,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_learned_rob"]) cfg.rcam61_learned_rob = tuning[@"rcam61_learned_rob"].boolValue;
     if (tuning[@"rcam61_green_impact"]) cfg.rcam61_green_impact = tuning[@"rcam61_green_impact"].floatValue;
     if (tuning[@"rcam61_hhsr_merge"]) cfg.rcam61_hhsr_merge = tuning[@"rcam61_hhsr_merge"].boolValue;
+    if (tuning[@"rcam71_rigid_flow"]) cfg.rcam71_rigid_flow = tuning[@"rcam71_rigid_flow"].boolValue;
     if (tuning[@"rcam71_merge"].boolValue) {
         cfg.rcam71_merge = true;
         NSString *lib = Rcam71LibraryPath(NO);
@@ -539,6 +540,7 @@ static NSString *Rcam71LibraryPath(BOOL create_dir) { return FinishLibraryPath(@
 static std::mutex g_rcam84_mu;
 static bool g_rcam84_requested = false;        // +setRcam84JPEGRequested:, consumed by the next process call
 static hhsr::RcamBaseFrame g_rcam84_base;      // the last burst's base frame (empty unless requested and kept)
+static int g_rcam84_frames = 0;                // how many frames that burst's merge used
 static std::string g_rcam84_base_dng;          // the merged DNG that base frame belongs to
 static std::string g_rcam84_base_why;          // why there is no base frame for the last burst
 static std::string g_rcam84_note;              // +rcam84LastJPEGNote
@@ -566,6 +568,7 @@ static void Rcam84StoreBase(hhsr::RcamBaseFrame &base, bool ok, const std::strin
     g_rcam84_base.clear();
     if (ok) g_rcam84_base = std::move(base);
     g_rcam84_base_dng = out_dng;
+    g_rcam84_frames = hhsr::rcam61_last_frames();
     g_rcam84_base_why = ok ? std::string() : (why.empty() ? std::string("no base frame") : why);
 }
 
@@ -732,6 +735,7 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
     try {
         if (night71) {
             hhsr::Rcam71Stats st;
+            opt.merged_frames = dng == g_rcam84_base_dng ? g_rcam84_frames : 1;   // the saved reference is one frame
             opt.look_vibrance = g_night71_vibrance;
             opt.look_contrast = g_night71_contrast;
             opt.nr_luma = opt.nr_chroma = g_night71_nr;

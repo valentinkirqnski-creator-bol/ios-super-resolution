@@ -46,6 +46,7 @@ struct Sb71RejectP {
     float cdm[2];
     int GW, GH, tw, th, uw, uh;
     int frame;                // which frame of the flow buffer
+    float rg[4];              // Rigid Flow (sb71_flow_at)
 };
 struct Sb71DilateP {
     float ts[4];              // guide W, H, 1/W, 1/H
@@ -66,6 +67,7 @@ struct Sb71MergeP {
     int rggb;
     int y0, rows;             // band of output rows
     int OW;                   // output grid width (mfm71 Options::grid_scale x W; = W otherwise)
+    float rg[4];              // Rigid Flow (sb71_flow_at)
 };
 struct Sb71BandP {            // one strip of output rows: all frames merged and normalised in one go
     float a_scale, a_bias;    // alpha = accumulated mask x a_scale + a_bias
@@ -259,13 +261,34 @@ inline int sb71_nearest_index(float u, int n) {
     return sb84_clampi(i, 0, n - 1);
 }
 
+// the frame's flow (texture units) at the normalised coordinate (tcx, tcy); lfv = its local variation. rg[0] = 0: the
+// reference's translation. Rigid Flow: rg = {tile stride, centre of tile 0 x, y} in guide px, the texel's 4th value is
+// s = sin(theta) of the tile's rotation about its centre: at r px from there the tile moves by d + (R - I) r, with
+// 1 - cos(theta) = s^2 / 2 + s^4 / 8.
+inline void sb71_flow_at(SB84_DEV const sb84_u16 *flow, float tcx, float tcy, SB84_THREAD const float *fso, int tw, int th,
+                         int GW, int GH, SB84_THREAD const float *rg, SB84_THREAD float &f0, SB84_THREAD float &f1,
+                         SB84_THREAD float &lfv) {
+    const int fxi = sb71_nearest_index(sb84_mad(tcx, fso[0], fso[2]), tw);
+    const int fyi = sb71_nearest_index(sb84_mad(tcy, fso[1], fso[3]), th);
+    const sb84_i64 fo = ((sb84_i64)fyi * tw + fxi) * 4;
+    f0 = sb84_h2f(flow[fo]);
+    f1 = sb84_h2f(flow[fo + 1]);
+    lfv = sb84_h2f(flow[fo + 2]);
+    if (rg[0] > 0.0f) {
+        const float s = sb84_h2f(flow[fo + 3]), e8 = 0.125f * s * s;
+        const float c1 = s * s * (0.5f + e8);
+        const float rx = tcx * (float)GW - (rg[0] * (float)fxi + rg[1]);
+        const float ry = tcy * (float)GH - (rg[0] * (float)fyi + rg[2]);
+        f0 = f0 - (c1 * rx + s * ry) / (float)GW;
+        f1 = f1 + (s * rx - c1 * ry) / (float)GH;
+    }
+}
+
 inline sb84_u32 sb71_reject_pixel(sb84_alu_t alu, Sb71RejectP P, SB84_DEV const sb84_u16 *baseref, SB84_DEV const sb84_u16 *alt,
                                   SB84_DEV const sb84_u16 *flow, SB84_DEV const sb84_u8 *unb, SB84_DEV const float *lut,
                                   float tcx, float tcy) {
-    const int fxi = sb71_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fyi = sb71_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
-    const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
-    const float fl0 = sb84_h2f(flow[fo]), fl1 = sb84_h2f(flow[fo + 1]), fl2 = sb84_h2f(flow[fo + 2]);
+    float fl0, fl1, fl2;
+    sb71_flow_at(flow, tcx, tcy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, fl0, fl1, fl2);
     float wu = tcx + fl0, wv = tcy + fl1;
     sb84_mirror(wu, wv, P.border[0], P.border[1], P.border[2], P.border[3]);
     float unblocker = sb84_sample_u8(alu, unb, P.uw, P.uh, tcx * P.unb_scale[0], tcy * P.unb_scale[1]);
@@ -352,10 +375,9 @@ inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u
     float fw = 1.0f;
     if (P.frame_w != 0.0f) fw = sb84_sample_u8(alu, dil, P.GW, P.GH, tcx, tcy);
     if (fw == 0.0f) return;   // rejected here: every term would be 0
-    const int fxi = sb71_nearest_index(sb84_mad(tcx, P.fso[0], P.fso[2]), P.tw);
-    const int fyi = sb71_nearest_index(sb84_mad(tcy, P.fso[1], P.fso[3]), P.th);
-    const sb84_i64 fo = ((sb84_i64)fyi * P.tw + fxi) * 4;
-    float su = tcx + sb84_h2f(flow[fo]), sv = tcy + sb84_h2f(flow[fo + 1]);
+    float fl0, fl1, fl2;
+    sb71_flow_at(flow, tcx, tcy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, fl0, fl1, fl2);
+    float su = tcx + fl0, sv = tcy + fl1;
     sb84_mirror(su, sv, P.border[0], P.border[1], P.border[2], P.border[3]);
     float cvs[3];
     sb84_sample_cov(alu, cov, P.GW, P.GH, su, sv, cvs);

@@ -1,6 +1,7 @@
 // See rcam71_jpeg.h.
 #include "rcam71_jpeg.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -78,6 +79,7 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
     s.merge_free = merge_free;
     s.merge_black = (float)meta.merge_black;
     s.merge_white = meta.merge_white;
+    s.merged_frames = size ? size->merged_frames : 0;
     s.nr_luma = meta.nr_luma;
     s.nr_chroma = meta.nr_chroma;
     s.look_vibrance = look_vibrance;
@@ -108,8 +110,8 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
         stats->out_w = info.out_w;
         stats->out_h = info.out_h;
         stats->ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        char b[200];
-        std::snprintf(b, sizeof b, "MSL %.4f, %s R %.3f B %.3f, net gain %.2f, HDR %.2f, sky %s (%.1f%%)", (double)info.msl, s.camera_colours ? "camera WB" : "AWB",
+        char b[260];
+        std::snprintf(b, sizeof b, "%d frames, noise 1/%.1f 1/%.1f 1/%.1f of one, MSL %.4f, %s R %.3f B %.3f, net gain %.2f, HDR %.2f, sky %s (%.1f%%)", std::max(1, s.merged_frames), (double)info.noise_div[0], (double)info.noise_div[1], (double)info.noise_div[2], (double)info.msl, s.camera_colours ? "camera WB" : "AWB",
                       (double)info.awb_gains[0], (double)info.awb_gains[3], (double)info.net_gain, (double)info.hdr_ratio,
                       info.sky_ok ? "on" : "off", 100.0 * (double)info.sky_ratio);
         stats->note = b;

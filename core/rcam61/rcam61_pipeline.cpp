@@ -5,10 +5,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <system_error>
 #include <thread>
 
@@ -33,6 +35,7 @@ namespace {
 std::mutex g_report_mu;
 std::string g_report;
 int g_base_index = 0;   // rcam61_last_base_index
+int g_frames = 0;       // rcam61_last_frames
 void report_clear() {
     std::lock_guard<std::mutex> lk(g_report_mu);
     g_report.clear();
@@ -324,9 +327,20 @@ Run71 run71(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>
     const int orientation = f0.orientation;
     std::vector<mfm61::DngTag> tags = tags_in;
     if (tags.empty() && !files.empty()) tags = mfm61::dng_tags_from_source(files[0]);
+    {   // every DNG its own identity: a photo library must not take the saved reference frame for a copy of the photo
+        std::vector<uint8_t> id(16);
+        std::random_device rd;
+        for (uint8_t& v : id) v = (uint8_t)rd();
+        tags.push_back(mfm61::dng_tag_bytes(50781, 1, id));   // RawDataUniqueID
+        const std::time_t now = std::time(nullptr);
+        char t[20];
+        std::strftime(t, sizeof t, "%Y:%m:%d %H:%M:%S", std::localtime(&now));
+        tags.push_back(mfm61::dng_tag_ascii(306, t));   // DateTime
+    }
     mfm71::Options o;
     o.lib_path = cfg.rcam71_lib_path;
     o.scale = out_scale(cfg);
+    o.rigid_flow = cfg.rcam71_rigid_flow;
     o.release_input = [&](int k) { std::vector<uint16_t>().swap(frames[(size_t)k].px); };
     o.progress = progress;
     mfm71::Result r;
@@ -337,7 +351,7 @@ Run71 run71(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>
         mfm61::dng_preview_size(r.W, r.H, mfm61::EngineOptions().preview_max_side, PW, PH);
         plin.assign((size_t)PW * PH * 3, 0.0f);
         return dng.open(dng_path, r.W, r.H, PW, PH, tags, r.black, r.white,
-                        std::string("RCam 7.1 MFM, ") + (o.scale == 2 ? "2x" : "1x") + (reference_alone ? ", reference frame alone" : ""));
+                        std::string("RCam 7.1 MFM, ") + (o.scale == 2 ? "2x" : "1x") + (o.rigid_flow && !reference_alone ? ", rigid flow" : "") + (reference_alone ? ", reference frame alone" : ""));
     };
     o.on_rows = [&](const uint16_t* rgb, int y0, int rows) {
         for (int py = 0; py < PH; ++py) {
@@ -376,8 +390,18 @@ Run71 run71(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>
     std::snprintf(s, sizeof s, "RCam 7.1 MFM: %d frames -> %dx%d, SNR %.2f, %.1f s (setup %.2f, robustness %.2f of which waiting for the "
                   "alignment %.2f, merge + resolve %.2f, write %.2f)",
                   r.frames, r.W, r.H, (double)r.snr, r.t_total, r.t_setup, r.t_passes, r.t_wait_align, r.t_merge, r.t_rows);
-    if (line) *line = s;
-    report_add(std::string(s) + "\n  alignment tile " + std::to_string(r.align_tile) + ", " + r.info + "\n");
+    if (line) {   // the photo itself (not its saved reference frame)
+        *line = s;
+        g_frames = r.frames;
+    }
+    std::string roll;
+    for (size_t k = 1; k < r.roll.size(); ++k) {
+        char v[24];
+        std::snprintf(v, sizeof v, " %.2f", (double)r.roll[k]);
+        roll += v;
+    }
+    report_add(std::string(s) + "\n  alignment tile " + std::to_string(r.align_tile) + ", " + r.info + "\n" +
+               (roll.empty() ? std::string() : "  Rigid Flow, each frame's roll (degrees):" + roll + "\n"));
     return Run71::kDone;
 }
 
@@ -471,6 +495,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
         std::printf("RCam 6.1 MFM failed: %s\n", r.why.c_str());
         return fail(r.why.empty() ? std::string("unknown error") : r.why);
     }
+    g_frames = r.frames;
     dev.reset();   // the reference pass below makes its own device (this run's GPU memory released first)
     std::printf("%s", r.diag.c_str());
     if (cfg.robustness_save_mask && cfg.rcam61_enabled && progress)
@@ -533,6 +558,14 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     return preview;
 }
 
+// The RCam 7.1 merge replaces the RCam 6.1 one, so it does not depend on its switch: with "RCam 6.1 Merge" off it would
+// be handed the base frame alone, and the photo and the saved reference frame would be the same file.
+Config with_71_merging(const Config& c) {
+    Config o = c;
+    if (o.rcam71_merge && !o.rcam71_lib_path.empty()) o.rcam61_enabled = true;
+    return o;
+}
+
 }  // namespace
 
 std::string rcam61_take_report() {
@@ -542,13 +575,18 @@ std::string rcam61_take_report() {
     return s;
 }
 
+int rcam61_last_frames() {
+    return g_frames;
+}
+
 int rcam61_last_base_index() {
     std::lock_guard<std::mutex> lk(g_report_mu);
     return g_base_index;
 }
 
-Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Config& cfg, const std::string& dng_path,
+Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Config& cfg_in, const std::string& dng_path,
                                  const ProgressFn& progress, std::string* why) {
+    const Config cfg = with_71_merging(cfg_in);
     report_clear();
     if (paths.empty()) { if (why) *why = "no frames"; return Image(); }
     if (!resources_ok(cfg, why)) return Image();
@@ -592,8 +630,9 @@ Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Co
                progress, why);
 }
 
-Image process_burst_rcam61_loader(int frame_count, const RawFrameLoaderFn& loader, const Config& cfg_in,
+Image process_burst_rcam61_loader(int frame_count, const RawFrameLoaderFn& loader, const Config& cfg_given,
                                   const std::string& dng_path, const ProgressFn& progress, std::string* why) {
+    const Config cfg_in = with_71_merging(cfg_given);
     auto fail = [&](const std::string& m) {
         if (why) *why = m;
         return Image();

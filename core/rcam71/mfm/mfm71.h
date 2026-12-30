@@ -36,6 +36,7 @@ struct Options {
     std::string lib_path;            // libgcastartup.so 7.1.015
     int scale = 1;                   // output grid / raw grid: 1 or 2
     int band_rows = 256;
+    bool rigid_flow = false;         // not part of the reference: tiles rotate as well as shift (cpu/rcam71_align.h)
     std::function<void(int)> release_input;   // frame k's samples are not read any more
     std::function<bool()> on_size;            // the Result's sizes are set; false stops
     std::function<bool(const uint16_t *rgb, int y0, int rows)> on_rows;   // finished rows, top to bottom; false stops
@@ -50,6 +51,7 @@ struct Result {
     float weight_scale = 3;
     float msl = 0, snr = 0;
     int frames = 0, align_tile = 0;
+    std::vector<float> roll;         // Rigid Flow: each frame's roll against the reference (degrees)
     double t_setup = 0, t_passes = 0, t_wait_align = 0, t_merge = 0, t_rows = 0, t_total = 0;   // seconds
     std::string info;                // device line
 };

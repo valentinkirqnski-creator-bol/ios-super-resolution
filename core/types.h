@@ -70,6 +70,8 @@ struct Config {
     // "RCam 6.1 Merge" (tuning "rcam61", default on): off = the output is the base frame alone through the same engine
     // (no other frame merged).
     bool  rcam61_enabled             = true;
+    // "Rigid Flow" of the RCam 7.1 merge (tuning "rcam71_rigid_flow", default off = its own translation tiles)
+    bool  rcam71_rigid_flow          = false;
     // Not a setting (PC tests; the app always leaves it off): the bit-exact CPU path (needs rcam61_alu_path); off = the GPU: the
     // robustness mask by the same exact rules (rcam61_mask_path), the merges fast.
     bool  rcam61_exact               = false;

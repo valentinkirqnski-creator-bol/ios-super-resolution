@@ -6,6 +6,10 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
+
+#include "../../../rcam61/mfm/cpu/prealign61.h"
+#include "../../../rcam61/mfm/cpu/rigid61.h"
 
 namespace rcam71m {  // app: the 7.1 merge internals (global names of the reference clash with rcam63 / rcam84)
 
@@ -580,6 +584,22 @@ void median3x3(const TileField &in, int ox0, int oy0, int ow, int oh, TileField 
             }
 }
 
+// ------------------------------------------------- Rigid Flow (AlignParams::rigid) ---
+struct RigidBase {
+    ra63::Gray16 gray;
+    ra63::Grad16 grad;
+    a61::PrePyramid pre;
+};
+namespace {
+// the same picture under the other aligner's type, without copying its samples
+template <class A, class B> A moved_gray(B &g) {
+    A o;
+    o.x0 = g.x0; o.y0 = g.y0; o.w = g.w; o.h = g.h;
+    o.px = std::move(g.px);
+    return o;
+}
+}  // namespace
+
 // --------------------------------------------------------------- pyramid ---
 BasePyramid build_base(const RawFrame &base, const AlignParams &prm) {
     BasePyramid bp;
@@ -610,6 +630,14 @@ BasePyramid build_base(const RawFrame &base, const AlignParams &prm) {
         }
     }
     bp.levels = (int)bp.gray.size();
+    if (prm.rigid) {
+        auto r = std::make_shared<RigidBase>();
+        Gray16 c = bp.gray[0];
+        r->gray = moved_gray<ra63::Gray16>(c);
+        r->grad = ra63::image_gradient(r->gray);
+        r->pre = a61::pre_pyramid(r->gray);
+        bp.rigid = r;
+    }
     return bp;
 }
 
@@ -634,6 +662,16 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
     // alt gray pyramid over the base ROIs
     std::vector<Gray16> ag;
     ag.push_back(raw_to_gray(alt, alt.gain, prm.white_level, g0.x0, g0.y0, g0.w, g0.h));
+    const bool rigid = prm.rigid && bp.rigid;
+    a61::GlobalRigid G;
+    ra63::Gray16 frame;                                   // Rigid Flow: the frame itself; ag[0] is the one without its roll
+    if (rigid) {
+        frame = moved_gray<ra63::Gray16>(ag[0]);
+        G = a61::global_prealign(bp.rigid->pre, a61::pre_pyramid(frame), bp.rigid->gray);
+        ra63::Gray16 w = G.used ? a61::warp_global(frame, G) : frame;
+        ag[0] = moved_gray<Gray16>(w);
+        out.roll = G.used ? G.phi : 0.0f;
+    }
     for (size_t u = 1; u < n; ++u)
         if (ent[u].level != ent[u - 1].level) {
             const Gray16 &B = bp.gray[ent[u].level];
@@ -697,6 +735,28 @@ Flow align_frame(const BasePyramid &bp, const RawFrame &alt, const AlignParams &
     upsample_select(cur, S ? T0 / S : 0, g0, ag[0], alt.jx - shift, alt.jy - shift, S, tile, 0.f, 0.f, 1.0f, -1.0f, box, up);
     if (dump) dump->regrid = up;
     median3x3(up, ox0, oy0, ow, oh, out.field);
+    if (rigid) {
+        // tile (tx, ty) covers gray [S tx - gx0, + tile) x [S ty - gy0, + tile) (upsample_select's windows)
+        const int gx0 = alt.jx - shift, gy0 = alt.jy - shift;
+        if (G.used) {                                     // centre c, flow d without the roll -> G(c + d) - c on the frame
+            const float half = 0.5f * (float)(tile - 1);
+            for (int y = 0; y < oh; ++y)
+                for (int x = 0; x < ow; ++x) {
+                    const size_t i = (size_t)y * ow + x;
+                    const float cx = (float)(S * (ox0 + x) - gx0) + half, cy = (float)(S * (oy0 + y) - gy0) + half;
+                    float mx, my;
+                    G.map(cx + out.field.p[0][i], cy + out.field.p[1][i], mx, my);
+                    out.field.p[0][i] = mx - cx;
+                    out.field.p[1][i] = my - cy;
+                }
+        }
+        out.theta.assign((size_t)ow * oh, G.used ? G.phi : 0.0f);
+        ra63::TileField f;
+        f.x0 = ox0; f.y0 = oy0; f.w = ow; f.h = oh;
+        for (int c = 0; c < 2; ++c) f.p[c].swap(out.field.p[c]);
+        a61::rigid_refine(bp.rigid->gray, bp.rigid->grad, frame, S, tile, gx0, gy0, a61::RigidParams(), f, out.theta);
+        for (int c = 0; c < 2; ++c) f.p[c].swap(out.field.p[c]);
+    }
     // plane-2 normalisation (AlignBurst): finest entry LK -> x(-1); L1 -> 1/s
     const float s = (alt.gain * 4096.0f) / (float)(prm.white_level + 1);
     const float k2 = E0.lk ? -1.0f : 1.0f / s;
@@ -752,13 +812,30 @@ std::vector<uint16_t> to_flow_texture(const Flow &f, float scale_x, float scale_
                     lox = fmin_(lox, mx); hix = fmax_(hix, mx);
                     loy = fmin_(loy, my); hiy = fmax_(hiy, my);
                 }
+            float sn = 0;
+            if (!f.theta.empty()) {   // Rigid Flow: the same ranges, each neighbour minus what this tile's rotation predicts there
+                int k = 0;
+                for (int a = -1; a <= 1; ++a)
+                    for (int b = -1; b <= 1; ++b) v[k++] = f.theta[(size_t)clampi(y + a, 0, H - 1) * W + clampi(x + b, 0, W - 1)];
+                sn = std::sin(median9(v));
+                const float c1 = sn * sn * (0.5f + 0.125f * sn * sn);   // 1 - cos(theta), as the shaders take it
+                for (int a = 0; a < 3; ++a)
+                    for (int b = 0; b < 3; ++b) {
+                        const float rx = (float)((b - 1) * f.stride), ry = (float)((a - 1) * f.stride);
+                        const float mx = Mx[(size_t)(y + a) * EW + (x + b)] + (c1 * rx + sn * ry) * scale_x;
+                        const float my = My[(size_t)(y + a) * EW + (x + b)] - (sn * rx - c1 * ry) * scale_y;
+                        if (a == 0 && b == 0) { lox = hix = mx; loy = hiy = my; continue; }
+                        lox = fmin_(lox, mx); hix = fmax_(hix, mx);
+                        loy = fmin_(loy, my); hiy = fmax_(hiy, my);
+                    }
+            }
             const float ex = hix - lox, ey = hiy - loy;
             const float z = std::sqrt(fmaf_(ex, ex, ey * ey));   // fmadd: ex*ex + (ey*ey rounded)
             uint16_t *t = &tex[((size_t)y * W + x) * 4];
             t[0] = float_to_half_wrap(Mx[(size_t)(y + 1) * EW + (x + 1)]);
             t[1] = float_to_half_wrap(My[(size_t)(y + 1) * EW + (x + 1)]);
             t[2] = float_to_half_wrap(z);
-            t[3] = 0;
+            t[3] = float_to_half_wrap(sn);
         }
     return tex;
 }

@@ -124,6 +124,7 @@ struct RcamJpegExif {
 struct RcamJpegOptions {
     float nr_luma = 1.f;     // 1 = the finishing's own LumaDenoise strength, 0 = off
     float nr_chroma = 1.f;   // 1 = the finishing's own ChromaDenoise strength, 0 = off
+    int merged_frames = 0;   // the 7.1 night finishing: frames in the merge, for the merged noise model (NightShot71; 0 / 1 = one)
     float look_vibrance = 1.f, look_contrast = 1.f;   // the 7.1 night finishing's look (NightShot71; 1 = untouched)
     // The 8.4 finishing's own upscaler (RAISR) after it: the JPEG twice as wide and high. Skipped, with the reason in
     // the stats' note, when the result would have more than raisr_max_pixels (48 MP: the largest checked).

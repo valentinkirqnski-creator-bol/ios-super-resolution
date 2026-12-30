@@ -28,6 +28,57 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
+// The merged photo's noise model (RCam's 0x1133078, called with the frame count after the multi-frame merge): each
+// site's (S, O) times its white-balance gain, divided by frames / curve(SNR), and the gain (green: the mean) taken out
+// again. The curves (R / G / B; knots at an SNR of 0.5 and 4 from the library, the third is built in code) are tuning
+// members +0x18, +0x30, +0x48. gains: R, Gr, Gb, B. The mean signal level goes through the same green gains.
+void merged_noise(const Lib& lib, int bayer, int frames, const float gains[4], float* msl, float noise8[8], float div[3]) {
+    static const int kSite[5][4] = {{0, 1, 2, 3}, {0, 1, 2, 3}, {3, 2, 1, 0}, {1, 0, 3, 2}, {2, 3, 0, 1}};
+    static const uint64_t kCurve[3] = {0x17b220, 0x17d180, 0x17d180};
+    const int* ch = kSite[bayer];
+    auto scale = [](float g, float p[2]) {
+        const double d1 = (double)g, d0 = (double)(g * g);
+        p[0] = (float)((double)p[0] * (d0 / d1));
+        p[1] = (float)((double)p[1] * d0);
+    };
+    for (int k = 0; k < 4; ++k) scale(gains[ch[k]], noise8 + 2 * k);
+    const float level = gains[1] * *msl;
+    // the two green sites
+    int g0 = -1, g1 = -1;
+    for (int k = 0; k < 4; ++k) {
+        if (ch[k] == 1) g0 = k;
+        if (ch[k] == 2) g1 = k;
+    }
+    const float S = (noise8[2 * g0] + noise8[2 * g1]) * 0.5f, O = (noise8[2 * g0 + 1] + noise8[2 * g1 + 1]) * 0.5f;
+    const float snr = level / std::sqrt(O + S * level);
+    for (int c = 0; c < 3; ++c) {
+        float x[3], y[3];
+        for (int i = 0; i < 2; ++i) {
+            x[i] = lib.at<float>(kCurve[c] + 8 * i);
+            y[i] = lib.at<float>(kCurve[c] + 8 * i + 4);
+        }
+        x[2] = 10.0f;
+        y[2] = 1.5f;
+        float v;
+        if (x[0] >= snr) v = y[0];
+        else if (x[2] <= snr) v = y[2];
+        else {
+            const int i = x[1] > snr ? 1 : 2;
+            const float t = (snr - x[i - 1]) / (x[i] - x[i - 1]);
+            v = y[i] * t + y[i - 1] * (1.0f - t);
+        }
+        div[c] = (float)frames / v;
+    }
+    const float green = (gains[1] + gains[2]) * 0.5f;
+    for (int k = 0; k < 4; ++k) {
+        const int c = ch[k] == 0 ? 0 : ch[k] == 3 ? 2 : 1;
+        noise8[2 * k] /= div[c];
+        noise8[2 * k + 1] /= div[c];
+        scale(1.0f / (c == 1 ? green : gains[ch[k]]), noise8 + 2 * k);
+    }
+    *msl = (1.0f / green) * level;
+}
+
 // AArch64 DecodeBitMasks (logical immediate), for ORR-immediate materialised constants.
 bool decode_bitmask(uint32_t n, uint32_t imms, uint32_t immr, bool is64, uint64_t& out) {
     const uint32_t v = (n << 6) | (~imms & 0x3f);
@@ -302,6 +353,8 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
         std::memcpy(F.noise, in.bayer_noise, sizeof F.noise);
         std::memcpy(F.black, in.bayer_black, sizeof F.black);
     } else {
+        if (in.merged_frames > 1) merged_noise(lib, in.bayer, in.merged_frames, awb.gains, &inf.msl, noise8, inf.noise_div);
+        F.mean_signal_level = inf.msl;
         noise_to_rgb(in.bayer, noise8, F.noise);
         F.black[0] = F.black[1] = F.black[2] = in.merge_black;
         F.black[3] = -1.0f;

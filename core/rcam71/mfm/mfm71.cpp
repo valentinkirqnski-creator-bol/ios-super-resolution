@@ -148,6 +148,8 @@ bool run(const std::vector<Frame> &in, const Options &opt, MfmDevice71 &dev, Res
     rcam71::AlignParams prm;
     prm.tile_size = s.align_tile; prm.flow_stride = s.flow_stride; prm.white_level = s.white;
     prm.out_w = s.layout.tw; prm.out_h = s.layout.th;
+    prm.rigid = opt.rigid_flow;
+    res.roll.assign(opt.rigid_flow ? (size_t)N : 0, 0.0f);
     const auto align_raw = [&](int i) {
         rcam71::RawFrame r;
         r.format = rcam71::RawFormat::RAW16;
@@ -162,7 +164,9 @@ bool run(const std::vector<Frame> &in, const Options &opt, MfmDevice71 &dev, Res
     std::once_flag pyramid_once;
     Aligner aligner(N, [&](int k) {
         std::call_once(pyramid_once, [&] { pyramid = rcam71::build_base(align_raw(0), prm); });
-        return rcam71::to_flow_texture(rcam71::align_frame(pyramid, align_raw(k), prm), 1.0f / (float)GW, 1.0f / (float)GH, true);
+        const rcam71::Flow f = rcam71::align_frame(pyramid, align_raw(k), prm);
+        if (opt.rigid_flow) res.roll[(size_t)k] = f.roll * 57.29578f;
+        return rcam71::to_flow_texture(f, 1.0f / (float)GW, 1.0f / (float)GH, true);
     });
 
     // ---- reference frame: unblocker map, noise table
@@ -197,6 +201,14 @@ bool run(const std::vector<Frame> &in, const Options &opt, MfmDevice71 &dev, Res
     const float rts[4] = {(float)W, (float)H, 1.0f / (float)W, 1.0f / (float)H}, gts[4] = {(float)GW, (float)GH, 1.0f / (float)GW, 1.0f / (float)GH};
     const auto border = [&](float px, float *o) { o[0] = px / (float)W; o[1] = px / (float)H; o[2] = 1.0f - px / (float)W; o[3] = 1.0f - px / (float)H; };
     const float nsb[4] = {9.0f / 10.0f, 0.0f, 0.5f / 10.0f, 0.5f};
+    // Rigid Flow: tile stride and the centre of tile 0 in guide px (align_frame's tiles; pixel g covers [g, g + 1))
+    const auto rigid = [&](int k, float *o) {
+        const int cap = s.align_tile, tile = std::min(2 * s.flow_stride, cap), shift = (cap - tile) / 2;
+        o[0] = opt.rigid_flow && k > 0 ? (float)s.flow_stride : 0.0f;
+        o[1] = 0.5f * (float)tile + (float)(shift - s.jx[(size_t)k] + s.layout.ox);
+        o[2] = 0.5f * (float)tile + (float)(shift - s.jy[(size_t)k] + s.layout.oy);
+        o[3] = 0.0f;
+    };
     Sb71MergeP *const mp = (Sb71MergeP *)b_fr.cpu;
     for (int k = 0; k < N; ++k) {
         Sb71MergeP &m = mp[k];
@@ -208,6 +220,7 @@ bool run(const std::vector<Frame> &in, const Options &opt, MfmDevice71 &dev, Res
         m.frame_w = k ? 1.0f : 0.0f;
         m.W = W; m.H = H; m.GW = GW; m.GH = GH; m.tw = tw; m.th = th; m.rggb = bayer == 1 ? 1 : 0;
         m.OW = OW; m.rows = OH;
+        rigid(k, m.rg);
     }
     res.t_setup = now_s() - t0;
 
@@ -253,6 +266,7 @@ bool run(const std::vector<Frame> &in, const Options &opt, MfmDevice71 &dev, Res
             rp.cdm[0] = p[14]; rp.cdm[1] = p[15];
             rp.GW = GW; rp.GH = GH; rp.tw = tw; rp.th = th; rp.uw = uw; rp.uh = uh;
             rp.frame = k;
+            rigid(k, rp.rg);
             dev.run(kReject71, &rp, sizeof rp, {b_alu, b_base, b_guide, b_flow, b_unb, b_lut, b_tgx, b_tgy, b_rej}, GW, GH);
             Sb71DilateP dp;
             std::memset(&dp, 0, sizeof dp);

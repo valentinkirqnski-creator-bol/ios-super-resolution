@@ -43,6 +43,8 @@ constexpr int kRcam61MaxFrames = 15;
 std::string rcam61_take_report();
 // the reference of the last burst: its index in the burst as it was handed in (0 unless Config::rcam61_sharp_base)
 int rcam61_last_base_index();
+// how many frames the last burst's merge used (the saved reference frame does not count; 0 = none yet)
+int rcam61_last_frames();
 
 // DNG burst (the files themselves, capture order)
 Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Config& cfg, const std::string& dng_path,

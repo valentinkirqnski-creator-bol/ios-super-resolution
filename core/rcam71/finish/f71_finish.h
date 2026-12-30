@@ -36,6 +36,10 @@ struct NightShot71 {
     double exposure_s = 0;                     // EXIF ExposureTime
     double as_shot_neutral[3] = {1, 1, 1};     // AsShotNeutral (only used if AWB is skipped: never in this path)
     double noise_S = 0, noise_O = 0;           // DNG NoiseProfile (S, O)
+    // Frames in the 3-channel merge (> 1): the noise model handed to the finishing is the merged one, per channel
+    // noise * curve(SNR of one frame) / frames, as RCam does after its multi-frame merge (0x11335ac -> 0x1133078).
+    // 0 / 1: one frame's model as it is.
+    int merged_frames = 0;
     bool nz4 = false;                          // Settings > Noise Model: per CFA site (row-major 2x2) instead
     float nz_s[4] = {0, 0, 0, 0}, nz_o[4] = {0, 0, 0, 0};
     // ---- the merge: planar (3, H, W) or interleaved (H, W, 3) u16, black / white levels of the merge
@@ -77,6 +81,7 @@ struct NightShot71 {
 
 struct NightInfo71 {
     float msl = 0;
+    float noise_div[3] = {1, 1, 1};   // what the noise variances of R, G, B were divided by (merged_frames)
     float awb_gains[4] = {0, 0, 0, 0};
     float awb_lsb = 0;
     float short_tet = 0, long_tet = 0, net_gain = 0, hdr_ratio = 0;
