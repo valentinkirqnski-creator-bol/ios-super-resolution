@@ -1225,6 +1225,21 @@ struct CameraView: View {
     }
 
 
+    private var presetsSection: some View {
+        Section(header: Text("JPG")) {
+            NavigationLink(destination: PresetsView(cam: cam)) {
+                HStack {
+                    settingsRowLabel("Presets") {
+                        Image(systemName: "camera.filters")
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Text(cam.jpgPreset.title).foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+
     private var tuningSettingsView: some View {
         NavigationView {
             Form {
@@ -1263,6 +1278,8 @@ struct CameraView: View {
                     Text("One-time \(store.displayPrice) purchase. Permanently removes the \(StoreManager.freeTotalLimit)-photo free limit.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
+
+                presetsSection
 
                 Section(header: Text("Night mode")) {
                     Toggle(isOn: $cam.nightEnabled) {

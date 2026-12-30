@@ -469,6 +469,11 @@ final class CameraModel: NSObject, ObservableObject {
     }() {
         didSet { UserDefaults.standard.set(exportFormat.rawValue, forKey: "ExportFormat") }
     }
+    /// The look of every JPG (Settings > Presets). Persisted; the standard look until one is chosen.
+    @Published var jpgPreset: JPGPreset =
+        JPGPreset(rawValue: UserDefaults.standard.integer(forKey: JPGPreset.defaultsKey)) ?? .standard {
+        didSet { UserDefaults.standard.set(jpgPreset.rawValue, forKey: JPGPreset.defaultsKey) }
+    }
     /// Continuous RAW ring buffer: shutter grabs recent frames (no hold-still after tap).
     @Published var zslEnabled: Bool = UserDefaults.standard.bool(forKey: "ZSLEnabled") {
         didSet {
@@ -3312,7 +3317,7 @@ final class CameraModel: NSObject, ObservableObject {
     /// compressed, sensor-clipped highlights rendered neutral instead of pink,
     /// no sharpening. Uses our own Deflate
     /// LinearRaw decoder (ImageIO cannot read these DNGs).
-    private static func renderExportJPEG(fromDNG dngURL: URL) -> URL? {
+    private static func renderExportJPEG(fromDNG dngURL: URL, preset: JPGPreset) -> URL? {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("handheld_sr_\(UUID().uuidString).jpg")
         // RCam 8.4 finishing, written by the bridge right after the merge (<stem>.rcam84.jpg)
@@ -3321,7 +3326,8 @@ final class CameraModel: NSObject, ObservableObject {
            (try? FileManager.default.moveItem(at: rcam, to: outURL)) != nil {
             return outURL
         }
-        let ok = SRBridge.exportHDRJPEG(fromLinearDNG: dngURL.path, toPath: outURL.path)
+        let ok = SRBridge.exportHDRJPEG(fromLinearDNG: dngURL.path, toPath: outURL.path,
+                                        filmPreset: preset.rawValue)
         if ok { return outURL }
         try? FileManager.default.removeItem(at: outURL)
         return nil
@@ -3343,6 +3349,7 @@ final class CameraModel: NSObject, ObservableObject {
     private func saveToPhotos(url: URL, robustnessMasks: [URL], extraDNGs: [URL] = [], preview: UIImage?,
                               burstDir: URL?) {
         let format = exportFormat
+        let preset = jpgPreset
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
@@ -3370,7 +3377,7 @@ final class CameraModel: NSObject, ObservableObject {
                 // reuse that exact render as the in-app thumbnail.
                 ispThumb = SRBridge.embedJPEGPreview(inDNG: url.path, maxSide: 4096) ?? preview
             } else if format == .jpg {
-                if let jpg = Self.renderExportJPEG(fromDNG: url) {
+                if let jpg = Self.renderExportJPEG(fromDNG: url, preset: preset) {
                     saveURL = jpg
                     tempJPEG = jpg
                     // Decoded back from the JPEG that was actually written, so
@@ -3408,7 +3415,7 @@ final class CameraModel: NSObject, ObservableObject {
                 if format == .dng {
                     _ = SRBridge.embedJPEGPreview(inDNG: dng.path, maxSide: 4096)
                     extraFiles.append((dng, true))
-                } else if format == .jpg, let jpg = Self.renderExportJPEG(fromDNG: dng) {
+                } else if format == .jpg, let jpg = Self.renderExportJPEG(fromDNG: dng, preset: preset) {
                     extraFiles.append((jpg, false))
                 }
             }

@@ -75,9 +75,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// compressed, sensor-clipped highlights rendered neutral rather than pink, and
 /// no sharpening of any kind. Independent of exportJPEGFromLinearDNG, which
 /// keeps the older calibrated look. The JPEG is tagged with the DNG's own
-/// orientation.
+/// orientation. filmPreset: 0 = this look alone, 1 ... 3 = a film preset on top of it (core/film_look).
 + (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath
-                            toPath:(NSString *)jpgPath;
+                            toPath:(NSString *)jpgPath
+                        filmPreset:(NSInteger)filmPreset;
+
+/// A small picture through a film preset, for the cards in Settings > Presets.
++ (nullable UIImage *)filmPreviewOfImage:(UIImage *)image
+                                  preset:(NSInteger)preset NS_SWIFT_NAME(filmPreview(of:preset:));
 
 /// Render the LinearRaw DNG (same look as export JPEG), encode a JPEG preview
 /// (longest side ≤ maxSide), and embed it as a DNG SubIFD so Photos can thumbnail

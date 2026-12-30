@@ -17,6 +17,7 @@
 #include "core/preset_lut.h"
 #include "core/render_isp.h"
 #include "core/photo_look.h"
+#include "core/film_look.h"
 #include "core/dng_writer.h"
 #include "core/parallel.h"
 #include "core/raw_io.h"
@@ -2384,7 +2385,31 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
     return cg;
 }
 
-+ (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath {
++ (UIImage *)filmPreviewOfImage:(UIImage *)image preset:(NSInteger)preset {
+    CGImageRef in = image.CGImage;
+    if (!in) return nil;
+    const size_t w = CGImageGetWidth(in), h = CGImageGetHeight(in);
+    if (w == 0 || h == 0 || w > 4096 || h > 4096) return nil;
+    std::vector<uint8_t> rgba(w * h * 4u);
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(rgba.data(), w, h, 8, w * 4u, cs,
+                                             (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), in);
+    CGContextRelease(ctx);
+    std::vector<uint8_t> rgb(w * h * 3u);
+    for (size_t i = 0; i < w * h; ++i)
+        for (size_t c = 0; c < 3; ++c) rgb[i * 3u + c] = rgba[i * 4u + c];
+    hhsr::film_look_rgb8(rgb.data(), (int)w, (int)h, (int)preset);
+    CGImageRef out = CGImageFromRGB8(std::move(rgb), (int)w, (int)h);
+    if (!out) return nil;
+    UIImage *result = [UIImage imageWithCGImage:out];
+    CGImageRelease(out);
+    return result;
+}
+
++ (BOOL)exportHDRJPEGFromLinearDNG:(NSString *)dngPath toPath:(NSString *)jpgPath filmPreset:(NSInteger)filmPreset {
     if (dngPath.length == 0 || jpgPath.length == 0) return NO;
 
     std::vector<uint8_t> srgb;
@@ -2398,6 +2423,7 @@ static CGImageRef CGImageFromRGB8(std::vector<uint8_t>&& rgb, int W, int H) {
                                           srgb, W, H, orientation)) {
         return NO;
     }
+    hhsr::film_look_rgb8(srgb.data(), W, H, (int)filmPreset);   // 0: nothing
 
     CGImageRef cgOut = CGImageFromRGB8(std::move(srgb), W, H);
     if (!cgOut) return NO;

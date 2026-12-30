@@ -68,6 +68,7 @@ targets:
           - "preset_lut.cpp"
           - "render_isp.cpp"
           - "photo_look.cpp"
+          - "film_look.cpp"
           # RCam 8.4.167 finishing for JPG output (core/rcam84: the FuzeFrame MFM replica's finishing + library import)
           - "rcam84/finish/*.cpp"
           - "rcam84/fz84_finish.cpp"
@@ -143,7 +144,7 @@ targets:
         # Raise CFBundleShortVersionString for every App Store Connect upload (the approved 1.0 train is closed),
         # and CFBundleVersion (build number) for every new build of the same version.
         CFBundleShortVersionString: "1.7"
-        CFBundleVersion: "8"
+        CFBundleVersion: "9"
         # The app uses only the OS's standard TLS (via StoreKit); no custom or
         # non-exempt encryption. Declaring this skips the export-compliance
         # question on every App Store Connect submission.
