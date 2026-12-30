@@ -1,5 +1,8 @@
 // See rcam71_jpeg.h.
 #include "rcam71_jpeg.h"
+#include "rcam71/finish/ae71_ae.h"
+#include "rcam71/finish/area71.h"
+#include "rcam71/finish/awb71.h"
 
 #include <algorithm>
 #include <chrono>
@@ -85,6 +88,14 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
     s.look_vibrance = look_vibrance;
     s.look_contrast = look_contrast;
     s.camera_colours = camera_colours(meta, s.camera_gains, s.camera_rgb2rgb);
+    if (size) {
+        s.look_sharpness = size->look_sharpness;
+        s.look_brightness = size->look_brightness;
+        s.corner_zoom = size->corner_zoom;
+        s.analog_gain = size->analog_gain;
+        s.foreign_awb = s.camera_colours ? size->pixel_colours : 0.f;
+        for (int i = 0; i < 9; ++i) { s.camera_xyz_a[i] = meta.color_matrix1[i]; s.camera_xyz_d65[i] = meta.color_matrix2[i]; }
+    }
     if (size && size->enlarges(meta.merge_w, meta.merge_h)) {
         s.resize = [size](std::vector<uint8_t>& p, int& w, int& h) {
             std::vector<uint8_t> up;
@@ -111,11 +122,71 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
         stats->out_h = info.out_h;
         stats->ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         char b[260];
-        std::snprintf(b, sizeof b, "%d frames, noise 1/%.1f 1/%.1f 1/%.1f of one, MSL %.4f, %s R %.3f B %.3f, net gain %.2f, HDR %.2f, sky %s (%.1f%%)", std::max(1, s.merged_frames), (double)info.noise_div[0], (double)info.noise_div[1], (double)info.noise_div[2], (double)info.msl, s.camera_colours ? "camera WB" : "AWB",
+        std::snprintf(b, sizeof b, "%d frames, noise 1/%.1f 1/%.1f 1/%.1f of one, MSL %.4f, %s R %.3f B %.3f, net gain %.2f, HDR %.2f, sky %s (%.1f%%)", std::max(1, s.merged_frames), (double)info.noise_div[0], (double)info.noise_div[1], (double)info.noise_div[2], (double)info.msl, info.foreign_awb ? "own colours" : s.camera_colours ? "camera WB" : "AWB",
                       (double)info.awb_gains[0], (double)info.awb_gains[3], (double)info.net_gain, (double)info.hdr_ratio,
                       info.sky_ok ? "on" : "off", 100.0 * (double)info.sky_ratio);
         stats->note = b;
     }
+    return true;
+}
+
+bool rcam71_meter(const std::string& lib_path, const f84::ShotMeta& meta, float gain, float* short_tet, float* long_tet,
+                  std::string* why) {
+    if (!meta.base_raw.data || meta.base_raw.w <= 0 || meta.base_raw.h <= 0) return set_why(why, "no metering frame");
+    const int sh = meta.white_level == 4095 ? 2 : meta.white_level == 1023 ? 0 : meta.white_level == 16383 ? 4 : -1;
+    if (sh < 0) return set_why(why, "white level must be 1023, 4095 or 16383");
+    std::string err;
+    const f71::Lib* lib = f71::lib_get(lib_path, err);
+    if (!lib) return set_why(why, "7.1 library: " + err);
+    const int w = meta.base_raw.w, h = meta.base_raw.h;
+    std::vector<uint16_t> r10((size_t)w * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) r10[(size_t)y * w + x] = (uint16_t)(meta.base_raw.data[(size_t)y * meta.base_raw.stride + x] >> sh);
+    const float exp_ms = (float)(meta.exposure_time_s * 1000.0);
+    f71::AwbInput ai;
+    ai.raw = r10.data();
+    ai.width = ai.stride = w;
+    ai.height = h;
+    ai.white_level = meta.white_level >> sh;
+    ai.bayer = meta.bayer;
+    ai.exposure_ms = exp_ms;
+    ai.analog_gain = gain;
+    for (int i = 0; i < 4; ++i) ai.black[i] = (float)((double)meta.black_level[i] / (double)(1 << sh));
+    f71::AwbResult awb;
+    if (!f71::run_awb(*lib, ai, &awb, &err)) return set_why(why, "AWB: " + err);
+    float g[3], m[9];
+    if (camera_colours(meta, g, m)) {
+        const float g4[4] = {g[0], g[1], g[1], g[2]};
+        std::memcpy(awb.awb_info + 0x04, g4, sizeof g4);
+        std::memcpy(awb.awb_info + 0x14, m, sizeof m);
+    }
+    const std::vector<float> gm((size_t)17 * 13 * 4, 1.0f);
+    f71::AeInput ae;
+    ae.raw = meta.base_raw.data;
+    ae.raw_w = w;
+    ae.raw_h = h;
+    ae.raw_row_stride = meta.base_raw.stride;
+    ae.white_level = meta.white_level;
+    ae.bayer_pattern = meta.bayer;
+    ae.exposure_time_ms = ae.tb_exposure_time_ms = exp_ms;
+    ae.analog_gain = gain;
+    ae.digital_gain = ae.post_raw_digital_gain = 1.0f;
+    ae.tb_factor = 1;
+    std::memcpy(ae.awb, awb.awb_info, 0x3c);
+    ae.timestamp_ns = 1000000000;
+    ae.has_faces = false;
+    ae.sensor_id = 0;
+    for (int i = 0; i < 4; ++i) ae.black_levels[i] = meta.black_level[i];
+    ae.gain_map = gm.data();
+    ae.gm_w = 17;
+    ae.gm_h = 13;
+    ae.gm_vignette_applied = false;
+    ae.ux_mode = 4;
+    f71::AeResults r;
+    if (!f71::compute_ae(*lib, ae, &r, &err)) return set_why(why, "AE: " + err);
+    if (!(r.short_tet > 0.f) || !(r.long_tet > 0.f)) return set_why(why, "AE: no exposure");
+    if (short_tet) *short_tet = r.short_tet;
+    if (long_tet) *long_tet = r.long_tet;
     return true;
 }
 
@@ -135,7 +206,26 @@ bool rcam71_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& 
     f84::ShotMeta meta = base.meta;
     meta.nr_luma = opt.nr_luma;
     meta.nr_chroma = opt.nr_chroma;
+    float few = 0.f;
+    if (!opt.others.empty() && opt.merged_frames > 1) {
+        f71::AreaDenoise a;
+        a.frames = opt.merged_frames;
+        a.others = opt.others;
+        a.gw = opt.others_w;
+        a.gh = opt.others_h;
+        a.black = (float)meta.merge_black;
+        a.white = (float)meta.merge_white;
+        for (int c = 0; c < 3; ++c) a.gain[c] = meta.as_shot_neutral[c] > 0.0 ? (float)(meta.as_shot_neutral[1] / meta.as_shot_neutral[c]) : 1.f;
+        a.noise_s = meta.noise_profile[0];
+        a.noise_o = meta.noise_profile[1];
+        few = f71::denoise_few_frames(rgb.data(), W, H, a);
+    }
     if (!rcam71_finish_merge(lib_path, meta, rgb.data(), jpeg, stats, why, &rgb, opt.look_vibrance, opt.look_contrast, &opt)) return false;
+    if (stats && few > 0.f) {
+        char b[80];
+        std::snprintf(b, sizeof b, ", few-frame areas %.0f%%", 100.0 * few);
+        stats->note += b;
+    }
     if (opt.exif) {
         RcamJpegExif e = opt.exif_fields;
         if (e.orientation == 0) e.orientation = info.orientation;

@@ -1,5 +1,9 @@
 // RCam 6.1 MFM: the app side (frames in, DNG + masks out). See rcam61_pipeline.h.
 #include "rcam61_pipeline.h"
+#include "hot_pixels61.h"
+#include "../rcam71/night/n71_hotpix.h"
+#include "../rcam71/night/sr71.h"
+#include "../rcam71/night/sr71_lib.h"
 
 #include <algorithm>
 #include <atomic>
@@ -36,10 +40,14 @@ std::mutex g_report_mu;
 std::string g_report;
 int g_base_index = 0;   // rcam61_last_base_index
 int g_frames = 0;       // rcam61_last_frames
+std::vector<float> g_counts;   // rcam61_last_counts
+int g_counts_w = 0, g_counts_h = 0;
 void report_clear() {
     std::lock_guard<std::mutex> lk(g_report_mu);
     g_report.clear();
     g_base_index = 0;
+    g_counts.clear();
+    g_counts_w = g_counts_h = 0;
 }
 void report_add(const std::string& s) {
     std::lock_guard<std::mutex> lk(g_report_mu);
@@ -393,6 +401,11 @@ Run71 run71(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>
     if (line) {   // the photo itself (not its saved reference frame)
         *line = s;
         g_frames = r.frames;
+        std::lock_guard<std::mutex> lk(g_report_mu);
+        g_counts.resize(r.accumulated.size());
+        for (size_t i = 0; i < g_counts.size(); ++i) g_counts[i] = (float)r.accumulated[i] / 255.0f * r.weight_scale;
+        g_counts_w = r.GW;
+        g_counts_h = r.GH;
     }
     std::string roll;
     for (size_t k = 1; k < r.roll.size(); ++k) {
@@ -405,10 +418,101 @@ Run71 run71(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>
     return Run71::kDone;
 }
 
+// 7.1's steps between the capture and the merge (night/sr71.h): the frames' sharpness, the base frame, the hot pixels of the
+// base frame and of the whole burst, their removal, the blurry frames left out. frames and files come out in merge order.
+// orig: where each stands in the burst as it was handed in.
+bool astro_select(std::vector<mfm61::RawFrame>& frames, std::vector<std::string>& files, const Config& cfg, std::string* why) {
+    const mfm61::RawFrame& f0 = frames[0];
+    const int a = f0.cfa[0][0], b = f0.cfa[0][1], c = f0.cfa[1][0];
+    const int bayer = b == 1 && c == 1 ? (a == 0 ? 1 : 2) : 0;
+    if (!bayer) { *why = "sensor layout"; return false; }
+    std::vector<sr71::Frame> in(frames.size());
+    std::vector<float> exp_ms, gain;
+    int min_iso = f0.iso;
+    for (const mfm61::RawFrame& f : frames) min_iso = std::min(min_iso, f.iso);
+    for (size_t k = 0; k < frames.size(); ++k) {
+        const mfm61::RawFrame& f = frames[k];
+        sr71::Frame& o = in[k];
+        o.raw = f.px.data();
+        o.width = f.w;
+        o.height = f.h;
+        for (int i = 0; i < 4; ++i) o.black[i] = f.black[i];
+        o.white = f.white;
+        o.bayer = bayer;
+        o.exposure_s = f.exp_s;
+        o.iso = f.iso;
+        for (int i = 0; i < 3; ++i) o.as_shot_neutral[i] = f.neutral[i];
+        o.noise_s = f.noise_s;
+        o.noise_o = f.noise_o;
+        exp_ms.push_back((float)(f.exp_s * 1000.0));
+        gain.push_back((float)f.iso / (float)std::max(1, min_iso));
+    }
+    const double t = mfm61::prof_now();
+    sr71::Options o;
+    o.lib_path = cfg.rcam71_lib_path;
+    o.requested_exposure_ms = exp_ms;
+    o.requested_gain = gain;
+    o.keep_suppressed_copies = false;   // removed in place below
+    sr71::Result r;
+    const bool ok = sr71::run(in, o, r, *why);
+    sr71lib::release_all();
+    if (!ok) return false;
+    std::vector<mfm61::RawFrame> out;
+    std::vector<std::string> names;
+    std::string order;
+    for (int i : r.merge_order) {
+        mfm61::RawFrame& f = frames[(size_t)i];
+        n71::hp_suppress(f.px.data(), f.w, f.h, f.w, r.hot);
+        out.push_back(std::move(f));
+        if (!files.empty()) names.push_back(files[(size_t)i]);
+        order += " " + std::to_string(i + 1);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_report_mu);
+        g_base_index = r.base;
+    }
+    char s[240];
+    std::snprintf(s, sizeof s, "Frame selection (7.1): base frame %d, %zu of %zu merged, %zu hot pixels (base %zu, burst %zu), %.1f ms; order",
+                  r.base + 1, out.size(), frames.size(), r.hot.size(), r.hot_base.size(), r.hot_burst.size(), (mfm61::prof_now() - t) * 1000.0);
+    report_add(s + order + "\n");
+    frames.swap(out);
+    files.swap(names);
+    return true;
+}
+
+// The hot pixels of a burst of long exposures, taken out of every frame; the list, for the base frame read again later.
+std::vector<uint32_t> clean_hot_pixels(std::vector<mfm61::RawFrame>& frames, const Config& cfg) {
+    std::vector<uint32_t> list;
+    if (!cfg.hot_pixels || frames.size() < 4) return list;
+    const mfm61::RawFrame& f = frames[0];
+    HotPixelInput in;
+    for (mfm61::RawFrame& k : frames) {
+        if (k.w != f.w || k.h != f.h || !(k.exp_s >= 0.1)) return list;
+        in.frames.push_back(k.px.data());
+    }
+    const double t = mfm61::prof_now();
+    in.w = f.w;
+    in.h = f.h;
+    in.white = f.white;
+    for (int i = 0; i < 4; ++i) {
+        in.black[i] = f.black[i];
+        in.cfa[i] = f.cfa[i >> 1][i & 1];
+    }
+    for (int c = 0; c < 3; ++c) in.gain[c] = f.neutral[c] > 0.0 ? (float)(f.neutral[1] / f.neutral[c]) : 1.0f;
+    in.noise_s = f.noise_s;
+    in.noise_o = f.noise_o;
+    list = find_hot_pixels(in);
+    for (mfm61::RawFrame& k : frames) remove_hot_pixels(k.px.data(), k.w, k.h, list);
+    char b[120];
+    std::snprintf(b, sizeof b, "Hot pixels: %zu removed from each frame, %.1f ms\n", list.size(), (mfm61::prof_now() - t) * 1000.0);
+    report_add(b);
+    return list;
+}
+
 // frames: decoded raw frames in capture order (frame 0 = the base frame); files: their DNGs (empty for captured frames);
 // tags: IFD0 tags of the output (empty with files: the base DNG's own); crop_zoom: the engine's digital-zoom crop
-Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& files, const std::vector<mfm61::DngTag>& tags,
-          double crop_zoom, const ReloadFn& reload, const Config& cfg, const std::string& dng_path, const ProgressFn& progress,
+Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& files_in, const std::vector<mfm61::DngTag>& tags,
+          double crop_zoom, const ReloadFn& reload_as_taken, const Config& cfg, const std::string& dng_path, const ProgressFn& progress,
           std::string* why) {
     auto fail = [&](const std::string& m) {
         if (why) *why = m;
@@ -417,6 +521,25 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     const std::string ref_dng = with_suffix(dng_path, "_reference.dng");
     std::remove(ref_dng.c_str());   // never a file of an earlier run beside this output
     remove_old_masks(dng_path);
+    std::vector<std::string> files = files_in;
+    bool selected = false;
+    if (cfg.astro71 && cfg.rcam71_merge && !cfg.rcam71_lib_path.empty() && frames.size() >= 2) {
+        std::string w;
+        selected = astro_select(frames, files, cfg, &w);
+        if (!selected) {
+            report_add("Frame selection (7.1) not used: " + w + "\n");
+            if (progress) progress("7.1 frame selection not used (" + w + ")", 0.05f);
+        }
+    }
+    // the saved reference frame is the one 7.1 chose, cleaned like the photo
+    mfm61::RawFrame chosen;
+    if (selected && cfg.rcam61_save_reference) chosen = frames[0];
+    const std::vector<uint32_t> hot = selected ? std::vector<uint32_t>() : clean_hot_pixels(frames, cfg);
+    const ReloadFn reload = selected ? ReloadFn([&](mfm61::RawFrame& f, std::string*) { f = chosen; return true; }) : !reload_as_taken || hot.empty() ? reload_as_taken : ReloadFn([&](mfm61::RawFrame& f, std::string* e) {
+        if (!reload_as_taken(f, e)) return false;
+        remove_hot_pixels(f.px.data(), f.w, f.h, hot);
+        return true;
+    });
     if (cfg.rcam71_merge) {
         std::string w, line;
         Image preview;
@@ -577,6 +700,13 @@ std::string rcam61_take_report() {
 
 int rcam61_last_frames() {
     return g_frames;
+}
+
+void rcam61_last_counts(std::vector<float>& others, int& gw, int& gh) {
+    std::lock_guard<std::mutex> lk(g_report_mu);
+    others = g_counts;
+    gw = g_counts_w;
+    gh = g_counts_h;
 }
 
 int rcam61_last_base_index() {

@@ -113,9 +113,13 @@ struct Shot {
 // takes at most 6 s handheld, 15 s on a tripod. These limits replace the tuning's 11 frames / 200 ms / gain 102.
 constexpr int kNightMaxFrames = 15;
 constexpr float kNightMaxIso = 10000.0f;   // instead of the tuning's 102 x the lowest ISO; reached only at the longest frame
+constexpr float kSubjectMinPx = 8.0f;   // a subject that moved less than this (pixels of the frame) between the two metering frames does not count
 constexpr float kNightHandheldMaxMs = 333.0f, kNightTripodMaxMs = 1000.0f, kNightTripodTotalMs = 15000.0f;
 // gyro_rad_s: mean angular speed over the last ~0.5 s (< 0 = unknown). tripod: the phone has been still for a while.
-Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool tripod);
+// image: the picture's own motion (null or !ok = not measured). It counts with the gyro: the faster of the two decides. A
+// moving subject also ends the tripod schedule (1 s frames would smear it).
+struct ImageMotion;
+Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool tripod, const ImageMotion* image = nullptr);
 
 // The bright lights of a RAW frame (one Bayer plane, `stride` pixels per row, black per CFA site row-major 2x2): the
 // level (0 .. 1 of the sensor's range) that all but 0.1 % of the picture stays below, measured on 8 x 8 pixel blocks so
@@ -124,5 +128,21 @@ float highlight_level(const uint16_t* raw, int w, int h, int stride, const float
 // The exposure (same unit as `metered`) at which that level lands at 90 % of the range, from a frame exposed at `frame`;
 // between 1/8 of the metered exposure and the metered exposure itself.
 double protected_exposure(double metered, double frame, float level);
+
+// How fast the picture itself moves, from two RAW metering frames (same size, layout and exposure) taken `dt_ms` apart:
+// both are reduced to brightness at 1/8 of their size, and every 16 x 16 block with enough structure is found again in the
+// second one (half a pixel of the frame or better). hand: the motion most blocks share (hand shake, panning). subject: what the
+// fastest part of the picture (at least 1.5 % of it, neighbouring blocks agreeing) moves beyond that -- people, cars. Pixels of
+// the frame per millisecond.
+struct ImageMotion {
+    bool ok = false;
+    std::string note;
+    float hand = 0, subject = 0;       // px / ms of the full frame
+    float lost_share = 0;              // of the measured blocks: not found again (faster than the search, or covered)
+    float subject_share = 0;           // of the measured blocks: moving with the subject
+    int blocks = 0;                    // blocks with structure
+};
+ImageMotion image_motion(const uint16_t* a, const uint16_t* b, int w, int h, int stride, const float black[4], int white,
+                         double dt_ms);
 
 }  // namespace nightmode

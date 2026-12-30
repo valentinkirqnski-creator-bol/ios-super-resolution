@@ -57,6 +57,20 @@ NS_ASSUME_NONNULL_BEGIN
                                 frameExposure:(double)frameExposure
                                         level:(nullable float *)level;
 
+// Night mode: how fast the picture moves, from two RAW frame dictionaries like the above taken `ms` apart (nightmode::
+// image_motion). ok (BOOL), subject / hand (px / ms of the full frame), note (NSString); nil: the frames cannot be read.
+// `subject` goes to planNightShot as subject_px_ms when ok.
++ (nullable NSDictionary<NSString *, id> *)nightImageMotion:(NSDictionary<NSString *, id> *)first
+                                                     second:(NSDictionary<NSString *, id> *)second
+                                               milliseconds:(double)ms;
+
+// Astrophotography like 7.1 (core/rcam71/night/astro71.h): the shot planned from one RAW frame at the auto exposure's
+// setting. Input: target_offset_ev, min / max_exposure_s, min / max_iso. Returns frames, parts, part_s, iso, frame_s, dark
+// (BOOL: dark enough) and note; nil + *why on failure. Needs the imported 7.1 library.
++ (nullable NSDictionary<NSString *, id> *)planAstroShot:(NSDictionary<NSString *, id> *)frame
+                                                   input:(NSDictionary<NSString *, NSNumber *> *)input
+                                                     why:(NSString * _Nullable * _Nullable)why;
+
 /// JPG look (core/photo_look): decode the LinearRaw DNG in its own camera space and write a tone-mapped sRGB JPEG
 /// -- shadows lifted, highlights compressed, sensor-clipped highlights rendered neutral rather than pink, and no
 /// sharpening of any kind. The JPEG is tagged with the DNG's own orientation.
@@ -108,6 +122,19 @@ NS_ASSUME_NONNULL_BEGIN
 + (nullable UIImage *)embedJPEGPreviewInDNG:(NSString *)dngPath
                            maxSide:(NSInteger)maxSide;
 
+@end
+
+/// Adds up the exposures of an astro shot's long frames as they arrive (FrameStack): `parts` RAW frame dictionaries (with
+/// their pixels under "data") become one, written to a file, whose metadata is that of the one long exposure: the exposure
+/// times added, the ISO and the noise profile divided. Not thread-safe.
+@interface SRAstroStack : NSObject
+- (instancetype)initWithParts:(NSInteger)parts;
+/// nil: the long frame is not complete yet, or `failed` is set.
+- (nullable NSDictionary<NSString *, id> *)addFrame:(NSDictionary<NSString *, id> *)frame toPath:(NSString *)path;
+/// The unfinished frame of a stopped shot: as one frame (halves NO) or as two of half the exposures. Empty when there is
+/// too little.
+- (NSArray<NSDictionary<NSString *, id> *> *)finishWithPaths:(NSArray<NSString *> *)paths halves:(BOOL)halves;
+@property (nonatomic, readonly, copy) NSString *failed;   // empty = no problem
 @end
 
 NS_ASSUME_NONNULL_END

@@ -58,6 +58,7 @@ targets:
       - path: core/rcam61
         includes:
           - "rcam61_pipeline.cpp"
+          - "hot_pixels61.cpp"
           - "mfm/*.cpp"
           - "mfm/*.mm"
           - "mfm/cpu/*.cpp"
@@ -88,6 +89,8 @@ targets:
       - path: core/rcam71
         includes:
           - "finish/*.cpp"
+          # its astro shot: planner, frame selection, hot pixels, long frames made of short ones (night/astro71.h)
+          - "night/*.cpp"
           # RCam 7.1 Merge (mfm/mfm71.h, Settings > RCam 7.1 MFM). Its kernels (mfm/gpu) are compiled at run time by
           # mfm71_metal.mm from a generated header.
           - "mfm/*.cpp"

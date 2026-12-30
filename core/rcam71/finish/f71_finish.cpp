@@ -2,6 +2,7 @@
 // FinishImage 0xe47130 -> FinishRaw 0x1169110 -> ProcessRaw 0x117d7b4 / ProcessLowFrequency 0x11783ec as the oracle
 // (harness/night71.py) runs them; every stage and parameter builder is one of our bit-exact modules.
 #include "f71_finish.h"
+#include "foreign71.h"
 
 #include <algorithm>
 #include <chrono>
@@ -265,7 +266,7 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     ai.bayer = in.bayer;
     ai.sensor_id = 0;
     ai.exposure_ms = exp_ms;
-    ai.analog_gain = 1.0f;
+    ai.analog_gain = in.analog_gain;
     ai.digital_gain = 1.0f;
     for (int i = 0; i < 4; ++i) ai.black[i] = (float)((double)in.black[i] / (double)(1 << sh));
     AwbResult awb;
@@ -275,6 +276,17 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
         awb.gains[1] = awb.gains[2] = in.camera_gains[1];
         awb.gains[3] = in.camera_gains[2];
         std::memcpy(awb.rgb2rgb, in.camera_rgb2rgb, sizeof awb.rgb2rgb);
+        if (in.foreign_awb > 0.0f) {
+            std::string why;
+            float g[4], m[9];
+            inf.foreign_awb = foreign::light_and_matrix(lib, ai, in.camera_xyz_a, in.camera_xyz_d65, g, m, &why);
+            const float k = std::min(1.0f, in.foreign_awb);
+            if (inf.foreign_awb) {   // both matrices keep white white, so any mix does
+                const float g0 = awb.gains[1];
+                for (int i = 0; i < 4; ++i) awb.gains[i] = std::pow(awb.gains[i] / g0, 1.0f - k) * std::pow(g[i], k);
+                for (int i = 0; i < 9; ++i) awb.rgb2rgb[i] += k * (m[i] - awb.rgb2rgb[i]);
+            }
+        }
         std::memcpy(awb.awb_info + 0x04, awb.gains, sizeof awb.gains);
         std::memcpy(awb.awb_info + 0x14, awb.rgb2rgb, sizeof awb.rgb2rgb);
     }
@@ -285,6 +297,16 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
 
     // ---------------------------------------------------------------- AE (FinishImage RunAe, Low Light)
     std::vector<float> gm4((size_t)17 * 13 * 4, 1.0f);   // unity SpatialGainMap 17 x 13 x 4 (the app's Java)
+    if (in.corner_zoom >= 1.0f) {
+        // light lost towards the corners, r = 1 there (as measured for the JPG look, core/photo_look.cpp kFall)
+        const double w2 = (double)in.raw_w * in.raw_w, h2 = (double)in.raw_h * in.raw_h, z2 = (double)in.corner_zoom * in.corner_zoom;
+        for (int y = 0; y < 13; ++y)
+            for (int x = 0; x < 17; ++x) {
+                const double u = x / 8.0 - 1.0, v = y / 6.0 - 1.0, r2 = (u * u * w2 + v * v * h2) / (w2 + h2) / z2;
+                const float g = (float)(1.0 + r2 * (2.77 + r2 * (-0.48 + r2 * 0.40)));
+                for (int c = 0; c < 4; ++c) gm4[((size_t)y * 17 + x) * 4 + c] = g;
+            }
+    }
     AeInput ae;
     ae.raw = in.base_raw;
     ae.raw_w = in.raw_w;
@@ -293,7 +315,7 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     ae.white_level = in.white;
     ae.bayer_pattern = in.bayer;
     ae.exposure_time_ms = exp_ms;
-    ae.analog_gain = 1.0f;
+    ae.analog_gain = in.analog_gain;
     ae.digital_gain = 1.0f;
     ae.post_raw_digital_gain = 1.0f;
     ae.tb_factor = 1;
@@ -477,11 +499,12 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
     std::vector<int16_t> lo(3 * SN), out2(3 * SN);
     f71lf::apply_lut3d(tm.data(), SW, SH, A.lut3d.data(), lo.data());
     f71lf::apply_color_matrix(lo.data(), SW, SH, A.cm1, A.cm1_lo, A.cm1_hi, out2.data());
-    if (in.look_vibrance != 1.0f || in.look_contrast != 1.0f) {
+    if (in.look_vibrance != 1.0f || in.look_contrast != 1.0f || in.look_brightness != 1.0f) {
         const float white = 4095.0f, pivot = 0.46f, full = 0.30f;   // full: the chroma from which nothing is added
         std::vector<int16_t> curve(4096);
         for (int i = 0; i < 4096; ++i) {
-            const float y = (float)i / white, c = in.look_contrast;
+            const float y0 = (float)i / white, c = in.look_contrast;
+            const float y = in.look_brightness == 1.0f ? y0 : std::pow(y0, 1.0f / std::max(0.2f, in.look_brightness));
             const float o = y < pivot ? pivot * std::pow(y / pivot, c)
                                       : 1.0f - (1.0f - pivot) * std::pow((1.0f - y) / (1.0f - pivot), c);
             curve[(size_t)i] = (int16_t)std::lround(std::min(1.0f, std::max(0.0f, o)) * white);
@@ -523,6 +546,7 @@ bool night71_to_jpeg(const Lib& lib, const NightShot71& in, std::vector<uint8_t>
                                            A.guided_curves, fin.data(), OW, OH, 3, (ptrdiff_t)3 * OW, 1, *gc);
     if (rc) return fail(err, "GuidedUpsampleTo8Bit failed");
     inf.ms_stages = ms_since(t1);
+    if (in.look_sharpness > 0.0f) foreign::sharpen_rgb8(fin.data(), OW, OH, in.look_sharpness);
     if (in.resize) in.resize(fin, OW, OH);
     inf.out_w = OW;
     inf.out_h = OH;

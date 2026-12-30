@@ -17,6 +17,7 @@ struct DngFrame {
     double noise_profile[2] = {0, 0};
     bool has_cm2 = false, has_fm2 = false;
     double color_matrix[9] = {0};       // ColorMatrix2 (or ColorMatrix1)
+    double color_matrix_lamp[9] = {0};  // ColorMatrix1 when there is a ColorMatrix2 too, else 0
     double forward_matrix[9] = {0};     // ForwardMatrix2 (or ForwardMatrix1)
     float black_level[4] = {0, 0, 0, 0};    // per CFA position (row-major 2x2)
     int white_level = 0;

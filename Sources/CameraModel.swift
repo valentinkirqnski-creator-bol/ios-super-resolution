@@ -168,9 +168,19 @@ struct TuningParams: Equatable, Codable {
     var rcam71_finish: Bool = false
     /// Its look (1 = the finishing's own): vibrance (pale colours gain most), contrast around mid-grey, and the
     /// strength of its noise reduction.
-    var night71_vibrance: Float = 1.4
+    var night71_vibrance: Float = 1.0
     var night71_contrast: Float = 1.12
     var night71_nr: Float = 1.0
+    /// Brightness of the mid-tones (1 = the finishing's own) and extra sharpening of fine detail (0 = none).
+    var night71_brightness: Float = 1.15
+    var night71_sharpness: Float = 0.8
+    /// Pixel Colours: the finishing's own white balance and colour matrix, converted for this camera, instead of the
+    /// camera's white balance and matrix. 0 = the camera's, 1 = fully.
+    var night71_pixel_colours: Float = 0.6
+    /// Stronger noise reduction only where few frames were merged (something moved); needs the 7.1 merge.
+    var night71_area_nr: Bool = true
+    /// Night mode and Astrophotography: hot pixels are taken out of the frames before the merge.
+    var hot_pixels: Bool = true
 
     /// App defaults — also applied by the settings Reset button.
     static let appDefaults = TuningParams()
@@ -180,7 +190,7 @@ struct TuningParams: Equatable, Codable {
         case robustness_save_mask
         case look_exposure, look_corners
         case rcam84_finish, rcam84_raisr, rcam71_finish, rcam71_merge, rcam71_merge_night, rcam71_rigid_flow
-        case night71_vibrance, night71_contrast, night71_nr
+        case night71_vibrance, night71_contrast, night71_nr, night71_brightness, night71_sharpness, night71_pixel_colours, night71_area_nr, hot_pixels
     }
 
     init() {}
@@ -217,6 +227,11 @@ struct TuningParams: Equatable, Codable {
         night71_vibrance = try c.decodeIfPresent(Float.self, forKey: .night71_vibrance) ?? night71_vibrance
         night71_contrast = try c.decodeIfPresent(Float.self, forKey: .night71_contrast) ?? night71_contrast
         night71_nr = try c.decodeIfPresent(Float.self, forKey: .night71_nr) ?? night71_nr
+        night71_brightness = try c.decodeIfPresent(Float.self, forKey: .night71_brightness) ?? night71_brightness
+        night71_sharpness = try c.decodeIfPresent(Float.self, forKey: .night71_sharpness) ?? night71_sharpness
+        night71_pixel_colours = try c.decodeIfPresent(Float.self, forKey: .night71_pixel_colours) ?? night71_pixel_colours
+        night71_area_nr = try c.decodeIfPresent(Bool.self, forKey: .night71_area_nr) ?? night71_area_nr
+        hot_pixels = try c.decodeIfPresent(Bool.self, forKey: .hot_pixels) ?? hot_pixels
     }
 }
 
@@ -258,7 +273,9 @@ final class CameraModel: NSObject, ObservableObject {
     /// Settings > RCam 8.4 Finishing: the imported 8.4 library's file is present, and its status line (md5 checked).
     @Published var rcam84LibraryInstalled: Bool = SRBridge.rcam84LibraryInstalled()
     @Published var rcam84LibraryStatus: String = ""
-    @Published var rcam71LibraryInstalled: Bool = SRBridge.rcam71LibraryInstalled()
+    @Published var rcam71LibraryInstalled: Bool = SRBridge.rcam71LibraryInstalled() {
+        didSet { if oldValue != rcam71LibraryInstalled { updateAstroHint() } }
+    }
     @Published var rcam71LibraryStatus: String = ""
     /// Zero Shutter Lag (Settings): while the viewfinder runs, RAW frames are taken continuously into a buffer in memory
     /// and the shutter merges the ones from just before the press, the newest as the reference. Persisted; default off.
@@ -302,6 +319,8 @@ final class CameraModel: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(astroEnabled, forKey: "AstroMode")
             if astroEnabled && nightEnabled { nightEnabled = false }
+            updateNightMotion()
+            updateAstroHint()
             publishZSLMode()
         }
     }
@@ -313,6 +332,24 @@ final class CameraModel: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(astroTotalSeconds, forKey: "AstroTotalSeconds") }
     }
     static let astroTotalChoices = [15, 30, 60, 120, 180, 240]
+    /// Astro shots the way RCam 7.1 takes them (captureAstro71): its planner decides everything, up to 15 frames of 16 s,
+    /// each added up from exposures the phone can take. Needs the 7.1 library. Persisted; default on.
+    @Published var astroLike71: Bool = UserDefaults.standard.object(forKey: "AstroLike71") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(astroLike71, forKey: "AstroLike71")
+            updateAstroHint()
+        }
+    }
+    /// What the shutter will do now in astro mode ("" = nothing to say).
+    @Published var astroHint = ""
+    private var astroHintTimer: Timer?
+    /// The long frames of the running shot (nil: frames are taken as they are), only used under astroStackLock.
+    private var astroStack: SRAstroStack?
+    private var astroStackLong = 0          // long frames finished
+    private let astroStackLock = NSLock()
+    /// The running or last shot is one of captureAstro71: its JPEG is 7.1's own.
+    private var astroShot71 = false
+    private var astroPlanNote = ""
     /// Astrophotography: every frame at the camera's longest shutter (capped at the total time) and its highest ISO,
     /// instead of the metered exposure (Settings > Astrophotography, key "AstroMaxAll"). Default off.
     @Published var astroMaxAll: Bool = UserDefaults.standard.bool(forKey: "AstroMaxAll") {
@@ -383,6 +420,10 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
     /// Optical image stabilization during Night mode shots (Settings). Persisted; default ON.
+    /// Focus once right before a Night mode shot (nightFocus).
+    @Published var nightFocusRun: Bool = UserDefaults.standard.object(forKey: "NightFocusRun") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(nightFocusRun, forKey: "NightFocusRun") }
+    }
     @Published var nightOIS: Bool = UserDefaults.standard.object(forKey: "NightOIS") as? Bool ?? true {
         didSet { UserDefaults.standard.set(nightOIS, forKey: "NightOIS") }
     }
@@ -445,6 +486,17 @@ final class CameraModel: NSObject, ObservableObject {
                 UserDefaults.standard.set(true, forKey: maskOffKey)
                 if params.robustness_save_mask {
                     params.robustness_save_mask = false
+                    if let repaired = try? JSONEncoder().encode(params) {
+                        UserDefaults.standard.set(repaired, forKey: "TuningParams")
+                    }
+                }
+            }
+            // Pixel Colours are stronger by themselves: the old default vibrance (1.4) goes to 1 once; another value stays.
+            let night71VibranceKey = "TuningParamsNight71VibranceOnce"
+            if !UserDefaults.standard.bool(forKey: night71VibranceKey) {
+                UserDefaults.standard.set(true, forKey: night71VibranceKey)
+                if abs(params.night71_vibrance - 1.4) < 0.001 {
+                    params.night71_vibrance = 1.0
                     if let repaired = try? JSONEncoder().encode(params) {
                         UserDefaults.standard.set(repaired, forKey: "TuningParams")
                     }
@@ -741,6 +793,7 @@ final class CameraModel: NSObject, ObservableObject {
             self, selector: #selector(dropZSLOnMemoryWarning),
             name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
         updateNightMotion()
+        updateAstroHint()
         publishZSLMode()
     }
 
@@ -1895,6 +1948,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     func captureBurst() {
         guard !isBusy else { return }
+        astroShot71 = false
         let pressed = Self.hostSeconds()
         HHSRDebugLog.markShutter()
         flushPendingLensSwitch()
@@ -2000,6 +2054,8 @@ final class CameraModel: NSObject, ObservableObject {
     /// capture ends. `stopAstro` ends it early; the frames taken so far are merged and saved.
     func captureAstro() {
         guard !isBusy else { return }
+        astroShot71 = false
+        if astro71Available { captureAstro71(); return }
         HHSRDebugLog.markShutter()
         flushPendingLensSwitch()
         playShutterSound()
@@ -2166,6 +2222,190 @@ final class CameraModel: NSObject, ObservableObject {
 
     // MARK: - Night mode
 
+    // MARK: Astro shots like 7.1
+
+    var astro71Available: Bool { astroLike71 && rcam71LibraryInstalled }
+
+    /// Twice a second while astro mode is on: is the phone still, and is it dark enough (7.1's two conditions)?
+    private func updateAstroHint() {
+        astroHintTimer?.invalidate()
+        astroHintTimer = nil
+        astroHint = ""
+        guard astroEnabled, astro71Available else { return }
+        astroHintTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, !self.isBusy else { return }
+            let still = self.nightTripodState().tripod
+            self.sessionQueue.async {
+                var dark = false
+                if let d = self.device {
+                    let off = min(4.0, max(-4.0, Double(d.exposureTargetOffset)))
+                    let e = CMTimeGetSeconds(d.exposureDuration)
+                    dark = e.isFinite && e * 1000.0 * Double(d.iso) * pow(2.0, -off) > 2.6654208e5
+                }
+                DispatchQueue.main.async {
+                    guard self.astroEnabled, self.astro71Available, !self.isBusy else { return }
+                    let hint = !dark ? "Too bright for astro: Night mode shot"
+                        : (still ? "Astrophotography ready" : "Keep the phone still for astro")
+                    if self.astroHint != hint { self.astroHint = hint }
+                }
+            }
+        }
+    }
+
+    /// An astro shot as RCam 7.1 takes it: one RAW frame meters the scene, its planner chooses up to 15 frames of up to
+    /// 16 s, and every one of them is added up from exposures of at most the phone's longest (SRAstroStack). Like there, a
+    /// phone that moves or a scene that is not dark enough gets a Night mode shot instead. Main thread.
+    private func captureAstro71() {
+        guard nightTripodState().tripod else { captureNight(); return }
+        HHSRDebugLog.markShutter()
+        flushPendingLensSwitch()
+        playShutterSound()
+        isBusy = true
+        isCapturing = true
+        isProcessing = false
+        progress = 0
+        streamIsNight = false
+        astroActive = true
+        astroProgress = 0
+        astroRemaining = 0
+        astroFramesTaken = 0
+        astroTotal = 0
+        astroStartDate = nil
+        statusText = ""
+        UIApplication.shared.isIdleTimerDisabled = true
+        // 7.1's steps with their own strength; none of this app's additions
+        let tuning = nightTuningDict().merging([
+            "rcam71_merge": NSNumber(value: true),
+            "astro71": NSNumber(value: true),
+            "hot_pixels": NSNumber(value: false),
+            "rcam61_sharp_base": NSNumber(value: false),
+            "night71_pixel_colours": NSNumber(value: Float(1)),
+            "night71_brightness": NSNumber(value: Float(1)),
+            "night71_sharpness": NSNumber(value: Float(0)),
+            "night71_vibrance": NSNumber(value: Float(1)),
+            "night71_contrast": NSNumber(value: Float(1)),
+            "night71_nr": NSNumber(value: Float(1)),
+            "night71_area_nr": NSNumber(value: false),
+        ]) { $1 }
+        let saveMask = tuningParams.robustness_save_mask
+        let ois = astroOIS
+        AstroCrashLog.beginSession("Astrophotography (7.1)", details: "OIS: " + (ois ? "on" : "off"))
+
+        sessionQueue.async(qos: .userInteractive) {
+            self.pipelineBusy = true
+            self.pauseZSLForProcessing()
+            self.captureKind = .astro
+            if self.cachedRawPixelFormat == nil {
+                self.cachedRawPixelFormat = self.photoOutput.availableRawPhotoPixelFormatTypes.first
+            }
+            guard let format = self.cachedRawPixelFormat, let d = self.device else {
+                self.astroAbortBeforeStart("RAW capture not supported on this camera")
+                return
+            }
+            let input: [String: NSNumber] = [
+                "target_offset_ev": NSNumber(value: d.exposureTargetOffset),
+                "min_exposure_s": NSNumber(value: CMTimeGetSeconds(d.activeFormat.minExposureDuration)),
+                "max_exposure_s": NSNumber(value: CMTimeGetSeconds(d.activeFormat.maxExposureDuration)),
+                "min_iso": NSNumber(value: d.activeFormat.minISO),
+                "max_iso": NSNumber(value: d.activeFormat.maxISO),
+            ]
+            var finished = false
+            let planned: ([String: Any]?, String) -> Void = { [weak self] plan, why in   // sessionQueue, once
+                guard let self, !finished else { return }
+                finished = true
+                self.nightMeterPhoto = nil
+                guard let plan else {
+                    self.astroAbortBeforeStart("Astrophotography: \(why)")
+                    return
+                }
+                self.startAstro71(device: d, plan: plan, ois: ois, tuning: tuning, saveMask: saveMask)
+            }
+            let meter = NightMeterPhoto { [weak self] photo in
+                var plan: [String: Any]?
+                var why: NSString? = "the metering frame failed"
+                if let frame = photo.flatMap({ p in self?.rawFrameDictionary(from: p) }) {
+                    plan = SRBridge.planAstroShot(frame, input: input, why: &why)
+                }
+                let reason = (why as String?) ?? "no plan"
+                let result = plan
+                self?.sessionQueue.async { planned(result, reason) }
+            }
+            self.nightMeterPhoto = meter
+            if let why = SRBridge.capturePhotoCatchingException(self.photoOutput, settings: self.makeRawSettings(format),
+                                                                delegate: meter) {
+                planned(nil, "the metering frame was refused (\(why))")
+                return
+            }
+            self.sessionQueue.asyncAfter(deadline: .now() + 6.0) { planned(nil, "the metering took too long") }
+        }
+    }
+
+    /// sessionQueue: the rest of captureAstro71 once the plan is there.
+    private func startAstro71(device d: AVCaptureDevice, plan: [String: Any], ois: Bool, tuning: [String: NSNumber],
+                              saveMask: Bool) {
+        let note = (plan["note"] as? String) ?? ""
+        AstroCrashLog.note(note)
+        guard let n = (plan["frames"] as? NSNumber)?.intValue, n >= 2,
+              let parts = (plan["parts"] as? NSNumber)?.intValue, parts >= 1,
+              let part = (plan["part_s"] as? NSNumber)?.doubleValue, part > 0,
+              let iso = (plan["iso"] as? NSNumber)?.floatValue, iso > 0 else {
+            astroAbortBeforeStart("Astrophotography: no plan")
+            return
+        }
+        guard (plan["dark"] as? NSNumber)?.boolValue ?? false else {
+            // not dark enough: 7.1 takes its normal night shot
+            AstroCrashLog.endSession("too bright: Night mode shot")
+            DispatchQueue.main.async {
+                self.astroActive = false
+                self.isBusy = false
+                self.isCapturing = false
+                self.captureNight()
+            }
+            return
+        }
+        ensureReadyBurstDir()
+        guard let dir = readyBurstDir else {
+            astroAbortBeforeStart("Could not create capture folder")
+            return
+        }
+        burstDir = dir
+        readyBurstDir = nil
+        capturedRawFrames.removeAll()
+        capturedDNGs.removeAll()
+        astroStackLock.lock()
+        astroStack = SRAstroStack(parts: parts)
+        astroStackLong = 0
+        astroStackLock.unlock()
+        astroShot71 = true
+        astroPlanNote = note
+        let frames = min(Self.streamMaxFrames, n)
+        let total = Double(frames * parts) * (part + 0.05)   // the camera needs a moment between exposures
+        DispatchQueue.main.async {
+            self.astroTotal = total
+            self.astroRemaining = Int(total.rounded(.up))
+        }
+        streamCaptureBegin(device: d, dir: dir, exposure: part, iso: iso, planned: frames * parts, timeLimit: nil,
+                           ois: ois, tuning: tuning, saveMask: saveMask)
+    }
+
+    /// The end of the capture of a captureAstro71 shot: a shot stopped before its second long frame still becomes a photo,
+    /// from what the unfinished one has.
+    private func finishAstroStack(in dir: URL) {
+        astroStackLock.lock()
+        defer { astroStackLock.unlock() }
+        guard let stack = astroStack else { return }
+        astroStack = nil
+        guard astroStackLong < 2 else { return }
+        let urls = (0..<2).map { dir.appendingPathComponent("astro_long_\(astroStackLong + $0).raw16").path }
+        let rest = stack.finish(withPaths: urls, halves: astroStackLong == 0)
+        astroCond.lock()
+        for f in rest {
+            astroFrames[astroStackLong] = f
+            astroStackLong += 1
+        }
+        astroCond.unlock()
+    }
+
     /// Starts a Night mode shot: the camera's metering (its auto exposure's exposure x ISO and target offset) and
     /// the gyro go to the lowlight planner (SRBridge.planNightShot), which returns the frame count and the
     /// per-frame exposure / ISO; the frames (at most streamMaxFrames) are captured at that locked exposure and
@@ -2173,6 +2413,7 @@ final class CameraModel: NSObject, ObservableObject {
     /// The viewfinder shows the progress ring and "Hold still" until the last frame is in.
     func captureNight() {
         guard !isBusy else { return }
+        astroShot71 = false
         HHSRDebugLog.markShutter()
         flushPendingLensSwitch()
         playShutterSound()
@@ -2223,6 +2464,7 @@ final class CameraModel: NSObject, ObservableObject {
                 self.astroAbortBeforeStart("RAW capture not supported on this camera")
                 return
             }
+            self.nightFocus(device: d) { focusNote in
             // Metering: what the auto exposure is doing right now (before the exposure is locked for the shot).
             let fov = Double(d.activeFormat.videoFieldOfView) * .pi / 180.0
             let focalPx = fov > 0.01 && fov < 3.1 ? 2016.0 / tan(fov / 2.0) : 0.0
@@ -2238,13 +2480,45 @@ final class CameraModel: NSObject, ObservableObject {
                 "gyro_rad_s": NSNumber(value: gyro),
                 "tripod": NSNumber(value: still.tripod),
             ]
-            self.meterNightHighlights(device: d) { short, note in
+            self.meterNightHighlights(device: d) { short, motion, note in
                 input["short_tet_ms"] = NSNumber(value: short)
-                self.nightCaptureMetered(device: d, input: input, meterNote: note, gyro: gyro, stillNote: still.note,
-                                         ois: ois, tuning: tuning, saveMask: saveMask, nightCrop: nightCrop,
-                                         nightScale: nightScale)
+                if let motion { input.merge(motion) { $1 } }
+                self.nightCaptureMetered(device: d, input: input, meterNote: note + "; " + focusNote, gyro: gyro,
+                                         stillNote: still.note, ois: ois, tuning: tuning, saveMask: saveMask,
+                                         nightCrop: nightCrop, nightScale: nightScale)
+            }
             }
         }
+    }
+
+    /// sessionQueue: one focus run right before a Night mode shot, whose frames all keep its result. The continuous
+    /// autofocus often rests on an old distance in the dark. A focus the user has set by tapping is kept. `done` runs on
+    /// sessionQueue, once, at the latest after 1.6 s.
+    private func nightFocus(device d: AVCaptureDevice, done: @escaping (String) -> Void) {
+        guard nightFocusRun else { done("focus: as it was (switch off)"); return }
+        guard d.isFocusModeSupported(.autoFocus) else { done("focus: fixed lens"); return }
+        guard d.focusMode == .continuousAutoFocus else {
+            done(String(format: "focus: kept as tapped (lens %.2f)", d.lensPosition))
+            return
+        }
+        guard (try? d.lockForConfiguration()) != nil else { done("focus: camera busy"); return }
+        let from = d.lensPosition
+        if d.isAutoFocusRangeRestrictionSupported { d.autoFocusRangeRestriction = .none }
+        d.focusMode = .autoFocus
+        d.unlockForConfiguration()
+        let start = Date()
+        var still = 0
+        func check() {   // the run has ended once the lens rests at three looks in a row
+            still = d.isAdjustingFocus ? 0 : still + 1
+            let t = Date().timeIntervalSince(start)
+            if (still >= 3 && t > 0.15) || t > 1.5 {
+                done(String(format: "focus: lens %.2f -> %.2f in %.2f s%@", from, d.lensPosition, t,
+                            still >= 3 ? "" : " (not finished)"))
+                return
+            }
+            sessionQueue.asyncAfter(deadline: .now() + 0.04) { check() }
+        }
+        sessionQueue.asyncAfter(deadline: .now() + 0.06) { check() }
     }
 
     /// The Night mode metering photo's delegate: hands the RAW photo (nil = failed) to `done`, once.
@@ -2260,13 +2534,16 @@ final class CameraModel: NSObject, ObservableObject {
     /// exposure asks for (same shutter where possible, a lower ISO) shows the lights unclipped; from it comes the
     /// exposure that keeps them, in ms at the lowest ISO. `done` runs on sessionQueue, once, with 0 when the frame could
     /// not be taken in time (the shot is then exposed for the metering, as without this step).
-    private func meterNightHighlights(device d: AVCaptureDevice, done: @escaping (Double, String) -> Void) {
+    /// A second frame like it, about 0.15 s later, shows how fast the picture itself moves (people, cars); `done` gets that
+    /// as planNightShot inputs, nil when it was not measured.
+    private func meterNightHighlights(device d: AVCaptureDevice,
+                                      done: @escaping (Double, [String: NSNumber]?, String) -> Void) {
         let minISO = Double(d.activeFormat.minISO)
         let offset = min(4.0, max(-4.0, Double(d.exposureTargetOffset)))
         let expNow = CMTimeGetSeconds(d.exposureDuration), isoNow = Double(d.iso)
         guard minISO > 0, expNow.isFinite, expNow > 0, isoNow > 0, let format = cachedRawPixelFormat,
               d.isExposureModeSupported(.custom) else {
-            done(0, "highlights: not measured")
+            done(0, nil, "highlights: not measured")
             return
         }
         let metered = expNow * isoNow / minISO * pow(2.0, -offset)   // seconds at the lowest ISO
@@ -2277,11 +2554,35 @@ final class CameraModel: NSObject, ObservableObject {
         let frameExposure = e * Double(iso) / minISO
 
         var finished = false
-        let finish: (Double, String) -> Void = { [weak self] short, note in   // sessionQueue
+        var measured: (short: Double, note: String)?   // of the first frame, kept should the second one fail
+        let finish: (Double, [String: NSNumber]?, String) -> Void = { [weak self] short, motion, note in   // sessionQueue
             if finished { return }
             finished = true
             self?.nightMeterPhoto = nil
-            done(short, note)
+            done(short, motion, note)
+        }
+        // the second frame: the same settings, and the two compared
+        let second: ([String: Any], Double) -> Void = { [weak self] first, firstTime in   // sessionQueue
+            guard let self, let m = measured, !finished else { return }
+            let meter = NightMeterPhoto { [weak self] photo in
+                var motion: [String: NSNumber]?
+                var note = "picture motion: not measured"
+                if let self, let photo, let frame = self.rawFrameDictionary(from: photo) {
+                    let dt = (CMTimeGetSeconds(photo.timestamp) - firstTime) * 1000.0
+                    if let r = SRBridge.nightImageMotion(first, second: frame, milliseconds: dt) {
+                        note = (r["note"] as? String) ?? note
+                        if let ok = r["ok"] as? NSNumber, ok.boolValue, let s = r["subject"] as? NSNumber {
+                            motion = ["subject_px_ms": s]
+                        }
+                    }
+                }
+                self?.sessionQueue.async { finish(m.short, motion, m.note + "; " + note) }
+            }
+            self.nightMeterPhoto = meter
+            if let why = SRBridge.capturePhotoCatchingException(self.photoOutput, settings: self.makeRawSettings(format),
+                                                                delegate: meter) {
+                finish(m.short, nil, m.note + "; picture motion: not measured (\(why))")
+            }
         }
         var requested = false
         let shoot: () -> Void = { [weak self] in   // sessionQueue
@@ -2290,7 +2591,8 @@ final class CameraModel: NSObject, ObservableObject {
             let meter = NightMeterPhoto { [weak self] photo in
                 var short = 0.0
                 var note = "highlights: the metering frame failed"
-                if let self, let photo, let frame = self.rawFrameDictionary(from: photo) {
+                let frame = photo.flatMap { p in self?.rawFrameDictionary(from: p) }
+                if let frame {
                     var level: Float = -1
                     if let v = SRBridge.nightProtectedExposure(frame, metered: metered, frameExposure: frameExposure,
                                                                level: &level)?.doubleValue {
@@ -2298,23 +2600,33 @@ final class CameraModel: NSObject, ObservableObject {
                         note = String(format: "highlights: level %.2f in a %.1f ms ISO %.0f frame", level, e * 1000.0, iso)
                     }
                 }
-                self?.sessionQueue.async { finish(short, note) }
+                let time = photo.map { CMTimeGetSeconds($0.timestamp) } ?? .nan
+                self?.sessionQueue.async {
+                    guard let self, short > 0, time.isFinite, let frame, !finished else { finish(short, nil, note); return }
+                    measured = (short, note)
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.05) { second(frame, time) }
+                    self.sessionQueue.asyncAfter(deadline: .now() + 1.0 + 2.0 * e) {
+                        finish(short, nil, note + "; picture motion: not measured (timeout)")
+                    }
+                }
             }
             self.nightMeterPhoto = meter
             if let why = SRBridge.capturePhotoCatchingException(self.photoOutput, settings: self.makeRawSettings(format),
                                                                 delegate: meter) {
-                finish(0, "highlights: not measured (\(why))")
+                finish(0, nil, "highlights: not measured (\(why))")
             }
         }
         guard (try? d.lockForConfiguration()) != nil else {
-            finish(0, "highlights: not measured (camera busy)")
+            finish(0, nil, "highlights: not measured (camera busy)")
             return
         }
         d.setExposureModeCustom(duration: clampedExposure(e, d), iso: iso) { [weak self] _ in
             self?.sessionQueue.async { shoot() }
         }
         d.unlockForConfiguration()
-        sessionQueue.asyncAfter(deadline: .now() + 2.0) { finish(0, "highlights: not measured (timeout)") }
+        sessionQueue.asyncAfter(deadline: .now() + 2.0) {
+            if measured == nil { finish(0, nil, "highlights: not measured (timeout)") }
+        }
     }
 
     /// sessionQueue: the rest of captureNight once the metering is complete: plan, then capture.
@@ -2361,7 +2673,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     /// Starts / stops the gyro with the Night mode toggle.
     private func updateNightMotion() {
-        if nightEnabled {
+        if nightEnabled || astroEnabled {
             guard nightMotion.isDeviceMotionAvailable, !nightMotion.isDeviceMotionActive else { return }
             nightMotion.deviceMotionUpdateInterval = 1.0 / 50.0
             nightMotion.startDeviceMotionUpdates(to: nightMotionQueue) { [weak self] m, _ in
@@ -2625,6 +2937,36 @@ final class CameraModel: NSObject, ObservableObject {
         astroCond.unlock()
         if photo.lensStabilizationStatus == .active { sessionQueue.async { self.astroOISActive += 1 } }
         if ended { return }   // a frame after a forced end: the merge already has its frames
+        astroStackLock.lock()
+        if let stack = astroStack {
+            // one exposure of a long frame: added up, only the finished long frame goes to the disk
+            let longURL = dir.appendingPathComponent("astro_long_\(astroStackLong).raw16")
+            var long: [String: Any]?
+            var problem = ""
+            autoreleasepool {
+                if let part = rawFrameDictionary(from: photo, centerCrop: crop) {
+                    long = stack.addFrame(part, toPath: longURL.path)
+                    problem = stack.failed
+                } else {
+                    problem = "a RAW frame could not be read"
+                }
+            }
+            astroCond.lock()
+            if let long {
+                astroFrames[astroStackLong] = long
+                astroStackLong += 1
+            }
+            astroDelivered = idx + 1
+            astroCond.broadcast()
+            astroCond.unlock()
+            let done = astroStackLong
+            astroStackLock.unlock()
+            if !problem.isEmpty { sessionQueue.async { self.astroBadFrame(problem) } }
+            if long != nil { AstroCrashLog.note("long frame \(done) complete (\(idx + 1) exposures)") }
+            DispatchQueue.main.async { self.astroFramesTaken = done }
+            return
+        }
+        astroStackLock.unlock()
         let url = dir.appendingPathComponent("astro_\(idx).raw16")
         let frame = autoreleasepool { rawFrameDictionary(from: photo, writingTo: url, centerCrop: crop) }
         guard let frame else {
@@ -2657,6 +2999,9 @@ final class CameraModel: NSObject, ObservableObject {
         lastPipelineError = ""
         astroCond.lock()
         while !astroEnded { astroCond.wait() }
+        astroCond.unlock()
+        finishAstroStack(in: burstDir)
+        astroCond.lock()
         let taken = astroDelivered
         let frames: [[String: Any]] = astroFrames.keys.sorted().prefix(Self.streamMaxFrames).compactMap { astroFrames[$0] }
         astroCond.unlock()
@@ -2681,7 +3026,7 @@ final class CameraModel: NSObject, ObservableObject {
         var ok = false
         if frames.count >= 2 {
             beginDebugLog(streamIsNight ? "Night mode" : "Astrophotography", frames: frames.count, scale: scale,
-                          cropZoom: cropZoom, tuning: tuning, note: streamIsNight ? nightPlanNote : "planned long capture")
+                          cropZoom: cropZoom, tuning: tuning, note: streamIsNight ? nightPlanNote : (astroShot71 ? astroPlanNote : "planned long capture"))
             AstroCrashLog.note("merge started (\(frames.count) of \(taken) frames captured, \(planned) planned)")
             SRBridge.setRcam84JPEGRequested(jpegFinishing != .look)
             ok = SRBridge.processRawFrames(
@@ -3012,6 +3357,7 @@ final class CameraModel: NSObject, ObservableObject {
             return false
         }
         HHSRDebugLog.markShutter()
+        astroShot71 = false
         importedDNGs = Array(dngs.prefix(effectiveMaxFrameCount))
         // Honour the user's 12MP/48MP selection (the resolution control) for
         // imports too, instead of forcing 48MP and silently overwriting it.
@@ -3031,6 +3377,7 @@ final class CameraModel: NSObject, ObservableObject {
     private func nightTuningDict() -> [String: NSNumber] {
         var d = makeTuningDict()
         d["rcam71_merge"] = NSNumber(value: tuningParams.rcam71_merge_night && rcam71LibraryInstalled)
+        d["hot_pixels"] = NSNumber(value: tuningParams.hot_pixels)
         return d
     }
 
@@ -3061,6 +3408,10 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam84_raisr": NSNumber(value: tuningParams.rcam84_raisr),
             "night71_vibrance": NSNumber(value: tuningParams.night71_vibrance),
             "night71_contrast": NSNumber(value: tuningParams.night71_contrast),
+            "night71_brightness": NSNumber(value: tuningParams.night71_brightness),
+            "night71_sharpness": NSNumber(value: tuningParams.night71_sharpness),
+            "night71_pixel_colours": NSNumber(value: tuningParams.night71_pixel_colours),
+            "night71_area_nr": NSNumber(value: tuningParams.night71_area_nr),
             "night71_nr": NSNumber(value: tuningParams.night71_nr),
             "rcam71_rigid_flow": NSNumber(value: tuningParams.rcam71_rigid_flow),
             "look_corners": NSNumber(value: tuningParams.look_corners),
@@ -3152,7 +3503,11 @@ final class CameraModel: NSObject, ObservableObject {
             self.progress = 0.15
         }
 
-        let tuningDict = makeTuningDict()
+        var tuningDict = makeTuningDict()
+        // A 12 MP JPEG through the 7.1 night finishing is merged by the 7.1 merge as well: the finishing expects a merge
+        // that averages the frames' noise away. The Wronski merge's narrow kernels are made for the 2x grid; on the 1x grid
+        // they leave most of one frame's noise in, which showed as grain and colour speckles.
+        if algorithmScale < 1.5 && jpegFinishing == .night71 { tuningDict["rcam71_merge"] = NSNumber(value: true) }
         beginDebugLog(usingDocDNGs ? "Imported DNGs" : "Photo",
                       frames: (!usingDocDNGs && rawFrames.count >= 2) ? rawFrames.count : paths.count,
                       scale: algorithmScale, cropZoom: cropZoomForCapture, tuning: tuningDict, note: captureNote)
@@ -3258,6 +3613,7 @@ final class CameraModel: NSObject, ObservableObject {
     /// Asked before every merge (SRBridge.setRcam84JPEGRequested), so the bridge keeps the burst's base frame.
     private var jpegFinishing: JPEGFinishing {
         guard exportFormat == .jpg else { return .look }
+        if astroShot71 && SRBridge.rcam71LibraryInstalled() { return .night71 }   // 7.1's astro shot, 7.1's finishing
         if tuningParams.rcam71_finish && SRBridge.rcam71LibraryInstalled() { return .night71 }
         if tuningParams.rcam84_finish && SRBridge.rcam84LibraryInstalled() { return .rcam84 }
         return .look

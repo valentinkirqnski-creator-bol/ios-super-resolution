@@ -45,6 +45,9 @@ std::string rcam61_take_report();
 int rcam61_last_base_index();
 // how many frames the last burst's merge used (the saved reference frame does not count; 0 = none yet)
 int rcam61_last_frames();
+// the same burst's frame count map: how many of the other frames were merged, over the whole picture, gw x gh values.
+// Empty (0 x 0) unless the 7.1 merge made the photo.
+void rcam61_last_counts(std::vector<float>& others, int& gw, int& gh);
 
 // DNG burst (the files themselves, capture order)
 Image process_burst_rcam61_paths(const std::vector<std::string>& paths, const Config& cfg, const std::string& dng_path,

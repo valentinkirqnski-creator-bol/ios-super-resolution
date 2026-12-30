@@ -129,7 +129,7 @@ bool rcam_base_from_raw(const uint16_t* raw, size_t stride, const RcamRawMeta& m
     for (int i = 0; i < 3; i++) m.as_shot_neutral[i] = md.as_shot_neutral[i];
     m.noise_profile[0] = md.noise_profile[0];
     m.noise_profile[1] = md.noise_profile[1];
-    for (int i = 0; i < 9; i++) { m.color_matrix2[i] = md.color_matrix[i]; m.forward_matrix2[i] = md.forward_matrix[i]; }
+    for (int i = 0; i < 9; i++) { m.color_matrix1[i] = md.color_matrix_lamp[i]; m.color_matrix2[i] = md.color_matrix[i]; m.forward_matrix2[i] = md.forward_matrix[i]; }
     // black levels per CFA position of the merged region's origin
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 2; j++) m.black_level[i * 2 + j] = md.black_level[((ly + i) & 1) * 2 + ((lx + j) & 1)];
@@ -169,7 +169,7 @@ bool rcam_base_from_dng(const std::string& dng_path, float scale, float crop_zoo
     for (int i = 0; i < 3; i++) md.as_shot_neutral[i] = f.as_shot_neutral[i];
     md.noise_profile[0] = f.noise_profile[0];
     md.noise_profile[1] = f.noise_profile[1];
-    for (int i = 0; i < 9; i++) { md.color_matrix[i] = f.color_matrix[i]; md.forward_matrix[i] = f.forward_matrix[i]; }
+    for (int i = 0; i < 9; i++) { md.color_matrix[i] = f.color_matrix[i]; md.color_matrix_lamp[i] = f.color_matrix_lamp[i]; md.forward_matrix[i] = f.forward_matrix[i]; }
     for (int i = 0; i < 4; i++) { md.black_level[i] = f.black_level[i]; md.cfa[i] = f.cfa[i]; }
     md.white_level = f.white_level;
     RcamMergeView v;

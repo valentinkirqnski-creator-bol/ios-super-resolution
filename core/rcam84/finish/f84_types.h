@@ -19,6 +19,7 @@ struct ShotMeta {
     int iso = 0;                     // EXIF ISO (static metadata base ISO in the harness)
     double as_shot_neutral[3] = {1, 1, 1};
     double noise_profile[2] = {0, 0};          // DNG NoiseProfile (S, O) of the first plane
+    double color_matrix1[9] = {0};              // ColorMatrix1 for lamp light (0 = none; only the 7.1 night finishing's reference colours)
     double color_matrix2[9] = {0};              // DNG ColorMatrix2 (ColorMatrix1 if CM2 absent), row-major
     double forward_matrix2[9] = {0};            // only used with colour mode "fm"
     bool use_forward_matrix = false;            // finish84.py --ccm fm

@@ -25,7 +25,7 @@ bool shot_meta_from_dng(const std::string& path, MergeMode mode, int merge_w, in
     for (int i = 0; i < 3; i++) m.as_shot_neutral[i] = f.as_shot_neutral[i];
     m.noise_profile[0] = f.noise_profile[0];
     m.noise_profile[1] = f.noise_profile[1];
-    for (int i = 0; i < 9; i++) { m.color_matrix2[i] = f.color_matrix[i]; m.forward_matrix2[i] = f.forward_matrix[i]; }
+    for (int i = 0; i < 9; i++) { m.color_matrix1[i] = f.color_matrix_lamp[i]; m.color_matrix2[i] = f.color_matrix[i]; m.forward_matrix2[i] = f.forward_matrix[i]; }
     for (int i = 0; i < 4; i++) m.black_level[i] = f.black_level[i];
     m.white_level = f.white_level;
     m.bayer = f.bayer;

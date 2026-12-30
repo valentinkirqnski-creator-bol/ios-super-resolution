@@ -286,7 +286,8 @@ bool dng_read_frame(const std::string& path, bool load_raw, DngFrame& f, std::st
     for (int i = 0; i < 3; i++) get(t, ifd0, 50728, f.as_shot_neutral[i], i);
     get(t, ifd0, 51041, f.noise_profile[0], 0);
     get(t, ifd0, 51041, f.noise_profile[1], 1);
-    if (ifd0.count(50722)) { f.has_cm2 = true; for (int i = 0; i < 9; i++) get(t, ifd0, 50722, f.color_matrix[i], i); }
+    if (ifd0.count(50722)) { f.has_cm2 = true; for (int i = 0; i < 9; i++) get(t, ifd0, 50722, f.color_matrix[i], i);
+        if (ifd0.count(50721)) for (int i = 0; i < 9; i++) get(t, ifd0, 50721, f.color_matrix_lamp[i], i); }
     else if (ifd0.count(50721)) { f.has_cm2 = true; for (int i = 0; i < 9; i++) get(t, ifd0, 50721, f.color_matrix[i], i); }
     if (ifd0.count(50965)) { f.has_fm2 = true; for (int i = 0; i < 9; i++) get(t, ifd0, 50965, f.forward_matrix[i], i); }
     else if (ifd0.count(50964)) { f.has_fm2 = true; for (int i = 0; i < 9; i++) get(t, ifd0, 50964, f.forward_matrix[i], i); }

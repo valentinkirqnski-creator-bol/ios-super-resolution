@@ -72,6 +72,12 @@ struct Config {
     bool  rcam61_enabled             = true;
     // "Rigid Flow" of the RCam 7.1 merge (tuning "rcam71_rigid_flow", default off = its own translation tiles)
     bool  rcam71_rigid_flow          = false;
+    // hot pixels taken out of every frame before the merge (core/rcam61/hot_pixels61.h; tuning "hot_pixels", Night mode and
+    // Astrophotography): bursts of 4 or more frames of at least 0.1 s only
+    bool  hot_pixels                 = false;
+    // astro shots of long frames (core/rcam71/night/astro71.h; tuning "astro71"): 7.1's own frame selection and long-exposure
+    // hot pixel removal before its merge, instead of rcam61_sharp_base and hot_pixels. Needs the 7.1 library.
+    bool  astro71                    = false;
     // Not a setting (PC tests; the app always leaves it off): the bit-exact CPU path (needs rcam61_alu_path); off = the GPU: the
     // robustness mask by the same exact rules (rcam61_mask_path), the merges fast.
     bool  rcam61_exact               = false;

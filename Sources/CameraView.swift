@@ -149,6 +149,21 @@ struct CameraView: View {
                     .allowsHitTesting(false)
             }
 
+            if cam.astroEnabled && !cam.isBusy && !cam.astroHint.isEmpty {
+                VStack {
+                    Text(cam.astroHint)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.black.opacity(0.45)))
+                        .padding(.top, 14)
+                    Spacer()
+                }
+                .frame(width: width, height: height)
+                .allowsHitTesting(false)
+            }
+
             if cam.astroActive {
                 VStack(spacing: 6) {
                     Text(cam.astroRemainingText)
@@ -1054,7 +1069,9 @@ struct CameraView: View {
                     }
                     Toggle("Optical Image Stabilization", isOn: $cam.nightOIS)
                         .disabled(!cam.nightEnabled)
-                    Text("The lowlight planner picks the frame count (at most 15), the exposure time (at most 0.33 s, 1 s on a tripod) and the ISO from the metering and the hand shake; a short frame before the shot measures the bright lights, so that they keep their detail; the sharpest frame is the reference. On a tripod, leave the phone still for 2 seconds before you press the shutter, or use the self-timer.")
+                    Toggle("Focus Before the Shot", isOn: $cam.nightFocusRun)
+                        .disabled(!cam.nightEnabled)
+                    Text("The lowlight planner picks the frame count (at most 15), the exposure time (at most 0.33 s, 1 s on a tripod) and the ISO from the metering, the hand shake and how fast things move in the picture; two short frames before the shot measure that and the bright lights, so that they keep their detail; the camera focuses once first, unless you tapped to focus; the sharpest frame is the reference. On a tripod, leave the phone still for 2 seconds before you press the shutter, or use the self-timer.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
 
@@ -1065,16 +1082,25 @@ struct CameraView: View {
                                 .foregroundColor(.secondary)
                         }
                     }
+                    Toggle("Like RCam 7.1", isOn: $cam.astroLike71)
+                        .disabled(!cam.rcam71LibraryInstalled)
+                    Text(cam.rcam71LibraryInstalled
+                         ? "On: the shot is planned, selected, cleaned, merged and finished by 7.1's own steps: 15 frames of up to 16 s each, up to 4 minutes, added up from the exposures this phone can take. It needs a dark scene and a phone that has been still for 2 seconds; otherwise a Night mode shot is taken, as there. JPGs get 7.1's finishing at its own strength. The settings below do not apply."
+                         : "Needs the 7.1 library: import it under RCam 7.1 Night Finishing below.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Picker("Total time", selection: $cam.astroTotalSeconds) {
                         ForEach(CameraModel.astroTotalChoices, id: \.self) { s in
                             Text(s < 60 ? "\(s) s" : "\(s / 60) min").tag(s)
                         }
                     }
-                    .disabled(!cam.astroEnabled)
+                    .disabled(!cam.astroEnabled || cam.astro71Available)
                     Toggle("Optical Image Stabilization", isOn: $cam.astroOIS)
                         .disabled(!cam.astroEnabled)
                     Toggle("Longest Shutter + Max ISO", isOn: $cam.astroMaxAll)
-                        .disabled(!cam.astroEnabled)
+                        .disabled(!cam.astroEnabled || cam.astro71Available)
+                    Toggle("Remove Hot Pixels", isOn: $cam.tuningParams.hot_pixels)
+                    Text("Remove Hot Pixels also counts for Night mode: sensor pixels that glow by themselves in long exposures (blue, red or green dots) are taken out before the merge. Frames of 0.1 s or longer.")
+                        .font(.footnote).foregroundColor(.secondary)
                     Text("For a tripod or a steady surface. The shutter takes long exposures for the total time (at most 15 frames, the most the merge takes) and merges them when the capture ends; tap the shutter again (✕) to stop early and save what was captured. Always merged at 1x (native resolution), even with 48MP selected. Optical image stabilization is on by default (cameras that support it in bracketed RAW captures). Turning it on turns Night mode off.")
                         .font(.footnote).foregroundColor(.secondary)
                 }
@@ -1208,9 +1234,15 @@ struct CameraView: View {
                     Toggle("RCam 7.1 Night Finishing", isOn: finishing71)
                         .disabled(!cam.rcam71LibraryInstalled)
                     if cam.tuningParams.rcam71_finish {
+                        lookSliderRow("Pixel Colours", $cam.tuningParams.night71_pixel_colours, 0...1)
+                        lookSliderRow("Brightness", $cam.tuningParams.night71_brightness, 0.7...1.6)
+                        lookSliderRow("Sharpness", $cam.tuningParams.night71_sharpness, 0...2)
                         lookSliderRow("Vibrance", $cam.tuningParams.night71_vibrance, 0.5...2)
                         lookSliderRow("Contrast", $cam.tuningParams.night71_contrast, 0.7...1.5)
                         lookSliderRow("Noise Reduction", $cam.tuningParams.night71_nr, 0...1.5)
+                        Toggle("Clean Up Few-Frame Areas", isOn: $cam.tuningParams.night71_area_nr)
+                        Text("Clean Up Few-Frame Areas: more noise reduction only where something moved and few frames were merged (7.1 merge only). Pixel Colours: the finishing's own white balance and livelier colours, converted for this camera; 0 = the camera's own, 1 = the strongest. For the other sliders 1.00 is the finishing's own value, for Sharpness 0. 12MP photos are merged with RCam 7.1 as well. Correct Dark Corners under JPG Look counts here too.")
+                            .font(.footnote).foregroundColor(.secondary)
                     }
                     Text("Off by default. JPG export only. Once the 7.1 library is imported (version 7.1.015: the .so, the APK or an .apkm bundle; md5-checked, kept on this phone only), every JPEG, day or night, at any zoom, is finished from the merged DNG by our reproduction of the 7.1 night finishing: the camera's white balance and colours, lifted shadows, noise reduction set by how many frames were merged and a separate treatment of the sky. Vibrance, Contrast and Noise Reduction adjust it; 1.00 is the finishing's own value. Turning it on turns RCam 8.4 Finishing off. DNG export is unchanged. When it cannot run on a shot, the JPG Look is used and the status line says why.")
                         .font(.footnote).foregroundColor(.secondary)

@@ -31,6 +31,11 @@ bool rcam71_finish_merge(const std::string& lib_path, const f84::ShotMeta& meta,
                          std::vector<uint16_t>* merge_free = nullptr, float look_vibrance = 1.f,
                          float look_contrast = 1.f, const RcamJpegOptions* size = nullptr);
 
+// 7.1's night metering of one RAW frame (its shot planner's input): the exposure for the bright and for the dark parts, in
+// ms at gain 1. gain: the frame's own over the lowest one. White balance and matrix as for the finishing.
+bool rcam71_meter(const std::string& lib_path, const f84::ShotMeta& meta, float gain, float* short_tet, float* long_tet,
+                  std::string* why);
+
 // Reads the merged LinearRaw DNG, converts it and runs the finishing. opt: nr_luma / nr_chroma (1 = its own strength),
 // full_w / full_h, Exif fields (the quality is the finishing's own 95).
 bool rcam71_finish_linear_dng(const std::string& lib_path, const RcamBaseFrame& base, const std::string& dng_path,

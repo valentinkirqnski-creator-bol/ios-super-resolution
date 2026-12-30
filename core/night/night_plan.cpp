@@ -424,7 +424,7 @@ PlanResult plan(const PlanTuning& t, const PlanInput& in) {
 
 
 // ------------------------------------------------------------------------------------------------ the app side
-Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool tripod) {
+Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool tripod, const ImageMotion* image) {
     Shot s;
     if (!(dev.min_iso > 0) || !(dev.max_iso >= dev.min_iso) || !(dev.max_exposure_s > 0) ||
         !(dev.max_exposure_s >= dev.min_exposure_s)) {
@@ -460,6 +460,14 @@ Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool trip
         const double full = (double)gyro_rad_s * (double)dev.focal_px / 1000.0;
         s.motion = (float)(full * std::hypot(64.0, 48.0) / std::hypot(4032.0, 3024.0));
     }
+    // the picture's own motion: a subject faster than kSubjectMin leaves the tripod schedule and sets the speed
+    const bool measured = image && image->ok;
+    const float subject = measured && image->subject > 0.0f ? image->subject : 0.0f;
+    if (subject > 0.0f) {
+        tripod = false;
+        in.tripod = false;
+        s.motion = std::max(s.motion, (float)(subject * std::hypot(64.0, 48.0) / std::hypot(4032.0, 3024.0)));
+    }
     in.motion_speed = s.motion;
     PlanTuning t = default_tuning();
     t.max_exp_ms = std::min(tripod ? kNightTripodMaxMs : kNightHandheldMaxMs, (float)(dev.max_exposure_s * 1000.0));
@@ -486,11 +494,237 @@ Shot plan_shot(const Metering& m, const Device& dev, float gyro_rad_s, bool trip
     char b[320];
     std::snprintf(b, sizeof b, "Night plan: %d x %.1f ms at ISO %.0f%s (TET %.1f ms, %s, %.0f ms max capture), %.1f EV below the metering%s",
                   s.frames, e * 1000.0, iso_c, s.clamped ? " (device-capped)" : "", (double)s.tet_ms,
-                  tripod ? "tripod" : r.motion >= 0 ? "gyro motion" : "no motion input", (double)r.max_capture_ms,
+                  subject > 0.0f ? "moving subject" : tripod ? "tripod" : r.motion >= 0 ? "gyro motion" : "no motion input", (double)r.max_capture_ms,
                   (double)s.under_ev, m.short_tet_ms > 0.0f ? "" : " (highlights not measured)");
     s.note = b;
     s.ok = true;
     return s;
+}
+
+ImageMotion image_motion(const uint16_t* a, const uint16_t* b, int w, int h, int stride, const float black[4], int white,
+                         double dt_ms) {
+    ImageMotion r;
+    const int gw = w / 8, gh = h / 8;
+    if (!a || !b || gw < 96 || gh < 96 || stride < w || !(dt_ms > 1.0) || white <= 0) { r.note = "no usable frames"; return r; }
+    // brightness at 1/8 size, square root (even noise)
+    auto grey = [&](const uint16_t* raw) {
+        std::vector<float> g((size_t)gw * gh);
+        const float bl = 0.25f * (black[0] + black[1] + black[2] + black[3]), inv = 1.0f / std::max(1.0f, (float)white - bl);
+        for (int y = 0; y < gh; ++y)
+            for (int x = 0; x < gw; ++x) {
+                uint32_t s = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const uint16_t* p = raw + (size_t)(8 * y + j) * stride + 8 * x;
+                    for (int i = 0; i < 8; ++i) s += p[i];
+                }
+                g[(size_t)y * gw + x] = std::sqrt(std::max(0.0f, ((float)s / 64.0f - bl) * inv) + 1e-4f);
+            }
+        // 1 2 1 both ways: without it fine texture, folded by the reduction, seems to move on its own
+        std::vector<float> t(g);
+        for (int y = 0; y < gh; ++y)
+            for (int x = 1; x < gw - 1; ++x) {
+                const float* p = &g[(size_t)y * gw + x];
+                t[(size_t)y * gw + x] = 0.25f * (p[-1] + 2.0f * p[0] + p[1]);
+            }
+        for (int y = 1; y < gh - 1; ++y)
+            for (int x = 0; x < gw; ++x) {
+                const float* p = &t[(size_t)y * gw + x];
+                g[(size_t)y * gw + x] = 0.25f * (p[-gw] + 2.0f * p[0] + p[gw]);
+            }
+        return g;
+    };
+    const std::vector<float> A = grey(a), B = grey(b);
+    constexpr int kBlock = 16, kStep = 8, kReach = 7;     // 1/8-size pixels: up to 56 px of the frame beyond the shared shift
+    // the noise: differences to the neighbours in the smoothest fifth of the picture
+    std::vector<float> d;
+    for (int y = 1; y < gh - 1; y += 3)
+        for (int x = 1; x < gw - 1; x += 3) {
+            const size_t i = (size_t)y * gw + x;
+            d.push_back(std::fabs(A[i] - 0.25f * (A[i - 1] + A[i + 1] + A[i - gw] + A[i + gw])));
+        }
+    std::nth_element(d.begin(), d.begin() + d.size() / 5, d.end());
+    const float noise = std::max(d[d.size() / 5] * 7.0f, 1.0e-3f);
+    // the shared shift, up to 1/8 of the picture: at 1/64 size first, then at 1/8 size around it
+    int sx = 0, sy = 0;
+    {
+        const int qw = gw / 8, qh = gh / 8;
+        auto small = [&](const std::vector<float>& g) {
+            std::vector<float> q((size_t)qw * qh);
+            for (int y = 0; y < qh; ++y)
+                for (int x = 0; x < qw; ++x) {
+                    float s = 0;
+                    for (int j = 0; j < 8; ++j)
+                        for (int i = 0; i < 8; ++i) s += g[(size_t)(8 * y + j) * gw + 8 * x + i];
+                    q[(size_t)y * qw + x] = s / 64.0f;
+                }
+            return q;
+        };
+        const std::vector<float> qa = small(A), qb = small(B);
+        auto cost = [](const std::vector<float>& p, const std::vector<float>& q, int W, int H, int dx, int dy, int step) {
+            double c = 0;
+            int n = 0;
+            for (int y = std::max(0, -dy); y < std::min(H, H - dy); y += step)
+                for (int x = std::max(0, -dx); x < std::min(W, W - dx); x += step) {
+                    const float e = std::fabs(p[(size_t)y * W + x] - q[(size_t)(y + dy) * W + x + dx]);
+                    c += std::min(e, 0.08f);
+                    ++n;
+                }
+            return c / std::max(1, n);
+        };
+        const int R = std::max(2, qw / 8);
+        double best = 1e30;
+        int cx0 = 0, cy0 = 0;
+        for (int dy = -R; dy <= R; ++dy)
+            for (int dx = -R; dx <= R; ++dx) {
+                const double c = cost(qa, qb, qw, qh, dx, dy, 1);
+                if (c < best) { best = c; cx0 = dx; cy0 = dy; }
+            }
+        best = 1e30;
+        for (int step = 4; step >= 1; step -= 3) {   // +-12 in steps of 4, then +-3 in steps of 1
+            const int ox = step == 4 ? 8 * cx0 : sx, oy = step == 4 ? 8 * cy0 : sy;
+            best = 1e30;
+            for (int j = -3; j <= 3; ++j)
+                for (int i = -3; i <= 3; ++i) {
+                    const double c = cost(A, B, gw, gh, ox + i * step, oy + j * step, 3);
+                    if (c < best) { best = c; sx = ox + i * step; sy = oy + j * step; }
+                }
+        }
+    }
+    struct Block { int x, y; float dx, dy, best; std::vector<float> cost; };
+    std::vector<Block> bl;
+    const int cols = (gw - kBlock - 2 * kReach) / kStep + 1, rows = (gh - kBlock - 2 * kReach) / kStep + 1;
+    std::vector<uint8_t> gone((size_t)cols * rows, 0);   // blocks that are nowhere in the second frame
+    for (int y = kReach; y + kBlock + kReach <= gh; y += kStep)
+        for (int x = kReach; x + kBlock + kReach <= gw; x += kStep) {
+            if (x + sx < kReach || y + sy < kReach || x + sx + kBlock + kReach > gw || y + sy + kBlock + kReach > gh) continue;
+            double sxx = 0, syy = 0, sxy = 0;
+            for (int j = 1; j < kBlock - 1; ++j)
+                for (int i = 1; i < kBlock - 1; ++i) {
+                    const size_t k = (size_t)(y + j) * gw + x + i;
+                    const double gx = 0.5 * (A[k + 1] - A[k - 1]), gy = 0.5 * (A[k + gw] - A[k - gw]);
+                    sxx += gx * gx; syy += gy * gy; sxy += gx * gy;
+                }
+            const double tr = sxx + syy, det = sxx * syy - sxy * sxy;
+            const double weak = 0.5 * tr - std::sqrt(std::max(0.0, 0.25 * tr * tr - det));   // structure in both directions
+            if (!(weak > 98.0 * 4.0 * noise * noise)) continue;
+            float cost[2 * kReach + 1][2 * kReach + 1];
+            int bx = 0, by = 0;
+            float best = 1e30f;
+            for (int dy = -kReach; dy <= kReach; ++dy)
+                for (int dx = -kReach; dx <= kReach; ++dx) {
+                    float c = 0;
+                    for (int j = 0; j < kBlock; ++j) {
+                        const float *p = &A[(size_t)(y + j) * gw + x], *q = &B[(size_t)(y + j + dy + sy) * gw + x + dx + sx];
+                        for (int i = 0; i < kBlock; ++i) c += (p[i] - q[i]) * (p[i] - q[i]);
+                    }
+                    cost[dy + kReach][dx + kReach] = c;
+                    if (c < best) { best = c; bx = dx; by = dy; }
+                }
+            // found again only if what is left is not far above the noise, relative to the block's own contrast
+            if (best > 256.0f * 2.0f * noise * noise * 2.0f + 0.2f * (float)tr) {
+                if (best > 256.0f * 2.0f * noise * noise * 4.0f + 0.5f * (float)tr) gone[(size_t)((y - kReach) / kStep) * cols + (x - kReach) / kStep] = 1;
+                continue;
+            }
+            Block o{x, y, (float)(bx + sx), (float)(by + sy), best, std::vector<float>(&cost[0][0], &cost[0][0] + (2 * kReach + 1) * (2 * kReach + 1))};
+            auto fine = [](float l, float c, float h2) { const float q = l - 2.0f * c + h2; return q > 1e-12f ? std::min(0.5f, std::max(-0.5f, 0.5f * (l - h2) / q)) : 0.0f; };
+            if (std::abs(bx) < kReach) o.dx += fine(cost[by + kReach][bx + kReach - 1], best, cost[by + kReach][bx + kReach + 1]);
+            if (std::abs(by) < kReach) o.dy += fine(cost[by + kReach - 1][bx + kReach], best, cost[by + kReach + 1][bx + kReach]);
+            bl.push_back(std::move(o));
+        }
+    r.blocks = (int)bl.size();
+    if (bl.size() < 30) { r.note = "too little structure"; return r; }
+    // the shared motion: shift + roll + scale as a plane per axis, refitted without the blocks that do not follow it
+    std::vector<uint8_t> in(bl.size(), 1);
+    double cx[3] = {0, 0, 0}, cy[3] = {0, 0, 0};
+    {
+        std::vector<float> vx, vy;
+        for (auto& o : bl) { vx.push_back(o.dx); vy.push_back(o.dy); }
+        std::nth_element(vx.begin(), vx.begin() + vx.size() / 2, vx.end());
+        std::nth_element(vy.begin(), vy.begin() + vy.size() / 2, vy.end());
+        cx[0] = vx[vx.size() / 2];
+        cy[0] = vy[vy.size() / 2];
+    }
+    auto at = [&](const double c[3], const Block& o) { return c[0] + c[1] * (o.x - gw * 0.5) + c[2] * (o.y - gh * 0.5); };
+    for (int pass = 0; pass < 4; ++pass) {
+        const double lim = pass < 2 ? 0.75 : 0.35;
+        double n = 0, S[6] = {0}, X[3] = {0}, Y[3] = {0};
+        for (size_t i = 0; i < bl.size(); ++i) {
+            const double ex = bl[i].dx - at(cx, bl[i]), ey = bl[i].dy - at(cy, bl[i]);
+            in[i] = ex * ex + ey * ey < lim * lim;
+            if (!in[i]) continue;
+            const double u = bl[i].x - gw * 0.5, v = bl[i].y - gh * 0.5;
+            n += 1; S[0] += u; S[1] += v; S[2] += u * u; S[3] += u * v; S[4] += v * v;
+            X[0] += bl[i].dx; X[1] += u * bl[i].dx; X[2] += v * bl[i].dx;
+            Y[0] += bl[i].dy; Y[1] += u * bl[i].dy; Y[2] += v * bl[i].dy;
+        }
+        if (n < 20) break;
+        const double m[9] = {n, S[0], S[1], S[0], S[2], S[3], S[1], S[3], S[4]};
+        const double c0 = m[4] * m[8] - m[5] * m[7], c1 = m[5] * m[6] - m[3] * m[8], c2 = m[3] * m[7] - m[4] * m[6];
+        const double det = m[0] * c0 + m[1] * c1 + m[2] * c2;
+        if (!(std::fabs(det) > 1e-3)) break;
+        const double q[9] = {c0, m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4], c1, m[0] * m[8] - m[2] * m[6],
+                             m[2] * m[3] - m[0] * m[5], c2, m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3]};
+        for (int k = 0; k < 3; ++k) {
+            cx[k] = (q[3 * k] * X[0] + q[3 * k + 1] * X[1] + q[3 * k + 2] * X[2]) / det;
+            cy[k] = (q[3 * k] * Y[0] + q[3 * k + 1] * Y[1] + q[3 * k + 2] * Y[2]) / det;
+        }
+    }
+    double hand = 0;
+    for (auto& o : bl) hand += std::hypot(at(cx, o), at(cy, o));
+    r.hand = (float)(8.0 * hand / (double)bl.size() / dt_ms);
+    // the subject: blocks off the shared motion with a neighbour that moves alike
+    std::vector<int> grid((size_t)cols * rows, -1);
+    for (size_t i = 0; i < bl.size(); ++i) grid[(size_t)((bl[i].y - kReach) / kStep) * cols + (bl[i].x - kReach) / kStep] = (int)i;
+    std::vector<float> sp;
+    for (auto& o : bl) {
+        const double ex = o.dx - at(cx, o), ey = o.dy - at(cy, o), e = std::hypot(ex, ey);
+        if (e < 0.45) continue;
+        // the shared motion must explain this block clearly worse than its own does
+        const int hx = std::min(kReach, std::max(-kReach, (int)std::lround(at(cx, o)) - sx));
+        const int hy = std::min(kReach, std::max(-kReach, (int)std::lround(at(cy, o)) - sy));
+        float shared = 1e30f;
+        for (int j = std::max(-kReach, hy - 1); j <= std::min(kReach, hy + 1); ++j)
+            for (int i = std::max(-kReach, hx - 1); i <= std::min(kReach, hx + 1); ++i)
+                if (std::hypot(i + sx - at(cx, o), j + sy - at(cy, o)) < 0.8) shared = std::min(shared, o.cost[(size_t)(j + kReach) * (2 * kReach + 1) + i + kReach]);
+        const bool own = std::hypot(ex, ey) < 1.2 || shared > 1.5f * o.best + 60.0f * noise * noise;
+        if (!own) continue;
+        const int gx = (o.x - kReach) / kStep, gy = (o.y - kReach) / kStep;
+        int alike = 0;
+        for (int j = -1; j <= 1; ++j)
+            for (int i = -1; i <= 1; ++i) {
+                if ((!i && !j) || gx + i < 0 || gx + i >= cols || gy + j < 0 || gy + j >= rows) continue;
+                const int k = grid[(size_t)(gy + j) * cols + gx + i];
+                if (k < 0) continue;
+                const double fx = bl[(size_t)k].dx - at(cx, bl[(size_t)k]), fy = bl[(size_t)k].dy - at(cy, bl[(size_t)k]);
+                if (std::hypot(fx - ex, fy - ey) < 0.35 + 0.25 * e) ++alike;
+            }
+        if (alike >= 2) sp.push_back((float)e);
+    }
+    const size_t need = std::max<size_t>(6, bl.size() * 15 / 1000);
+    r.subject_share = (float)sp.size() / (float)bl.size();
+    if (sp.size() >= need) {
+        std::nth_element(sp.begin(), sp.begin() + (sp.size() - 1) * 3 / 4, sp.end());
+        const float px = 8.0f * sp[(sp.size() - 1) * 3 / 4];
+        if (px >= kSubjectMinPx) r.subject = (float)(px / dt_ms);
+    }
+    // a part of the picture that is gone: too fast for the search (or something moved in front of it)
+    size_t lost = 0;
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < cols; ++x) {
+            if (!gone[(size_t)y * cols + x]) continue;
+            int n = 0;
+            for (int j = std::max(0, y - 1); j <= std::min(rows - 1, y + 1); ++j)
+                for (int i = std::max(0, x - 1); i <= std::min(cols - 1, x + 1); ++i) n += gone[(size_t)j * cols + i];
+            lost += n >= 4;
+        }
+    r.lost_share = (float)lost / (float)(bl.size() + lost);
+    if (lost >= std::max<size_t>(12, need)) r.subject = std::max(r.subject, (float)(8.0 * kReach / dt_ms));
+    r.ok = true;
+    char s[200];
+    std::snprintf(s, sizeof s, "picture motion over %.0f ms: hand %.3f, subject %.3f px/ms (%.1f %% of %d blocks, %.1f %% gone)", dt_ms,
+                  (double)r.hand, (double)r.subject, 100.0 * r.subject_share, r.blocks, 100.0 * r.lost_share);
+    r.note = s;
+    return r;
 }
 
 float highlight_level(const uint16_t* raw, int w, int h, int stride, const float black[4], int white) {

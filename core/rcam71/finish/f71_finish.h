@@ -68,7 +68,18 @@ struct NightShot71 {
     // JPEG look (NOT RCam's; 1 = untouched, byte-identical), applied after the tone mapping. Vibrance: U / V scaled by up
     // to this factor, fully for pale colours and less the stronger a colour already is. Contrast: an S-curve on Y with
     // this slope at mid-grey (0.46) and fixed ends.
-    float look_vibrance = 1.0f, look_contrast = 1.0f;
+    // Brightness: Y to the power 1 / this, before the contrast; black and white stay.
+    float look_vibrance = 1.0f, look_contrast = 1.0f, look_brightness = 1.0f;
+    // Sharpening of the finished picture (NOT RCam's; 0 = none, byte-identical): this much of the fine brightness detail
+    // (Gaussian, sigma 1 pixel) is added again; faint detail, which is mostly noise, gets less and edges get no halos.
+    float look_sharpness = 0.0f;
+    // The lens's dark corners: the finishing brightens them with the phone's shading map, which here is flat (its own test
+    // input). >= 1: the map of the iPhone 15 main camera (5.96 mm) for a centred window 1 / corner_zoom of the sensor's
+    // width; 0: flat (the reference's bytes).
+    float corner_zoom = 0.0f;
+    // the base frame's gain over the lowest one: how dark the scene was. 1 = not taken into account (as the reference
+    // harness; what this app's photos are finished with); astro shots pass the real one, their sky treatment depends on it.
+    float analog_gain = 1.0f;
     // Called with the finished RGB just before the JPEG is written; may enlarge it and change w, h. Empty: nothing.
     std::function<void(std::vector<uint8_t>& rgb, int& w, int& h)> resize;
     // Colours of the camera that took the frames (NOT RCam's): its white balance gains and the matrix balanced camera
@@ -77,6 +88,12 @@ struct NightShot71 {
     bool camera_colours = false;
     float camera_gains[3] = {1, 1, 1};
     float camera_rgb2rgb[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    // The own AWB on a foreign camera (NOT RCam's; needs camera_colours): the raw is converted to the reference phone's
+    // colours, the AWB estimates the light and its colour matrix there, and both are converted back to this camera
+    // (finish/foreign71.h). XYZ -> camera matrices of this camera (row-major) for lamp light (A) and daylight (D65).
+    // 0: off; 1: fully; between: that much of the way from the camera's own gains and matrix.
+    float foreign_awb = 0.0f;
+    double camera_xyz_a[9] = {0}, camera_xyz_d65[9] = {0};
 };
 
 struct NightInfo71 {
@@ -84,6 +101,7 @@ struct NightInfo71 {
     float noise_div[3] = {1, 1, 1};   // what the noise variances of R, G, B were divided by (merged_frames)
     float awb_gains[4] = {0, 0, 0, 0};
     float awb_lsb = 0;
+    bool foreign_awb = false;   // the AWB's light and matrix were used, converted back to this camera
     float short_tet = 0, long_tet = 0, net_gain = 0, hdr_ratio = 0;
     int n_exp = 0;
     int out_w = 0, out_h = 0;   // the JPEG's size

@@ -86,6 +86,7 @@ struct RcamRawMeta {
     double as_shot_neutral[3] = {1, 1, 1};
     double noise_profile[2] = {0, 0};          // NoiseProfile of the first plane (S, O)
     double color_matrix[9] = {0};              // ColorMatrix2, else ColorMatrix1
+    double color_matrix_lamp[9] = {0};         // ColorMatrix1 when there is a ColorMatrix2 too, else 0
     double forward_matrix[9] = {0};            // ForwardMatrix2, else ForwardMatrix1 (unused by the normal finishing)
     float black_level[4] = {0, 0, 0, 0};       // per CFA position of the window's origin, row-major 2x2
     int white_level = 0;
@@ -126,6 +127,14 @@ struct RcamJpegOptions {
     float nr_chroma = 1.f;   // 1 = the finishing's own ChromaDenoise strength, 0 = off
     int merged_frames = 0;   // the 7.1 night finishing: frames in the merge, for the merged noise model (NightShot71; 0 / 1 = one)
     float look_vibrance = 1.f, look_contrast = 1.f;   // the 7.1 night finishing's look (NightShot71; 1 = untouched)
+    float look_brightness = 1.f;   // and its brightness (1 = untouched)
+    float look_sharpness = 0.f;    // and its extra sharpening (NightShot71; 0 = none)
+    // noise reduction where few frames were merged (finish/area71.h): how many other frames, others_w x others_h; empty = off
+    std::vector<float> others;
+    int others_w = 0, others_h = 0;
+    float analog_gain = 1.f;       // the base frame's gain for the metering (NightShot71; 1 = not taken into account)
+    float corner_zoom = 0.f;       // and the lens's dark corners (NightShot71; 0 = as they are)
+    float pixel_colours = 0.f;     // its own white balance model and colour matrix, converted for this camera (foreign71.h): 0 .. 1
     // The 8.4 finishing's own upscaler (RAISR) after it: the JPEG twice as wide and high. Skipped, with the reason in
     // the stats' note, when the result would have more than raisr_max_pixels (48 MP: the largest checked).
     bool raisr = false;

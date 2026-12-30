@@ -21,6 +21,7 @@
 #include "core/dng_writer.h"
 #include "core/parallel.h"
 #include "core/night/night_plan.h"
+#include "core/rcam71/night/astro71.h"
 #include "core/rcam61/rcam61_pipeline.h"
 #include "core/rcam84/rcam84_libimport.h"
 #include "core/rcam84_jpeg.h"
@@ -73,7 +74,10 @@ static float g_look_zoom = 0.f;
 static float g_look_night_ev = 0.f;
 // RCam 7.1 Night Finishing's look (Settings): vibrance, contrast, noise reduction (1 = the finishing's own).
 static bool g_rcam84_raisr = false;   // RCam 8.4 Finishing > RAISR Upscale (tuning "rcam84_raisr")
-static float g_night71_vibrance = 1.f, g_night71_contrast = 1.f, g_night71_nr = 1.f;
+static float g_night71_vibrance = 1.f, g_night71_contrast = 1.f, g_night71_nr = 1.f, g_night71_brightness = 1.f, g_night71_sharpness = 0.f;
+static float g_night71_pixel_colours = 0.f;
+static bool g_night71_area_nr = false;
+static bool g_astro71 = false;   // the last burst was an astro shot like 7.1's: finished with the scene's real darkness
 
 // The iPhone 15 / 15 Plus main camera, the one lens core/photo_look knows the fall-off of, by its EXIF LensModel
 // ("iPhone 15 back dual wide camera 5.96mm f/1.6"; the 15 Pro's is 6.765 mm).
@@ -127,6 +131,10 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_learned_rob"]) cfg.rcam61_learned_rob = tuning[@"rcam61_learned_rob"].boolValue;
     if (tuning[@"rcam61_green_impact"]) cfg.rcam61_green_impact = tuning[@"rcam61_green_impact"].floatValue;
     if (tuning[@"rcam61_hhsr_merge"]) cfg.rcam61_hhsr_merge = tuning[@"rcam61_hhsr_merge"].boolValue;
+    cfg.astro71 = tuning[@"astro71"].boolValue;
+    g_astro71 = cfg.astro71;
+    if (tuning[@"hot_pixels"]) cfg.hot_pixels = tuning[@"hot_pixels"].boolValue;
+    if (tuning[@"night71_area_nr"]) g_night71_area_nr = tuning[@"night71_area_nr"].boolValue;
     if (tuning[@"rcam71_rigid_flow"]) cfg.rcam71_rigid_flow = tuning[@"rcam71_rigid_flow"].boolValue;
     if (tuning[@"rcam71_merge"].boolValue) {
         cfg.rcam71_merge = true;
@@ -143,6 +151,9 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam84_raisr"]) g_rcam84_raisr = tuning[@"rcam84_raisr"].boolValue;
     if (tuning[@"night71_vibrance"]) g_night71_vibrance = std::min(2.f, std::max(0.5f, tuning[@"night71_vibrance"].floatValue));
     if (tuning[@"night71_contrast"]) g_night71_contrast = std::min(1.5f, std::max(0.7f, tuning[@"night71_contrast"].floatValue));
+    if (tuning[@"night71_brightness"]) g_night71_brightness = std::min(2.f, std::max(0.5f, tuning[@"night71_brightness"].floatValue));
+    if (tuning[@"night71_sharpness"]) g_night71_sharpness = std::min(3.f, std::max(0.f, tuning[@"night71_sharpness"].floatValue));
+    if (tuning[@"night71_pixel_colours"]) g_night71_pixel_colours = std::min(1.f, std::max(0.f, tuning[@"night71_pixel_colours"].floatValue));
     if (tuning[@"night71_nr"]) g_night71_nr = std::min(1.5f, std::max(0.f, tuning[@"night71_nr"].floatValue));
     // JPG Look (Settings > JPG Look)
     if (tuning[@"look_exposure"]) g_look.exposure_ev = std::min(1.f, std::max(-3.f, tuning[@"look_exposure"].floatValue));
@@ -541,6 +552,8 @@ static std::mutex g_rcam84_mu;
 static bool g_rcam84_requested = false;        // +setRcam84JPEGRequested:, consumed by the next process call
 static hhsr::RcamBaseFrame g_rcam84_base;      // the last burst's base frame (empty unless requested and kept)
 static int g_rcam84_frames = 0;                // how many frames that burst's merge used
+static std::vector<float> g_rcam84_counts;      // and its frame count map (rcam61_last_counts)
+static int g_rcam84_counts_w = 0, g_rcam84_counts_h = 0;
 static std::string g_rcam84_base_dng;          // the merged DNG that base frame belongs to
 static std::string g_rcam84_base_why;          // why there is no base frame for the last burst
 static std::string g_rcam84_note;              // +rcam84LastJPEGNote
@@ -569,6 +582,7 @@ static void Rcam84StoreBase(hhsr::RcamBaseFrame &base, bool ok, const std::strin
     if (ok) g_rcam84_base = std::move(base);
     g_rcam84_base_dng = out_dng;
     g_rcam84_frames = hhsr::rcam61_last_frames();
+    hhsr::rcam61_last_counts(g_rcam84_counts, g_rcam84_counts_w, g_rcam84_counts_h);
     g_rcam84_base_why = ok ? std::string() : (why.empty() ? std::string("no base frame") : why);
 }
 
@@ -626,6 +640,10 @@ static bool Rcam84RawMetaFromFrame(NSDictionary *frame, hhsr::RcamRawMeta &md, s
     CollectNumbers(FirstValueForKeys(dng, @[@"ColorMatrix2", @"ColorMatrix1"]), v);
     if (v.size() < 9) { why = "no ColorMatrix"; return false; }
     for (int i = 0; i < 9; ++i) md.color_matrix[i] = v[(size_t)i];
+    v.clear();
+    if (FirstValueForKeys(dng, @[@"ColorMatrix2"])) CollectNumbers(FirstValueForKeys(dng, @[@"ColorMatrix1"]), v);
+    if (v.size() >= 9)
+        for (int i = 0; i < 9; ++i) md.color_matrix_lamp[i] = v[(size_t)i];
     v.clear();
     CollectNumbers(FirstValueForKeys(dng, @[@"ForwardMatrix2", @"ForwardMatrix1"]), v);
     if (v.size() >= 9)
@@ -738,6 +756,16 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
             opt.merged_frames = dng == g_rcam84_base_dng ? g_rcam84_frames : 1;   // the saved reference is one frame
             opt.look_vibrance = g_night71_vibrance;
             opt.look_contrast = g_night71_contrast;
+            opt.look_brightness = g_night71_brightness;
+            if (g_night71_area_nr && dng == g_rcam84_base_dng) {
+                opt.others = g_rcam84_counts;
+                opt.others_w = g_rcam84_counts_w;
+                opt.others_h = g_rcam84_counts_h;
+            }
+            opt.look_sharpness = g_night71_sharpness;
+            opt.pixel_colours = g_night71_pixel_colours;
+            opt.corner_zoom = LookParamsFor(dngPath).corner_zoom;
+            if (g_astro71) opt.analog_gain = std::max(0.1f, (float)g_rcam84_base.meta.iso / hhsr::kAstroBaseIso);
             opt.nr_luma = opt.nr_chroma = g_night71_nr;
             NSString *lib84 = full ? Rcam84LibraryPath(NO) : nil;
             if (lib84 && [NSFileManager.defaultManager fileExistsAtPath:lib84]) opt.lib84 = lib84.UTF8String;
@@ -769,6 +797,105 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
     g_rcam84_note = raisr_skipped ? "RAISR skipped: the picture is too large or memory is short" : b;
     return YES;
 }
+
+@implementation SRAstroStack {
+    std::unique_ptr<hhsr::FrameStack> _stack;
+    NSDictionary *_first;
+    NSInteger _parts;
+    double _seconds;   // of the exposures in the unfinished frame
+}
+
+- (instancetype)initWithParts:(NSInteger)parts {
+    if ((self = [super init])) {
+        _parts = std::max<NSInteger>(1, parts);
+        _failed = @"";
+    }
+    return self;
+}
+
+static double AstroExposure(NSDictionary *frame) {
+    return FirstDouble(FirstValueForKeys(EXIFMetadata(DictValue(frame, @"metadata")), @[
+        (__bridge NSString *)kCGImagePropertyExifExposureTime, @"ExposureTime"]), 0.0);
+}
+
+// the first exposure's dictionary with the pixels of `n` of them, `seconds` long together
+- (NSDictionary *)longFrame:(const std::vector<uint16_t> &)px exposures:(int)n seconds:(double)seconds path:(NSString *)path {
+    NSData *d = [NSData dataWithBytesNoCopy:(void *)px.data() length:px.size() * 2 freeWhenDone:NO];
+    if (n < 1 || ![d writeToFile:path options:0 error:nil]) {
+        _failed = @"a long frame could not be saved";
+        return nil;
+    }
+    NSDictionary *meta = DictValue(_first, @"metadata");
+    NSMutableDictionary *m = [meta mutableCopy];
+    NSMutableDictionary *exif = [EXIFMetadata(meta) mutableCopy], *dng = [DNGMetadata(meta) mutableCopy];
+    if (!m || !exif || !dng) {
+        _failed = @"a frame has no metadata";
+        return nil;
+    }
+    const double iso = FirstDouble(FirstValueForKeys(exif, @[
+        (__bridge NSString *)kCGImagePropertyExifISOSpeedRatings, @"ISOSpeedRatings"]), 0.0);
+    exif[(__bridge NSString *)kCGImagePropertyExifExposureTime] = @(seconds);
+    exif[(__bridge NSString *)kCGImagePropertyExifISOSpeedRatings] = @[@(std::max(1L, std::lround(iso / n)))];
+    std::vector<double> np;
+    CollectNumbers(FirstValueForKeys(dng, @[@"NoiseProfile"]), np);
+    NSMutableArray *noise = [NSMutableArray array];
+    for (double v : np) [noise addObject:@(v / n)];
+    if (noise.count) dng[@"NoiseProfile"] = noise;
+    m[(__bridge NSString *)kCGImagePropertyExifDictionary] = exif;
+    m[(__bridge NSString *)kCGImagePropertyDNGDictionary] = dng;
+    NSMutableDictionary *f = [_first mutableCopy];
+    [f removeObjectForKey:@"data"];
+    f[@"metadata"] = m;
+    f[@"path"] = path;
+    f[@"bytesPerRow"] = @(_stack->width() * 2);
+    return f;
+}
+
+- (NSDictionary<NSString *, id> *)addFrame:(NSDictionary<NSString *, id> *)frame toPath:(NSString *)path {
+    NSData *data = frame[@"data"];
+    const int w = [frame[@"width"] intValue], h = [frame[@"height"] intValue], bpr = [frame[@"bytesPerRow"] intValue];
+    if (![data isKindOfClass:NSData.class] || w <= 0 || h <= 0 || bpr < w * 2 || (bpr & 1) ||
+        data.length < (NSUInteger)((size_t)bpr * (size_t)h) ||
+        (_stack && (_stack->width() != w || _stack->height() != h))) {
+        _failed = @"unexpected RAW frame";
+        return nil;
+    }
+    if (!_stack) _stack.reset(new hhsr::FrameStack(w, h, (int)_parts));
+    if (_stack->count() == 0) {
+        NSMutableDictionary *f = [frame mutableCopy];
+        [f removeObjectForKey:@"data"];
+        _first = f;
+        _seconds = 0;
+    }
+    _seconds += AstroExposure(frame);
+    if (!_stack->add((const uint16_t *)data.bytes, (size_t)bpr / 2)) return nil;
+    const int n = _stack->count();
+    std::vector<uint16_t> px((size_t)w * h);
+    _stack->take(px.data());
+    return [self longFrame:px exposures:n seconds:_seconds path:path];
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)finishWithPaths:(NSArray<NSString *> *)paths halves:(BOOL)halves {
+    if (!_stack || _stack->count() < (halves ? 2 : 1) || paths.count < (halves ? 2u : 1u)) return @[];
+    const int n = _stack->count();
+    const double each_s = _seconds / n;
+    std::vector<uint16_t> a((size_t)_stack->width() * _stack->height());
+    NSMutableArray *out = [NSMutableArray array];
+    if (halves) {
+        std::vector<uint16_t> b(a.size());
+        int each = 0;
+        if (!_stack->take_halves(a.data(), b.data(), each)) return @[];
+        NSDictionary *x = [self longFrame:a exposures:n - each seconds:each_s * (n - each) path:paths[0]];
+        NSDictionary *y = [self longFrame:b exposures:each seconds:each_s * each path:paths[1]];
+        if (x && y) [out addObjectsFromArray:@[x, y]];
+    } else {
+        _stack->take(a.data());
+        NSDictionary *x = [self longFrame:a exposures:n seconds:each_s * n path:paths[0]];
+        if (x) [out addObject:x];
+    }
+    return out;
+}
+@end
 
 @implementation SRBridge
 
@@ -900,6 +1027,58 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
     }
 }
 
++ (NSDictionary<NSString *, id> *)planAstroShot:(NSDictionary<NSString *, id> *)frame
+                                          input:(NSDictionary<NSString *, NSNumber *> *)input
+                                            why:(NSString * _Nullable * _Nullable)why {
+    @autoreleasepool {
+        auto fail = [&](const std::string &s) -> NSDictionary * {
+            if (why) *why = [NSString stringWithUTF8String:(s.empty() ? "no plan" : s.c_str())];
+            return nil;
+        };
+        NSString *lib = Rcam71LibraryPath(NO);
+        if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:lib]) return fail("the 7.1 library is not imported");
+        NSData *data = frame[@"data"];
+        const int w = [frame[@"width"] intValue], h = [frame[@"height"] intValue], bpr = [frame[@"bytesPerRow"] intValue];
+        if (![data isKindOfClass:NSData.class] || w <= 0 || h <= 0 || bpr < w * 2 || (bpr & 1) ||
+            data.length < (NSUInteger)((size_t)bpr * (size_t)h)) return fail("the metering frame cannot be read");
+        hhsr::RcamRawMeta md;
+        std::string e;
+        if (!Rcam84RawMetaFromFrame(frame, md, e)) return fail(e);
+        hhsr::RcamMergeView v;
+        hhsr::RcamBaseFrame base;
+        if (!hhsr::rcam_merge_view(w, h, 0, 0, w, h, md.cfa, 1.f, 1.f, 1.f, 1.f, v, &e) ||
+            !hhsr::rcam_base_from_raw((const uint16_t *)data.bytes, (size_t)bpr / 2, md, v, "metering frame", base, &e)) return fail(e);
+        hhsr::AstroDevice d;
+        d.min_exposure_s = input[@"min_exposure_s"].doubleValue;
+        d.max_exposure_s = input[@"max_exposure_s"].doubleValue;
+        d.min_iso = input[@"min_iso"].floatValue;
+        d.max_iso = input[@"max_iso"].floatValue;
+        const hhsr::AstroPlan p = hhsr::astro_plan(lib.UTF8String, base, d, input[@"target_offset_ev"].floatValue);
+        if (!p.ok) return fail(p.why);
+        return @{@"frames": @(p.frames), @"parts": @(p.parts), @"part_s": @(p.part_s), @"iso": @(p.iso),
+                 @"frame_s": @(p.frame_s), @"dark": @(p.dark), @"note": [NSString stringWithUTF8String:p.note.c_str()] ?: @""};
+    }
+}
+
++ (NSDictionary<NSString *, id> *)nightImageMotion:(NSDictionary<NSString *, id> *)first
+                                           second:(NSDictionary<NSString *, id> *)second
+                                     milliseconds:(double)ms {
+    @autoreleasepool {
+        NSData *a = first[@"data"], *b = second[@"data"];
+        const int w = [first[@"width"] intValue], h = [first[@"height"] intValue], bpr = [first[@"bytesPerRow"] intValue];
+        if (![a isKindOfClass:NSData.class] || ![b isKindOfClass:NSData.class] || w <= 0 || h <= 0 || bpr < w * 2 || (bpr & 1) ||
+            [second[@"width"] intValue] != w || [second[@"height"] intValue] != h || [second[@"bytesPerRow"] intValue] != bpr ||
+            a.length < (NSUInteger)((size_t)bpr * (size_t)h) || b.length < (NSUInteger)((size_t)bpr * (size_t)h)) return nil;
+        hhsr::RcamRawMeta md;
+        std::string why;
+        if (!Rcam84RawMetaFromFrame(first, md, why)) return nil;
+        const nightmode::ImageMotion r = nightmode::image_motion((const uint16_t *)a.bytes, (const uint16_t *)b.bytes, w, h, bpr / 2,
+                                                                 md.black_level, md.white_level, ms);
+        return @{@"ok": @(r.ok), @"subject": @(r.subject), @"hand": @(r.hand),
+                 @"note": [NSString stringWithUTF8String:(r.ok ? r.note : "picture motion: " + r.note).c_str()] ?: @""};
+    }
+}
+
 + (NSDictionary<NSString *, id> *)planNightShot:(NSDictionary<NSString *, NSNumber *> *)input
                                             why:(NSString * _Nullable * _Nullable)why {
     auto num = [&](NSString* k, double d) -> double {
@@ -917,7 +1096,10 @@ static BOOL ExportFinishedJPEG(NSString *dngPath, NSString *jpgPath, bool night7
     d.min_iso = (float)num(@"min_iso", 0);
     d.max_iso = (float)num(@"max_iso", 0);
     d.focal_px = (float)num(@"focal_px", 0);
-    const nightmode::Shot s = nightmode::plan_shot(m, d, (float)num(@"gyro_rad_s", -1), num(@"tripod", 0) > 0.5);
+    nightmode::ImageMotion im;   // subject_px_ms: from nightImageMotion, when it was measured
+    im.ok = input[@"subject_px_ms"] != nil;
+    im.subject = (float)std::max(0.0, num(@"subject_px_ms", 0));
+    const nightmode::Shot s = nightmode::plan_shot(m, d, (float)num(@"gyro_rad_s", -1), num(@"tripod", 0) > 0.5, &im);
     if (!s.ok || s.frames < 1) {
         if (why) *why = [NSString stringWithUTF8String:(s.why.empty() ? "no plan" : s.why.c_str())];
         return nil;
