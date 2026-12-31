@@ -535,6 +535,10 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
         WP.k_stretch = 3.0f;
         WP.k_shrink = 1.0f;
         WP.scale = (float)S;
+        if (opt.wr_ref_kernel && !opt.sr_merge) {   // the 6.1 base merge's own two constants (kernel_blurring_params)
+            WP.rk_min = s.p[6];
+            WP.rk_mul = s.p[7];
+        }
         // the stored rows un-white-balanced (dng_unwhiten_gains: wb[G] / wb[R], 1, wb[G] / wb[B])
         WP.sg[0] = wbg / wbx[0];
         WP.sg[1] = 1.0f;
@@ -1048,7 +1052,7 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
             dev.wr_cov(P, b_dn[(size_t)k], b_dnl[(size_t)k], b_kcov[set].view(cov_at, cov_bytes));
             cov_at += align256(cov_bytes);
         }
-        dev.wr_merge(P, fr.data(), N, b_alu, b_dn_all, b_dnl_all, b_flow_all, b_dil_all, b_kcov[set], b_tox, b_toy, b_out[set]);
+        dev.wr_merge(P, fr.data(), N, b_alu, b_dn_all, b_dnl_all, b_flow_all, b_dil_all, b_kcov[set], b_tox, b_toy, b_out[set], b_accw);
         dev.commit();
     };
     // ---- SR merge bands: windows of output rows with HB rows of margin; y, the gradient and its smoothed form in float
@@ -1324,6 +1328,10 @@ bool run_mfm61(std::vector<RawFrame> &frames, const std::vector<std::string> &fi
                           (double)res.wr_k_detail, (double)res.wr_k_denoise, (double)res.wr_alpha, (double)res.wr_beta, (double)res.wr_sg[0], (double)res.wr_sg[2],
                           res.wr_window_rows);
             res.diag += b;
+            if (WP.rk_mul > 0.0f) {
+                std::snprintf(b, sizeof b, "  wider reference kernel: below %g merged frames the reference precision x %g\n", (double)WP.rk_min, (double)WP.rk_mul);
+                res.diag += b;
+            }
         }
         if (res.learned_tiles >= 0) {
             std::snprintf(b, sizeof b, "  learned robustness: %d tiles, %.0f ms in the network%s", res.learned_tiles, res.learned_net_s * 1000.0,

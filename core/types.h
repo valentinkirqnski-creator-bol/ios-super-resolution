@@ -145,6 +145,9 @@ struct Config {
     // default 1.0): the Wronski merge's kernel size, k = k_detail * ((1 - D) * k_edge + D * k_denoise). Wronski Merge only.
     float rcam61_wr_k_detail         = 0.17f;
     float rcam61_wr_k_denoise        = 1.0f;
+    // "Wider Reference Kernel" (tuning "rcam61_wr_ref_kernel", default off; Wronski Merge only): where fewer than 4 frames
+    // were merged, the reference frame's merge kernel is about 1.8 times wider, the rule of RCam 6.1's own merge.
+    bool  rcam61_wr_ref_kernel       = false;
     // Resources/rcam61/mfm61_mask.bin (the rounding tables of the GPU's exact robustness mask; set by the bridge, not a
     // setting; without it the mask is the fast kernels')
     std::string rcam61_mask_path;

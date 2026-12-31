@@ -1969,7 +1969,7 @@ R"SB61(oiseP &p [[buffer(0)]], device const uchar *alu [[buffer(1)]],
 //     exp(-0.5 d^T P d) over the 3 x 3 raw pixels around round(position) (half away from zero), x the frame's robustness;
 //     samples whose aligned position leaves the frame are skipped;
 //   * base frame: the same at the undisplaced position (floor fractions, the same inversion), no robustness, no
-//     reference boost or accumulated-robustness enlargement;
+//     reference boost or accumulated-robustness enlargement (unless wr_ref_kernel: the 6.1 base merge's enlargement);
 //   * per channel sum(w v) / sum(w), 0 where no weight.
 // Alignment and robustness are the 6.1 engine's:
 //   * flow: the frame's 6.1 flow texture, looked up exactly like the 6.1 per-frame merge does (flow_scale_offset, with
@@ -2013,7 +2013,8 @@ struct Sb61WrP {
     float k_detail, k_denoise, D_th, D_tr, k_stretch, k_shrink;
     float scale;                // S
     float sg[3];                // encoding: per channel x this (wb[G] / wb[c]: the stored rows un-white-balanced)
-    int pad0, pad1, pad2;
+    float rk_min, rk_mul;       // reference kernel (EngineOptions::wr_ref_kernel): see sb61_wr_fusion_pixel; rk_mul 0 = off
+    int pad0;
 };
 // one frame of the band's merge: its values of the fields above, and where its arrays start (elements)
 struct Sb61WrF {
@@ -2125,14 +2126,14 @@ inline void sb61_wr_cov_pixel(Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV c
         if (sb61_fabs(r1) >= sb61_fabs(r2)) { l0 = r1; l1 = r2; }
         else { l0 = r2; l1 = r1; }
     }
-    // eigen vectors
+    //)SB61",
+R"SB61( eigen vectors
     float e1x, e1y, e2x, e2y;
     if (m01 == 0.0f && m00 == m11) {
         e1x = 1.0f; e1y = 0.0f;
         e2x = 0.0f; e2y = 1.0f;
     } else {
-        e1x)SB61",
-R"SB61( = m00 + m01 - l1;
+        e1x = m00 + m01 - l1;
         e1y = m10 + m11 - l1;
         if (e1x == 0.0f) {
             e1y = 1.0f;
@@ -2301,10 +2302,12 @@ inline void sb61_wr_window(Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV cons
 // 6.1 fragment coordinates of the pixel (the engine's tox / toy), for the 6.1 lookups. Returns false when the frame adds
 // nothing here (outside the frame; FAST also: rejected).
 // mx, my: the pixel's place in the masks (sb61_wr_mask_at), the same for every frame
+// accw: the 6.1 accumulated frame weights (sum of the comparison frames' weights / 25), read for the base frame with
+// rk_mul > 0 only: below rk_min frames its precision is multiplied by rk_mul, as in sb61_merge_contrib
 inline Sb61Fix sb61_wr_mask_at(float tc, int n) { return sb61_fixcoord(sb61_zoom_tc(tc), n); }
 inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV const float *dnl,
                                  SB61_DEV const sb61_u16 *flow, SB61_DEV const sb61_u8 *mask, SB61_DEV const float *cov,
-                                 float tcx, float tcy, Sb61Fix mx, Sb61Fix my, int x, int vy, SB61_THREAD float *nd) {
+                                 SB61_DEV const sb61_u8 *accw, float tcx, float tcy, Sb61Fix mx, Sb61Fix my, int x, int vy, SB61_THREAD float *nd) {
     float r = 1.0f, flowx = 0.0f, flowy = 0.0f;
     if (P.is_ref == 0) {   // the 6.1 per-frame merge's weight and flow lookup
         const float zx = sb61_zoom_tc(tcx), zy = sb61_zoom_tc(tcy);
@@ -2335,6 +2338,11 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
         sb61_wr_precision(P, cov, (py - 0.5f) / 2.0f, (px - 0.5f) / 2.0f, true, &ixx, &ixy, &iyy);
     } else {
         sb61_wr_precision(P, cov, (py - 0.5f) / 2.0f, (px - 0.5f) / 2.0f, false, &ixx, &ixy, &iyy);
+        if (P.rk_mul > 0.0f && sb61_sample_u8_at(alu, accw, P.GW, P.GH, mx, my, false) * 25.0f < P.rk_min) {
+            ixx *= P.rk_mul;
+            ixy *= P.rk_mul;
+            iyy *= P.rk_mul;
+        }
     }
     const int cj = sb61_wr_lround(px), ci = sb61_wr_lround(py);
     if (cj >= 1 && cj < P.W - 1 && ci >= 1 && ci < P.H - 1) {
@@ -2353,7 +2361,8 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
             const float dist_y = (float)i - py;
             float z = ixx * dist_x * dist_x + 2.0f * ixy * dist_x * dist_y + iyy * dist_y * dist_y;
             z = sb61_max(0.0f, z);
-            const float w = sb61_wr_exp(-0.5f * z);
+ )SB61",
+R"SB61(           const float w = sb61_wr_exp(-0.5f * z);
             const float wr = P.is_ref == 0 ? w * r : w, wv = P.is_ref == 0 ? w * r * c : c * w;
             if (ch == 0) { v0 += wv; a0 += wr; }
             else if (ch == 1) { v1 += wv; a1 += wr; }
@@ -2367,8 +2376,7 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
 
 // ------------------------------------------------------------------ num / den -> the DNG rows
 // pipeline_paths.cpp encode_band_rows_ptr (linear, not baked): cn = den > 0 ? num / den : 0; clampf(cn x sg, 0, 1);
-// u16(v)SB61",
-R"SB61( x 65535 + 0.5). A NaN (never from finite sums) is stored as 0.
+// u16(v x 65535 + 0.5). A NaN (never from finite sums) is stored as 0.
 inline void sb61_wr_resolve_pixel(Sb61WrP P, SB61_THREAD const float *num, SB61_THREAD const float *den,
                                   SB61_THREAD sb61_u32 *outv) {
     for (int c = 0; c < 3; ++c) {
@@ -2408,7 +2416,7 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
                             device const float *cov [[buffer(6)]], device const float *tox [[buffer(7)]],
                             device const float *toy [[buffer(8)]], device ushort *out [[buffer(9)]],
                             constant Sb61WrF *fr [[buffer(10)]], constant int &n [[buffer(11)]],
-                            uint2 gid [[thread_position_in_grid]]) {
+                            device const uchar *accw [[buffer(12)]], uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.ow || (int)gid.y >= p.rows) return;
     const int x = (int)gid.x, vy = p.y0 + (int)gid.y;
     const float tcx = tox[gid.x], tcy = toy[vy];
@@ -2418,7 +2426,7 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
         const Sb61WrF f = fr[k];
         Sb61WrP q = sb61_wr_frame(p, f);
         q.is_ref = 0;
-        if (!sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow + f.flow_o, mask + f.mask_o, cov + f.cov_o, tcx, tcy,
+        if (!sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow + f.flow_o, mask + f.mask_o, cov + f.cov_o, accw, tcx, tcy,
                                   mx, my, x, vy, nd))
             continue;
         for (int c = 0; c < 3; ++c) {
@@ -2430,7 +2438,7 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
         const Sb61WrF f = fr[n - 1];
         Sb61WrP q = sb61_wr_frame(p, f);
         q.is_ref = 1;
-        if (sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow, mask, cov + f.cov_o, tcx, tcy, mx, my, x, vy, nd))
+        if (sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow, mask, cov + f.cov_o, accw, tcx, tcy, mx, my, x, vy, nd))
             for (int c = 0; c < 3; ++c) {
                 num[c] = num[c] + nd[c];
                 den[c] = den[c] + nd[3 + c];
@@ -2560,7 +2568,8 @@ inline void sb61_sr_enlarge(Sb61SrP p, SB61_DEV const float *rgb, int x, int ly,
     const int i = (ly * p.w.ow + x) * 3;
     out[i] = sb61_max(0.0f, s0);
     out[i + 1] = sb61_max(0.0f, s1);
-    out[i + 2] = sb61_max(0.0f, s2);
+    out[i + 2] = sb61_max()SB61",
+R"SB61(0.0f, s2);
 }
 
 // ------------------------------------------------------------------ gradient: one frame's share at window pixel (x, ly)
@@ -2569,8 +2578,7 @@ inline bool sb61_sr_gradient(sb61_alu_t alu, Sb61SrP p, Sb61WrP w, SB61_DEV cons
                              SB61_DEV const sb61_u16 *flow, SB61_DEV const sb61_u8 *mask, SB61_DEV const float *y, float tcx,
                              float tcy, int x, int ly, SB61_THREAD float *e, SB61_THREAD int *c) {
     float r = 1.0f;
-    float px = ((float)x + 0.5f) * 0.5f - 0.5f, py = ((float)(w.y0 + ly))SB61",
-R"SB61( + 0.5f) * 0.5f - 0.5f;
+    float px = ((float)x + 0.5f) * 0.5f - 0.5f, py = ((float)(w.y0 + ly) + 0.5f) * 0.5f - 0.5f;
     if (w.is_ref == 0) {
         const float zx = sb61_zoom_tc(tcx), zy = sb61_zoom_tc(tcy);
         r = sb61_sample_u8(alu, mask, w.GW, w.GH, zx, zy);
@@ -2765,7 +2773,8 @@ inline float sb61_lr_sqrt(float x) { return sb61_fast_sqrt(x); }
 inline float sb61_lr_l1p(float x) { return sb61_lr_log(1.0f + x); }
 inline float sb61_lr_asinh(float x) {
     const float a = sb61_fabs(x), v = sb61_lr_log(a + sb61_lr_sqrt(a * a + 1.0f));
-    return x < 0.0f ? -v : v;
+    return x < 0.0f ?)SB61",
+R"SB61( -v : v;
 }
 inline float sb61_lr_clamp(float x, float a, float b) { return x < a ? a : (x > b ? b : x); }
 inline int sb61_lr_at(SB61_LR_CP p, int x, int y) { return sb61_clampi(y, 0, p.h - 1) * p.w + sb61_clampi(x, 0, p.w - 1); }
@@ -2774,8 +2783,7 @@ inline int sb61_lr_g(SB61_LR_CP p, int group) { return group * p.w * p.h; }
 inline void sb61_lr_put(SB61_LR_CP p, SB61_DEV sb61_u16 *out, int ch, int x, int y, float v) {
     const int ox = x - p.m, oy = y - p.m;
     if (ox < 0 || oy < 0 || ox >= p.ow || oy >= p.oh) return;
-    out[(ch * p.on + p.oy0 + oy) * p.on + ox] = (sb61_u16)sb61_h(sb61_lr_clamp(v, -12.0f, 12.0f)))SB61",
-R"SB61(;
+    out[(ch * p.on + p.oy0 + oy) * p.on + ox] = (sb61_u16)sb61_h(sb61_lr_clamp(v, -12.0f, 12.0f));
 }
 inline float sb61_lr_var(SB61_LR_CP p, int c, float v) {
     return (p.na * sb61_max(v / p.wb[c], 0.0f) + p.nb) * p.wb[c] * p.wb[c];
@@ -2991,7 +2999,8 @@ inline void sb61_lr_qh(SB61_LR_CP p, int x, int y, SB61_DEV float *work) {
     }
     for (int c = 0; c < 4; ++c) work[sb61_lr_g(p, SB61_LR_R) + (y * p.w + x) * 4 + c] = s[c];
 }
-inline void sb61_lr_qv(SB61_LR_CP p, int x, int y, SB61_DEV const float *work, SB61_DEV sb61_u16 *out) {
+inline voi)SB61",
+R"SB61(d sb61_lr_qv(SB61_LR_CP p, int x, int y, SB61_DEV const float *work, SB61_DEV sb61_u16 *out) {
     float s[4] = {0, 0, 0, 0};
     const int r = p.k / 2;
     for (int d = -r; d <= r; ++d) {
@@ -3003,8 +3012,7 @@ inline void sb61_lr_qv(SB61_LR_CP p, int x, int y, SB61_DEV const float *work, S
 
 // ------------------------------------------------------------------ small neighbourhoods
 // tv: per flow tile how far the motion of the 3 x 3 tiles around it spreads, raw px
-inline void sb61_lr_point(SB61_LR_CP p, SB)SB61",
-R"SB61(61_DEV const sb61_u16 *rc, SB61_DEV const float *work, SB61_DEV const sb61_u16 *flow,
+inline void sb61_lr_point(SB61_LR_CP p, SB61_DEV const sb61_u16 *rc, SB61_DEV const float *work, SB61_DEV const sb61_u16 *flow,
                           SB61_DEV const float *tv, SB61_DEV const float *tcx, SB61_DEV const float *tcy, int x, int y,
                           SB61_DEV sb61_u16 *out) {
     if (x < p.m || y < p.m || x >= p.m + p.ow || y >= p.m + p.oh) return;
@@ -3196,7 +3204,8 @@ kernel void sb61_k_lr_point(constant Sb61LrP &p [[buffer(0)]], device const usho
                          device ushort *out [[buffer(7)]],
                          uint2 gid [[thread_position_in_grid]]) {
     const Sb61LrP q = p;
-    const int x = (int)gid.x, y = (int)gid.y;
+    const int x = (int)gid.x)SB61",
+R"SB61(, y = (int)gid.y;
     if (x < q.w && y < q.h) sb61_lr_point(q, rc, work, flow, tv, tcx, tcy, x, y, out);
 }
 #endif

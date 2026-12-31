@@ -589,6 +589,7 @@ Image run(std::vector<mfm61::RawFrame>& frames, const std::vector<std::string>& 
     o.resolve = cfg.rcam61_resolve;   // (the saved reference too: it is one frame everywhere)
     o.wr_k_detail = cfg.rcam61_wr_k_detail;
     o.wr_k_denoise = cfg.rcam61_wr_k_denoise;
+    o.wr_ref_kernel = cfg.rcam61_wr_ref_kernel;
     o.max_frames = cfg.rcam61_enabled ? kRcam61MaxFrames : 1;   // off: the base frame alone through the engine
     o.dng_path = dng_path;
     o.dng_tags = tags;

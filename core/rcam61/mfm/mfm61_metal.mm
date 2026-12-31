@@ -253,7 +253,7 @@ public:
         dispatch(e, k_[7], p.gw, p.prows);
     }
     void wr_merge(const Sb61WrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
-                  SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) override {
+                  SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out, SbBuf61 accw) override {
         if (!wr_ready()) return;
         if (n < 1 || (size_t)n * sizeof *f > 4096) {   // setBytes' limit
             if (wr_err_.empty()) wr_err_ = "the Wronski merge cannot take " + std::to_string(n) + " frames";
@@ -263,6 +263,7 @@ public:
         bind(e, {alu, dn, dnl, flow, mask, cov, tox, toy, out});
         [e setBytes:f length:(NSUInteger)((size_t)n * sizeof *f) atIndex:10];
         [e setBytes:&n length:sizeof n atIndex:11];
+        [e setBuffer:(__bridge id<MTLBuffer>)accw.handle offset:accw.offset atIndex:12];
         dispatch(e, k_[8], p.ow, p.rows);
     }
     void sr_start(const Sb61SrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 green, SbBuf61 colour, SbBuf61 y) override {

@@ -152,6 +152,9 @@ struct TuningParams: Equatable, Codable {
     /// (tuning "rcam61_wr_k_denoise", 0 ... 4, default 1.0): the merge kernel size. Used only with Wronski Merge.
     var rcam61_wr_k_detail: Float = 0.17
     var rcam61_wr_k_denoise: Float = 1.0
+    /// Wider Reference Kernel (tuning "rcam61_wr_ref_kernel"): where fewer than 4 frames were merged, the reference's kernel is
+    /// about 1.8 times wider, as in RCam 6.1's own merge. Used only with Wronski Merge.
+    var rcam61_wr_ref_kernel: Bool = false
     // JPG Look (core/photo_look.cpp), the render behind the JPG export and the DNG's Photos preview (Settings > JPG
     // Look). Exposure in stops, applied before the lifted shadows and pulled-down highlights.
     var look_exposure: Float = -1.0
@@ -186,6 +189,7 @@ struct TuningParams: Equatable, Codable {
     static let appDefaults = TuningParams()
 
     enum CodingKeys: String, CodingKey {
+        case rcam61_wr_ref_kernel
         case rcam61, rcam61_save_reference, rcam61_grid_offset, rcam61_grid_offset_fix3, rcam61_centred_lookup, rcam61_sharp_base, rcam61_sr_merge, rcam61_resolve, rcam61_few_frame, rcam61_few_frame_all, rcam61_prealign, rcam61_rigid_flow, rcam61_robustness_off, rcam61_learned_rob, rcam61_green_impact, rcam61_hhsr_merge, rcam61_wr_k_detail, rcam61_wr_k_denoise
         case robustness_save_mask
         case look_exposure, look_corners
@@ -214,6 +218,7 @@ struct TuningParams: Equatable, Codable {
         rcam61_few_frame_all = try c.decodeIfPresent(Bool.self, forKey: .rcam61_few_frame_all) ?? rcam61_few_frame_all
         rcam61_hhsr_merge = try c.decodeIfPresent(Bool.self, forKey: .rcam61_hhsr_merge) ?? rcam61_hhsr_merge
         rcam61_wr_k_detail = try c.decodeIfPresent(Float.self, forKey: .rcam61_wr_k_detail) ?? rcam61_wr_k_detail
+        rcam61_wr_ref_kernel = try c.decodeIfPresent(Bool.self, forKey: .rcam61_wr_ref_kernel) ?? rcam61_wr_ref_kernel
         rcam61_wr_k_denoise = try c.decodeIfPresent(Float.self, forKey: .rcam61_wr_k_denoise) ?? rcam61_wr_k_denoise
         robustness_save_mask = try c.decodeIfPresent(Bool.self, forKey: .robustness_save_mask) ?? robustness_save_mask
         look_exposure = try c.decodeIfPresent(Float.self, forKey: .look_exposure) ?? look_exposure
@@ -3402,6 +3407,7 @@ final class CameraModel: NSObject, ObservableObject {
             "rcam61_few_frame_all": NSNumber(value: tuningParams.rcam61_few_frame_all),
             "rcam61_hhsr_merge": NSNumber(value: tuningParams.rcam61_hhsr_merge),
             "rcam61_wr_k_detail": NSNumber(value: tuningParams.rcam61_wr_k_detail),
+            "rcam61_wr_ref_kernel": NSNumber(value: tuningParams.rcam61_wr_ref_kernel),
             "rcam61_wr_k_denoise": NSNumber(value: tuningParams.rcam61_wr_k_denoise),
             "robustness_save_mask": NSNumber(value: tuningParams.robustness_save_mask),
             "look_exposure": NSNumber(value: tuningParams.look_exposure),

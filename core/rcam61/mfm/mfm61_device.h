@@ -64,7 +64,7 @@ public:
     // dnl, flow, mask (the dilated weights) and cov hold all frames' arrays (Sb61WrF: where each starts)
     virtual void wr_cov(const Sb61WrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 cov) = 0;
     virtual void wr_merge(const Sb61WrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
-                          SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) = 0;
+                          SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out, SbBuf61 accw) = 0;
     // SR merge (EngineOptions::sr_merge, gpu/mfm61_srmerge.h), over the window p.w.y0 .. of output rows (float ow x rows x 3):
     // the starting picture (dn: the base frame; green, colour: work rows [ra, ra + nr)), the gradient of all frames (f, n,
     // dn .. toy as for wr_merge), the tent (in and out differ; tmp: the horizontal half), y -= a s, per row

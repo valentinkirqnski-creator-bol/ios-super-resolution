@@ -173,7 +173,7 @@ public:
         });
     }
     void wr_merge(const Sb61WrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
-                  SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) override {
+                  SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out, SbBuf61 accw) override {
         Timer61 timer(kernels, "Wronski merge");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
@@ -191,7 +191,7 @@ public:
                 for (int k = 0; k < n; ++k) {
                     if (!sb61_wr_fusion_pixel(A, q[(size_t)k], (const sb61_u16 *)dn.cpu + f[k].dn_o, (const float *)dnl.cpu + f[k].dnl_o,
                                               (const sb61_u16 *)flow.cpu + f[k].flow_o, (const sb61_u8 *)mask.cpu + f[k].mask_o,
-                                              (const float *)cov.cpu + f[k].cov_o, tx[x], ty[vy], mx, my, x, vy, nd))
+                                              (const float *)cov.cpu + f[k].cov_o, (const sb61_u8 *)accw.cpu, tx[x], ty[vy], mx, my, x, vy, nd))
                         continue;
                     for (int c = 0; c < 3; ++c) {
                         num[c] = num[c] + nd[c];

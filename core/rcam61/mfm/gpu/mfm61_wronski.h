@@ -11,7 +11,7 @@
 //     exp(-0.5 d^T P d) over the 3 x 3 raw pixels around round(position) (half away from zero), x the frame's robustness;
 //     samples whose aligned position leaves the frame are skipped;
 //   * base frame: the same at the undisplaced position (floor fractions, the same inversion), no robustness, no
-//     reference boost or accumulated-robustness enlargement;
+//     reference boost or accumulated-robustness enlargement (unless wr_ref_kernel: the 6.1 base merge's enlargement);
 //   * per channel sum(w v) / sum(w), 0 where no weight.
 // Alignment and robustness are the 6.1 engine's:
 //   * flow: the frame's 6.1 flow texture, looked up exactly like the 6.1 per-frame merge does (flow_scale_offset, with
@@ -56,7 +56,8 @@ struct Sb61WrP {
     float k_detail, k_denoise, D_th, D_tr, k_stretch, k_shrink;
     float scale;                // S
     float sg[3];                // encoding: per channel x this (wb[G] / wb[c]: the stored rows un-white-balanced)
-    int pad0, pad1, pad2;
+    float rk_min, rk_mul;       // reference kernel (EngineOptions::wr_ref_kernel): see sb61_wr_fusion_pixel; rk_mul 0 = off
+    int pad0;
 };
 // one frame of the band's merge: its values of the fields above, and where its arrays start (elements)
 struct Sb61WrF {
@@ -343,10 +344,12 @@ inline void sb61_wr_window(Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV cons
 // 6.1 fragment coordinates of the pixel (the engine's tox / toy), for the 6.1 lookups. Returns false when the frame adds
 // nothing here (outside the frame; FAST also: rejected).
 // mx, my: the pixel's place in the masks (sb61_wr_mask_at), the same for every frame
+// accw: the 6.1 accumulated frame weights (sum of the comparison frames' weights / 25), read for the base frame with
+// rk_mul > 0 only: below rk_min frames its precision is multiplied by rk_mul, as in sb61_merge_contrib
 inline Sb61Fix sb61_wr_mask_at(float tc, int n) { return sb61_fixcoord(sb61_zoom_tc(tc), n); }
 inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV const float *dnl,
                                  SB61_DEV const sb61_u16 *flow, SB61_DEV const sb61_u8 *mask, SB61_DEV const float *cov,
-                                 float tcx, float tcy, Sb61Fix mx, Sb61Fix my, int x, int vy, SB61_THREAD float *nd) {
+                                 SB61_DEV const sb61_u8 *accw, float tcx, float tcy, Sb61Fix mx, Sb61Fix my, int x, int vy, SB61_THREAD float *nd) {
     float r = 1.0f, flowx = 0.0f, flowy = 0.0f;
     if (P.is_ref == 0) {   // the 6.1 per-frame merge's weight and flow lookup
         const float zx = sb61_zoom_tc(tcx), zy = sb61_zoom_tc(tcy);
@@ -377,6 +380,11 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
         sb61_wr_precision(P, cov, (py - 0.5f) / 2.0f, (px - 0.5f) / 2.0f, true, &ixx, &ixy, &iyy);
     } else {
         sb61_wr_precision(P, cov, (py - 0.5f) / 2.0f, (px - 0.5f) / 2.0f, false, &ixx, &ixy, &iyy);
+        if (P.rk_mul > 0.0f && sb61_sample_u8_at(alu, accw, P.GW, P.GH, mx, my, false) * 25.0f < P.rk_min) {
+            ixx *= P.rk_mul;
+            ixy *= P.rk_mul;
+            iyy *= P.rk_mul;
+        }
     }
     const int cj = sb61_wr_lround(px), ci = sb61_wr_lround(py);
     if (cj >= 1 && cj < P.W - 1 && ci >= 1 && ci < P.H - 1) {

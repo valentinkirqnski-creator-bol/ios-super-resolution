@@ -66,6 +66,9 @@ struct EngineOptions {
     // where 3 frames or fewer were merged, blended out up to 4. Runs before the Few-Frame Clean-Up
     bool resolve = false;
     float wr_k_detail = 0.17f;     // wronski_merge: k_detail (0.17 = the default), 0.05 .. 0.40
+    // wronski_merge: the 6.1 base merge's kernel enlargement for the base frame: where the other frames' accumulated weight
+    // is below 4 frames (its two constants, kernel_blurring_params: 4 and 0.3), the precision x 0.3 = a 1.8 times wider kernel
+    bool wr_ref_kernel = false;
     float wr_k_denoise = 1.0f;     // wronski_merge: k_denoise (1.0 = the default), 0 .. 4
     int max_frames = 15;           // the first frames of the burst (frame 0 = the base frame)
     // memory guard: comparison frames are dropped (from the end) until the per-frame device storage fits this many bytes

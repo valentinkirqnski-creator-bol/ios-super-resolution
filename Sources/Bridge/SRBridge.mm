@@ -146,6 +146,7 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
     if (tuning[@"rcam61_few_frame"]) cfg.rcam61_few_frame = tuning[@"rcam61_few_frame"].boolValue;
     if (tuning[@"rcam61_few_frame_all"]) cfg.rcam61_few_frame_all = tuning[@"rcam61_few_frame_all"].boolValue;
     if (tuning[@"rcam61_wr_k_detail"]) cfg.rcam61_wr_k_detail = tuning[@"rcam61_wr_k_detail"].floatValue;
+    if (tuning[@"rcam61_wr_ref_kernel"]) cfg.rcam61_wr_ref_kernel = tuning[@"rcam61_wr_ref_kernel"].boolValue;
     if (tuning[@"rcam61_wr_k_denoise"]) cfg.rcam61_wr_k_denoise = tuning[@"rcam61_wr_k_denoise"].floatValue;
     if (tuning[@"robustness_save_mask"]) cfg.robustness_save_mask = tuning[@"robustness_save_mask"].boolValue;
     if (tuning[@"rcam84_raisr"]) g_rcam84_raisr = tuning[@"rcam84_raisr"].boolValue;

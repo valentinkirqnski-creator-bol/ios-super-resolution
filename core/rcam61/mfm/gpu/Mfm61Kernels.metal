@@ -150,7 +150,7 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
                             device const float *cov [[buffer(6)]], device const float *tox [[buffer(7)]],
                             device const float *toy [[buffer(8)]], device ushort *out [[buffer(9)]],
                             constant Sb61WrF *fr [[buffer(10)]], constant int &n [[buffer(11)]],
-                            uint2 gid [[thread_position_in_grid]]) {
+                            device const uchar *accw [[buffer(12)]], uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.ow || (int)gid.y >= p.rows) return;
     const int x = (int)gid.x, vy = p.y0 + (int)gid.y;
     const float tcx = tox[gid.x], tcy = toy[vy];
@@ -160,7 +160,7 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
         const Sb61WrF f = fr[k];
         Sb61WrP q = sb61_wr_frame(p, f);
         q.is_ref = 0;
-        if (!sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow + f.flow_o, mask + f.mask_o, cov + f.cov_o, tcx, tcy,
+        if (!sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow + f.flow_o, mask + f.mask_o, cov + f.cov_o, accw, tcx, tcy,
                                   mx, my, x, vy, nd))
             continue;
         for (int c = 0; c < 3; ++c) {
@@ -172,7 +172,7 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
         const Sb61WrF f = fr[n - 1];
         Sb61WrP q = sb61_wr_frame(p, f);
         q.is_ref = 1;
-        if (sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow, mask, cov + f.cov_o, tcx, tcy, mx, my, x, vy, nd))
+        if (sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow, mask, cov + f.cov_o, accw, tcx, tcy, mx, my, x, vy, nd))
             for (int c = 0; c < 3; ++c) {
                 num[c] = num[c] + nd[c];
                 den[c] = den[c] + nd[3 + c];
