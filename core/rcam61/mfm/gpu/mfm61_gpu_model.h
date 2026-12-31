@@ -87,7 +87,9 @@ inline float sb61_h2f(sb61_u32 h) {
 #if defined(SB61_FAST_TEX)
     return (float)as_type<half>((ushort)h);
 #else
-    if ((h & 0x7c00u) != 0u) return (float)as_type<half>((ushort)h);   // exact; subnormals: below, in case they are flushed
+    // exact, without a branch; subnormals apart, in case the conversion flushes them
+    const float n = (float)as_type<half>((ushort)h), t = (float)(int)(h & 0x3ffu) * 5.9604644775390625e-8f;   // t: m * 2^-24
+    return (h & 0x7c00u) != 0u ? n : ((h & 0x8000u) != 0u ? -t : t);
 #endif
 #endif
     const sb61_u32 s = (h & 0x8000u) << 16;
@@ -588,19 +590,13 @@ inline int sb61_bitlen32(sb61_u32 v) {
 // sum is then a multiple of G either way.) ex: the largest texel's exponent field, sum in units of 2^(ex - 149) / 65536
 inline float sb61_round17(int hi, int lo, int ex) {
     const int L = sb61_bitlen32((sb61_u32)(hi ^ (hi >> 31)));
-    int R, k;
-    if (L >= 21) {                       // the low part lies below the 21 bits
-        R = (hi + (15 << (L - 21))) >> (L - 17);
-        k = L - 5;
-    } else {                             // the texels nearly cancel: all of the sum
-        sb61_i64 S = (sb61_i64)hi * 4096 + (sb61_i64)lo;
-        if (S == 0) return 0.0f;
-        const int n = sb61_bitlen64((sb61_u64)(S < 0 ? -S : S));
-        if (n > 21) S = (S >> (n - 21)) * ((sb61_i64)1 << (n - 21));
-        k = n > 17 ? n - 17 : 0;
-        R = (int)-((-S) >> k);
-    }
-    return sb61_bitsf((sb61_u32)((int)sb61_fbits((float)R) + (k + ex - 165) * 8388608));   // R 2^k, R != 0
+    // fewer than 21 bits in hi (texels that nearly cancel): the sum's next bits are moved up from lo, zeros after them. The
+    // unit G stays 2^(L - 5) / 65536 of the sum, and hi then holds all 21 bits, so one formula serves every sum
+    const int z = L < 21 ? 21 - L : 0, zl = z < 12 ? z : 12, sh = L < 21 ? 0 : L - 21;
+    const int h = (int)((((sb61_u32)hi << zl) | ((sb61_u32)lo >> (12 - zl))) << (z - zl));
+    const int R = (h + (15 << sh)) >> (sh + 4);
+    const float v = sb61_bitsf((sb61_u32)((int)sb61_fbits((float)R) + (L + ex - 170) * 8388608));   // R 2^k
+    return R != 0 ? v : 0.0f;
 }
 // kx, ky of 256: the weights of the right and of the lower texels
 inline float sb61_bilerp17(float t0, float t1, float t2, float t3, int kx, int ky) {
@@ -608,10 +604,13 @@ inline float sb61_bilerp17(float t0, float t1, float t2, float t3, int kx, int k
     if (!(mx > 0.0f)) return 0.0f;
     const int ex = (int)(sb61_fbits(mx) >> 23);                          // mx in [1, 2) 2^(ex - 127)
     const float up = sb61_bitsf((sb61_u32)(276 - ex) << 23);             // 2^(149 - ex): the largest in [2^22, 2^23)
-    const int a = (int)(t0 * up) * (256 - kx) + (int)(t1 * up) * kx;     // < 2^31
-    const int b = (int)(t2 * up) * (256 - kx) + (int)(t3 * up) * kx;
-    const int lo = (a & 4095) * (256 - ky) + (b & 4095) * ky;
-    return sb61_round17((a >> 12) * (256 - ky) + (b >> 12) * ky + (lo >> 12), lo & 4095, ex);
+    // p (256 - k) + q k = 256 p + (q - p) k: half the products
+    const int i0 = (int)(t0 * up), i1 = (int)(t1 * up), i2 = (int)(t2 * up), i3 = (int)(t3 * up);
+    const int a = (int)((sb61_u32)i0 * 256u + (sb61_u32)((i1 - i0) * kx));   // |a|, |b| < 2^31
+    const int b = (int)((sb61_u32)i2 * 256u + (sb61_u32)((i3 - i2) * kx));
+    const int al = a & 4095, ah = a >> 12;
+    const int lo = al * 256 + ((b & 4095) - al) * ky;
+    return sb61_round17(ah * 256 + ((b >> 12) - ah) * ky + (lo >> 12), lo & 4095, ex);
 }
 // two texels
 inline float sb61_lerp17(float t0, float t1, int k) {
@@ -699,9 +698,10 @@ inline float sb61_f32_bilerp(float t0, float t1, float t2, float t3, int W0, int
 // exact integer sum with 8-bit weights, round to nearest even to 8 (unorm8) / 7 (unorm10) fractional code bits, then
 // the GPU's fixed -> float table
 inline sb61_u32 sb61_unorm_q(int na, int nb, int nc, int nd, int kx, int ky, int fb_shift) {
-    const sb61_i64 Sx = ((sb61_i64)na * (256 - kx) + (sb61_i64)nb * kx) * (256 - ky) + ((sb61_i64)nc * (256 - kx) + (sb61_i64)nd * kx) * ky;
-    sb61_i64 q = Sx >> fb_shift;
-    const sb61_i64 rem = Sx - (q << fb_shift), hf = (sb61_i64)1 << (fb_shift - 1);
+    // (codes <= 1023: the sum stays below 2^26, 32 bits are enough)
+    const int Sx = (na * (256 - kx) + nb * kx) * (256 - ky) + (nc * (256 - kx) + nd * kx) * ky;
+    int q = Sx >> fb_shift;
+    const int rem = Sx - (q << fb_shift), hf = 1 << (fb_shift - 1);
     if (rem > hf || (rem == hf && (q & 1))) q++;
     return (sb61_u32)q;
 }

@@ -154,13 +154,14 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
     if ((int)gid.x >= p.ow || (int)gid.y >= p.rows) return;
     const int x = (int)gid.x, vy = p.y0 + (int)gid.y;
     const float tcx = tox[gid.x], tcy = toy[vy];
+    const Sb61Fix mx = sb61_wr_mask_at(tcx, p.GW), my = sb61_wr_mask_at(tcy, p.GH);
     float num[3] = {0.0f, 0.0f, 0.0f}, den[3] = {0.0f, 0.0f, 0.0f}, nd[6];
     for (int k = 0; k + 1 < n; ++k) {
         const Sb61WrF f = fr[k];
         Sb61WrP q = sb61_wr_frame(p, f);
         q.is_ref = 0;
         if (!sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow + f.flow_o, mask + f.mask_o, cov + f.cov_o, tcx, tcy,
-                                  x, vy, nd))
+                                  mx, my, x, vy, nd))
             continue;
         for (int c = 0; c < 3; ++c) {
             num[c] = num[c] + nd[c];
@@ -171,7 +172,7 @@ kernel void sb61_k_wr_merge(constant Sb61WrP &p [[buffer(0)]], device const ucha
         const Sb61WrF f = fr[n - 1];
         Sb61WrP q = sb61_wr_frame(p, f);
         q.is_ref = 1;
-        if (sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow, mask, cov + f.cov_o, tcx, tcy, x, vy, nd))
+        if (sb61_wr_fusion_pixel(alu, q, dn + f.dn_o, dnl + f.dnl_o, flow, mask, cov + f.cov_o, tcx, tcy, mx, my, x, vy, nd))
             for (int c = 0; c < 3; ++c) {
                 num[c] = num[c] + nd[c];
                 den[c] = den[c] + nd[3 + c];

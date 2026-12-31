@@ -85,7 +85,7 @@ struct Sb61DenoiseP {
 
 // ------------------------------------------------------------------ texel access (clamp to edge)
 inline int sb61_u8_px(SB61_DEV const sb61_u8 *t, int w, int h, int x, int y) {
-    return (int)t[(sb61_i64)sb61_clampi(y, 0, h - 1) * w + sb61_clampi(x, 0, w - 1)];
+    return (int)t[sb61_clampi(y, 0, h - 1) * w + sb61_clampi(x, 0, w - 1)];
 }
 inline float sb61_hn_px(SB61_DEV const sb61_u16 *t, int w, int h, int stride, int x, int y, int c) {
     return sb61_h2f((sb61_u32)t[((sb61_i64)sb61_clampi(y, 0, h - 1) * w + sb61_clampi(x, 0, w - 1)) * stride + c]);
@@ -118,9 +118,43 @@ inline void sb61_sample_hn(SB61_DEV const sb61_u16 *t, int w, int h, int stride,
     }
 #endif
 }
+#if !defined(SB61_FAST_TEX)
+// one texel of a 4-channel fp16 texture (element i, a multiple of 4), read in one go: on a GPU four 16-bit reads cost more
+// than the arithmetic that follows. Values, not arrays: those can end up in the GPU's stack memory
+struct Sb61V4 { float x, y, z, w; };
+inline Sb61V4 sb61_texel4(SB61_DEV const sb61_u16 *t, int i) {
+    Sb61V4 o;
+#if defined(__METAL_VERSION__) && !defined(SB61_SHIM)
+    const uint2 q = *(device const uint2 *)(t + i);
+    o.x = sb61_h2f(q.x & 0xffffu); o.y = sb61_h2f(q.x >> 16); o.z = sb61_h2f(q.y & 0xffffu); o.w = sb61_h2f(q.y >> 16);
+#else
+    o.x = sb61_h2f((sb61_u32)t[i]); o.y = sb61_h2f((sb61_u32)t[i + 1]); o.z = sb61_h2f((sb61_u32)t[i + 2]); o.w = sb61_h2f((sb61_u32)t[i + 3]);
+#endif
+    return o;
+}
+// bilinear between the texels a, b (above) and c, d (below); kx, ky of 256
+inline Sb61V4 sb61_sample4(SB61_DEV const sb61_u16 *t, int a, int b, int c, int d, int kx, int ky) {
+    const Sb61V4 p = sb61_texel4(t, a), q = sb61_texel4(t, b), r = sb61_texel4(t, c), s = sb61_texel4(t, d);
+    Sb61V4 o;
+    o.x = sb61_bilerp17(p.x, q.x, r.x, s.x, kx, ky);
+    o.y = sb61_bilerp17(p.y, q.y, r.y, s.y, kx, ky);
+    o.z = sb61_bilerp17(p.z, q.z, r.z, s.z, kx, ky);
+    o.w = sb61_bilerp17(p.w, q.w, r.w, s.w, kx, ky);
+    return o;
+}
+// between two texels; k of 256 towards b
+inline Sb61V4 sb61_sample4_line(SB61_DEV const sb61_u16 *t, int a, int b, int k) {
+    const Sb61V4 p = sb61_texel4(t, a), q = sb61_texel4(t, b);
+    Sb61V4 o;
+    o.x = sb61_lerp17(p.x, q.x, k);
+    o.y = sb61_lerp17(p.y, q.y, k);
+    o.z = sb61_lerp17(p.z, q.z, k);
+    o.w = sb61_lerp17(p.w, q.w, k);
+    return o;
+}
+#endif
 // bilinear of an R8 unorm texture
-inline float sb61_sample_u8(sb61_alu_t alu, SB61_DEV const sb61_u8 *t, int w, int h, float u, float v, bool mt = false) {
-    const Sb61Fix fx = sb61_fixcoord(u, w), fy = sb61_fixcoord(v, h);
+inline float sb61_sample_u8_at(sb61_alu_t alu, SB61_DEV const sb61_u8 *t, int w, int h, Sb61Fix fx, Sb61Fix fy, bool mt) {
     const sb61_u32 q = sb61_unorm_q(sb61_u8_px(t, w, h, fx.i0, fy.i0), sb61_u8_px(t, w, h, fx.i0 + 1, fy.i0),
                                     sb61_u8_px(t, w, h, fx.i0, fy.i0 + 1), sb61_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1), fx.k, fy.k, 8);
 #ifdef SB61_FAST_TEX
@@ -131,6 +165,9 @@ inline float sb61_sample_u8(sb61_alu_t alu, SB61_DEV const sb61_u8 *t, int w, in
     if (mt) return sb61_mt_f32(alu, SB61_MT_UNORM8, q);
     return sb61_alu_f32(alu, SB61_H_UNORM8, q);
 #endif
+}
+inline float sb61_sample_u8(sb61_alu_t alu, SB61_DEV const sb61_u8 *t, int w, int h, float u, float v, bool mt = false) {
+    return sb61_sample_u8_at(alu, t, w, h, sb61_fixcoord(u, w), sb61_fixcoord(v, h), mt);
 }
 // the texel i / 255 of an R8 texture as the shader reads it (the correctly rounded quotient: 0 of 256 differ from the ALU
 // table U8TOF)
@@ -221,27 +258,46 @@ inline void sb61_three_quads(SB61_DEV const sb61_u8 *pk, int WB, int H, float po
     }
 }
 
+// bytes at .. at + 9 of a packed frame as little-endian words (the last one's upper half is not valid)
+inline void sb61_pk_words(SB61_DEV const sb61_u8 *pk, int at, SB61_THREAD sb61_u32 &w0, SB61_THREAD sb61_u32 &w1, SB61_THREAD sb61_u32 &w2) {
+#if defined(__METAL_VERSION__) && !defined(SB61_SHIM)
+    // aligned 32-bit reads (on a GPU ten single bytes cost more); the fourth only where the bytes reach into it
+    device const uint *p = (device const uint *)pk + (at >> 2);
+    const uint k = ((uint)at & 3u) * 8u, a = p[0], b = p[1], c = p[2], d = k == 24u ? p[3] : 0u;
+    w0 = k == 0u ? a : (a >> k) | (b << (32u - k));
+    w1 = k == 0u ? b : (b >> k) | (c << (32u - k));
+    w2 = k == 0u ? c : (c >> k) | (d << (32u - k));
+#else
+    SB61_DEV const sb61_u8 *g = pk + at;
+    w0 = (sb61_u32)g[0] | ((sb61_u32)g[1] << 8) | ((sb61_u32)g[2] << 16) | ((sb61_u32)g[3] << 24);
+    w1 = (sb61_u32)g[4] | ((sb61_u32)g[5] << 8) | ((sb61_u32)g[6] << 16) | ((sb61_u32)g[7] << 24);
+    w2 = (sb61_u32)g[8] | ((sb61_u32)g[9] << 8);
+#endif
+}
+
 // the same three quads and those of the rows above and below, q[row][quad][4], read directly: away from the frame's edges the
 // shader's gathers give exactly the packed pixels (px, py): the middle quad's first pixel, px even; false: use the gathers
 inline bool sb61_nine_quads(SB61_DEV const sb61_u8 *pk, int WB, int H, int px, int py, SB61_THREAD sb61_u32 *q /* [3][3][4] */) {
     const int x0 = px - 2, y0 = py - 2;
     if ((x0 & 1) != 0 || x0 < 8 || (x0 >> 2) * 5 + 20 > WB || y0 < 2 || y0 + 8 > H) return false;
-    const int o = x0 & 3;                                // 0 or 2: the six pixels lie in two packed groups
-    const sb61_i64 at = (sb61_i64)(x0 >> 2) * 5;
-    for (int r = 0; r < 6; ++r) {
-        SB61_DEV const sb61_u8 *g = pk + (sb61_i64)(y0 + r) * WB + at;
-        const sb61_u32 lo = ((sb61_u32)g[4] | ((sb61_u32)g[9] << 8)) >> (2 * o);   // group 2's low bits start at bit 8
-        SB61_THREAD sb61_u32 *t = q + (r >> 1) * 12 + (r & 1) * 2;
-        if (o == 0) {
-            t[0] = ((sb61_u32)g[0] << 2) | (lo & 3u); t[1] = ((sb61_u32)g[1] << 2) | ((lo >> 2) & 3u);
-            t[4] = ((sb61_u32)g[2] << 2) | ((lo >> 4) & 3u); t[5] = ((sb61_u32)g[3] << 2) | ((lo >> 6) & 3u);
-            t[8] = ((sb61_u32)g[5] << 2) | ((lo >> 8) & 3u); t[9] = ((sb61_u32)g[6] << 2) | ((lo >> 10) & 3u);
-        } else {
-            t[0] = ((sb61_u32)g[2] << 2) | (lo & 3u); t[1] = ((sb61_u32)g[3] << 2) | ((lo >> 2) & 3u);
-            t[4] = ((sb61_u32)g[5] << 2) | ((lo >> 4) & 3u); t[5] = ((sb61_u32)g[6] << 2) | ((lo >> 6) & 3u);
-            t[8] = ((sb61_u32)g[7] << 2) | ((lo >> 8) & 3u); t[9] = ((sb61_u32)g[8] << 2) | ((lo >> 10) & 3u);
-        }
+    const bool o = (x0 & 3) != 0;                        // the six pixels lie in two packed groups, from pixel 0 or 2
+    int at = (x0 >> 2) * 5 + (y0 - 1) * WB;              // (a packed frame has far fewer than 2^31 bytes)
+#define SB61_QROW(t) \
+    { \
+        at += WB; \
+        sb61_u32 w0, w1, w2;   /* the bytes 0 .. 3, 4 .. 7, 8 .. 11 of the two groups (10, 11: not used) */ \
+        sb61_pk_words(pk, at, w0, w1, w2); \
+        const sb61_u32 lo = ((w1 & 255u) | (w2 & 0xff00u)) >> (o ? 4 : 0);   /* group 2's low bits start at bit 8 */ \
+        const sb61_u32 b2 = (w0 >> 16) & 255u, b3 = w0 >> 24, b5 = (w1 >> 8) & 255u, b6 = (w1 >> 16) & 255u; \
+        q[t] = ((o ? b2 : w0 & 255u) << 2) | (lo & 3u); \
+        q[t + 1] = ((o ? b3 : (w0 >> 8) & 255u) << 2) | ((lo >> 2) & 3u); \
+        q[t + 4] = ((o ? b5 : b2) << 2) | ((lo >> 4) & 3u); \
+        q[t + 5] = ((o ? b6 : b3) << 2) | ((lo >> 6) & 3u); \
+        q[t + 8] = ((o ? w1 >> 24 : b5) << 2) | ((lo >> 8) & 3u); \
+        q[t + 9] = ((o ? w2 & 255u : b6) << 2) | ((lo >> 10) & 3u); \
     }
+    SB61_QROW(0) SB61_QROW(2) SB61_QROW(12) SB61_QROW(14) SB61_QROW(24) SB61_QROW(26)
+#undef SB61_QROW
     return true;
 }
 
@@ -287,6 +343,49 @@ inline void sb61_raw_sqrt(sb61_alu_t alu, float raw, float gain, float blt, SB61
 inline float sb61_c_sqrt(sb61_alu_t alu, bool mt, float x) { return mt ? sb61_sqrt_estimate(x) : sb61_g_sqrt(alu, x); }
 inline float sb61_c_rsq(sb61_alu_t alu, bool mt, float x) { return mt ? 1.0f / sb61_sqrt_estimate(x) : sb61_g_rsq(alu, x); }
 inline float sb61_c_div(sb61_alu_t alu, bool mt, float a, float b) { return mt ? a / b : sb61_g_div(alu, a, b); }
+// one quad (v0 .. v3: TL, TR, BL, BR) of the guide's 3 x 3, weight w
+inline void sb61_guide_tap(sb61_alu_t alu, SB61_THREAD const Sb61GuideP &P, SB61_DEV const float *lut, bool cov_only, sb61_u32 v0, sb61_u32 v1,
+                           sb61_u32 v2, sb61_u32 v3, float w, SB61_THREAD float &sum, SB61_THREAD float *avg, SB61_THREAD float *m0,
+                           SB61_THREAD float *m1, SB61_THREAD float &gd) {
+    const sb61_u32 raw0 = P.rggb != 0 ? v0 : v3, raw3 = P.rggb != 0 ? v3 : v0;   // BGGR: .wyzx
+    float lin0, lin3, s0, s1, s2, s3;
+#if !defined(SB61_MASKS_ONLY)   // (the mask kernels always have the table)
+    if (P.qt <= 0) {
+        float l;
+        sb61_raw_sqrt(alu, (float)raw0, P.gains[0], P.blt[0], lin0, s0);
+        sb61_raw_sqrt(alu, (float)v1, P.gains[1], P.blt[1], l, s1);
+        sb61_raw_sqrt(alu, (float)v2, P.gains[2], P.blt[2], l, s2);
+        sb61_raw_sqrt(alu, (float)raw3, P.gains[3], P.blt[3], lin3, s3);
+    } else
+#endif
+    {
+        const sb61_u32 at = (sb61_u32)P.qt;
+#if defined(SB61_MASKS_ONLY)   // (the table's linear values are these, in the same arithmetic)
+        lin0 = sb61_max(0.0f, sb61_mad((float)raw0, P.gains[0], P.blt[0]));
+        lin3 = sb61_max(0.0f, sb61_mad((float)raw3, P.gains[3], P.blt[3]));
+#else
+        lin0 = lut[at + raw0 * 2u];
+        lin3 = lut[at + (3072u + raw3) * 2u];
+#endif
+        s0 = lut[at + raw0 * 2u + 1u];
+        s1 = lut[at + (1024u + v1) * 2u + 1u];
+        s2 = lut[at + (2048u + v2) * 2u + 1u];
+        s3 = lut[at + (3072u + raw3) * 2u + 1u];
+    }
+    const float rgb0 = s0, rgb1 = s1 + s2, rgb2 = s3;
+    const float t0 = rgb0 * 0.25f, t1 = rgb1 * 0.25f, t2 = rgb2 * 0.25f;
+    sum = (t0 + t1) + t2;
+    avg[0] = sb61_mad(rgb0, w, avg[0]);
+    avg[1] = sb61_mad(rgb1, w, avg[1]);
+    avg[2] = sb61_mad(rgb2, w, avg[2]);
+    if (!cov_only) {
+        m0[0] = m0[0] + rgb0; m0[1] = m0[1] + rgb1; m0[2] = m0[2] + rgb2;
+        m1[0] = m1[0] + lin0;                  // sqrt(v) * sqrt(v) folded to v (single-site channels)
+        m1[1] = sb61_mad(rgb1, rgb1, m1[1]);
+        m1[2] = m1[2] + lin3;
+    }
+    gd = sb61_mad(sb61_fabs(s1 - s2), w, gd);
+}
 // o0: guide RGBA (modes 0, 1); o1: kernel covariance (modes 1, 2)
 // (gx, gy): the pixel, tcx, tcy: its texture coordinate
 inline void sb61_guide_pixel(sb61_alu_t alu, Sb61GuideP P, SB61_DEV const sb61_u8 *pk, SB61_DEV const float *lut, int gx, int gy, float tcx,
@@ -295,45 +394,19 @@ inline void sb61_guide_pixel(sb61_alu_t alu, Sb61GuideP P, SB61_DEV const sb61_u
     float m1[3] = {0.0f, 0.0f, 0.0f}, m0[3] = {0.0f, 0.0f, 0.0f}, avg[3] = {0.0f, 0.0f, 0.0f};
     float sums[9];
     float gd = 0.0f;
-    const float WG[3] = {0.25f, 0.5f, 0.25f};
     sb61_u32 q9[36];
     const bool direct = sb61_nine_quads(pk, P.WB, P.H, 2 * gx + P.co0, 2 * gy + P.co1, q9);
-    for (int y = -1; y <= 1; ++y) {
-        SB61_THREAD sb61_u32 *q = q9 + (y + 1) * 12;
-        if (!direct)
-            sb61_three_quads(pk, P.WB, P.H, tcx, sb61_mad((float)(2 * y), P.ts[3], tcy), P.ts[0], P.ts[1], P.co0, P.co1,
-                         P.fpbis[2], P.fpbis[3], q);
-        for (int x = -1; x <= 1; ++x) {
-            SB61_THREAD const sb61_u32 *v = &q[(x + 1) * 4];
-            sb61_u32 raw[4];
-            if (P.rggb) { raw[0] = v[0]; raw[1] = v[1]; raw[2] = v[2]; raw[3] = v[3]; }
-            else { raw[0] = v[3]; raw[1] = v[1]; raw[2] = v[2]; raw[3] = v[0]; }   // .wyzx
-            float lin[4], s[4];
-            for (int k = 0; k < 4; ++k) {
-                if (P.qt > 0) {
-                    const sb61_u32 at = (sb61_u32)P.qt + ((sb61_u32)k * 1024u + raw[k]) * 2u;
-                    lin[k] = k == 0 || k == 3 ? lut[at] : 0.0f;   // the greens' are not used
-                    s[k] = lut[at + 1u];
-                } else {
-                    sb61_raw_sqrt(alu, (float)raw[k], P.gains[k], P.blt[k], lin[k], s[k]);
-                }
-            }
-            const float rgb0 = s[0], rgb1 = s[1] + s[2], rgb2 = s[3];
-            const float t0 = rgb0 * 0.25f, t1 = rgb1 * 0.25f, t2 = rgb2 * 0.25f;
-            sums[(y + 1) * 3 + x + 1] = (t0 + t1) + t2;
-            const float w = WG[x + 1] * WG[y + 1];
-            avg[0] = sb61_mad(rgb0, w, avg[0]);
-            avg[1] = sb61_mad(rgb1, w, avg[1]);
-            avg[2] = sb61_mad(rgb2, w, avg[2]);
-            if (!cov_only) {
-                m0[0] = m0[0] + rgb0; m0[1] = m0[1] + rgb1; m0[2] = m0[2] + rgb2;
-                m1[0] = m1[0] + lin[0];                // sqrt(v) * sqrt(v) folded to v (single-site channels)
-                m1[1] = sb61_mad(rgb1, rgb1, m1[1]);
-                m1[2] = m1[2] + lin[3];
-            }
-            gd = sb61_mad(sb61_fabs(s[1] - s[2]), w, gd);
-        }
+    if (!direct) {
+        sb61_three_quads(pk, P.WB, P.H, tcx, sb61_mad(-2.0f, P.ts[3], tcy), P.ts[0], P.ts[1], P.co0, P.co1, P.fpbis[2], P.fpbis[3], q9);
+        sb61_three_quads(pk, P.WB, P.H, tcx, sb61_mad(0.0f, P.ts[3], tcy), P.ts[0], P.ts[1], P.co0, P.co1, P.fpbis[2], P.fpbis[3], q9 + 12);
+        sb61_three_quads(pk, P.WB, P.H, tcx, sb61_mad(2.0f, P.ts[3], tcy), P.ts[0], P.ts[1], P.co0, P.co1, P.fpbis[2], P.fpbis[3], q9 + 24);
     }
+    // the nine quads in raster order, written out: a loop over q9 keeps it in the GPU's stack memory (measured on a Radeon)
+#define SB61_GTAP(n, w) sb61_guide_tap(alu, P, lut, cov_only, q9[4 * n], q9[4 * n + 1], q9[4 * n + 2], q9[4 * n + 3], w, sums[n], avg, m0, m1, gd);
+    SB61_GTAP(0, 0.0625f) SB61_GTAP(1, 0.125f) SB61_GTAP(2, 0.0625f)
+    SB61_GTAP(3, 0.125f) SB61_GTAP(4, 0.25f) SB61_GTAP(5, 0.125f)
+    SB61_GTAP(6, 0.0625f) SB61_GTAP(7, 0.125f) SB61_GTAP(8, 0.0625f)
+#undef SB61_GTAP
     float mean[3];
     {
         const float a0 = avg[0] * 0.25f, a1 = avg[1] * 0.25f, a2 = avg[2] * 0.25f;
@@ -430,8 +503,28 @@ inline void sb61_bicubic_axis(sb61_alu_t alu, bool mt, float u, float n, float r
     const float w3 = s6 * ((f * f) * f);
     o[0] = w0 + w1;
     o[1] = w2 + w3;
-    const float r0 = mt ? w1 * sb61_mt_rcp(alu, o[0]) : sb61_g_div(alu, w1, o[0]);
-    const float r1 = mt ? w3 * sb61_mt_rcp(alu, o[1]) : sb61_g_div(alu, w3, o[1]);
+#ifndef SB61_FAST
+    if (mt) {
+        // the quotients only move the positions iuv + h, which keep far fewer bits: where the hardware's division, 2^-21 of
+        // itself down and up (its error and the reference's together stay below that), gives one position, it is the exact
+        // one; else the table
+        const float q0 = w1 / o[0], q1 = w3 / o[1], dn = 1.0f - 4.76837158203125e-7f, up = 1.0f + 4.76837158203125e-7f;
+        const float a0 = -1.0f + q0 * dn, b0 = -1.0f + q0 * up, a1 = 1.0f + q1 * dn, b1 = 1.0f + q1 * up;
+        float s0 = iuv + a0, s1 = iuv + a1;
+        const float t0 = iuv + b0, t1 = iuv + b1;
+        if (!(s0 == t0 && s1 == t1)) {
+            const float r0 = w1 * sb61_mt_rcp(alu, o[0]), r1 = w3 * sb61_mt_rcp(alu, o[1]);
+            const float h0 = -1.0f + r0, h1 = 1.0f + r1;
+            s0 = iuv + h0;
+            s1 = iuv + h1;
+        }
+        o[2] = (s0 - 0.5f) * rn;
+        o[3] = (s1 - 0.5f) * rn;
+        return;
+    }
+#endif
+    const float r0 = sb61_g_div(alu, w1, o[0]);
+    const float r1 = sb61_g_div(alu, w3, o[1]);
     const float h0 = -1.0f + r0;
     const float h1 = 1.0f + r1;
     o[2] = ((iuv + h0) - 0.5f) * rn;
@@ -442,6 +535,45 @@ inline void sb61_bicubic_axis(sb61_alu_t alu, bool mt, float u, float n, float r
 inline void sb61_bicubic(SB61_DEV const sb61_u16 *t, int w, int h, SB61_THREAD const float *ax, SB61_THREAD const float *ay,
                          SB61_THREAD float *out, SB61_THREAD float &gy0, SB61_THREAD float &gy1, SB61_THREAD float *top,
                          SB61_THREAD float *bot, bool line) {
+    gy0 = ay[0];
+    gy1 = ay[1];
+#ifndef SB61_FAST_TEX
+    // the columns and rows of the four samples (a neighbour of weight 0: the texel itself), as elements of t
+    const Sb61Fix X0 = sb61_fixcoord(ax[2], w), X1 = sb61_fixcoord(ax[3], w), Y0 = sb61_fixcoord(ay[2], h), Y1 = sb61_fixcoord(ay[3], h);
+    const int xa = sb61_clampi(X0.i0, 0, w - 1) * 4, xb = X0.k != 0 ? sb61_clampi(X0.i0 + 1, 0, w - 1) * 4 : xa;
+    const int xc = sb61_clampi(X1.i0, 0, w - 1) * 4, xd = X1.k != 0 ? sb61_clampi(X1.i0 + 1, 0, w - 1) * 4 : xc;
+    const int w4 = w * 4;
+    const int ya = sb61_clampi(Y0.i0, 0, h - 1) * w4, yb = Y0.k != 0 ? sb61_clampi(Y0.i0 + 1, 0, h - 1) * w4 : ya;
+    const int yc = sb61_clampi(Y1.i0, 0, h - 1) * w4, yd = Y1.k != 0 ? sb61_clampi(Y1.i0 + 1, 0, h - 1) * w4 : yc;
+    Sb61V4 v0, v1, v2, v3;
+    if (line && (X0.k == 0 || X1.k == 0) && (Y0.k == 0 || Y1.k == 0)) {
+        // the reference's own samples: in each direction one of the two positions lies on a texel (tx, ty), which one depends
+        // on the rounding of the coordinate; the other between two (fa, fb; ga, gb)
+        const bool sx = X1.k != 0, sy = Y1.k != 0;   // the first position is the one on a texel
+        const int tx = sx ? xa : xc, fa = sx ? xc : xa, fb = sx ? xd : xb, kx = sx ? X1.k : X0.k;
+        const int ty = sy ? ya : yc, ga = sy ? yc : ya, gb = sy ? yd : yb, ky = sy ? Y1.k : Y0.k;
+        const Sb61V4 ff = sb61_sample4(t, ga + fa, ga + fb, gb + fa, gb + fb, kx, ky);
+        const Sb61V4 tf = sb61_sample4_line(t, ga + tx, gb + tx, ky), ft = sb61_sample4_line(t, ty + fa, ty + fb, kx), tt = sb61_texel4(t, ty + tx);
+#define SB61_PICK(m) \
+        { \
+            const float f0 = sx ? tf.m : ff.m, f1 = sx ? ff.m : tf.m, t0 = sx ? tt.m : ft.m, t1 = sx ? ft.m : tt.m; \
+            v0.m = sy ? t0 : f0; v1.m = sy ? t1 : f1; v2.m = sy ? f0 : t0; v3.m = sy ? f1 : t1; \
+        }
+        SB61_PICK(x) SB61_PICK(y) SB61_PICK(z) SB61_PICK(w)
+#undef SB61_PICK
+    } else {
+        v0 = sb61_sample4(t, ya + xa, ya + xb, yb + xa, yb + xb, X0.k, Y0.k);
+        v1 = sb61_sample4(t, ya + xc, ya + xd, yb + xc, yb + xd, X1.k, Y0.k);
+        v2 = sb61_sample4(t, yc + xa, yc + xb, yd + xa, yd + xb, X0.k, Y1.k);
+        v3 = sb61_sample4(t, yc + xc, yc + xd, yd + xc, yd + xd, X1.k, Y1.k);
+    }
+#define SB61_BC(k, m) \
+    top[k] = sb61_mad(ax[0], v0.m, ax[1] * v1.m); \
+    bot[k] = sb61_mad(ax[0], v2.m, ax[1] * v3.m); \
+    out[k] = sb61_mad(ay[0], top[k], ay[1] * bot[k]);
+    SB61_BC(0, x) SB61_BC(1, y) SB61_BC(2, z) SB61_BC(3, w)
+#undef SB61_BC
+#else
     const float g0[2] = {ax[0], ay[0]}, g1[2] = {ax[1], ay[1]}, p00[2] = {ax[2], ay[2]}, p11[2] = {ax[3], ay[3]};
     float s0[4], s1[4], s2[4], s3[4];
     sb61_sample_hn(t, w, h, 4, 4, p00[0], p00[1], s0, line);
@@ -455,8 +587,7 @@ inline void sb61_bicubic(SB61_DEV const sb61_u16 *t, int w, int h, SB61_THREAD c
         bot[k] = bt;
         out[k] = sb61_mad(g0[1], tp, g1[1] * bt);
     }
-    gy0 = g0[1];
-    gy1 = g1[1];
+#endif
 }
 
 // the frame's flow (texture units) at the normalised coordinate (tcx, tcy): the texel the flow_scale_offset lookup
@@ -469,7 +600,7 @@ inline void sb61_flow_at(SB61_DEV const sb61_u16 *flow, float tcx, float tcy, SB
                          SB61_THREAD float &lfv) {
     const int fx = sb61_nearest_index(sb61_mad(tcx, fso[0], fso[2]), tw);
     const int fy = sb61_nearest_index(sb61_mad(tcy, fso[1], fso[3]), th);
-    const sb61_i64 fi = ((sb61_i64)fy * tw + fx) * 4;
+    const int fi = (fy * tw + fx) * 4;
     f0 = sb61_h2f((sb61_u32)flow[fi]);
     f1 = sb61_h2f((sb61_u32)flow[fi + 1]);
     lfv = sb61_h2f((sb61_u32)flow[fi + 2]);
@@ -500,7 +631,12 @@ inline sb61_u32 sb61_reject_pixel(sb61_alu_t alu, Sb61RejectP P, SB61_DEV const 
     if (lfv > P.motion_thr) prior = true;
     float R[4], C[4], topR[4], botR[4], topC[4], botC[4], gy0R, gy1R, gy0C, gy1C;
     float ax[4], ay[4];
-    if (P.ax != 0) {
+#if defined(SB61_MASKS_ONLY)   // (the mask kernels always have the prepared values: no other code, no stack memory for it)
+    const bool prepared = true;
+#else
+    const bool prepared = P.ax != 0;
+#endif
+    if (prepared) {
         for (int i = 0; i < 4; ++i) { ax[i] = axx[i]; ay[i] = axy[i]; }
     } else {
         sb61_bicubic_axis(alu, SB61_MT(P.mt), tcx, P.ts[0], P.ts[2], ax);
@@ -511,7 +647,7 @@ inline sb61_u32 sb61_reject_pixel(sb61_alu_t alu, Sb61RejectP P, SB61_DEV const 
     sb61_bicubic_axis(alu, SB61_MT(P.mt), wv, P.ts[1], P.ts[3], ay);
     sb61_bicubic(ag, P.GW, P.GH, ax, ay, C, gy0C, gy1C, topC, botC, false);
     float np[4];
-    if (P.lt > 0) {
+    if (prepared) {
         const int at = P.lt + 4 * sb61_lt_index(sb61_mad(R[0], P.nsb[0], P.nsb[2]));
         for (int i = 0; i < 4; ++i) np[i] = lut[at + i];
     } else {

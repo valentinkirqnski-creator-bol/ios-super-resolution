@@ -24,7 +24,7 @@ kernel void sb71_k_guide(constant Sb71GuideP &p [[buffer(0)]], device const ucha
     uint g4[4];
     uint cc = 0u;
     sb71_guide_pixel(alu, p, raw + (sb84_i64)p.frame * ((sb84_i64)p.W * p.H), lut, tcx[gid.x], tcy[gid.y], g4, cc);
-    const sb84_i64 i = (sb84_i64)gid.y * p.GW + gid.x;
+    const int i = (int)gid.y * p.GW + gid.x;
     for (int c = 0; c < 4; ++c) guide[i * 4 + c] = (ushort)g4[c];
     cov[(sb84_i64)p.frame * ((sb84_i64)p.GW * p.GH) + i] = cc;
 }
@@ -37,7 +37,7 @@ kernel void sb71_k_baseref(constant Sb71BaseRefP &p [[buffer(0)]], device const 
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
     uint o4[4];
     sb71_baseref_pixel(alu, p, guide0, tcx[gid.x], tcy[gid.y], o4);
-    const sb84_i64 i = (sb84_i64)gid.y * p.GW + gid.x;
+    const int i = (int)gid.y * p.GW + gid.x;
     for (int c = 0; c < 4; ++c) out[i * 4 + c] = (ushort)o4[c];
 }
 
@@ -49,7 +49,7 @@ kernel void sb71_k_reject(constant Sb71RejectP &p [[buffer(0)]], device const uc
                           device const float *tcy [[buffer(8)]], device uchar *rej [[buffer(9)]],
                           uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
-    rej[(sb84_i64)gid.y * p.GW + gid.x] = (uchar)sb71_reject_pixel(alu, p, baseref, alt, flow + (sb84_i64)p.frame * ((sb84_i64)p.tw * p.th * 4), unb, lut, tcx[gid.x], tcy[gid.y]);
+    rej[(int)gid.y * p.GW + gid.x] = (uchar)sb71_reject_pixel(alu, p, baseref, alt, flow + (sb84_i64)p.frame * ((sb84_i64)p.tw * p.th * 4), unb, lut, tcx[gid.x], tcy[gid.y]);
 }
 
 // dilate (7.1: half resolution): GW x GH
@@ -58,7 +58,7 @@ kernel void sb71_k_dilate(constant Sb71DilateP &p [[buffer(0)]], device const uc
                           device const float *tcy [[buffer(4)]], device uchar *dil [[buffer(5)]],
                           uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
-    dil[(sb84_i64)p.frame * ((sb84_i64)p.GW * p.GH) + (sb84_i64)gid.y * p.GW + gid.x] = (uchar)sb71_dilate_pixel(alu, p, rej, tcx[gid.x], tcy[gid.y]);
+    dil[(sb84_i64)p.frame * ((sb84_i64)p.GW * p.GH) + (int)gid.y * p.GW + gid.x] = (uchar)sb71_dilate_pixel(alu, p, rej, tcx[gid.x], tcy[gid.y]);
 }
 
 // accumulated mask += texture(dilated) / weight_scale: GW x GH
@@ -67,7 +67,7 @@ kernel void sb71_k_accum(constant Sb71AccumP &p [[buffer(0)]], device const ucha
                          device const float *tcy [[buffer(4)]], device uchar *accum [[buffer(5)]],
                          uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
-    const sb84_i64 i = (sb84_i64)gid.y * p.GW + gid.x;
+    const int i = (int)gid.y * p.GW + gid.x;
     accum[i] = (uchar)sb71_accum_pixel(alu, p, dil + (sb84_i64)p.frame * ((sb84_i64)p.GW * p.GH), tcx[gid.x], tcy[gid.y], (uint)accum[i]);
 }
 
@@ -84,38 +84,39 @@ kernel void sb71_k_band(constant Sb71BandP &p [[buffer(0)]], device const uchar 
     if ((int)gid.x >= p.OW || (int)gid.y >= p.rows) return;
     const int y = p.y0 + (int)gid.y;
     float a6[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const Sb84Fix mx = sb84_fixcoord(mzx[gid.x], p.GW), my = sb84_fixcoord(mzy[y], p.GH);   // in every frame's mask
     for (int k = 0; k < p.n; ++k) {
         const Sb71MergeP f = fr[k];
         sb71_merge_pixel(alu, f, raw + (sb84_i64)k * p.raw_n, cov + (sb84_i64)k * p.half_n, dil + (sb84_i64)k * p.half_n,
-                         flow + (sb84_i64)k * p.flow_n, mzx[gid.x], mzy[y], a6);
+                         flow + (sb84_i64)k * p.flow_n, mzx[gid.x], mzy[y], mx, my, a6);
     }
     Sb71NormP np;
     np.a_scale = p.a_scale; np.a_bias = p.a_bias; np.W = p.OW; np.GW = p.GW; np.GH = p.GH; np.y0 = p.y0; np.rows = p.rows;
     uint o4[4];
     sb71_norm_pixel(alu, np, accum, tcx[gid.x], tcy[y], a6, o4);
-    const sb84_i64 i = ((sb84_i64)gid.y * p.OW + gid.x) * 4;
+    const int i = ((int)gid.y * p.OW + gid.x) * 4;
     for (int c = 0; c < 4; ++c) norm[i + c] = (ushort)o4[c];
 }
 
 // ---- resolve of the strip (sb71_resolve.h): own-colour mosaic, greens at green sites, greens everywhere, output rows
 kernel void sb71_k_res_mosaic(constant Sb71ResP &p [[buffer(0)]], device const ushort *norm [[buffer(1)]],
                               device short *m [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-    m[(sb84_i64)gid.y * p.PW + gid.x] = (short)sb71_res_mosaic(p, norm, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
+    m[(int)gid.y * p.PW + gid.x] = (short)sb71_res_mosaic(p, norm, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
 }
 kernel void sb71_k_res_green(constant Sb71ResP &p [[buffer(0)]], device const short *m [[buffer(1)]],
                              device short *g [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-    g[(sb84_i64)gid.y * p.PW + gid.x] = (short)sb71_res_green(p, m, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
+    g[(int)gid.y * p.PW + gid.x] = (short)sb71_res_green(p, m, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
 }
 kernel void sb71_k_res_cross(constant Sb71ResP &p [[buffer(0)]], device const short *m [[buffer(1)]],
                              device const short *g [[buffer(2)]], device short *gx [[buffer(3)]],
                              uint2 gid [[thread_position_in_grid]]) {
-    gx[(sb84_i64)gid.y * p.PW + gid.x] = (short)sb71_res_cross(p, m, g, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
+    gx[(int)gid.y * p.PW + gid.x] = (short)sb71_res_cross(p, m, g, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
 }
 kernel void sb71_k_res_out(constant Sb71ResP &p [[buffer(0)]], device const ushort *norm [[buffer(1)]],
                            device const short *m [[buffer(2)]], device const short *gx [[buffer(3)]],
                            device ushort *out [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
     int v[3];
     sb71_res_out(p, norm, m, gx, (int)gid.x, p.y0 + (int)gid.y, v);
-    const sb84_i64 i = ((sb84_i64)gid.y * p.OW + gid.x) * 3;
+    const int i = ((int)gid.y * p.OW + gid.x) * 3;
     for (int c = 0; c < 3; ++c) out[i + c] = (ushort)v[c];
 }

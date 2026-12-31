@@ -85,7 +85,7 @@ struct Sb71NormP {
 // ------------------------------------------------------------------ texel access
 // the raw view as the R16UI texture: integer texel value (as float), clamp to edge
 inline float sb71_raw(SB84_DEV const sb84_u16 *raw, int W, int H, int x, int y) {
-    return (float)raw[(sb84_i64)sb84_clampi(y, 0, H - 1) * W + sb84_clampi(x, 0, W - 1)];
+    return (float)raw[sb84_clampi(y, 0, H - 1) * W + sb84_clampi(x, 0, W - 1)];
 }
 // textureGather of the raw view: (x0,y1), (x1,y1), (x1,y0), (x0,y0)
 inline void sb71_raw_gather(SB84_DEV const sb84_u16 *raw, int W, int H, float u, float v, SB84_THREAD float *out) {
@@ -270,7 +270,7 @@ inline void sb71_flow_at(SB84_DEV const sb84_u16 *flow, float tcx, float tcy, SB
                          SB84_THREAD float &lfv) {
     const int fxi = sb71_nearest_index(sb84_mad(tcx, fso[0], fso[2]), tw);
     const int fyi = sb71_nearest_index(sb84_mad(tcy, fso[1], fso[3]), th);
-    const sb84_i64 fo = ((sb84_i64)fyi * tw + fxi) * 4;
+    const int fo = (fyi * tw + fxi) * 4;
     f0 = sb84_h2f(flow[fo]);
     f1 = sb84_h2f(flow[fo + 1]);
     lfv = sb84_h2f(flow[fo + 2]);
@@ -366,14 +366,17 @@ inline float sb71_kernel_weight(sb84_alu_t alu, float ox, float oy, float cx, fl
     const float kd = (t1 + t2) + cross * 2.0f;
     return sb84_g_exp2(alu, -0.5f * kd) + SB84_K_5EM5;
 }
+// P.gains / P.blt of one CFA site. By comparison, not by a variable index: that keeps the whole parameter struct in the
+// GPU's stack memory (measured on a Radeon: the merge several times slower)
+inline float sb71_site(SB84_THREAD const float *a, int g) { return g == 0 ? a[0] : (g == 1 ? a[1] : (g == 2 ? a[2] : a[3])); }
 // one frame into the six sums (colour rgb, weights rgb; fp16 values held as floats). The 3 x 3 taps fall into four classes
 // by their place relative to the centre pixel -- centre, left / right, above / below, corners -- and a class has one
 // colour and gain; every channel adds its taps in raster order, as the reference does.
 inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u16 *raw, SB84_DEV const sb84_u32 *cov,
-                             SB84_DEV const sb84_u8 *dil, SB84_DEV const sb84_u16 *flow, float tcx, float tcy,
-                             SB84_THREAD float *acc) {
+                             SB84_DEV const sb84_u8 *dil, SB84_DEV const sb84_u16 *flow, float tcx, float tcy, Sb84Fix mx,
+                             Sb84Fix my, SB84_THREAD float *acc) {
     float fw = 1.0f;
-    if (P.frame_w != 0.0f) fw = sb84_sample_u8(alu, dil, P.GW, P.GH, tcx, tcy);
+    if (P.frame_w != 0.0f) fw = sb84_sample_u8_at(alu, dil, P.GW, P.GH, mx, my);
     if (fw == 0.0f) return;   // rejected here: every term would be 0
     float fl0, fl1, fl2;
     sb71_flow_at(flow, tcx, tcy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, fl0, fl1, fl2);
@@ -394,12 +397,17 @@ inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u
 #define SB71_GI(s) (P.rggb != 0 ? (s) : 3 - (s) == 0 ? 0 : 3 - (s) == 3 ? 3 : (s))
     const int gc = SB71_GI(c0), gh = SB71_GI(c0 ^ 1), gv = SB71_GI(c0 ^ 2), gd = SB71_GI(c0 ^ 3);
 #undef SB71_GI
-#define SB71_TAP(n, x, y, g) \
+    const float gnc = sb71_site(P.gains, gc), gnh = sb71_site(P.gains, gh), gnv = sb71_site(P.gains, gv), gnd = sb71_site(P.gains, gd);
+    const float blc = sb71_site(P.blt, gc), blh = sb71_site(P.blt, gh), blv = sb71_site(P.blt, gv), bld = sb71_site(P.blt, gd);
+    // the 3 x 3 texels' columns and rows, clamped to the edge (a view has far fewer than 2^31 samples)
+    const int xm = sb84_clampi(ix - 1, 0, P.W - 1), xc = sb84_clampi(ix, 0, P.W - 1), xp = sb84_clampi(ix + 1, 0, P.W - 1);
+    const int ym = sb84_clampi(iy - 1, 0, P.H - 1) * P.W, yc = sb84_clampi(iy, 0, P.H - 1) * P.W, yp = sb84_clampi(iy + 1, 0, P.H - 1) * P.W;
+#define SB71_TAP(n, x, y, at, g) \
     const float w##n = sb71_kernel_weight(alu, sx + (float)(x), sy + (float)(y), cx, cy, cz, y); \
-    const float f##n = sb84_mad(sb71_raw(raw, P.W, P.H, ix + (x), iy + (y)), P.gains[g], P.blt[g]) * w##n;
-    SB71_TAP(0, -1, -1, gd) SB71_TAP(1, 0, -1, gv) SB71_TAP(2, 1, -1, gd)
-    SB71_TAP(3, -1, 0, gh) SB71_TAP(4, 0, 0, gc) SB71_TAP(5, 1, 0, gh)
-    SB71_TAP(6, -1, 1, gd) SB71_TAP(7, 0, 1, gv) SB71_TAP(8, 1, 1, gd)
+    const float f##n = sb84_mad((float)raw[at], gn##g, bl##g) * w##n;
+    SB71_TAP(0, -1, -1, ym + xm, d) SB71_TAP(1, 0, -1, ym + xc, v) SB71_TAP(2, 1, -1, ym + xp, d)
+    SB71_TAP(3, -1, 0, yc + xm, h) SB71_TAP(4, 0, 0, yc + xc, c) SB71_TAP(5, 1, 0, yc + xp, h)
+    SB71_TAP(6, -1, 1, yp + xm, d) SB71_TAP(7, 0, 1, yp + xc, v) SB71_TAP(8, 1, 1, yp + xp, d)
 #undef SB71_TAP
     float ai[3], aw[3];
     if (on_green) {

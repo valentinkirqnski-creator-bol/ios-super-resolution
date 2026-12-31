@@ -575,11 +575,8 @@ inline float sb84_g_exp2(sb84_alu_t alu, float x) {
 // x stored to fp16 (toward zero) and read back: h2f(f2h(x, true)) for |x| < 65504
 inline float sb84_trunc16(float x) {
     const float ax = sb84_fabs(x);
-    if (ax < 6.103515625e-5f) {   // below the fp16-normal range: whole 2^-24
-        const float t = sb84_floor(ax * 16777216.0f) * 5.9604644775390625e-8f;
-        return x < 0.0f ? -t : t;
-    }
-    return sb84_bitsf(sb84_fbits(x) & 0xffffe000u);
+    const float t = sb84_floor(ax * 16777216.0f) * 5.9604644775390625e-8f;   // below the fp16-normal range: whole 2^-24
+    return ax < 6.103515625e-5f ? (x < 0.0f ? -t : t) : sb84_bitsf(sb84_fbits(x) & 0xffffe000u);
 }
 
 // ------------------------------------------------------------------ texture addressing
@@ -650,8 +647,8 @@ inline float sb84_f16_bilerp(float t0, float t1, float t2, float t3, int W0, int
     if (!fin || mx == 0.0f) {
         // plain weighted sum (all weighted texels are +-0, or a texel is not finite): float products are exact
         // signed zeros / the same inf and NaN as the reference's double sum
-        const float k =)SB71",
-R"SB71( sb84_bitsf(0x37800000u);   // 2^-16
+        const float k = sb84_bitsf(0x37800000u);   // )SB71",
+R"SB71(2^-16
         float s = tv[0] * ((float)Wv[0] * k);
         s = s + tv[1] * ((float)Wv[1] * k);
         s = s + tv[2] * ((float)Wv[2] * k);
@@ -696,19 +693,13 @@ inline int sb84_bitlen32(sb84_u32 v) {
 // sum is then a multiple of G either way.) ex: the largest texel's exponent field, sum in units of 2^(ex - 149) / 65536
 inline float sb84_round17(int hi, int lo, int ex) {
     const int L = sb84_bitlen32((sb84_u32)(hi ^ (hi >> 31)));
-    int R, k;
-    if (L >= 21) {                       // the low part lies below the 21 bits
-        R = (hi + (15 << (L - 21))) >> (L - 17);
-        k = L - 5;
-    } else {                             // the texels nearly cancel: all of the sum
-        sb84_i64 S = (sb84_i64)hi * 4096 + (sb84_i64)lo;
-        if (S == 0) return 0.0f;
-        const int n = sb84_bitlen64((sb84_u64)(S < 0 ? -S : S));
-        if (n > 21) S = (S >> (n - 21)) * ((sb84_i64)1 << (n - 21));
-        k = n > 17 ? n - 17 : 0;
-        R = (int)-((-S) >> k);
-    }
-    return sb84_bitsf((sb84_u32)((int)sb84_fbits((float)R) + (k + ex - 165) * 8388608));   // R 2^k, R != 0
+    // fewer than 21 bits in hi (texels that nearly cancel): the sum's next bits are moved up from lo, zeros after them. The
+    // unit G stays 2^(L - 5) / 65536 of the sum, and hi then holds all 21 bits, so one formula serves every sum
+    const int z = L < 21 ? 21 - L : 0, zl = z < 12 ? z : 12, sh = L < 21 ? 0 : L - 21;
+    const int h = (int)((((sb84_u32)hi << zl) | ((sb84_u32)lo >> (12 - zl))) << (z - zl));
+    const int R = (h + (15 << sh)) >> (sh + 4);
+    const float v = sb84_bitsf((sb84_u32)((int)sb84_fbits((float)R) + (L + ex - 170) * 8388608));   // R 2^k
+    return R != 0 ? v : 0.0f;
 }
 // kx, ky of 256: the weights of the right and of the lower texels
 inline float sb84_bilerp17(float t0, float t1, float t2, float t3, int kx, int ky) {
@@ -716,10 +707,13 @@ inline float sb84_bilerp17(float t0, float t1, float t2, float t3, int kx, int k
     if (!(mx > 0.0f)) return 0.0f;
     const int ex = (int)(sb84_fbits(mx) >> 23);                          // mx in [1, 2) 2^(ex - 127)
     const float up = sb84_bitsf((sb84_u32)(276 - ex) << 23);             // 2^(149 - ex): the largest in [2^22, 2^23)
-    const int a = (int)(t0 * up) * (256 - kx) + (int)(t1 * up) * kx;     // < 2^31
-    const int b = (int)(t2 * up) * (256 - kx) + (int)(t3 * up) * kx;
-    const int lo = (a & 4095) * (256 - ky) + (b & 4095) * ky;
-    return sb84_round17((a >> 12) * (256 - ky) + (b >> 12) * ky + (lo >> 12), lo & 4095, ex);
+    // p (256 - k) + q k = 256 p + (q - p) k: half the products
+    const int i0 = (int)(t0 * up), i1 = (int)(t1 * up), i2 = (int)(t2 * up), i3 = (int)(t3 * up);
+    const int a = (int)((sb84_u32)i0 * 256u + (sb84_u32)((i1 - i0) * kx));   // |a|, |b| < 2^31
+    const int b = (int)((sb84_u32)i2 * 256u + (sb84_u32)((i3 - i2) * kx));
+    const int al = a & 4095, ah = a >> 12;
+    const int lo = al * 256 + ((b & 4095) - al) * ky;
+    return sb84_round17(ah * 256 + ((b >> 12) - ah) * ky + (lo >> 12), lo & 4095, ex);
 }
 
 // ------------------------------------------------------------------ fp32 bilinear (gpu::sample_linear lerp_mode 5)
@@ -851,13 +845,13 @@ inline float sb84_ext_px(SB84_DEV const sb84_u16 *raw, int W, int GW, int GH, in
     return sb84_ext((sb84_u32)raw[(sb84_i64)(2 * ty + (comp >> 1)) * W + 2 * tx + (comp & 1)]);
 }
 inline float sb84_h4_px(SB84_DEV const sb84_u16 *t, int w, int h, int x, int y, int c) {
-    return sb84_h2f((sb84_u32)t[((sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)) * 4 + c]);
+    return sb84_h2f((sb84_u32)t[(sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)) * 4 + c]);
 }
 inline int sb84_u8_px(SB84_DEV const sb84_u8 *t, int w, int h, int x, int y) {
-    return (int)t[(sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
+    return (int)t[sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
 }
 inline sb84_u32 sb84_cov_px(SB84_DEV const sb84_u32 *t, int w, int h, int x, int y) {
-    return t[(sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
+    return t[sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
 }
 // gpu::gather (component 0) of an R8 texture, values as the reference stores them (code / 255.0f):
 // (x0,y1), (x1,y1), (x1,y0), (x0,y0)
@@ -872,19 +866,44 @@ inline void sb84_gather_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int
     return;
 #endif
     out[0] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0, fy.i0 + 1));
-    out[1] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1));
-    out[2] = sb84_alu)SB71",
-R"SB71(_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0));
+    out[1] = sb84_)SB71",
+R"SB71(alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1));
+    out[2] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0));
     out[3] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0, fy.i0));
 }
+#if defined(SB84_FAST_TEX)
+// one texel of a 4-channel fp16 texture (element i, a multiple of 4), read in one go: on a GPU four 16-bit reads cost more
+// than the arithmetic that follows. Values, not arrays: those can end up in the GPU's stack memory
+struct Sb84V4 { float x, y, z, w; };
+inline Sb84V4 sb84_texel4(SB84_DEV const sb84_u16 *t, int i) {
+    Sb84V4 o;
+#if defined(__METAL_VERSION__) && !defined(SB84_SHIM)
+    const uint2 q = *(device const uint2 *)(t + i);
+    o.x = sb84_h2f(q.x & 0xffffu); o.y = sb84_h2f(q.x >> 16); o.z = sb84_h2f(q.y & 0xffffu); o.w = sb84_h2f(q.y >> 16);
+#else
+    o.x = sb84_h2f((sb84_u32)t[i]); o.y = sb84_h2f((sb84_u32)t[i + 1]); o.z = sb84_h2f((sb84_u32)t[i + 2]); o.w = sb84_h2f((sb84_u32)t[i + 3]);
+#endif
+    return o;
+}
+// bilinear between the texels a, b (above) and c, d (below); kx, ky of 256
+inline Sb84V4 sb84_sample4(SB84_DEV const sb84_u16 *t, int a, int b, int c, int d, int kx, int ky) {
+    const Sb84V4 p = sb84_texel4(t, a), q = sb84_texel4(t, b), r = sb84_texel4(t, c), s = sb84_texel4(t, d);
+    Sb84V4 o;
+    o.x = sb84_bilerp17(p.x, q.x, r.x, s.x, kx, ky);
+    o.y = sb84_bilerp17(p.y, q.y, r.y, s.y, kx, ky);
+    o.z = sb84_bilerp17(p.z, q.z, r.z, s.z, kx, ky);
+    o.w = sb84_bilerp17(p.w, q.w, r.w, s.w, kx, ky);
+    return o;
+}
+#endif
 // bilinear of an RGBA16F texture (4 channels)
 inline void sb84_sample_h4(SB84_DEV const sb84_u16 *t, int w, int h, float u, float v, SB84_THREAD float *out) {
     const Sb84Fix fx = sb84_fixcoord(u, w), fy = sb84_fixcoord(v, h);
 #ifdef SB84_FAST_TEX
-    const int x1 = fx.i0 + (fx.k != 0 ? 1 : 0), y1 = fy.i0 + (fy.k != 0 ? 1 : 0);   // (a texel of weight 0: its neighbour)
-    for (int c = 0; c < 4; ++c)
-        out[c] = sb84_bilerp17(sb84_h4_px(t, w, h, fx.i0, fy.i0, c), sb84_h4_px(t, w, h, x1, fy.i0, c),
-                               sb84_h4_px(t, w, h, fx.i0, y1, c), sb84_h4_px(t, w, h, x1, y1, c), fx.k, fy.k);
+    const int xa = sb84_clampi(fx.i0, 0, w - 1) * 4, xb = fx.k != 0 ? sb84_clampi(fx.i0 + 1, 0, w - 1) * 4 : xa;   // (a texel of weight 0: its neighbour)
+    const int ya = sb84_clampi(fy.i0, 0, h - 1) * w * 4, yb = fy.k != 0 ? sb84_clampi(fy.i0 + 1, 0, h - 1) * w * 4 : ya;
+    const Sb84V4 r = sb84_sample4(t, ya + xa, ya + xb, yb + xa, yb + xb, fx.k, fy.k);
+    out[0] = r.x; out[1] = r.y; out[2] = r.z; out[3] = r.w;
     return;
 #endif
     const int W0 = (256 - fx.k) * (256 - fy.k), W1 = fx.k * (256 - fy.k), W2 = (256 - fx.k) * fy.k, W3 = fx.k * fy.k;
@@ -893,8 +912,7 @@ inline void sb84_sample_h4(SB84_DEV const sb84_u16 *t, int w, int h, float u, fl
                                  sb84_h4_px(t, w, h, fx.i0, fy.i0 + 1, c), sb84_h4_px(t, w, h, fx.i0 + 1, fy.i0 + 1, c), W0, W1, W2, W3);
 }
 // bilinear of an R8 unorm texture
-inline float sb84_sample_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int h, float u, float v) {
-    const Sb84Fix fx = sb84_fixcoord(u, w), fy = sb84_fixcoord(v, h);
+inline float sb84_sample_u8_at(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int h, Sb84Fix fx, Sb84Fix fy) {
     const sb84_u32 q = sb84_unorm_q(sb84_u8_px(t, w, h, fx.i0, fy.i0), sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0),
                                     sb84_u8_px(t, w, h, fx.i0, fy.i0 + 1), sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1), fx.k, fy.k, 8);
 #ifdef SB84_FAST_TEX
@@ -903,6 +921,9 @@ inline float sb84_sample_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, in
 #else
     return sb84_alu_f32(alu, SB84_H_UNORM8, q);
 #endif
+}
+inline float sb84_sample_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int h, float u, float v) {
+    return sb84_sample_u8_at(alu, t, w, h, sb84_fixcoord(u, w), sb84_fixcoord(v, h));
 }
 // bilinear of the RGB10_A2 covariance texture (3 channels)
 inline void sb84_sample_cov(sb84_alu_t alu, SB84_DEV const sb84_u32 *t, int w, int h, float u, float v, SB84_THREAD float *out) {
@@ -1045,7 +1066,7 @@ struct Sb71NormP {
 // ------------------------------------------------------------------ texel access
 // the raw view as the R16UI texture: integer texel value (as float), clamp to edge
 inline float sb71_raw(SB84_DEV const sb84_u16 *raw, int W, int H, int x, int y) {
-    return (float)raw[(sb84_i64)sb84_clampi(y, 0, H - 1) * W + sb84_clampi(x, 0, W - 1)];
+    return (float)raw[sb84_clampi(y, 0, H - 1) * W + sb84_clampi(x, 0, W - 1)];
 }
 // textureGather of the raw view: (x0,y1), (x1,y1), (x1,y0), (x0,y0)
 inline void sb71_raw_gather(SB84_DEV const sb84_u16 *raw, int W, int H, float u, float v, SB84_THREAD float *out) {
@@ -1080,7 +1101,8 @@ inline void sb71_guide_pixel(sb84_alu_t alu, Sb71GuideP P, SB84_DEV const sb84_u
                              float tcy, SB84_THREAD sb84_u32 *guide_h4, SB84_THREAD sb84_u32 &cov_code) {
     float u = tcx, v = tcy;
     sb84_mirror(u, v, P.border[0], P.border[1], P.border[2], P.border[3]);
-    float m0[3] = {0.0f, 0.0f, 0.0f}, m1[3] = {0.0f, 0.0f, 0.0f}, avg[3] = {0.0f, 0.0f, 0.0f};
+    float m0[3] = {0.0f, 0.0f, 0.0f}, m1[3] = {0.0f, 0.0f, 0.0f}, avg[3] = {0)SB71",
+R"SB71(.0f, 0.0f, 0.0f};
     float m0g = 0.0f, m1g = 0.0f, center_green = 0.0f;
     float g0v[9], g1v[9];
     const float Wt[3] = {0.25f, 0.5f, 0.25f};
@@ -1109,8 +1131,7 @@ inline void sb71_guide_pixel(sb84_alu_t alu, Sb71GuideP P, SB84_DEV const sb84_u
             for (int c = 0; c < 3; ++c) m0[c] = m0[c] + rgb[c];
             m1[0] = m1[0] + lin[0];
             m1[1] = sb84_mad(rgb[1], rgb[1], m1[1]);
-            m1[2] = m1[2] + li)SB71",
-R"SB71(n[3];
+            m1[2] = m1[2] + lin[3];
             m0g = m0g + (q4[1] + q4[2]);
             m1g = m1g + (lin[1] + lin[2]);
         }
@@ -1231,7 +1252,7 @@ inline void sb71_flow_at(SB84_DEV const sb84_u16 *flow, float tcx, float tcy, SB
                          SB84_THREAD float &lfv) {
     const int fxi = sb71_nearest_index(sb84_mad(tcx, fso[0], fso[2]), tw);
     const int fyi = sb71_nearest_index(sb84_mad(tcy, fso[1], fso[3]), th);
-    const sb84_i64 fo = ((sb84_i64)fyi * tw + fxi) * 4;
+    const int fo = (fyi * tw + fxi) * 4;
     f0 = sb84_h2f(flow[fo]);
     f1 = sb84_h2f(flow[fo + 1]);
     lfv = sb84_h2f(flow[fo + 2]);
@@ -1303,7 +1324,8 @@ inline sb84_u32 sb71_dilate_pixel(sb84_alu_t alu, Sb71DilateP P, SB84_DEV const 
     sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(1.5f, P.ts[2], tcx), sb84_mad(0.5f, P.ts[3], tcy), g);
     r = r + g[2]; r = r + g[1];
     sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(-1.5f, P.ts[2], tcx), sb84_mad(1.5f, P.ts[3], tcy), g);
-    r = r + g[0]; r = r + g[1];
+    r = r + g[0];)SB71",
+R"SB71( r = r + g[1];
     sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(0.5f, P.ts[2], tcx), sb84_mad(1.5f, P.ts[3], tcy), g);
     r = r + g[0]; r = r + g[1];
     sb84_gather_u8(alu, rej, P.GW, P.GH, sb84_mad(1.5f, P.ts[2], tcx), sb84_mad(1.5f, P.ts[3], tcy), g);
@@ -1327,15 +1349,17 @@ inline float sb71_kernel_weight(sb84_alu_t alu, float ox, float oy, float cx, fl
     const float kd = (t1 + t2) + cross * 2.0f;
     return sb84_g_exp2(alu, -0.5f * kd) + SB84_K_5EM5;
 }
+// P.gains / P.blt of one CFA site. By comparison, not by a variable index: that keeps the whole parameter struct in the
+// GPU's stack memory (measured on a Radeon: the merge several times slower)
+inline float sb71_site(SB84_THREAD const float *a, int g) { return g == 0 ? a[0] : (g == 1 ? a[1] : (g == 2 ? a[2] : a[3])); }
 // one frame into the six sums (colour rgb, weights rgb; fp16 values held as floats). The 3 x 3 taps fall into four classes
-// by their place relative to the centre pixel -- centre, left / right, above / below, corners -- )SB71",
-R"SB71(and a class has one
+// by their place relative to the centre pixel -- centre, left / right, above / below, corners -- and a class has one
 // colour and gain; every channel adds its taps in raster order, as the reference does.
 inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u16 *raw, SB84_DEV const sb84_u32 *cov,
-                             SB84_DEV const sb84_u8 *dil, SB84_DEV const sb84_u16 *flow, float tcx, float tcy,
-                             SB84_THREAD float *acc) {
+                             SB84_DEV const sb84_u8 *dil, SB84_DEV const sb84_u16 *flow, float tcx, float tcy, Sb84Fix mx,
+                             Sb84Fix my, SB84_THREAD float *acc) {
     float fw = 1.0f;
-    if (P.frame_w != 0.0f) fw = sb84_sample_u8(alu, dil, P.GW, P.GH, tcx, tcy);
+    if (P.frame_w != 0.0f) fw = sb84_sample_u8_at(alu, dil, P.GW, P.GH, mx, my);
     if (fw == 0.0f) return;   // rejected here: every term would be 0
     float fl0, fl1, fl2;
     sb71_flow_at(flow, tcx, tcy, P.fso, P.tw, P.th, P.GW, P.GH, P.rg, fl0, fl1, fl2);
@@ -1356,12 +1380,17 @@ inline void sb71_merge_pixel(sb84_alu_t alu, Sb71MergeP P, SB84_DEV const sb84_u
 #define SB71_GI(s) (P.rggb != 0 ? (s) : 3 - (s) == 0 ? 0 : 3 - (s) == 3 ? 3 : (s))
     const int gc = SB71_GI(c0), gh = SB71_GI(c0 ^ 1), gv = SB71_GI(c0 ^ 2), gd = SB71_GI(c0 ^ 3);
 #undef SB71_GI
-#define SB71_TAP(n, x, y, g) \
+    const float gnc = sb71_site(P.gains, gc), gnh = sb71_site(P.gains, gh), gnv = sb71_site(P.gains, gv), gnd = sb71_site(P.gains, gd);
+    const float blc = sb71_site(P.blt, gc), blh = sb71_site(P.blt, gh), blv = sb71_site(P.blt, gv), bld = sb71_site(P.blt, gd);
+    // the 3 x 3 texels' columns and rows, clamped to the edge (a view has far fewer than 2^31 samples)
+    const int xm = sb84_clampi(ix - 1, 0, P.W - 1), xc = sb84_clampi(ix, 0, P.W - 1), xp = sb84_clampi(ix + 1, 0, P.W - 1);
+    const int ym = sb84_clampi(iy - 1, 0, P.H - 1) * P.W, yc = sb84_clampi(iy, 0, P.H - 1) * P.W, yp = sb84_clampi(iy + 1, 0, P.H - 1) * P.W;
+#define SB71_TAP(n, x, y, at, g) \
     const float w##n = sb71_kernel_weight(alu, sx + (float)(x), sy + (float)(y), cx, cy, cz, y); \
-    const float f##n = sb84_mad(sb71_raw(raw, P.W, P.H, ix + (x), iy + (y)), P.gains[g], P.blt[g]) * w##n;
-    SB71_TAP(0, -1, -1, gd) SB71_TAP(1, 0, -1, gv) SB71_TAP(2, 1, -1, gd)
-    SB71_TAP(3, -1, 0, gh) SB71_TAP(4, 0, 0, gc) SB71_TAP(5, 1, 0, gh)
-    SB71_TAP(6, -1, 1, gd) SB71_TAP(7, 0, 1, gv) SB71_TAP(8, 1, 1, gd)
+    const float f##n = sb84_mad((float)raw[at], gn##g, bl##g) * w##n;
+    SB71_TAP(0, -1, -1, ym + xm, d) SB71_TAP(1, 0, -1, ym + xc, v) SB71_TAP(2, 1, -1, ym + xp, d)
+    SB71_TAP(3, -1, 0, yc + xm, h) SB71_TAP(4, 0, 0, yc + xc, c) SB71_TAP(5, 1, 0, yc + xp, h)
+    SB71_TAP(6, -1, 1, yp + xm, d) SB71_TAP(7, 0, 1, yp + xc, v) SB71_TAP(8, 1, 1, yp + xp, d)
 #undef SB71_TAP
     float ai[3], aw[3];
     if (on_green) {
@@ -1481,8 +1510,8 @@ inline int sb71_halflog(int v) {
 }
 
 // index of (x, y) in a plane; the reads around the outermost planned pixels are clamped (never part of the output)
-inline sb84_i64 sb71_ri(SB84_THREAD const Sb71ResP &p, int x, int y) {
-    return (sb84_i64)sb84_clampi(y - p.y0 + SB71_RH, 0, p.rows + 2 * SB71_RH - 1) * p.PW + sb84_clampi(x + SB71_RH, 0, p.PW - 1);
+inline int sb71_ri(SB84_THREAD const Sb71ResP &p, int x, int y) {
+    return sb84_clampi(y - p.y0 + SB71_RH, 0, p.rows + 2 * SB71_RH - 1) * p.PW + sb84_clampi(x + SB71_RH, 0, p.PW - 1);
 }
 #define SB71_AT(t, xx, yy) ((int)t[sb71_ri(p, xx, yy)])
 
@@ -1490,7 +1519,7 @@ inline sb84_i64 sb71_ri(SB84_THREAD const Sb71ResP &p, int x, int y) {
 inline int sb71_res_mosaic(Sb71ResP p, SB84_DEV const sb84_u16 *norm, int x, int y) {
     const int c = (y & 1) + (x & 1);
     const int yi = sb84_clampi(y + p.oy, 0, p.OH - 1), xi = sb84_clampi(x + p.ox, 0, p.OW - 1);
-    const float v = sb71_round(sb71_half((sb84_u32)norm[((sb84_i64)(yi - p.ny0) * p.OW + xi) * 4 + c]) * p.scale);
+    const float v = sb71_round(sb71_half((sb84_u32)norm[((yi - p.ny0) * p.OW + xi) * 4 + c]) * p.scale);
     return v >= 32767.0f ? 32767 : (v <= -32768.0f ? -32768 : (int)v);
 }
 // 2. greens at the green sites: smoothed with their diagonal neighbours, pulled back where that changes more than noise
@@ -1499,10 +1528,12 @@ inline int sb71_res_green(Sb71ResP p, Sb71Plane m, int x, int y) {
     if (((x ^ y) & 1) == 0) return c;
     const int sum = 4 * c + SB71_AT(m, x - 1, y - 1) + SB71_AT(m, x + 1, y - 1) + SB71_AT(m, x - 1, y + 1) + SB71_AT(m, x + 1, y + 1);
     const sb84_u32 avg_u = ((sb84_u32)((sum + 4) >> 3) & 0xffffu) ^ 0x8000u, own_u = ((sb84_u32)c & 0xffffu) ^ 0x8000u;
-    const sb84_u32 t = p.keep * own_u + (65535u - p.keep) * avg_u + 32768u;
+    const sb84_u32 t = p.k)SB71",
+R"SB71(eep * own_u + (65535u - p.keep) * avg_u + 32768u;
     const int L = sb71_wrap16((int)(((t + (t >> 16)) >> 16) ^ 0x8000u));
-    const int ph = y & 1, diff = sb71_wrap16(c - L), d2 = diff * diff;
-    const int tot = sb71_sat_add(d2, sb71_sat_add((sb71_maxi(L, 0) * p.shot_i[ph]) >> 8, p.read_i[ph]));
+    const bool ph = (y & 1) != 0;
+    const int diff = sb71_wrap16(c - L), d2 = diff * diff;
+    const int tot = sb71_sat_add(d2, sb71_sat_add((sb71_maxi(L, 0) * (ph ? p.shot_i[1] : p.shot_i[0])) >> 8, (ph ? p.read_i[1] : p.read_i[0])));
     const int sh = sb71_mini((sb71_halflog(tot) - sb71_halflog(d2)) >> 1, 15);
     return sb71_wrap16(L + sb71_shift16(diff, -sh));
 }
@@ -1526,8 +1557,7 @@ inline int sb71_res_cross(Sb71ResP p, Sb71Plane m, Sb71Plane g, int x, int y) {
     const int top2 = sb71_avg(sb71_avg(SB71_AT(g, x - 1, y - 2), SB71_AT(g, x + 1, y - 2)), Cn), bot2 = sb71_avg(sb71_avg(SB71_AT(g, x - 1, y + 2), SB71_AT(g, x + 1, y + 2)), Cs);
     const int left = sb71_avg(sb71_avg(Xnw, Xsw), Wg), right = sb71_avg(sb71_avg(Xne, Xse), Eg);
     const int left2 = sb71_avg(sb71_avg(SB71_AT(g, x - 2, y - 1), SB71_AT(g, x - 2, y + 1)), Cw), right2 = sb71_avg(sb71_avg(SB71_AT(g, x + 2, y - 1), SB71_AT(g, x + 2, y + 1)), Ce);
-    const int up = sb71_avg(sb71_avg(sb71)SB71",
-R"SB71(_avg(top2, cen_h), top), sb71_avg(sb71_avg(cen_h, bot2), bot));
+    const int up = sb71_avg(sb71_avg(sb71_avg(top2, cen_h), top), sb71_avg(sb71_avg(cen_h, bot2), bot));
     const int across = sb71_avg(sb71_avg(sb71_avg(left2, cen_v), left), sb71_avg(sb71_avg(cen_v, right2), right));
     const int tb = sb71_avg(top, bot), lr = sb71_avg(left, right);
     sb84_u32 gtb = ((sb71_ad(top, bot) >> 1) + (sb71_ad(cen_h, sb71_avg(top2, bot2)) >> 2)) & 0xffffu;
@@ -1553,7 +1583,7 @@ inline int sb71_res_rb(SB84_THREAD const Sb71ResP &p, Sb71Plane m, Sb71Plane g, 
 // 4. red and blue, the blend with the merge, camera RGB at the output levels
 inline void sb71_res_out(Sb71ResP p, SB84_DEV const sb84_u16 *norm, Sb71Plane m, Sb71Plane g, int x, int y, SB84_THREAD int *out) {
     const int yi = sb84_clampi(y + p.oy, 0, p.OH - 1), xi = sb84_clampi(x + p.ox, 0, p.OW - 1);
-    const sb84_i64 i = ((sb84_i64)(yi - p.ny0) * p.OW + xi) * 4;
+    const int i = ((yi - p.ny0) * p.OW + xi) * 4;
     const float b = sb84_clamp01(sb84_fma(p.blend_scale, sb71_half((sb84_u32)norm[i + 3]), p.blend_bias));
     float d[3] = {0.0f, 0.0f, 0.0f};
     if (b > 0.0f) {   // enough frames merged: the demosaic does not count
@@ -1582,7 +1612,7 @@ kernel void sb71_k_guide(constant Sb71GuideP &p [[buffer(0)]], device const ucha
     uint g4[4];
     uint cc = 0u;
     sb71_guide_pixel(alu, p, raw + (sb84_i64)p.frame * ((sb84_i64)p.W * p.H), lut, tcx[gid.x], tcy[gid.y], g4, cc);
-    const sb84_i64 i = (sb84_i64)gid.y * p.GW + gid.x;
+    const int i = (int)gid.y * p.GW + gid.x;
     for (int c = 0; c < 4; ++c) guide[i * 4 + c] = (ushort)g4[c];
     cov[(sb84_i64)p.frame * ((sb84_i64)p.GW * p.GH) + i] = cc;
 }
@@ -1595,7 +1625,7 @@ kernel void sb71_k_baseref(constant Sb71BaseRefP &p [[buffer(0)]], device const 
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
     uint o4[4];
     sb71_baseref_pixel(alu, p, guide0, tcx[gid.x], tcy[gid.y], o4);
-    const sb84_i64 i = (sb84_i64)gid.y * p.GW + gid.x;
+    const int i = (int)gid.y * p.GW + gid.x;
     for (int c = 0; c < 4; ++c) out[i * 4 + c] = (ushort)o4[c];
 }
 
@@ -1607,7 +1637,7 @@ kernel void sb71_k_reject(constant Sb71RejectP &p [[buffer(0)]], device const uc
                           device const float *tcy [[buffer(8)]], device uchar *rej [[buffer(9)]],
                           uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
-    rej[(sb84_i64)gid.y * p.GW + gid.x] = (uchar)sb71_reject_pixel(alu, p, baseref, alt, flow + (sb84_i64)p.frame * ((sb84_i64)p.tw * p.th * 4), unb, lut, tcx[gid.x], tcy[gid.y]);
+    rej[(int)gid.y * p.GW + gid.x] = (uchar)sb71_reject_pixel(alu, p, baseref, alt, flow + (sb84_i64)p.frame * ((sb84_i64)p.tw * p.th * 4), unb, lut, tcx[gid.x], tcy[gid.y]);
 }
 
 // dilate (7.1: half resolution): GW x GH
@@ -1616,7 +1646,7 @@ kernel void sb71_k_dilate(constant Sb71DilateP &p [[buffer(0)]], device const uc
                           device const float *tcy [[buffer(4)]], device uchar *dil [[buffer(5)]],
                           uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
-    dil[(sb84_i64)p.frame * ((sb84_i64)p.GW * p.GH) + (sb84_i64)gid.y * p.GW + gid.x] = (uchar)sb71_dilate_pixel(alu, p, rej, tcx[gid.x], tcy[gid.y]);
+    dil[(sb84_i64)p.frame * ((sb84_i64)p.GW * p.GH) + (int)gid.y * p.GW + gid.x] = (uchar)sb71_dilate_pixel(alu, p, rej, tcx[gid.x], tcy[gid.y]);
 }
 
 // accumulated mask += texture(dilated) / weight_scale: GW x GH
@@ -1625,7 +1655,7 @@ kernel void sb71_k_accum(constant Sb71AccumP &p [[buffer(0)]], device const ucha
                          device const float *tcy [[buffer(4)]], device uchar *accum [[buffer(5)]],
                          uint2 gid [[thread_position_in_grid]]) {
     if ((int)gid.x >= p.GW || (int)gid.y >= p.GH) return;
-    const sb84_i64 i = (sb84_i64)gid.y * p.GW + gid.x;
+    const int i = (int)gid.y * p.GW + gid.x;
     accum[i] = (uchar)sb71_accum_pixel(alu, p, dil + (sb84_i64)p.frame * ((sb84_i64)p.GW * p.GH), tcx[gid.x], tcy[gid.y], (uint)accum[i]);
 }
 
@@ -1642,39 +1672,41 @@ kernel void sb71_k_band(constant Sb71BandP &p [[buffer(0)]], device const uchar 
     if ((int)gid.x >= p.OW || (int)gid.y >= p.rows) return;
     const int y = p.y0 + (int)gid.y;
     float a6[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const Sb84Fix mx = sb84_fixcoord(mzx[gid.x], p.GW), my = sb84_fixcoord(mzy[y], p.GH);   // in every frame's mask
     for (int k = 0; k < p.n; ++k) {
         const Sb71MergeP f = fr[k];
         sb71_merge_pixel(alu, f, raw + (sb84_i64)k * p.raw_n, cov + (sb84_i64)k * p.half_n, dil + (sb84_i64)k * p.half_n,
-                         flow + (sb84_i64)k * p.flow_n, mzx[gid.x], mzy[y], a6);
+                         flow + (sb84_i64)k * p.flow_n, mzx[gid.x], mzy[y], mx, my, a6);
     }
     Sb71NormP np;
     np.a_scale = p.a_scale; np.a_bias = p.a_bias; np.W = p.OW; np.GW = p.GW; np.GH = p.GH; np.y0 = p.y0; np.rows = p.rows;
     uint o4[4];
     sb71_norm_pixel(alu, np, accum, tcx[gid.x], tcy[y], a6, o4);
-    const sb84_i64 i = ((sb84_i64)gid.y * p.OW + gid.x) * 4;
+    const int i = ((int)gid.y * p.OW + gid.x) * 4;
     for (int c = 0; c < 4; ++c) norm[i + c] = (ushort)o4[c];
 }
 
 // ---- resolve of the strip (sb71_resolve.h): own-colour mosaic, greens at green sites, greens everywhere, output rows
 kernel void sb71_k_res_mosaic(constant Sb71ResP &p [[buffer(0)]], device const ushort *norm [[buffer(1)]],
                               device short *m [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-    m[(sb84_i64)gid.y * p.PW + gid.x] = (short)sb71_res_mosaic(p, norm, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
+    m[(int)gid.y * p.PW + gid.x] = (short)sb71_res_mosaic(p, norm, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
 }
 kernel void sb71_k_res_green(constant Sb71ResP &p [[buffer(0)]], device const short *m [[buffer(1)]],
                              device short *g [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
-    g[(sb84_i64)gid.y * p.PW + gid.x] = (short)sb71_res_green(p, m, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
+    g[(int)gid.y * p.PW + gid.x] = (short)sb71_res_green(p, m, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
 }
-kernel void sb71_k_res_cross(constant Sb71ResP &p [[buffer(0)]], device const short *m [[buffer(1)]],
+kernel void sb71_k_res_cross(constant Sb71ResP &p [[buffer(0)]], device const s)SB71",
+R"SB71(hort *m [[buffer(1)]],
                              device const short *g [[buffer(2)]], device short *gx [[buffer(3)]],
                              uint2 gid [[thread_position_in_grid]]) {
-    gx[(sb84_i64)gid.y * p.PW + gid.x] = (short)sb71_res_cross(p, m, g, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
+    gx[(int)gid.y * p.PW + gid.x] = (short)sb71_res_cross(p, m, g, (int)gid.x - SB71_RH, p.y0 - SB71_RH + (int)gid.y);
 }
 kernel void sb71_k_res_out(constant Sb71ResP &p [[buffer(0)]], device const ushort *norm [[buffer(1)]],
                            device const short *m [[buffer(2)]], device const short *gx [[buffer(3)]],
                            device ushort *out [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
     int v[3];
     sb71_res_out(p, norm, m, gx, (int)gid.x, p.y0 + (int)gid.y, v);
-    const sb84_i64 i = ((sb84_i64)gid.y * p.OW + gid.x) * 3;
+    const int i = ((int)gid.y * p.OW + gid.x) * 3;
     for (int c = 0; c < 3; ++c) out[i + c] = (ushort)v[c];
 }
 )SB71",

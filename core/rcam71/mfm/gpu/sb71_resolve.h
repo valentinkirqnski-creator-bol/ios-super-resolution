@@ -85,8 +85,8 @@ inline int sb71_halflog(int v) {
 }
 
 // index of (x, y) in a plane; the reads around the outermost planned pixels are clamped (never part of the output)
-inline sb84_i64 sb71_ri(SB84_THREAD const Sb71ResP &p, int x, int y) {
-    return (sb84_i64)sb84_clampi(y - p.y0 + SB71_RH, 0, p.rows + 2 * SB71_RH - 1) * p.PW + sb84_clampi(x + SB71_RH, 0, p.PW - 1);
+inline int sb71_ri(SB84_THREAD const Sb71ResP &p, int x, int y) {
+    return sb84_clampi(y - p.y0 + SB71_RH, 0, p.rows + 2 * SB71_RH - 1) * p.PW + sb84_clampi(x + SB71_RH, 0, p.PW - 1);
 }
 #define SB71_AT(t, xx, yy) ((int)t[sb71_ri(p, xx, yy)])
 
@@ -94,7 +94,7 @@ inline sb84_i64 sb71_ri(SB84_THREAD const Sb71ResP &p, int x, int y) {
 inline int sb71_res_mosaic(Sb71ResP p, SB84_DEV const sb84_u16 *norm, int x, int y) {
     const int c = (y & 1) + (x & 1);
     const int yi = sb84_clampi(y + p.oy, 0, p.OH - 1), xi = sb84_clampi(x + p.ox, 0, p.OW - 1);
-    const float v = sb71_round(sb71_half((sb84_u32)norm[((sb84_i64)(yi - p.ny0) * p.OW + xi) * 4 + c]) * p.scale);
+    const float v = sb71_round(sb71_half((sb84_u32)norm[((yi - p.ny0) * p.OW + xi) * 4 + c]) * p.scale);
     return v >= 32767.0f ? 32767 : (v <= -32768.0f ? -32768 : (int)v);
 }
 // 2. greens at the green sites: smoothed with their diagonal neighbours, pulled back where that changes more than noise
@@ -105,8 +105,9 @@ inline int sb71_res_green(Sb71ResP p, Sb71Plane m, int x, int y) {
     const sb84_u32 avg_u = ((sb84_u32)((sum + 4) >> 3) & 0xffffu) ^ 0x8000u, own_u = ((sb84_u32)c & 0xffffu) ^ 0x8000u;
     const sb84_u32 t = p.keep * own_u + (65535u - p.keep) * avg_u + 32768u;
     const int L = sb71_wrap16((int)(((t + (t >> 16)) >> 16) ^ 0x8000u));
-    const int ph = y & 1, diff = sb71_wrap16(c - L), d2 = diff * diff;
-    const int tot = sb71_sat_add(d2, sb71_sat_add((sb71_maxi(L, 0) * p.shot_i[ph]) >> 8, p.read_i[ph]));
+    const bool ph = (y & 1) != 0;
+    const int diff = sb71_wrap16(c - L), d2 = diff * diff;
+    const int tot = sb71_sat_add(d2, sb71_sat_add((sb71_maxi(L, 0) * (ph ? p.shot_i[1] : p.shot_i[0])) >> 8, (ph ? p.read_i[1] : p.read_i[0])));
     const int sh = sb71_mini((sb71_halflog(tot) - sb71_halflog(d2)) >> 1, 15);
     return sb71_wrap16(L + sb71_shift16(diff, -sh));
 }
@@ -156,7 +157,7 @@ inline int sb71_res_rb(SB84_THREAD const Sb71ResP &p, Sb71Plane m, Sb71Plane g, 
 // 4. red and blue, the blend with the merge, camera RGB at the output levels
 inline void sb71_res_out(Sb71ResP p, SB84_DEV const sb84_u16 *norm, Sb71Plane m, Sb71Plane g, int x, int y, SB84_THREAD int *out) {
     const int yi = sb84_clampi(y + p.oy, 0, p.OH - 1), xi = sb84_clampi(x + p.ox, 0, p.OW - 1);
-    const sb84_i64 i = ((sb84_i64)(yi - p.ny0) * p.OW + xi) * 4;
+    const int i = ((yi - p.ny0) * p.OW + xi) * 4;
     const float b = sb84_clamp01(sb84_fma(p.blend_scale, sb71_half((sb84_u32)norm[i + 3]), p.blend_bias));
     float d[3] = {0.0f, 0.0f, 0.0f};
     if (b > 0.0f) {   // enough frames merged: the demosaic does not count

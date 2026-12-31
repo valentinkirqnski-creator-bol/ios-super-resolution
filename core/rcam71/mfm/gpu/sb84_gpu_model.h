@@ -432,11 +432,8 @@ inline float sb84_g_exp2(sb84_alu_t alu, float x) {
 // x stored to fp16 (toward zero) and read back: h2f(f2h(x, true)) for |x| < 65504
 inline float sb84_trunc16(float x) {
     const float ax = sb84_fabs(x);
-    if (ax < 6.103515625e-5f) {   // below the fp16-normal range: whole 2^-24
-        const float t = sb84_floor(ax * 16777216.0f) * 5.9604644775390625e-8f;
-        return x < 0.0f ? -t : t;
-    }
-    return sb84_bitsf(sb84_fbits(x) & 0xffffe000u);
+    const float t = sb84_floor(ax * 16777216.0f) * 5.9604644775390625e-8f;   // below the fp16-normal range: whole 2^-24
+    return ax < 6.103515625e-5f ? (x < 0.0f ? -t : t) : sb84_bitsf(sb84_fbits(x) & 0xffffe000u);
 }
 
 // ------------------------------------------------------------------ texture addressing
@@ -552,19 +549,13 @@ inline int sb84_bitlen32(sb84_u32 v) {
 // sum is then a multiple of G either way.) ex: the largest texel's exponent field, sum in units of 2^(ex - 149) / 65536
 inline float sb84_round17(int hi, int lo, int ex) {
     const int L = sb84_bitlen32((sb84_u32)(hi ^ (hi >> 31)));
-    int R, k;
-    if (L >= 21) {                       // the low part lies below the 21 bits
-        R = (hi + (15 << (L - 21))) >> (L - 17);
-        k = L - 5;
-    } else {                             // the texels nearly cancel: all of the sum
-        sb84_i64 S = (sb84_i64)hi * 4096 + (sb84_i64)lo;
-        if (S == 0) return 0.0f;
-        const int n = sb84_bitlen64((sb84_u64)(S < 0 ? -S : S));
-        if (n > 21) S = (S >> (n - 21)) * ((sb84_i64)1 << (n - 21));
-        k = n > 17 ? n - 17 : 0;
-        R = (int)-((-S) >> k);
-    }
-    return sb84_bitsf((sb84_u32)((int)sb84_fbits((float)R) + (k + ex - 165) * 8388608));   // R 2^k, R != 0
+    // fewer than 21 bits in hi (texels that nearly cancel): the sum's next bits are moved up from lo, zeros after them. The
+    // unit G stays 2^(L - 5) / 65536 of the sum, and hi then holds all 21 bits, so one formula serves every sum
+    const int z = L < 21 ? 21 - L : 0, zl = z < 12 ? z : 12, sh = L < 21 ? 0 : L - 21;
+    const int h = (int)((((sb84_u32)hi << zl) | ((sb84_u32)lo >> (12 - zl))) << (z - zl));
+    const int R = (h + (15 << sh)) >> (sh + 4);
+    const float v = sb84_bitsf((sb84_u32)((int)sb84_fbits((float)R) + (L + ex - 170) * 8388608));   // R 2^k
+    return R != 0 ? v : 0.0f;
 }
 // kx, ky of 256: the weights of the right and of the lower texels
 inline float sb84_bilerp17(float t0, float t1, float t2, float t3, int kx, int ky) {
@@ -572,10 +563,13 @@ inline float sb84_bilerp17(float t0, float t1, float t2, float t3, int kx, int k
     if (!(mx > 0.0f)) return 0.0f;
     const int ex = (int)(sb84_fbits(mx) >> 23);                          // mx in [1, 2) 2^(ex - 127)
     const float up = sb84_bitsf((sb84_u32)(276 - ex) << 23);             // 2^(149 - ex): the largest in [2^22, 2^23)
-    const int a = (int)(t0 * up) * (256 - kx) + (int)(t1 * up) * kx;     // < 2^31
-    const int b = (int)(t2 * up) * (256 - kx) + (int)(t3 * up) * kx;
-    const int lo = (a & 4095) * (256 - ky) + (b & 4095) * ky;
-    return sb84_round17((a >> 12) * (256 - ky) + (b >> 12) * ky + (lo >> 12), lo & 4095, ex);
+    // p (256 - k) + q k = 256 p + (q - p) k: half the products
+    const int i0 = (int)(t0 * up), i1 = (int)(t1 * up), i2 = (int)(t2 * up), i3 = (int)(t3 * up);
+    const int a = (int)((sb84_u32)i0 * 256u + (sb84_u32)((i1 - i0) * kx));   // |a|, |b| < 2^31
+    const int b = (int)((sb84_u32)i2 * 256u + (sb84_u32)((i3 - i2) * kx));
+    const int al = a & 4095, ah = a >> 12;
+    const int lo = al * 256 + ((b & 4095) - al) * ky;
+    return sb84_round17(ah * 256 + ((b >> 12) - ah) * ky + (lo >> 12), lo & 4095, ex);
 }
 
 // ------------------------------------------------------------------ fp32 bilinear (gpu::sample_linear lerp_mode 5)

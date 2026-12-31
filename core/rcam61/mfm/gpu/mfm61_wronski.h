@@ -342,13 +342,15 @@ inline void sb61_wr_window(Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV cons
 // nd: the frame's contributions n0 n1 n2 (sum of w x r x value per channel) and d0 d1 d2 (sum of w x r). tcx / tcy: the
 // 6.1 fragment coordinates of the pixel (the engine's tox / toy), for the 6.1 lookups. Returns false when the frame adds
 // nothing here (outside the frame; FAST also: rejected).
+// mx, my: the pixel's place in the masks (sb61_wr_mask_at), the same for every frame
+inline Sb61Fix sb61_wr_mask_at(float tc, int n) { return sb61_fixcoord(sb61_zoom_tc(tc), n); }
 inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_u16 *dn, SB61_DEV const float *dnl,
                                  SB61_DEV const sb61_u16 *flow, SB61_DEV const sb61_u8 *mask, SB61_DEV const float *cov,
-                                 float tcx, float tcy, int x, int vy, SB61_THREAD float *nd) {
+                                 float tcx, float tcy, Sb61Fix mx, Sb61Fix my, int x, int vy, SB61_THREAD float *nd) {
     float r = 1.0f, flowx = 0.0f, flowy = 0.0f;
     if (P.is_ref == 0) {   // the 6.1 per-frame merge's weight and flow lookup
         const float zx = sb61_zoom_tc(tcx), zy = sb61_zoom_tc(tcy);
-        r = sb61_sample_u8(alu, mask, P.GW, P.GH, zx, zy);
+        r = sb61_sample_u8_at(alu, mask, P.GW, P.GH, mx, my, false);
 #ifdef SB61_FAST
         if (r == 0.0f) return false;   // rejected: nothing else to read
 #endif
@@ -382,7 +384,7 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
         return true;
     }
     // at the frame's border: sample by sample
-    float val[3] = {0.0f, 0.0f, 0.0f}, acc[3] = {0.0f, 0.0f, 0.0f};
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;   // (no array: indexed by the channel it would live in stack memory)
     for (int di = -1; di <= 1; ++di) {
         for (int dj = -1; dj <= 1; ++dj) {
             const int j = cj + dj, i = ci + di;
@@ -394,17 +396,14 @@ inline bool sb61_wr_fusion_pixel(sb61_alu_t alu, Sb61WrP P, SB61_DEV const sb61_
             float z = ixx * dist_x * dist_x + 2.0f * ixy * dist_x * dist_y + iyy * dist_y * dist_y;
             z = sb61_max(0.0f, z);
             const float w = sb61_wr_exp(-0.5f * z);
-            if (P.is_ref == 0) {
-                val[ch] += w * r * c;
-                acc[ch] += w * r;
-            } else {
-                val[ch] += c * w;
-                acc[ch] += w;
-            }
+            const float wr = P.is_ref == 0 ? w * r : w, wv = P.is_ref == 0 ? w * r * c : c * w;
+            if (ch == 0) { v0 += wv; a0 += wr; }
+            else if (ch == 1) { v1 += wv; a1 += wr; }
+            else { v2 += wv; a2 += wr; }
         }
     }
-    nd[0] = val[0]; nd[1] = val[1]; nd[2] = val[2];
-    nd[3] = acc[0]; nd[4] = acc[1]; nd[5] = acc[2];
+    nd[0] = v0; nd[1] = v1; nd[2] = v2;
+    nd[3] = a0; nd[4] = a1; nd[5] = a2;
     return true;
 }
 

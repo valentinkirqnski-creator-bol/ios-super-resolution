@@ -24,13 +24,13 @@ inline float sb84_ext_px(SB84_DEV const sb84_u16 *raw, int W, int GW, int GH, in
     return sb84_ext((sb84_u32)raw[(sb84_i64)(2 * ty + (comp >> 1)) * W + 2 * tx + (comp & 1)]);
 }
 inline float sb84_h4_px(SB84_DEV const sb84_u16 *t, int w, int h, int x, int y, int c) {
-    return sb84_h2f((sb84_u32)t[((sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)) * 4 + c]);
+    return sb84_h2f((sb84_u32)t[(sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)) * 4 + c]);
 }
 inline int sb84_u8_px(SB84_DEV const sb84_u8 *t, int w, int h, int x, int y) {
-    return (int)t[(sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
+    return (int)t[sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
 }
 inline sb84_u32 sb84_cov_px(SB84_DEV const sb84_u32 *t, int w, int h, int x, int y) {
-    return t[(sb84_i64)sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
+    return t[sb84_clampi(y, 0, h - 1) * w + sb84_clampi(x, 0, w - 1)];
 }
 // gpu::gather (component 0) of an R8 texture, values as the reference stores them (code / 255.0f):
 // (x0,y1), (x1,y1), (x1,y0), (x0,y0)
@@ -49,14 +49,39 @@ inline void sb84_gather_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int
     out[2] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0));
     out[3] = sb84_alu_f32(alu, SB84_H_U8TOF, (sb84_u32)sb84_u8_px(t, w, h, fx.i0, fy.i0));
 }
+#if defined(SB84_FAST_TEX)
+// one texel of a 4-channel fp16 texture (element i, a multiple of 4), read in one go: on a GPU four 16-bit reads cost more
+// than the arithmetic that follows. Values, not arrays: those can end up in the GPU's stack memory
+struct Sb84V4 { float x, y, z, w; };
+inline Sb84V4 sb84_texel4(SB84_DEV const sb84_u16 *t, int i) {
+    Sb84V4 o;
+#if defined(__METAL_VERSION__) && !defined(SB84_SHIM)
+    const uint2 q = *(device const uint2 *)(t + i);
+    o.x = sb84_h2f(q.x & 0xffffu); o.y = sb84_h2f(q.x >> 16); o.z = sb84_h2f(q.y & 0xffffu); o.w = sb84_h2f(q.y >> 16);
+#else
+    o.x = sb84_h2f((sb84_u32)t[i]); o.y = sb84_h2f((sb84_u32)t[i + 1]); o.z = sb84_h2f((sb84_u32)t[i + 2]); o.w = sb84_h2f((sb84_u32)t[i + 3]);
+#endif
+    return o;
+}
+// bilinear between the texels a, b (above) and c, d (below); kx, ky of 256
+inline Sb84V4 sb84_sample4(SB84_DEV const sb84_u16 *t, int a, int b, int c, int d, int kx, int ky) {
+    const Sb84V4 p = sb84_texel4(t, a), q = sb84_texel4(t, b), r = sb84_texel4(t, c), s = sb84_texel4(t, d);
+    Sb84V4 o;
+    o.x = sb84_bilerp17(p.x, q.x, r.x, s.x, kx, ky);
+    o.y = sb84_bilerp17(p.y, q.y, r.y, s.y, kx, ky);
+    o.z = sb84_bilerp17(p.z, q.z, r.z, s.z, kx, ky);
+    o.w = sb84_bilerp17(p.w, q.w, r.w, s.w, kx, ky);
+    return o;
+}
+#endif
 // bilinear of an RGBA16F texture (4 channels)
 inline void sb84_sample_h4(SB84_DEV const sb84_u16 *t, int w, int h, float u, float v, SB84_THREAD float *out) {
     const Sb84Fix fx = sb84_fixcoord(u, w), fy = sb84_fixcoord(v, h);
 #ifdef SB84_FAST_TEX
-    const int x1 = fx.i0 + (fx.k != 0 ? 1 : 0), y1 = fy.i0 + (fy.k != 0 ? 1 : 0);   // (a texel of weight 0: its neighbour)
-    for (int c = 0; c < 4; ++c)
-        out[c] = sb84_bilerp17(sb84_h4_px(t, w, h, fx.i0, fy.i0, c), sb84_h4_px(t, w, h, x1, fy.i0, c),
-                               sb84_h4_px(t, w, h, fx.i0, y1, c), sb84_h4_px(t, w, h, x1, y1, c), fx.k, fy.k);
+    const int xa = sb84_clampi(fx.i0, 0, w - 1) * 4, xb = fx.k != 0 ? sb84_clampi(fx.i0 + 1, 0, w - 1) * 4 : xa;   // (a texel of weight 0: its neighbour)
+    const int ya = sb84_clampi(fy.i0, 0, h - 1) * w * 4, yb = fy.k != 0 ? sb84_clampi(fy.i0 + 1, 0, h - 1) * w * 4 : ya;
+    const Sb84V4 r = sb84_sample4(t, ya + xa, ya + xb, yb + xa, yb + xb, fx.k, fy.k);
+    out[0] = r.x; out[1] = r.y; out[2] = r.z; out[3] = r.w;
     return;
 #endif
     const int W0 = (256 - fx.k) * (256 - fy.k), W1 = fx.k * (256 - fy.k), W2 = (256 - fx.k) * fy.k, W3 = fx.k * fy.k;
@@ -65,8 +90,7 @@ inline void sb84_sample_h4(SB84_DEV const sb84_u16 *t, int w, int h, float u, fl
                                  sb84_h4_px(t, w, h, fx.i0, fy.i0 + 1, c), sb84_h4_px(t, w, h, fx.i0 + 1, fy.i0 + 1, c), W0, W1, W2, W3);
 }
 // bilinear of an R8 unorm texture
-inline float sb84_sample_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int h, float u, float v) {
-    const Sb84Fix fx = sb84_fixcoord(u, w), fy = sb84_fixcoord(v, h);
+inline float sb84_sample_u8_at(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int h, Sb84Fix fx, Sb84Fix fy) {
     const sb84_u32 q = sb84_unorm_q(sb84_u8_px(t, w, h, fx.i0, fy.i0), sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0),
                                     sb84_u8_px(t, w, h, fx.i0, fy.i0 + 1), sb84_u8_px(t, w, h, fx.i0 + 1, fy.i0 + 1), fx.k, fy.k, 8);
 #ifdef SB84_FAST_TEX
@@ -75,6 +99,9 @@ inline float sb84_sample_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, in
 #else
     return sb84_alu_f32(alu, SB84_H_UNORM8, q);
 #endif
+}
+inline float sb84_sample_u8(sb84_alu_t alu, SB84_DEV const sb84_u8 *t, int w, int h, float u, float v) {
+    return sb84_sample_u8_at(alu, t, w, h, sb84_fixcoord(u, w), sb84_fixcoord(v, h));
 }
 // bilinear of the RGB10_A2 covariance texture (3 channels)
 inline void sb84_sample_cov(sb84_alu_t alu, SB84_DEV const sb84_u32 *t, int w, int h, float u, float v, SB84_THREAD float *out) {
