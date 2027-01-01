@@ -113,7 +113,7 @@ targets:
           - "mfm/cpu/*.cpp"
         excludes:
           - "mfm/gpu/**"
-        compilerFlags: ["-ffp-contract=off", "-fno-fast-math"]
+        compilerFlags: ["-O3", "-ffp-contract=off", "-fno-fast-math"]
       # RCam 6.3 Alignment (exact): RCam 6.3.017 MFM's own aligner. Bit-exactness needs IEEE float, no contraction of
       # a*b+c (these flags + the file's pragmas) and a true fused fmaf (arm64: hardware fmadd).
       - path: core/rcam63/align
@@ -143,8 +143,8 @@ targets:
         # version must be set HERE (an edit to Info.plist alone is overwritten with its default 1.0).
         # Raise CFBundleShortVersionString for every App Store Connect upload (the approved 1.0 train is closed),
         # and CFBundleVersion (build number) for every new build of the same version.
-        CFBundleShortVersionString: "1.8"
-        CFBundleVersion: "11"
+        CFBundleShortVersionString: "1.9"
+        CFBundleVersion: "12"
         # The app uses only the OS's standard TLS (via StoreKit); no custom or
         # non-exempt encryption. Declaring this skips the export-compliance
         # question on every App Store Connect submission.

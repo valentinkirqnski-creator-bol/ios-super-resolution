@@ -1,6 +1,8 @@
 // ra63_align.cpp - see align63core.h and SPEC.md.
 #include "align63core.h"
 
+#include "par61.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -15,14 +17,15 @@ inline float fmaf_(float a, float b, float c) { return std::fma(a, b, c); }
 inline float bits2f(uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; }
 inline uint32_t f2bits(float f) { uint32_t b; std::memcpy(&b, &f, 4); return b; }
 inline int16_t s16(int v) { return (int16_t)(uint16_t)(uint32_t)v; }       // two's complement narrow
-// ARM FMIN/FMAX (no NaNs reach here; signed zeros: min(-0,+0) = -0, max = +0)
+// ARM FMIN/FMAX (no NaNs reach here; signed zeros: min(-0,+0) = -0, max = +0). Equal values have equal bits except for
+// the sign of zero, so or / and of the bits picks the right one without a branch
 inline float fmin_(float a, float b) {
-    if (a == b) return std::signbit(a) ? a : b;
-    return a < b ? a : b;
+    const float e = bits2f(f2bits(a) | f2bits(b)), m = a < b ? a : b;
+    return a == b ? e : m;
 }
 inline float fmax_(float a, float b) {
-    if (a == b) return std::signbit(a) ? b : a;
-    return a > b ? a : b;
+    const float e = bits2f(f2bits(a) & f2bits(b)), m = a > b ? a : b;
+    return a == b ? e : m;
 }
 // frinti / frintn in the default rounding mode: round half to even
 inline float rint_even(float v) { return std::nearbyint(v); }
@@ -87,12 +90,44 @@ bool box_empty(const int b[4]) { return b[2] < b[0] || b[3] < b[1]; }
 
 inline int round_away(double v) { return (int)std::lround(v); }   // fcvtas
 
-// 2x tent [2,4,2] sum at input centre (cx, cy), input clamped
-inline int tent_sum(const Gray16 &in, int cx, int cy) {
-    static const int w[3] = {2, 4, 2};
-    int s = 0;
-    for (int a = -1; a <= 1; ++a)
-        for (int b = -1; b <= 1; ++b) s += w[a + 1] * w[b + 1] * in.clamped(cx + b, cy + a);
+// one factor-2 pyramid step: 3x3 tent [2,4,2] x [2,4,2] at input (2 X, 2 Y), + 32 >> 6, input clamped (exact integers,
+// so the separable form gives the same sums)
+void tent_half(const Gray16 &in, Gray16 &o) {
+    o.px.resize((size_t)o.w * o.h);
+    const int iw = in.w;
+    // output columns whose three taps lie inside the input
+    int xa = 0, xb = o.w;
+    while (xa < xb && 2 * (o.x0 + xa) - 1 - in.x0 < 0) ++xa;
+    while (xb > xa && 2 * (o.x0 + xb - 1) + 1 - in.x0 >= iw) --xb;
+    par61::rows(o.h, 16, [&](int ya, int yb) {
+        std::vector<uint32_t> V((size_t)iw);
+        uint32_t *v = V.data();
+        for (int y = ya; y < yb; ++y) {
+            const int cy = 2 * (o.y0 + y) - in.y0;
+            const uint16_t *r0 = &in.px[(size_t)clampi(cy - 1, 0, in.h - 1) * iw];
+            const uint16_t *r1 = &in.px[(size_t)clampi(cy, 0, in.h - 1) * iw];
+            const uint16_t *r2 = &in.px[(size_t)clampi(cy + 1, 0, in.h - 1) * iw];
+            for (int x = 0; x < iw; ++x) v[x] = 2u * r0[x] + 4u * r1[x] + 2u * r2[x];
+            uint16_t *d = &o.px[(size_t)y * o.w];
+            auto edge = [&](int x) {
+                const int cx = 2 * (o.x0 + x) - in.x0;
+                d[x] = (uint16_t)((2u * v[clampi(cx - 1, 0, iw - 1)] + 4u * v[clampi(cx, 0, iw - 1)] +
+                                   2u * v[clampi(cx + 1, 0, iw - 1)] + 32u) >> 6);
+            };
+            for (int x = 0; x < xa; ++x) edge(x);
+            const uint32_t *c = v + (2 * (o.x0 + xa) - in.x0);
+            for (int x = 0; x < xb - xa; ++x)
+                d[xa + x] = (uint16_t)((2u * c[2 * x - 1] + 4u * c[2 * x] + 2u * c[2 * x + 1] + 32u) >> 6);
+            for (int x = xb; x < o.w; ++x) edge(x);
+        }
+    });
+}
+
+// sum of absolute differences of two T x T blocks
+inline uint32_t sad_block(const uint16_t *a, int sa, const uint16_t *b, int sb, int T) {
+    uint32_t s = 0;
+    for (int r = 0; r < T; ++r, a += sa, b += sb)
+        for (int c = 0; c < T; ++c) s += (uint32_t)std::abs((int)a[c] - (int)b[c]);
     return s;
 }
 
@@ -182,40 +217,58 @@ Gray16 raw_to_gray(const RawFrame &f, float gain, int white, int gx0, int gy0, i
         const int stride = f.stride ? f.stride : f.width;
         return f.data[(size_t)ry * stride + rx];
     };
-    auto quad = [&](int qx, int qy) -> uint32_t {
-        const int rx = 2 * qx, ry = 2 * qy;
-        return (uint16_t)(sample(rx, ry) + sample(rx, ry + 1) + sample(rx + 1, ry) + sample(rx + 1, ry + 1));
+    const int nq = qx1 - qx0 + 1;
+    // one row of quad sums (u16), columns qx0 .. qx1
+    auto quad_row = [&](int qy, uint16_t *q) {
+        if (f.format == RawFormat::RAW10 && (f.x0 & 3) == 0 && (nq & 1) == 0) {
+            const int stride = f.stride ? f.stride : f.width / 4 * 5;
+            const uint8_t *a = f.data10 + (size_t)(2 * qy - f.y0) * stride, *b = a + stride;
+            for (int i = 0; i < nq / 2; ++i, a += 5, b += 5) {
+                const uint32_t la = a[4], lb = b[4];
+                q[2 * i] = (uint16_t)((((uint32_t)a[0] + a[1] + b[0] + b[1]) << 2) + (la & 3u) + ((la >> 2) & 3u) +
+                                      (lb & 3u) + ((lb >> 2) & 3u));
+                q[2 * i + 1] = (uint16_t)((((uint32_t)a[2] + a[3] + b[2] + b[3]) << 2) + ((la >> 4) & 3u) + (la >> 6) +
+                                          ((lb >> 4) & 3u) + (lb >> 6));
+            }
+            return;
+        }
+        for (int i = 0; i < nq; ++i) {
+            const int rx = 2 * (qx0 + i), ry = 2 * qy;
+            q[i] = (uint16_t)(sample(rx, ry) + sample(rx, ry + 1) + sample(rx + 1, ry) + sample(rx + 1, ry + 1));
+        }
     };
     const uint32_t rnd = k > 0 ? (1u << (k - 1)) : 0u;
     Gray16 g;
     g.x0 = gx0; g.y0 = gy0; g.w = gw; g.h = gh;
     g.px.resize((size_t)gw * gh);
-    // vertical pass on columns gx0-1 .. gx0+gw (clamped to the quad grid)
-    std::vector<uint32_t> V((size_t)gw + 2);
-    for (int y = 0; y < gh; ++y) {
-        const int qy = gy0 + y;
-        const int ym = clampi(qy - 1, qy0, qy1), yc = clampi(qy, qy0, qy1), yp = clampi(qy + 1, qy0, qy1);
-        for (int i = 0; i < gw + 2; ++i) {
-            const int qx = clampi(gx0 - 1 + i, qx0, qx1);
-            const uint32_t vt = (uint16_t)(quad(qx, ym) + 2 * quad(qx, yc) + quad(qx, yp));
-            V[i] = (vt + rnd) >> k;
+    par61::rows(gh, 16, [&](int ya, int yb) {
+        std::vector<uint16_t> Q((size_t)nq * 3);   // the last three quad rows read
+        int have[3] = {INT32_MIN, INT32_MIN, INT32_MIN};
+        auto row = [&](int qy) -> const uint16_t * {
+            const int s = (qy - qy0) % 3;
+            if (have[s] != qy) { quad_row(qy, &Q[(size_t)s * nq]); have[s] = qy; }
+            return &Q[(size_t)s * nq];
+        };
+        std::vector<uint32_t> Vq((size_t)nq), Vp((size_t)gw + 2);   // vertical pass; padded columns gx0-1 .. gx0+gw
+        for (int y = ya; y < yb; ++y) {
+            const int qy = gy0 + y;
+            const uint16_t *q0 = row(clampi(qy - 1, qy0, qy1)), *q1 = row(clampi(qy, qy0, qy1)), *q2 = row(clampi(qy + 1, qy0, qy1));
+            uint32_t *vq = Vq.data(), *V = Vp.data();
+            for (int i = 0; i < nq; ++i) vq[i] = ((uint32_t)(uint16_t)(q0[i] + 2u * q1[i] + q2[i]) + rnd) >> k;
+            for (int i = 0; i < gw + 2; ++i) V[i] = vq[clampi(gx0 - 1 + i, qx0, qx1) - qx0];
+            uint16_t *d = &g.px[(size_t)y * gw];
+            for (int x = 0; x < gw; ++x) {
+                const uint32_t H = V[x] + 2u * V[x + 1] + V[x + 2] + 8u;
+                const int G = s16((int)((H >> 4) & 0xffffu));
+                const int D = s16(G - B);
+                const int Tq = s16((int)((uint32_t)(D * M + 1024) >> 11));
+                int out = s16(B + Tq);
+                out = std::min(out, 4095);
+                out = std::max(out, 0);
+                d[x] = (uint16_t)out;
+            }
         }
-        for (int x = 0; x < gw; ++x) {
-            const int qx = gx0 + x;
-            // horizontal neighbours clamped to the quad grid as well
-            const int il = clampi(qx - 1, qx0, qx1) - (gx0 - 1);
-            const int ic = clampi(qx, qx0, qx1) - (gx0 - 1);
-            const int ir = clampi(qx + 1, qx0, qx1) - (gx0 - 1);
-            const uint32_t H = V[il] + 2u * V[ic] + V[ir] + 8u;
-            const int G = s16((int)((H >> 4) & 0xffffu));
-            const int D = s16(G - B);
-            const int Tq = s16((int)((uint32_t)(D * M + 1024) >> 11));
-            int out = s16(B + Tq);
-            out = std::min(out, 4095);
-            out = std::max(out, 0);
-            g.px[(size_t)y * gw + x] = (uint16_t)out;
-        }
-    }
+    });
     return g;
 }
 
@@ -223,22 +276,13 @@ Gray16 raw_to_gray(const RawFrame &f, float gain, int white, int gx0, int gy0, i
 Gray16 downsample(const Gray16 &in, int factor, int ox0, int oy0, int ow, int oh) {
     Gray16 o;
     o.x0 = ox0; o.y0 = oy0; o.w = ow; o.h = oh;
-    o.px.resize((size_t)ow * oh);
     if (factor == 2) {
-        for (int y = 0; y < oh; ++y)
-            for (int x = 0; x < ow; ++x)
-                o.px[(size_t)y * ow + x] = (uint16_t)((tent_sum(in, 2 * (ox0 + x), 2 * (oy0 + y)) + 32) >> 6);
+        tent_half(in, o);
     } else if (factor == 4) {
         Gray16 mid;
         mid.x0 = 2 * ox0 - 1; mid.y0 = 2 * oy0 - 1; mid.w = 2 * ow + 1; mid.h = 2 * oh + 1;
-        mid.px.resize((size_t)mid.w * mid.h);
-        for (int y = 0; y < mid.h; ++y)
-            for (int x = 0; x < mid.w; ++x)
-                mid.px[(size_t)y * mid.w + x] =
-                    (uint16_t)((tent_sum(in, 2 * (mid.x0 + x), 2 * (mid.y0 + y)) + 32) >> 6);
-        for (int y = 0; y < oh; ++y)
-            for (int x = 0; x < ow; ++x)
-                o.px[(size_t)y * ow + x] = (uint16_t)((tent_sum(mid, 2 * (ox0 + x), 2 * (oy0 + y)) + 32) >> 6);
+        tent_half(in, mid);
+        tent_half(mid, o);
     } else {
         throw std::runtime_error("unsupported pyramid factor");
     }
@@ -252,19 +296,29 @@ Grad16 image_gradient(const Gray16 &I) {
     g.x0 = I.x0; g.y0 = I.y0; g.w = I.w; g.h = I.h;
     g.gx.resize((size_t)I.w * I.h);
     g.gy.resize((size_t)I.w * I.h);
-    auto q = [](long long n) -> int16_t {
-        long long v = 8 * n + 6;
-        long long d = v >= 0 ? v / 12 : -((-v + 11) / 12);
-        return (int16_t)std::min<long long>(std::max<long long>(d, -32768), 32767);
+    // |8 n + 6| < 2^23: floor(v / 12) through an unsigned division of the value shifted up by 12 x 2^20
+    auto q = [](int n) -> int16_t {
+        const int d = (int)((uint32_t)(8 * n + 6 + 12 * (1 << 20)) / 12u) - (1 << 20);
+        return (int16_t)std::min(std::max(d, -32768), 32767);
     };
-    for (int y = I.y0; y < I.y0 + I.h; ++y)
-        for (int x = I.x0; x < I.x0 + I.w; ++x) {
-            const long long nx = 8LL * (I.clamped(x + 1, y) - I.clamped(x - 1, y)) - (I.clamped(x + 2, y) - I.clamped(x - 2, y));
-            const long long ny = 8LL * (I.clamped(x, y + 1) - I.clamped(x, y - 1)) - (I.clamped(x, y + 2) - I.clamped(x, y - 2));
-            const size_t i = (size_t)(y - I.y0) * I.w + (x - I.x0);
-            g.gx[i] = q(nx);
-            g.gy[i] = q(ny);
+    const int w = I.w, h = I.h;
+    par61::rows(h, 16, [&](int ya, int yb) {
+        for (int y = ya; y < yb; ++y) {
+            const uint16_t *r = &I.px[(size_t)y * w];
+            const uint16_t *m1 = &I.px[(size_t)clampi(y - 1, 0, h - 1) * w], *p1 = &I.px[(size_t)clampi(y + 1, 0, h - 1) * w];
+            const uint16_t *m2 = &I.px[(size_t)clampi(y - 2, 0, h - 1) * w], *p2 = &I.px[(size_t)clampi(y + 2, 0, h - 1) * w];
+            int16_t *gx = &g.gx[(size_t)y * w], *gy = &g.gy[(size_t)y * w];
+            auto edge = [&](int x) {
+                auto a = [&](int i) { return (int)r[clampi(i, 0, w - 1)]; };
+                gx[x] = q(8 * (a(x + 1) - a(x - 1)) - (a(x + 2) - a(x - 2)));
+            };
+            const int e0 = std::min(2, w), e1 = std::max(e0, w - 2);
+            for (int x = 0; x < e0; ++x) edge(x);
+            for (int x = e0; x < e1; ++x) gx[x] = q(8 * ((int)r[x + 1] - (int)r[x - 1]) - ((int)r[x + 2] - (int)r[x - 2]));
+            for (int x = e1; x < w; ++x) edge(x);
+            for (int x = 0; x < w; ++x) gy[x] = q(8 * ((int)p1[x] - (int)m1[x]) - ((int)p2[x] - (int)m2[x]));
         }
+    });
     return g;
 }
 
@@ -278,48 +332,45 @@ void products(const Gray16 &I, const Grad16 &g, int T, const int box[4], std::ve
     out.assign((size_t)5 * std::max(nx, 0) * std::max(ny, 0), 0.f);
     if (nx <= 0 || ny <= 0) return;
     const float inv64 = 1.0f / (float)(64 * T * T), inv8 = 1.0f / (float)(8 * T * T);
-    std::vector<int> rows;
-    if (T == 16) { rows.push_back(1); rows.push_back(0); for (int r = 2; r < T; ++r) rows.push_back(r); }
-    else for (int r = 0; r < T; ++r) rows.push_back(r);
-    std::vector<float> col((size_t)T);
     const size_t np = (size_t)nx * ny;
-    for (int ty = box[1]; ty <= box[3]; ++ty)
-        for (int tx = box[0]; tx <= box[2]; ++tx) {
-            const size_t ti = (size_t)(ty - box[1]) * nx + (tx - box[0]);
-            for (int k = 0; k < 5; ++k) {
-                for (int c = 0; c < T; ++c) {
-                    const int x = T * tx + c;
-                    float acc = 0.0f;
-                    bool first = true;
-                    for (int r : rows) {
-                        const int y = T * ty + r;
-                        const float gx = (float)g.ax(x, y), gy = (float)g.ay(x, y), iv = (float)I.at(x, y);
-                        float a, b;
-                        switch (k) {
-                            case 0: a = gx; b = gx; break;
-                            case 1: a = gy; b = gy; break;
-                            case 2: a = gx; b = gy; break;
-                            case 3: a = gx; b = iv; break;
-                            default: a = gy; b = iv; break;
-                        }
-                        if (T == 16 && first) acc = a * b;            // fmul (row 1)
-                        else acc = fmaf_(a, b, acc);
-                        first = false;
+    par61::rows(ny, 4, [&](int ja, int jb) {
+        std::vector<float> buf((size_t)T * 8);
+        float *col[5], *fx = &buf[(size_t)T * 5], *fy = fx + T, *fi = fy + T;
+        for (int k = 0; k < 5; ++k) col[k] = &buf[(size_t)T * k];
+        for (int j = ja; j < jb; ++j)
+            for (int i = 0; i < nx; ++i) {
+                const int x0 = T * (box[0] + i), y0 = T * (box[1] + j);
+                std::fill(buf.begin(), buf.begin() + (long)T * 5, 0.0f);
+                for (int rr = 0; rr < T; ++rr) {
+                    const int r = T == 16 && rr < 2 ? 1 - rr : rr;   // T = 16: rows 1, 0, 2 .. 15
+                    const size_t o = (size_t)(y0 + r - g.y0) * g.w + (x0 - g.x0);
+                    const int16_t *gx = &g.gx[o], *gy = &g.gy[o];
+                    const uint16_t *iv = &I.px[(size_t)(y0 + r - I.y0) * I.w + (x0 - I.x0)];
+                    for (int c = 0; c < T; ++c) { fx[c] = (float)gx[c]; fy[c] = (float)gy[c]; fi[c] = (float)iv[c]; }
+                    const float *A[5] = {fx, fy, fx, fx, fy}, *B[5] = {fx, fy, fy, fi, fi};
+                    for (int k = 0; k < 5; ++k) {
+                        const float *a = A[k], *b = B[k];
+                        float *acc = col[k];
+                        if (T == 16 && rr == 0) for (int c = 0; c < T; ++c) acc[c] = a[c] * b[c];   // fmul (row 1)
+                        else for (int c = 0; c < T; ++c) acc[c] = fmaf_(a[c], b[c], acc[c]);
                     }
-                    col[c] = acc;
                 }
-                float s;
-                if (T == 8 || T == 64) {
-                    s = 0.0f;
-                    for (int c = 0; c < T; ++c) s = s + col[c];
-                } else {
-                    s = col[1];
-                    for (int c = 2; c < T; ++c) s = s + col[c];
-                    s = col[0] + s;
+                const size_t ti = (size_t)j * nx + i;
+                for (int k = 0; k < 5; ++k) {
+                    const float *cc = col[k];
+                    float s;
+                    if (T == 8 || T == 64) {
+                        s = 0.0f;
+                        for (int c = 0; c < T; ++c) s = s + cc[c];
+                    } else {
+                        s = cc[1];
+                        for (int c = 2; c < T; ++c) s = s + cc[c];
+                        s = cc[0] + s;
+                    }
+                    out[(size_t)k * np + ti] = s * (k < 3 ? inv64 : inv8);
                 }
-                out[(size_t)k * np + ti] = s * (k < 3 ? inv64 : inv8);
             }
-        }
+    });
 }
 
 // ------------------------------------------------------------ L1 search ---
@@ -497,17 +548,21 @@ void upsample_select(const TileField &coarse, int rate, const Gray16 &base, cons
     const int lox = base.x0 + bdx, loy = base.y0 + bdy;
     const int mxx = lox + base.w - T - 1, mxy = loy + base.h - T - 1;
     const float inv_area = 1.0f / (float)(64 * (T / 8) * (T / 8));
-    for (int fy = box[1]; fy <= box[3]; ++fy)
+    par61::rows(out.h, 4, [&](int ja, int jb) {
+    for (int fy = box[1] + ja; fy < box[1] + jb; ++fy)
         for (int fx = box[0]; fx <= box[2]; ++fx) {
             const int ox = clampi(stride * fx, lox, mxx), oy = clampi(stride * fy, loy, mxy);
+            const uint16_t *pb = &base.px[(size_t)(oy - bdy - base.y0) * base.w + (ox - bdx - base.x0)];
+            int sx[3], sy[3], ns = 0;   // positions already measured: the same position has the same sum
+            float sv[3];
             auto sad = [&](float vx, float vy) -> float {
                 const int ax = clampi(ox + (int)rint_even(vx), lox, mxx);
                 const int ay = clampi(oy + (int)rint_even(vy), loy, mxy);
-                uint32_t s = 0;
-                for (int r = 0; r < T; ++r)
-                    for (int c = 0; c < T; ++c)
-                        s += (uint32_t)std::abs(base.at(ox + c - bdx, oy + r - bdy) - alt.at(ax + c - bdx, ay + r - bdy));
-                return (float)s;
+                for (int k = 0; k < ns; ++k)
+                    if (sx[k] == ax && sy[k] == ay) return sv[k];
+                const float s = (float)sad_block(pb, base.w, &alt.px[(size_t)(ay - bdy - alt.y0) * alt.w + (ax - bdx - alt.x0)], alt.w, T);
+                if (ns < 3) { sx[ns] = ax; sy[ns] = ay; sv[ns] = s; ++ns; }
+                return s;
             };
             // Halide integer division rounds toward -infinity (tile indices can be negative
             // when MFM translates the raw buffer by the crop offset)
@@ -538,17 +593,18 @@ void upsample_select(const TileField &coarse, int rate, const Gray16 &base, cons
             out.at(1, fx, fy) = by;
             out.at(2, fx, fy) = inv_area * best;
         }
+    });
 }
 
 // --------------------------------------------------------- MedianFilter3x3 ---
 namespace {
-float median9(const float v[9]) {
+inline float median9(float v0, float v1, float v2, float v3, float v4, float v5, float v6, float v7, float v8) {
     // the exact min/max network of MedianFilter3x3Halide (v = row-major 3x3)
-    const float t0 = fmax_(v[0], v[1]), t1 = fmax_(v[2], v[3]), t2 = fmin_(t0, t1);
-    const float t3 = fmin_(v[0], v[1]), t4 = fmin_(v[2], v[3]), t5 = fmax_(t3, t4);
+    const float t0 = fmax_(v0, v1), t1 = fmax_(v2, v3), t2 = fmin_(t0, t1);
+    const float t3 = fmin_(v0, v1), t4 = fmin_(v2, v3), t5 = fmax_(t3, t4);
     const float t6 = fmin_(t2, t5);
-    const float t7 = fmax_(v[6], v[7]), t8 = fmax_(v[4], v[5]), t9 = fmin_(t7, t8);
-    const float t10 = fmin_(v[4], v[5]), t11 = fmin_(v[6], v[7]), t12 = fmax_(t10, t11);
+    const float t7 = fmax_(v6, v7), t8 = fmax_(v4, v5), t9 = fmin_(t7, t8);
+    const float t10 = fmin_(v4, v5), t11 = fmin_(v6, v7), t12 = fmax_(t10, t11);
     const float t13 = fmin_(t9, t12), t14 = fmax_(t6, t13);
     const float t15 = fmax_(t0, t1), t16 = fmax_(t7, t8), t17 = fmin_(t15, t16);
     const float t18 = fmin_(t14, t17);
@@ -556,22 +612,29 @@ float median9(const float v[9]) {
     const float t22 = fmax_(t2, t5), t23 = fmax_(t9, t12), t24 = fmin_(t22, t23);
     const float t25 = fmax_(t21, t24);
     const float t26 = fmax_(t18, t25), t27 = fmin_(t18, t25);
-    const float t28 = fmax_(v[8], t27);
+    const float t28 = fmax_(v8, t27);
     return fmin_(t26, t28);
 }
 }  // namespace
 
 void median3x3(const TileField &in, int ox0, int oy0, int ow, int oh, TileField &out) {
     out.reset(ox0, oy0, ow, oh);
-    float v[9];
-    for (int c = 0; c < 3; ++c)
-        for (int y = oy0; y < oy0 + oh; ++y)
-            for (int x = ox0; x < ox0 + ow; ++x) {
-                int k = 0;
-                for (int a = -1; a <= 1; ++a)
-                    for (int b = -1; b <= 1; ++b) v[k++] = in.clamped(c, x + b, y + a);
-                out.at(c, x, y) = median9(v);
+    par61::rows(oh, 8, [&](int ya, int yb) {
+        std::vector<float> pad((size_t)(ow + 2) * 3);   // the three input rows, clamped columns ox0 - 1 .. ox0 + ow
+        for (int c = 0; c < 3; ++c)
+            for (int y = ya; y < yb; ++y) {
+                float *r[3];
+                for (int a = 0; a < 3; ++a) {
+                    r[a] = &pad[(size_t)(ow + 2) * a];
+                    for (int x = 0; x < ow + 2; ++x) r[a][x] = in.clamped(c, ox0 - 1 + x, oy0 + y - 1 + a);
+                }
+                float *d = &out.p[c][(size_t)y * ow];
+                const float *r0 = r[0], *r1 = r[1], *r2 = r[2];
+                for (int x = 0; x < ow; ++x) {
+                    d[x] = median9(r0[x], r0[x + 1], r0[x + 2], r1[x], r1[x + 1], r1[x + 2], r2[x], r2[x + 1], r2[x + 2]);
+                }
             }
+    });
 }
 
 // --------------------------------------------------------------- pyramid ---
@@ -728,7 +791,7 @@ std::vector<uint16_t> to_flow_texture(const Flow &f, float scale_x, float scale_
                     int k = 0;
                     for (int a = -1; a <= 1; ++a)
                         for (int b = -1; b <= 1; ++b) v[k++] = src(c, x + b, y + a);
-                    m = median9(v);
+                    m = median9(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
                 } else {
                     m = src(c, x, y);
                 }

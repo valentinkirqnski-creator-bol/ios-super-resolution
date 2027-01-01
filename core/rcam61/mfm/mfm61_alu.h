@@ -73,6 +73,11 @@ public:
         if (crc32_ieee((const uint8_t *)dst, raw_) != crc_) { if (why) *why = "mfm61_alu.bin: corrupt (CRC)"; return false; }
         int32_t h[8];
         std::memcpy(h, dst, sizeof h);
+        if ((uint32_t)h[0] == SB61_MT_MAGIC) {   // the mask tables (Resources/rcam61/mfm61_mask.bin)
+            if (h[1] == 1 && (uint32_t)h[2] == SB61_MT_TOTAL && raw_ == SB61_MT_FILE) return true;
+            if (why) *why = "mfm61_mask.bin: wrong version";
+            return false;
+        }
         if ((uint32_t)h[0] != SB61_ALU_MAGIC0 || (uint32_t)h[1] != SB61_ALU_MAGIC1 || h[2] != SB61_ALU_VERSION ||
             (size_t)h[SB61_H_TOTAL] != raw_) {
             if (why) *why = "mfm61_alu.bin: wrong blob version";

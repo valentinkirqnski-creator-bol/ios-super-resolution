@@ -5,6 +5,9 @@
 // fp16 conversions, float texture filtering with the reference's 8-bit sub-texel weights) and fast math on. The Wronski
 // merge kernels (gpu/mfm61_wronski.h) are compiled only for a device made with them (wronski); otherwise
 // "#define SB61_NO_WRONSKI 1" leaves the source the 6.1 kernels alone.
+// The robustness mask's four passes (guide, rejection, dilate, accumulated weights) run from a second library, compiled
+// with SB61_MASKS_ONLY and fast math off: the reference's exact rules (ALU tables), the same bits as the CPU device.
+// Without it (compile error, no tables) the fast kernels take their place, noted in info().
 // Buffers: shared storage (unified memory: the CPU writes inputs and reads outputs in place), default hazard tracking.
 // All dispatches go to one serial compute encoder per command buffer, so each dispatch sees the previous one's writes;
 // command buffers of the one queue run in commit order. commit() ends and commits the command buffer; wait() waits for
@@ -20,6 +23,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -52,7 +56,7 @@ std::string ns_text(NSString *s) {
 
 class MetalDevice61 : public MfmDevice61 {
 public:
-    bool init(std::string *why, bool wronski) {
+    bool init(std::string *why, bool wronski, bool learned) {
         dev_ = MTLCreateSystemDefaultDevice();
         if (!dev_) { if (why) *why = "no Metal device (MTLCreateSystemDefaultDevice returned nil)"; return false; }
         const std::string gpu = ns_text(dev_.name);
@@ -62,6 +66,7 @@ public:
         NSMutableString *src = [NSMutableString string];
         [src appendString:@"#define SB61_FAST 1\n"];
         if (!wronski) [src appendString:@"#define SB61_NO_WRONSKI 1\n"];
+        if (learned) [src appendString:@"#define SB61_LEARNED 1\n"];
         for (int i = 0; kMfm61MetalSrc[i]; ++i) [src appendString:[NSString stringWithUTF8String:kMfm61MetalSrc[i]]];
         MTLCompileOptions *opt = [MTLCompileOptions new];
         opt.languageVersion = MTLLanguageVersion2_4;
@@ -69,6 +74,28 @@ public:
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         opt.fastMathEnabled = YES;
 #pragma clang diagnostic pop
+        // the exact mask kernels: compiled beside the main library
+        // (tried with fused arithmetic also switched off by a pragma, which not every Metal version may know; without it
+        // the code still leaves nothing to fuse)
+        NSMutableString *msrc = [NSMutableString stringWithString:@"#define SB61_MASKS_ONLY 1\n#define SB61_NO_WRONSKI 1\n"];
+        for (int i = 0; kMfm61MetalSrc[i]; ++i) [msrc appendString:[NSString stringWithUTF8String:kMfm61MetalSrc[i]]];
+        NSError *mask_ns = nil;
+        id<MTLDevice> mdev = dev_;
+        std::future<id<MTLLibrary>> masks = std::async(std::launch::async, [mdev, msrc, &mask_ns]() -> id<MTLLibrary> {
+            @autoreleasepool {
+                MTLCompileOptions *mo = [MTLCompileOptions new];
+                mo.languageVersion = MTLLanguageVersion2_4;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                mo.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+                NSError *e = nil;
+                id<MTLLibrary> l = [mdev newLibraryWithSource:[@"#define SB61_FP_CONTRACT_OFF 1\n" stringByAppendingString:msrc] options:mo error:&e];
+                if (!l) l = [mdev newLibraryWithSource:msrc options:mo error:&e];
+                if (!l) mask_ns = e;
+                return l;
+            }
+        });
         NSError *err = nil;
         id<MTLLibrary> lib = [dev_ newLibraryWithSource:src options:opt error:&err];
         if (!lib) {
@@ -76,8 +103,9 @@ public:
             return false;
         }
         std::string pso_err;
+        id<MTLLibrary> from = lib;
         auto pso = [&](NSString *name) -> id<MTLComputePipelineState> {
-            id<MTLFunction> f = [lib newFunctionWithName:name];
+            id<MTLFunction> f = [from newFunctionWithName:name];
             if (!f) {
                 if (pso_err.empty()) pso_err = "kernel function missing: " + ns_text(name);
                 return nil;
@@ -96,14 +124,39 @@ public:
         k_[6] = pso(@"sb61_k_denoise");
         if (wronski) {
             k_[7] = pso(@"sb61_k_wr_cov");
-            k_[8] = pso(@"sb61_k_wr_fusion");
-            k_[9] = pso(@"sb61_k_wr_resolve");
+            k_[8] = pso(@"sb61_k_wr_merge");
+            k_[9] = pso(@"sb61_k_sr_green");
+            k_[10] = pso(@"sb61_k_sr_colour");
+            k_[11] = pso(@"sb61_k_sr_enlarge");
+            k_[12] = pso(@"sb61_k_sr_gradient");
+            k_[13] = pso(@"sb61_k_sr_tent_x");
+            k_[14] = pso(@"sb61_k_sr_tent_y");
+            k_[15] = pso(@"sb61_k_sr_step");
+            k_[16] = pso(@"sb61_k_sr_sums");
+            k_[17] = pso(@"sb61_k_sr_encode");
         }
-        for (int i = 0; i < (wronski ? 10 : 7); ++i)
-            if (!k_[i]) {
+        if (learned) {
+            NSString *const lr[kLearned] = {@"sb61_k_lr_load", @"sb61_k_lr_sh", @"sb61_k_lr_sv", @"sb61_k_lr_base", @"sb61_k_lr_lh", @"sb61_k_lr_lv", @"sb61_k_lr_rh", @"sb61_k_lr_rv", @"sb61_k_lr_ph", @"sb61_k_lr_pv", @"sb61_k_lr_qh", @"sb61_k_lr_qv", @"sb61_k_lr_point"};
+            for (int i = 0; i < kLearned; ++i) k_[kFirstLearned + i] = pso(lr[i]);
+        }
+        for (int i = 0; i < kKernels; ++i)
+            if (!k_[i] && (i < 7 || (i < kFirstLearned ? wronski : learned))) {
                 if (why) *why = "6.1 MFM pipeline creation failed on " + gpu + ": " + pso_err;
                 return false;
             }
+        // the four mask passes again, with the reference's exact rounding: IEEE operations only, nothing fused
+        std::string mask_err;
+        if (id<MTLLibrary> ml = masks.get()) {
+            from = ml;
+            pso_err.clear();
+            NSString *const mk[4] = {@"sb61_k_guide", @"sb61_k_reject", @"sb61_k_dilate", @"sb61_k_accum"};
+            for (int i = 0; i < 4; ++i) mask_[i] = pso(mk[i]);
+            mask_err = pso_err;
+        } else {
+            mask_err = ns_error_text(mask_ns);
+        }
+        exact_masks_ = mask_[0] && mask_[1] && mask_[2] && mask_[3];
+        if (!exact_masks_) note("the exact mask kernels are not available, fast ones used: " + mask_err.substr(0, 600));
         make_samples();
         gpu_seconds = 0.0;
         return true;
@@ -112,9 +165,20 @@ public:
         std::string w;
         wait(&w);
     }
-    const char *name() const override { return "Metal (fast)"; }
+    const char *name() const override { return exact_masks_ ? "Metal (fast, exact robustness mask)" : "Metal (fast)"; }
+    bool exact_masks() const override { return exact_masks_; }
+    void drop_exact_masks(const std::string &why) override {
+        exact_masks_ = false;
+        note("fast robustness mask: " + why);
+    }
 
+    // the engine relies on zero-filled buffers (accumulated weights)
     SbBuf61 alloc(size_t bytes) override {
+        SbBuf61 b = alloc_uncleared(bytes);
+        if (b) std::memset(b.cpu, 0, std::max<size_t>(bytes, 16));
+        return b;
+    }
+    SbBuf61 alloc_uncleared(size_t bytes) override {
         const size_t n = std::max<size_t>(bytes, 16);
         if (n > (size_t)dev_.maxBufferLength) {
             note("buffer of " + std::to_string(n) + " B exceeds maxBufferLength");
@@ -125,7 +189,6 @@ public:
             note("newBufferWithLength(" + std::to_string(n) + ") returned nil");
             return SbBuf61();
         }
-        std::memset(b.contents, 0, b.length);   // the engine relies on zero-filled buffers (accumulated weights)
         SbBuf61 r;
         r.handle = (__bridge_retained void *)b;
         r.cpu = b.contents;
@@ -148,23 +211,23 @@ public:
     void guide(const Sb61GuideP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 lut, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 g, SbBuf61 cov) override {
         id<MTLComputeCommandEncoder> e = enc(0, &p, sizeof p);
         bind(e, {alu, pk, lut, tcx, tcy, g, cov});
-        dispatch(e, k_[0], p.GW, p.GH);
+        dispatch(e, pipe(0), p.GW, p.GH);
     }
     void reject(const Sb61RejectP &p, SbBuf61 alu, SbBuf61 bg, SbBuf61 ag, SbBuf61 flow, SbBuf61 unb, SbBuf61 lut, SbBuf61 tcx,
                 SbBuf61 tcy, SbBuf61 rej) override {
         id<MTLComputeCommandEncoder> e = enc(1, &p, sizeof p);
         bind(e, {alu, bg, ag, flow, unb, lut, tcx, tcy, rej});
-        dispatch(e, k_[1], p.GW, p.GH);
+        dispatch(e, pipe(1), p.GW, p.GH);
     }
     void dilate(const Sb61DilateP &p, SbBuf61 alu, SbBuf61 rej, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 dil) override {
         id<MTLComputeCommandEncoder> e = enc(2, &p, sizeof p);
         bind(e, {alu, rej, tcx, tcy, dil});
-        dispatch(e, k_[2], p.GW, p.GH);
+        dispatch(e, pipe(2), p.GW, p.GH);
     }
     void accum(const Sb61AccumP &p, SbBuf61 alu, SbBuf61 dil, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 accw) override {
         id<MTLComputeCommandEncoder> e = enc(3, &p, sizeof p);
         bind(e, {alu, dil, tcx, tcy, accw});
-        dispatch(e, k_[3], p.GW, p.GH);
+        dispatch(e, pipe(3), p.GW, p.GH);
     }
     void merge(const Sb61MergeP &p, SbBuf61 alu, SbBuf61 pk, SbBuf61 cov, SbBuf61 dil, SbBuf61 flow, SbBuf61 tox, SbBuf61 toy,
                SbBuf61 acc) override {
@@ -189,18 +252,96 @@ public:
         bind(e, {dn, dn, dnl, cov});   // buffer(1) = the ALU slot, unused by the fast kernels
         dispatch(e, k_[7], p.gw, p.prows);
     }
-    void wr_fusion(const Sb61WrP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 cov, SbBuf61 tox,
-                   SbBuf61 toy, SbBuf61 num, SbBuf61 den) override {
+    void wr_merge(const Sb61WrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
+                  SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) override {
         if (!wr_ready()) return;
+        if (n < 1 || (size_t)n * sizeof *f > 4096) {   // setBytes' limit
+            if (wr_err_.empty()) wr_err_ = "the Wronski merge cannot take " + std::to_string(n) + " frames";
+            return;
+        }
         id<MTLComputeCommandEncoder> e = enc(8, &p, sizeof p);
-        bind(e, {alu, dn, dnl, flow, mask, cov, tox, toy, num, den});
+        bind(e, {alu, dn, dnl, flow, mask, cov, tox, toy, out});
+        [e setBytes:f length:(NSUInteger)((size_t)n * sizeof *f) atIndex:10];
+        [e setBytes:&n length:sizeof n atIndex:11];
         dispatch(e, k_[8], p.ow, p.rows);
     }
-    void wr_resolve(const Sb61WrP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) override {
+    void sr_start(const Sb61SrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 green, SbBuf61 colour, SbBuf61 y) override {
         if (!wr_ready()) return;
         id<MTLComputeCommandEncoder> e = enc(9, &p, sizeof p);
-        bind(e, {num, num, den, out});   // buffer(1) = the ALU slot, unused
-        dispatch(e, k_[9], p.ow, p.rows);
+        bind(e, {dn, dnl, green});
+        dispatch(e, k_[9], p.w.W, p.nr);
+        e = enc(10, &p, sizeof p);
+        bind(e, {dn, dnl, green, colour});
+        dispatch(e, k_[10], p.w.W, p.nr);
+        e = enc(11, &p, sizeof p);
+        bind(e, {colour, y});
+        dispatch(e, k_[11], p.w.ow, p.w.rows);
+    }
+    void sr_gradient(const Sb61SrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
+                     SbBuf61 tox, SbBuf61 toy, SbBuf61 y, SbBuf61 g) override {
+        if (!wr_ready()) return;
+        if (n < 1 || (size_t)n * sizeof *f > 4096) {   // setBytes' limit
+            if (wr_err_.empty()) wr_err_ = "the SR merge cannot take " + std::to_string(n) + " frames";
+            return;
+        }
+        id<MTLComputeCommandEncoder> e = enc(12, &p, sizeof p);
+        bind(e, {alu, dn, dnl, flow, mask, tox, toy, y, g});
+        [e setBytes:f length:(NSUInteger)((size_t)n * sizeof *f) atIndex:10];
+        [e setBytes:&n length:sizeof n atIndex:11];
+        dispatch(e, k_[12], p.w.ow, p.w.rows);
+    }
+    void sr_tent(const Sb61SrP &p, SbBuf61 in, SbBuf61 tmp, SbBuf61 out) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(13, &p, sizeof p);
+        bind(e, {in, tmp});
+        dispatch(e, k_[13], p.w.ow, p.w.rows);
+        e = enc(14, &p, sizeof p);
+        bind(e, {tmp, out});
+        dispatch(e, k_[14], p.w.ow, p.w.rows);
+    }
+    void sr_step(const Sb61SrP &p, SbBuf61 s, SbBuf61 y) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(15, &p, sizeof p);
+        bind(e, {s, y});
+        dispatch(e, k_[15], p.w.ow, p.w.rows);
+    }
+    void sr_sums(const Sb61SrP &p, SbBuf61 a, SbBuf61 b, SbBuf61 c, SbBuf61 out) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(16, &p, sizeof p);
+        bind(e, {a, b, c, out});
+        dispatch(e, k_[16], 1, p.outn);
+    }
+    void sr_encode(const Sb61SrP &p, SbBuf61 y, SbBuf61 out) override {
+        if (!wr_ready()) return;
+        id<MTLComputeCommandEncoder> e = enc(17, &p, sizeof p);
+        bind(e, {y, out});
+        dispatch(e, k_[17], p.w.ow, p.outn);
+    }
+    bool learned_inputs(const Sb61LrP &p0, SbBuf61 dr, SbBuf61 dc, SbBuf61 flow, SbBuf61 tv, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 rc,
+                        SbBuf61 work, SbBuf61 out) override {
+        if (!k_[kFirstLearned]) return false;
+        Sb61LrP p = p0;
+        auto pass = [&](int i, std::initializer_list<SbBuf61> bufs) {
+            id<MTLComputeCommandEncoder> e = enc(kFirstLearned + i, &p, sizeof p);
+            bind(e, bufs);
+            dispatch(e, k_[kFirstLearned + i], p.w, p.h);
+        };
+        pass(0, {dr, dc, flow, tcx, tcy, rc});
+        pass(1, {rc, work});
+        pass(2, {rc, work});
+        pass(3, {rc, work});
+        pass(4, {work});
+        pass(5, {work, out});
+        pass(6, {work});
+        pass(7, {work, out});
+        for (p.k = 5; p.k <= 17; p.k += 12) {
+            pass(8, {work});
+            pass(9, {rc, work, out});
+            pass(10, {work});
+            pass(11, {work, out});
+        }
+        pass(12, {rc, work, flow, tv, tcx, tcy, out});
+        return true;
     }
     void commit() override {
         if (!cb_) return;
@@ -278,7 +419,7 @@ public:
 private:
     // the Wronski merge kernels exist only on a device made with them: a dispatch without fails the run
     bool wr_ready() {
-        if (k_[7] && k_[8] && k_[9]) return true;
+        if (k_[7] && k_[8]) return true;
         if (wr_err_.empty()) wr_err_ = "the Wronski merge kernels were not compiled for this Metal device";
         return false;
     }
@@ -320,9 +461,12 @@ private:
                 sum += ticks[i];
             }
             if (!(sum > 0.0)) return;
-            static const char *const names[10] = {
+            static const char *const names[kKernels] = {
                 "guide + kernel covariance", "rejection", "dilate", "accumulated weights", "per-frame merge", "base-frame merge",
-                "denoise + final pass", "Wronski kernel covariance", "Wronski fusion", "Wronski resolve"};
+                "denoise + final pass", "Wronski kernel covariance", "Wronski merge", "SR merge: green", "SR merge: colour",
+                "SR merge: enlarge", "SR merge: gradient", "SR merge: smooth x", "SR merge: smooth y", "SR merge: step",
+                "SR merge: step length", "SR merge: encoding",
+                "learned robustness: fetch", "learned robustness: brightness x", "learned robustness: brightness y", "learned robustness: gradients", "learned robustness: shift x", "learned robustness: shift y", "learned robustness: leftover x", "learned robustness: leftover y", "learned robustness: colour shift x", "learned robustness: colour shift y", "learned robustness: colour leftover x", "learned robustness: colour leftover y", "learned robustness: small neighbourhoods"};
             for (size_t i = 0; i < segs.size(); ++i) kernels.add(names[segs[i].kernel], seconds * ticks[i] / sum, segs[i].n);
         }
     }
@@ -350,14 +494,14 @@ private:
             ce_kernel_ = ki;
         }
         if (!segs_.empty()) ++segs_.back().n;
-        [ce_ setComputePipelineState:k_[ki]];
+        [ce_ setComputePipelineState:pipe(ki)];
         [ce_ setBytes:params length:(NSUInteger)n atIndex:0];
         return ce_;
     }
     static void bind(id<MTLComputeCommandEncoder> e, std::initializer_list<SbBuf61> bufs) {
         NSUInteger i = 1;
         for (const SbBuf61 &b : bufs) {
-            [e setBuffer:(__bridge id<MTLBuffer>)b.handle offset:0 atIndex:i];
+            [e setBuffer:(__bridge id<MTLBuffer>)b.handle offset:(NSUInteger)b.offset atIndex:i];
             ++i;
         }
     }
@@ -389,15 +533,19 @@ private:
     long dispatches_ = 0, cbs_ = 0;
     double gpu_ms_ = 0.0, max_cb_ms_ = 0.0;
     size_t cur_ = 0, peak_ = 0;
-    id<MTLComputePipelineState> k_[10] = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil};
+    static constexpr int kFirstLearned = 18, kLearned = 13, kKernels = kFirstLearned + kLearned;
+    id<MTLComputePipelineState> k_[kKernels] = {};   // nil
+    id<MTLComputePipelineState> mask_[4] = {};       // guide, reject, dilate, accum with the exact rules
+    bool exact_masks_ = false;
+    id<MTLComputePipelineState> pipe(int ki) const { return ki < 4 && exact_masks_ ? mask_[ki] : k_[ki]; }
     std::string wr_err_;
 };
 
 }  // namespace
 
-std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why, bool wronski) {
+std::unique_ptr<MfmDevice61> make_metal_device61(std::string *why, bool wronski, bool learned) {
     std::unique_ptr<MetalDevice61> d(new MetalDevice61());
-    if (!d->init(why, wronski)) return nullptr;
+    if (!d->init(why, wronski, learned)) return nullptr;
     return std::unique_ptr<MfmDevice61>(d.release());
 }
 

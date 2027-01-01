@@ -28,6 +28,17 @@ public:
         peak_ = std::max(peak_, cur_);
         return b;
     }
+    SbBuf61 alloc_uncleared(size_t bytes) override {
+        void *p = std::malloc(std::max<size_t>(bytes, 16));
+        SbBuf61 b;
+        if (!p) return b;
+        b.handle = p;
+        b.cpu = p;
+        b.bytes = bytes;
+        cur_ += bytes;
+        peak_ = std::max(peak_, cur_);
+        return b;
+    }
     void release(SbBuf61 &b) override {
         if (b.handle) cur_ -= b.bytes;
         std::free(b.handle);
@@ -41,7 +52,7 @@ public:
         rows(p.GH, [&](int y) {
             for (int x = 0; x < p.GW; ++x) {
                 float o0[4], o1[3];
-                sb61_guide_pixel(A, p, (const sb61_u8 *)pk.cpu, (const float *)lut.cpu, tx[x], ty[y], o0, o1);
+                sb61_guide_pixel(A, p, (const sb61_u8 *)pk.cpu, (const float *)lut.cpu, x, y, tx[x], ty[y], o0, o1);
                 const size_t i = (size_t)y * p.GW + x;
                 if (p.mode != 2)
                     for (int c = 0; c < 4; ++c) G[i * 4 + c] = (uint16_t)sb61_h(o0[c]);
@@ -57,9 +68,10 @@ public:
         const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
         rows(p.GH, [&](int y) {
             for (int x = 0; x < p.GW; ++x)
-                ((uint8_t *)rej.cpu)[(size_t)y * p.GW + x] = (uint8_t)sb61_to_unorm8(
+                ((uint8_t *)rej.cpu)[(size_t)y * p.GW + x] = (uint8_t)
                     sb61_reject_pixel(A, p, (const sb61_u16 *)bg.cpu, (const sb61_u16 *)ag.cpu, (const sb61_u16 *)flow.cpu,
-                                      (const sb61_u8 *)unb.cpu, (const float *)lut.cpu, tx[x], ty[y]));
+                                      (const sb61_u8 *)unb.cpu, (const float *)lut.cpu, tx[x], ty[y],
+                                      tx + p.GW + 4 * x, ty + p.GH + 4 * y);
         });
     }
     void dilate(const Sb61DilateP &p, SbBuf61 alu, SbBuf61 rej, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 dil) override {
@@ -160,38 +172,129 @@ public:
                 sb61_wr_cov_pixel(p, (const sb61_u16 *)dn.cpu, (const float *)dnl.cpu, x, ly, (float *)cov.cpu);
         });
     }
-    void wr_fusion(const Sb61WrP &p, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask, SbBuf61 cov, SbBuf61 tox,
-                   SbBuf61 toy, SbBuf61 num, SbBuf61 den) override {
-        Timer61 timer(kernels, "Wronski fusion");
+    void wr_merge(const Sb61WrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
+                  SbBuf61 cov, SbBuf61 tox, SbBuf61 toy, SbBuf61 out) override {
+        Timer61 timer(kernels, "Wronski merge");
         const sb61_u8 *A = (const sb61_u8 *)alu.cpu;
         const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
-        float *N = (float *)num.cpu, *D = (float *)den.cpu;
+        uint16_t *O = (uint16_t *)out.cpu;
+        std::vector<Sb61WrP> q((size_t)n);
+        for (int k = 0; k < n; ++k) {
+            q[(size_t)k] = sb61_wr_frame(p, f[k]);
+            q[(size_t)k].is_ref = k == n - 1 ? 1 : 0;
+        }
         rows(p.rows, [&](int y) {
             const int vy = p.y0 + y;
             for (int x = 0; x < p.ow; ++x) {
-                float nd[6];
-                if (!sb61_wr_fusion_pixel(A, p, (const sb61_u16 *)dn.cpu, (const float *)dnl.cpu, (const sb61_u16 *)flow.cpu,
-                                          (const sb61_u8 *)mask.cpu, (const float *)cov.cpu, tx[x], ty[vy], x, vy, nd))
-                    continue;
-                const size_t o = ((size_t)y * p.ow + x) * 3;
-                for (int c = 0; c < 3; ++c) {
-                    N[o + c] = N[o + c] + nd[c];
-                    D[o + c] = D[o + c] + nd[3 + c];
+                const Sb61Fix mx = sb61_wr_mask_at(tx[x], p.GW), my = sb61_wr_mask_at(ty[vy], p.GH);
+                float num[3] = {0.0f, 0.0f, 0.0f}, den[3] = {0.0f, 0.0f, 0.0f}, nd[6];
+                for (int k = 0; k < n; ++k) {
+                    if (!sb61_wr_fusion_pixel(A, q[(size_t)k], (const sb61_u16 *)dn.cpu + f[k].dn_o, (const float *)dnl.cpu + f[k].dnl_o,
+                                              (const sb61_u16 *)flow.cpu + f[k].flow_o, (const sb61_u8 *)mask.cpu + f[k].mask_o,
+                                              (const float *)cov.cpu + f[k].cov_o, tx[x], ty[vy], mx, my, x, vy, nd))
+                        continue;
+                    for (int c = 0; c < 3; ++c) {
+                        num[c] = num[c] + nd[c];
+                        den[c] = den[c] + nd[3 + c];
+                    }
                 }
-            }
-        });
-    }
-    void wr_resolve(const Sb61WrP &p, SbBuf61 num, SbBuf61 den, SbBuf61 out) override {
-        Timer61 timer(kernels, "Wronski resolve");
-        uint16_t *O = (uint16_t *)out.cpu;
-        rows(p.rows, [&](int y) {
-            for (int x = 0; x < p.ow; ++x) {
-                const size_t i = ((size_t)y * p.ow + x) * 3;
                 sb61_u32 v[3];
-                sb61_wr_resolve_pixel(p, (const float *)num.cpu, (const float *)den.cpu, (sb61_i64)i, v);
+                sb61_wr_resolve_pixel(p, num, den, v);
+                const size_t i = ((size_t)y * p.ow + x) * 3;
                 for (int c = 0; c < 3; ++c) O[i + c] = (uint16_t)v[c];
             }
         });
+    }
+    void sr_start(const Sb61SrP &p, SbBuf61 dn, SbBuf61 dnl, SbBuf61 green, SbBuf61 colour, SbBuf61 y) override {
+        Timer61 timer(kernels, "SR merge: starting picture");
+        const sb61_u16 *D = (const sb61_u16 *)dn.cpu;
+        const float *T = (const float *)dnl.cpu;
+        float *G = (float *)green.cpu, *C = (float *)colour.cpu, *Y = (float *)y.cpu;
+        rows(p.nr, [&](int r) { for (int x = 0; x < p.w.W; ++x) G[(size_t)r * p.w.W + x] = sb61_sr_green(p, D, T, x, r); });
+        rows(p.nr, [&](int r) { for (int x = 0; x < p.w.W; ++x) sb61_sr_colour(p, D, T, G, x, r, C); });
+        rows(p.w.rows, [&](int r) { for (int x = 0; x < p.w.ow; ++x) sb61_sr_enlarge(p, C, x, r, Y); });
+    }
+    void sr_gradient(const Sb61SrP &p, const Sb61WrF *f, int n, SbBuf61 alu, SbBuf61 dn, SbBuf61 dnl, SbBuf61 flow, SbBuf61 mask,
+                     SbBuf61 tox, SbBuf61 toy, SbBuf61 y, SbBuf61 g) override {
+        Timer61 timer(kernels, "SR merge: gradient");
+        const float *tx = (const float *)tox.cpu, *ty = (const float *)toy.cpu;
+        float *G = (float *)g.cpu;
+        std::vector<Sb61WrP> q((size_t)n);
+        for (int k = 0; k < n; ++k) {
+            q[(size_t)k] = sb61_wr_frame(p.w, f[k]);
+            q[(size_t)k].is_ref = k == n - 1 ? 1 : 0;
+        }
+        rows(p.w.rows, [&](int r) {
+            for (int x = 0; x < p.w.ow; ++x) {
+                float s[3] = {0.0f, 0.0f, 0.0f};
+                for (int k = 0; k < n; ++k) {
+                    float e = 0.0f;
+                    int c = 0;
+                    if (sb61_sr_gradient((const sb61_u8 *)alu.cpu, p, q[(size_t)k], (const sb61_u16 *)dn.cpu + f[k].dn_o,
+                                         (const float *)dnl.cpu + f[k].dnl_o, (const sb61_u16 *)flow.cpu + f[k].flow_o,
+                                         (const sb61_u8 *)mask.cpu + f[k].mask_o, (const float *)y.cpu, tx[x], ty[p.w.y0 + r], x, r, &e, &c))
+                        s[c] += e;
+                }
+                for (int c = 0; c < 3; ++c) G[((size_t)r * p.w.ow + x) * 3 + c] = s[c];
+            }
+        });
+    }
+    void sr_tent(const Sb61SrP &p, SbBuf61 in, SbBuf61 tmp, SbBuf61 out) override {
+        Timer61 timer(kernels, "SR merge: steps");
+        rows(p.w.rows, [&](int r) { for (int x = 0; x < p.w.ow; ++x) sb61_sr_tent(p, (const float *)in.cpu, x, r, false, (float *)tmp.cpu); });
+        rows(p.w.rows, [&](int r) { for (int x = 0; x < p.w.ow; ++x) sb61_sr_tent(p, (const float *)tmp.cpu, x, r, true, (float *)out.cpu); });
+    }
+    void sr_step(const Sb61SrP &p, SbBuf61 s, SbBuf61 y) override {
+        Timer61 timer(kernels, "SR merge: steps");
+        const size_t n = (size_t)p.w.ow * 3;
+        rows(p.w.rows, [&](int r) { for (size_t i = r * n; i < (r + 1) * n; ++i) ((float *)y.cpu)[i] -= p.a * ((const float *)s.cpu)[i]; });
+    }
+    void sr_sums(const Sb61SrP &p, SbBuf61 a, SbBuf61 b, SbBuf61 c, SbBuf61 out) override {
+        Timer61 timer(kernels, "SR merge: steps");
+        const size_t n = (size_t)p.w.ow * 3;
+        rows(p.outn, [&](int r) {
+            const float *A = (const float *)a.cpu + (p.out0 + r) * n, *B = (const float *)b.cpu + (p.out0 + r) * n,
+                        *C = (const float *)c.cpu + (p.out0 + r) * n;
+            double s = 0.0, t = 0.0;
+            for (size_t i = 0; i < n; ++i) { s += (double)A[i] * B[i]; t += (double)B[i] * C[i]; }
+            ((float *)out.cpu)[r * 2] = (float)s;
+            ((float *)out.cpu)[r * 2 + 1] = (float)t;
+        });
+    }
+    void sr_encode(const Sb61SrP &p, SbBuf61 y, SbBuf61 out) override {
+        Timer61 timer(kernels, "SR merge: steps");
+        rows(p.outn, [&](int r) {
+            for (int x = 0; x < p.w.ow; ++x) {
+                sb61_u32 v[3];
+                sb61_sr_encode(p, (const float *)y.cpu, x, r, v);
+                for (int c = 0; c < 3; ++c) ((uint16_t *)out.cpu)[((size_t)r * p.w.ow + x) * 3 + c] = (uint16_t)v[c];
+            }
+        });
+    }
+    bool learned_inputs(const Sb61LrP &p0, SbBuf61 dr, SbBuf61 dc, SbBuf61 flow, SbBuf61 tv, SbBuf61 tcx, SbBuf61 tcy, SbBuf61 rc_,
+                        SbBuf61 work_, SbBuf61 out_) override {
+        Timer61 timer(kernels, "learned robustness: inputs");
+        Sb61LrP p = p0;
+        sb61_u16 *rc = (sb61_u16 *)rc_.cpu, *out = (sb61_u16 *)out_.cpu;
+        float *w = (float *)work_.cpu;
+        const float *tx = (const float *)tcx.cpu, *ty = (const float *)tcy.cpu;
+        auto all = [&](const std::function<void(int, int)> &f) { rows(p.h, [&](int y) { for (int x = 0; x < p.w; ++x) f(x, y); }); };
+        all([&](int x, int y) { sb61_lr_load(p, (const sb61_u16 *)dr.cpu, (const sb61_u16 *)dc.cpu, (const sb61_u16 *)flow.cpu, tx, ty, x, y, rc); });
+        all([&](int x, int y) { sb61_lr_sh(p, rc, x, y, w); });
+        all([&](int x, int y) { sb61_lr_sv(p, rc, x, y, w); });
+        all([&](int x, int y) { sb61_lr_base(p, rc, x, y, w); });
+        all([&](int x, int y) { sb61_lr_lh(p, x, y, w); });
+        all([&](int x, int y) { sb61_lr_lv(p, x, y, w, out); });
+        all([&](int x, int y) { sb61_lr_rh(p, x, y, w); });
+        all([&](int x, int y) { sb61_lr_rv(p, x, y, w, out); });
+        for (p.k = 5; p.k <= 17; p.k += 12) {
+            all([&](int x, int y) { sb61_lr_ph(p, x, y, w); });
+            all([&](int x, int y) { sb61_lr_pv(p, rc, x, y, w, out); });
+            all([&](int x, int y) { sb61_lr_qh(p, x, y, w); });
+            all([&](int x, int y) { sb61_lr_qv(p, x, y, w, out); });
+        }
+        all([&](int x, int y) { sb61_lr_point(p, rc, w, (const sb61_u16 *)flow.cpu, (const float *)tv.cpu, tx, ty, x, y, out); });
+        return true;
     }
     void commit() override {}
     bool wait(std::string *) override { return true; }

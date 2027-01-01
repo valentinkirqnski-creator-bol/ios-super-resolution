@@ -736,6 +736,11 @@ static void ApplyTuningParams(NSDictionary<NSString *, NSNumber *> *tuning, Conf
         NSString *alu = [[NSBundle mainBundle] pathForResource:@"mfm63_alu" ofType:@"bin"];
         if (alu) cfg.rcam_rob63_alu_path = alu.UTF8String;
     }
+    // RCam 6.1 photo merge: the tables of its robustness mask (Resources/rcam61/mfm61_mask.bin, in the bundle root)
+    {
+        NSString *mask = [[NSBundle mainBundle] pathForResource:@"mfm61_mask" ofType:@"bin"];
+        if (mask) cfg.rcam61_mask_path = mask.UTF8String;
+    }
     if (tuning[@"gcam63_unblocker"]) cfg.rcam63_unblocker = tuning[@"gcam63_unblocker"].boolValue;
     if (tuning[@"gcam63_rob_exact"]) cfg.rcam63_rob_exact = tuning[@"gcam63_rob_exact"].boolValue;
     if (tuning[@"gcam63_rob_cpu"]) cfg.rcam63_rob_cpu = tuning[@"gcam63_rob_cpu"].boolValue;

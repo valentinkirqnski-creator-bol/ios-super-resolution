@@ -39,6 +39,7 @@ inline float sb61_bitsf(sb61_u32 u) { return as_type<float>(u); }
 inline float sb61_floor(float x) { return metal::floor(x); }
 inline float sb61_fabs(float x) { return metal::fabs(x); }
 inline float sb61_sqrt_estimate(float x) { return metal::precise::sqrt(x); }
+inline float sb61_native_exp2(float x) { return metal::exp2(x); }   // a first guess only
 inline float sb61_fma(float a, float b, float c) { return metal::fma(a, b, c); }   // exact (single rounding)
 // SB61_FAST (mfm61_gpu_model.h): native operations
 inline float sb61_fast_sqrt(float x) { return metal::sqrt(x); }
@@ -61,6 +62,7 @@ inline float sb61_bitsf(sb61_u32 u) { float f; std::memcpy(&f, &u, 4); return f;
 inline float sb61_floor(float x) { return std::floor(x); }
 inline float sb61_fabs(float x) { return std::fabs(x); }
 inline float sb61_sqrt_estimate(float x) { return std::sqrt(x); }
+inline float sb61_native_exp2(float x) { return std::exp2(x); }
 inline float sb61_fma(float a, float b, float c) { return std::fma(a, b, c); }     // exact (single rounding)
 // SB61_FAST (mfm61_gpu_model.h): native operations (the PC twin of the fast Metal kernels)
 inline float sb61_fast_sqrt(float x) { return std::sqrt(x); }

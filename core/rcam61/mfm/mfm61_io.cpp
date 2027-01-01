@@ -1,6 +1,7 @@
 // mfm61_io.cpp - see mfm61_io.h
 
 #include "mfm61_io.h"
+#include "cpu/par61.h"
 
 #include <algorithm>
 #include <cmath>
@@ -419,7 +420,9 @@ void dng_render_preview(const std::vector<DngTag> &tags, const float neutral[3],
     mul3(kXyzD50ToProPhoto, pcs, to_pp);
     inv3(kXyzD50ToProPhoto, pp_to_xyz);
     mul3(kXyzD50ToSrgb, pp_to_xyz, pp_to_srgb);
-    for (size_t i = 0; i < n_px; ++i) {
+    const size_t block = 4096;
+    par61::rows((int)((n_px + block - 1) / block), 1, [&](int ba, int bb) {
+    for (size_t i = (size_t)ba * block; i < std::min(n_px, (size_t)bb * block); ++i) {
         const float *c = cam + i * 3;
         float p[3];
         for (int r = 0; r < 3; ++r)
@@ -435,6 +438,7 @@ void dng_render_preview(const std::vector<DngTag> &tags, const float neutral[3],
             out[i * 3 + (size_t)r] = (uint8_t)std::min(255.0f, srgb_enc(l) * 255.0f + 0.5f);
         }
     }
+    });
 }
 
 float dng_baseline_exposure(const std::vector<DngTag> &tags) {
@@ -557,5 +561,31 @@ bool DngWriter61::close(const uint8_t *preview) {
 // the mask PNGs: the reference's own PNG writer (cpu/png61.cpp, LZ77 + fixed Huffman, no zlib), so the files are
 // byte-identical to mfm61.exe's
 bool write_png_gray8(const std::string &path, const uint8_t *px, int w, int h) { return write_png(path, px, w, h, 1); }
+
+bool write_mask_png(const std::string &path, const std::vector<uint8_t> &m, int GW, int GH, int orientation) {
+    // the PNG carries no orientation tag: store it upright, as the photo is shown (TIFF Orientation 1 .. 8;
+    // display pixel (x, y) of the W' x H' image reads stored pixel (sx, sy) of the GW x GH mask)
+    const int o = (orientation >= 1 && orientation <= 8) ? orientation : 1;
+    const bool swap = o >= 5;
+    const int DW = swap ? GH : GW, DH = swap ? GW : GH;
+    std::vector<uint8_t> up(o == 1 ? 0 : (size_t)GW * GH);
+    if (o != 1)
+        for (int y = 0; y < DH; ++y)
+            for (int x = 0; x < DW; ++x) {
+                int sx = x, sy = y;
+                switch (o) {
+                case 2: sx = GW - 1 - x; break;
+                case 3: sx = GW - 1 - x; sy = GH - 1 - y; break;
+                case 4: sy = GH - 1 - y; break;
+                case 5: sx = y; sy = x; break;
+                case 6: sx = y; sy = GH - 1 - x; break;
+                case 7: sx = GW - 1 - y; sy = GH - 1 - x; break;
+                case 8: sx = GW - 1 - y; sy = x; break;
+                default: break;
+                }
+                up[(size_t)y * DW + x] = m[(size_t)sy * GW + sx];
+            }
+    return write_png_gray8(path, o == 1 ? m.data() : up.data(), DW, DH);
+}
 
 }  // namespace mfm61

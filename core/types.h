@@ -1984,6 +1984,7 @@ struct Config {
     float rcam61_wr_k_detail         = 0.17f;
     float rcam61_wr_k_denoise        = 1.0f;
     std::string rcam61_alu_path;                // only for rcam61_exact
+    std::string rcam61_mask_path;               // Resources/rcam61/mfm61_mask.bin: tables of the GPU's exact robustness mask (set by the bridge)
     // "RawLens MFSR merge" (tuning key "rawlens_mfsr"): the whole burst through RawLens's own MFSR (core/rawlens,
     // core/rawlens_pipeline.h; Vulkan via MoltenVK) in place of this app's alignment, robustness and merge: continuous
     // B-spline motion + soft rejection, minimum kernel width 0.64 px, colour-difference reconstruction (R/B kernels

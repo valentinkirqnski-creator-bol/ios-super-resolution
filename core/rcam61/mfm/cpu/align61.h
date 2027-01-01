@@ -12,6 +12,7 @@
 #include "../prof61.h"
 #include "align63core.h"
 #include "l2align61.h"
+#include "par61.h"
 #include "prealign61.h"
 #include "rigid61.h"
 
@@ -92,98 +93,153 @@ inline void entry_box(const Ent &e, int x0, int y0, int x1, int y1, int box[4]) 
     box[3] = (int)std::floor((double)(1 + y1 - r) / s) - 1;
 }
 
-inline ra61::Gray16 to61(const Gray16 &g) {
-    ra61::Gray16 o;
-    o.x0 = g.x0; o.y0 = g.y0; o.w = g.w; o.h = g.h;
-    o.px.assign(g.px.begin(), g.px.end());
-    return o;
+// alt pixels [x, x + w) x [y, y + h) (absolute): a pointer into the image, or a clamped copy in buf when it sticks out
+inline const uint16_t *patch61(const Gray16 &alt, int x, int y, int w, int h, std::vector<uint16_t> &buf, int &stride) {
+    const int lx = x - alt.x0, ly = y - alt.y0;
+    if (lx >= 0 && ly >= 0 && lx + w <= alt.w && ly + h <= alt.h) {
+        stride = alt.w;
+        return &alt.px[(size_t)ly * alt.w + lx];
+    }
+    buf.resize((size_t)w * h);
+    for (int r = 0; r < h; ++r)
+        for (int c = 0; c < w; ++c) buf[(size_t)r * w + c] = (uint16_t)alt.clamped(x + c, y + r);
+    stride = w;
+    return buf.data();
 }
-inline ra61::TileField to61(const TileField &f) {
-    ra61::TileField o;
-    o.x0 = f.x0; o.y0 = f.y0; o.w = f.w; o.h = f.h;
-    for (int c = 0; c < 3; ++c) o.p[c] = f.p[c];
-    return o;
-}
-inline TileField from61(const ra61::TileField &f) {
-    TileField o;
-    o.x0 = f.x0; o.y0 = f.y0; o.w = f.w; o.h = f.h;
-    for (int c = 0; c < 3; ++c) o.p[c] = f.p[c];
-    return o;
+
+// one tile of BlockLucasKanadeHalide: the 8 T^2-scaled sums Sx, Sy of gradient x warped alt. N = T when known at compile time
+template <int N>
+inline void lk_sums61(int Tn, const uint16_t *a0, int as, const int16_t *gx, const int16_t *gy, int gs, const float w[4],
+                      float *cx, float *cy, float *aw, float &Sx, float &Sy) {
+    const int T = N ? N : Tn;
+    const float w_x1y0 = w[0], w_x1y1 = w[1], w_x0y1 = w[2], w_x0y0 = w[3];
+    for (int c = 0; c < T; ++c) cx[c] = cy[c] = 0.f;
+    for (int rr = 0; rr < T; ++rr) {
+        const int r = T == 16 && rr < 2 ? 1 - rr : rr;   // closure 0x292774 (T = 16): row 1 first (plain product), then rows 0, 2..15
+        const uint16_t *p = a0 + (size_t)r * as, *q = p + as;
+        const int16_t *u = gx + (size_t)r * gs, *v = gy + (size_t)r * gs;
+        for (int c = 0; c < T; ++c) {
+            float a = w_x1y0 * (float)p[c + 1];
+            a = std::fma(w_x1y1, (float)q[c + 1], a);
+            a = std::fma(w_x0y1, (float)q[c], a);
+            a = std::fma(w_x0y0, (float)p[c], a);
+            aw[c] = (float)(int16_t)(int32_t)a;
+        }
+        if (T == 16 && rr == 0)
+            for (int c = 0; c < T; ++c) { cx[c] = (float)u[c] * aw[c]; cy[c] = (float)v[c] * aw[c]; }
+        else
+            for (int c = 0; c < T; ++c) {
+                cx[c] = std::fma((float)u[c], aw[c], cx[c]);
+                cy[c] = std::fma((float)v[c], aw[c], cy[c]);
+            }
+    }
+    Sx = Sy = 0.f;
+    if (T == 16) {              // c0 + (((c1 + c2) + c3) + ... + c15)
+        float tx_ = cx[1] + cx[2], ty_ = cy[1] + cy[2];
+        for (int c = 3; c < T; ++c) { tx_ = tx_ + cx[c]; ty_ = ty_ + cy[c]; }
+        Sx = cx[0] + tx_; Sy = cy[0] + ty_;
+    } else {
+        for (int c = 0; c < T; ++c) { Sx = Sx + cx[c]; Sy = Sy + cy[c]; }
+    }
 }
 
 // BlockLucasKanadeHalide 0x291174 (generic closure 0x294494; T == 16 closure 0x292774): one iteration
 // over the box. Float bilinear warp of the alt tile (truncated to int16), per-column fused sums of
 // gradient x warped over rows, columns summed in order, then the 2x2 solve with a reciprocal.
-inline int g_lk_variant = 0;
 inline void lk_iterate61(const ra63::Grad16 &g, const std::vector<float> &prod, const int box[4], const Gray16 &alt,
                          int T, TileField &field) {
     const int nx = box[2] - box[0] + 1, ny = box[3] - box[1] + 1;
     if (nx <= 0 || ny <= 0) return;
     const float inv = 1.0f / (float)(T * T * 8);
     const size_t np = (size_t)nx * ny;
-    std::vector<int16_t> aw((size_t)T * T);
-    std::vector<float> cx(T), cy(T);
-    for (int ty = box[1]; ty <= box[3]; ++ty)
-        for (int tx = box[0]; tx <= box[2]; ++tx) {
-            const float vx = field.at(0, tx, ty), vy = field.at(1, tx, ty);
-            const float flx = std::floor(vx), fly = std::floor(vy);
-            const int ix = (int)flx, iy = (int)fly;
-            const float fx = vx - flx, fy = vy - fly;
-            const float omy = (fly - vy) + 1.0f, omx = (flx - vx) + 1.0f;
-            const float w_x1y1 = fx * fy, w_x1y0 = fx * omy, w_x0y1 = omx * fy, w_x0y0 = omx * omy;
-            const int ox = T * tx, oy = T * ty;
-            for (int r = 0; r < T; ++r)
-                for (int c = 0; c < T; ++c) {
-                    const int x = ox + c + ix, y = oy + r + iy;
-                    float a = w_x1y0 * (float)alt.clamped(x + 1, y);
-                    a = std::fma(w_x1y1, (float)alt.clamped(x + 1, y + 1), a);
-                    a = std::fma(w_x0y1, (float)alt.clamped(x, y + 1), a);
-                    a = std::fma(w_x0y0, (float)alt.clamped(x, y), a);
-                    aw[(size_t)r * T + c] = (int16_t)(int32_t)a;
-                }
-            for (int c = 0; c < T; ++c) {
-                float sx = 0.f, sy = 0.f;
-                if (T == 16) {          // closure 0x292774: row 1 first (plain product), then rows 0, 2..15
-                    const float a1 = (float)aw[(size_t)T + c], a0 = (float)aw[c];
-                    sx = (float)g.ax(ox + c, oy + 1) * a1;
-                    sy = (float)g.ay(ox + c, oy + 1) * a1;
-                    sx = std::fma((float)g.ax(ox + c, oy), a0, sx);
-                    sy = std::fma((float)g.ay(ox + c, oy), a0, sy);
-                    for (int r = 2; r < T; ++r) {
-                        const float a = (float)aw[(size_t)r * T + c];
-                        sx = std::fma((float)g.ax(ox + c, oy + r), a, sx);
-                        sy = std::fma((float)g.ay(ox + c, oy + r), a, sy);
-                    }
-                } else {
-                    for (int r = 0; r < T; ++r) {
-                        const float a = (float)aw[(size_t)r * T + c];
-                        sx = std::fma((float)g.ax(ox + c, oy + r), a, sx);
-                        sy = std::fma((float)g.ay(ox + c, oy + r), a, sy);
-                    }
-                }
-                cx[c] = sx; cy[c] = sy;
+    par61::rows(ny, 4, [&](int ja, int jb) {
+        std::vector<float> tmp((size_t)T * 3);
+        std::vector<uint16_t> pbuf;
+        for (int ty = box[1] + ja; ty < box[1] + jb; ++ty)
+            for (int tx = box[0]; tx <= box[2]; ++tx) {
+                const float vx = field.at(0, tx, ty), vy = field.at(1, tx, ty);
+                const float flx = std::floor(vx), fly = std::floor(vy);
+                const int ix = (int)flx, iy = (int)fly;
+                const float fx = vx - flx, fy = vy - fly;
+                const float omy = (fly - vy) + 1.0f, omx = (flx - vx) + 1.0f;
+                const float w[4] = {fx * omy, fx * fy, omx * fy, omx * omy};
+                const int ox = T * tx, oy = T * ty;
+                int as;
+                const uint16_t *a0 = patch61(alt, ox + ix, oy + iy, T + 1, T + 1, pbuf, as);
+                const size_t go = (size_t)(oy - g.y0) * g.w + (ox - g.x0);
+                float Sx, Sy;
+                if (T == 16) lk_sums61<16>(T, a0, as, &g.gx[go], &g.gy[go], g.w, w, &tmp[0], &tmp[(size_t)T], &tmp[(size_t)T * 2], Sx, Sy);
+                else if (T == 8) lk_sums61<8>(T, a0, as, &g.gx[go], &g.gy[go], g.w, w, &tmp[0], &tmp[(size_t)T], &tmp[(size_t)T * 2], Sx, Sy);
+                else lk_sums61<0>(T, a0, as, &g.gx[go], &g.gy[go], g.w, w, &tmp[0], &tmp[(size_t)T], &tmp[(size_t)T * 2], Sx, Sy);
+                const size_t ti = (size_t)(ty - box[1]) * nx + (tx - box[0]);
+                const float P0 = prod[ti], P1 = prod[np + ti], P2 = prod[2 * np + ti];
+                const float P3 = prod[3 * np + ti], P4 = prod[4 * np + ti];
+                const float s3 = std::fma(inv, Sx, -P3);
+                const float s4 = std::fma(inv, Sy, -P4);
+                const float den = std::fma(P1, P0, -(P2 * P2)) + 1.0f;
+                const float rd = 1.0f / den;
+                const float nxm = std::fma(P2, s4, -(P1 * s3));
+                const float nym = std::fma(P2, s3, -(P0 * s4));
+                field.at(0, tx, ty) = std::fma(nxm, rd, vx);
+                field.at(1, tx, ty) = std::fma(nym, rd, vy);
             }
-            float Sx = 0.f, Sy = 0.f;
-            if (T == 16) {              // c0 + (((c1 + c2) + c3) + ... + c15)
-                float tx_ = cx[1] + cx[2], ty_ = cy[1] + cy[2];
-                for (int c = 3; c < T; ++c) { tx_ = tx_ + cx[c]; ty_ = ty_ + cy[c]; }
-                Sx = cx[0] + tx_; Sy = cy[0] + ty_;
-            } else {
-                for (int c = 0; c < T; ++c) Sx = Sx + cx[c];
-                for (int c = 0; c < T; ++c) Sy = Sy + cy[c];
+    });
+}
+
+template <int N>
+inline uint32_t sad61(const uint16_t *a, int sa, const uint16_t *b, int sb, int Tn) {
+    const int T = N ? N : Tn;
+    uint32_t s = 0;
+    for (int r = 0; r < T; ++r, a += sa, b += sb)
+        for (int c = 0; c < T; ++c) s += (uint32_t)std::abs((int)a[c] - (int)b[c]);
+    return s;
+}
+
+// L1 search (ra61::l1_search, the same steps) on the finest level: (2 radius + 1)^2 sums of absolute differences around
+// the rounded start, the first minimum, a parabola per axis times the reciprocal
+inline void l1_search61(const Gray16 &base, const Gray16 &alt, const TileField &init, int T, int radius, const int box[4],
+                        TileField &out) {
+    out.reset(box[0], box[1], box[2] - box[0] + 1, box[3] - box[1] + 1);
+    const int n = 2 * radius + 1;
+    const float inv_area = ra61::recip_estimate_nr((float)(T * T));   // FRECPE + one FRECPS step
+    par61::rows(out.h, 4, [&](int ja, int jb) {
+        std::vector<uint32_t> cost((size_t)n * n);
+        std::vector<uint16_t> pbuf;
+        for (int ty = box[1] + ja; ty < box[1] + jb; ++ty)
+            for (int tx = box[0]; tx <= box[2]; ++tx) {
+                const int ix = (int)std::nearbyint(init.clamped(0, tx, ty));
+                const int iy = (int)std::nearbyint(init.clamped(1, tx, ty));
+                const int ox = T * tx, oy = T * ty;
+                int as;
+                const uint16_t *a0 = patch61(alt, ox + ix - radius, oy + iy - radius, T + 2 * radius, T + 2 * radius, pbuf, as);
+                const uint16_t *b0 = &base.px[(size_t)(oy - base.y0) * base.w + (ox - base.x0)];
+                for (int a = 0; a < n; ++a)
+                    for (int b = 0; b < n; ++b) {
+                        const uint16_t *pa = a0 + (size_t)a * as + b;
+                        cost[(size_t)a * n + b] = T == 16 ? sad61<16>(b0, base.w, pa, as, T) : sad61<0>(b0, base.w, pa, as, T);
+                    }
+                int best = 0;
+                for (int k = 1; k < n * n; ++k)
+                    if (cost[k] < cost[best]) best = k;
+                const int ky = best / n, kx = best % n;
+                const uint32_t c0 = cost[best];
+                auto vertex = [&](bool interior, uint32_t cm, uint32_t cp) -> float {
+                    if (!interior) return 0.f;
+                    const float den = (float)(uint32_t)(cm + cp) - ((float)c0 + (float)c0);
+                    const float half = den * 0.5f;
+                    float v = 0.f;
+                    if (std::fabs(half) > 1e-6f) v = (half - (float)(uint32_t)(cp - c0)) * (1.0f / den);
+                    return std::max(std::min(v, 0.5f), -0.5f);
+                };
+                const float sxp = vertex(kx > 0 && kx < n - 1, kx > 0 ? cost[(size_t)ky * n + kx - 1] : 0,
+                                         kx < n - 1 ? cost[(size_t)ky * n + kx + 1] : 0);
+                const float syp = vertex(ky > 0 && ky < n - 1, ky > 0 ? cost[(size_t)(ky - 1) * n + kx] : 0,
+                                         ky < n - 1 ? cost[(size_t)(ky + 1) * n + kx] : 0);
+                out.at(0, tx, ty) = sxp + (float)(ix + kx - radius);
+                out.at(1, tx, ty) = syp + (float)(iy + ky - radius);
+                out.at(2, tx, ty) = (float)c0 * inv_area;
             }
-            const size_t ti = (size_t)(ty - box[1]) * nx + (tx - box[0]);
-            const float P0 = prod[ti], P1 = prod[np + ti], P2 = prod[2 * np + ti];
-            const float P3 = prod[3 * np + ti], P4 = prod[4 * np + ti];
-            const float s3 = std::fma(inv, Sx, -P3);
-            const float s4 = std::fma(inv, Sy, -P4);
-            const float den = std::fma(P1, P0, -(P2 * P2)) + 1.0f;
-            const float rd = 1.0f / den;
-            const float nxm = std::fma(P2, s4, -(P1 * s3));
-            const float nym = std::fma(P2, s3, -(P0 * s4));
-            field.at(0, tx, ty) = std::fma(nxm, rd, vx);
-            field.at(1, tx, ty) = std::fma(nym, rd, vy);
-        }
+    });
 }
 
 struct Base {
@@ -227,9 +283,8 @@ inline Base build_base(const RawFrame &base, const Params &prm) {
             ra63::products(G, bp.grad[level], E.T, E.box, bp.prod[u]);
         } else if (E.k == L2) {
             const int f = E.T / 8, nx = E.box[2] - E.box[0] + 1, ny = E.box[3] - E.box[1] + 1;
-            const ra61::Gray16 g61 = to61(G);
-            bp.acorr[u] = ra61::autocorr61(g61, 8 * f * E.box[0], 8 * f * E.box[1], 8 * f * nx, 8 * f * ny);
-            bp.dft[u] = ra61::tiled_dft61(g61, f * E.box[0], f * E.box[1], f * nx, f * ny);
+            bp.acorr[u] = ra61::autocorr61(G, 8 * f * E.box[0], 8 * f * E.box[1], 8 * f * nx, 8 * f * ny);
+            bp.dft[u] = ra61::tiled_dft61(G, f * E.box[0], f * E.box[1], f * nx, f * ny);
         }
     }
     return bp;
@@ -293,18 +348,13 @@ inline ra63::Flow align_frame(const Base &bp, const RawFrame &alt, const Params 
         const Ent &E = ent[i];
         const Gray16 &B = bp.gray[E.level], &A = ag[E.level];
         if (E.k == L1) {
-            ra61::TileField o61;
-            ra61::l1_search(to61(B), to61(A), to61(init), E.T, E.n, E.box, o61);
-            cur = from61(o61);
+            l1_search61(B, A, init, E.T, E.n, E.box, cur);
         } else if (E.k == L2) {
-            const ra61::Gray16 a61 = to61(A);
             if (!aac_ok[E.level]) {
-                aac[E.level] = ra61::autocorr61(a61, A.x0, A.y0, A.w - 7, A.h - 7);
+                aac[E.level] = ra61::autocorr61(A, A.x0, A.y0, A.w - 7, A.h - 7);
                 aac_ok[E.level] = true;
             }
-            ra61::TileField o61;
-            ra61::l2_min61(bp.acorr[i], bp.dft[i], a61, aac[E.level], to61(init), E.T / 8, E.box, o61);
-            cur = from61(o61);
+            ra61::l2_min61(bp.acorr[i], bp.dft[i], A, aac[E.level], init, E.T / 8, E.box, cur);
         } else {
             cur.reset(E.box[0], E.box[1], E.box[2] - E.box[0] + 1, E.box[3] - E.box[1] + 1);
             for (int ty = init.y0; ty < init.y0 + init.h; ++ty)

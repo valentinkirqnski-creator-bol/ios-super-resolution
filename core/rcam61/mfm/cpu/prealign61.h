@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "align63core.h"
+#include "par61.h"
 
 namespace a61 {
 
@@ -159,9 +160,12 @@ inline GlobalRigid global_prealign(const PrePyramid &B, const PrePyramid &A, con
     const int kDeg = 12, R = 8, NC = 3;
     struct Cand { float cost; GlobalRigid g; };
     std::vector<Cand> cand;
-    std::vector<float> rot(b.px.size());
     const int m2 = 2 * R + 1;
-    for (int d = -kDeg; d <= kDeg; ++d) {
+    std::vector<Cand> per((size_t)(2 * kDeg + 1), Cand{1e30f, id});   // the best shift of every angle
+    par61::rows(2 * kDeg + 1, 1, [&](int da, int db) {
+    std::vector<float> rot(b.px.size());
+    for (int di = da; di < db; ++di) {
+        const int d = di - kDeg;
         // the frame turned by the angle once, then whole-pixel shifts of it: r' = R r + R q s, q = the shift
         const float phi = (float)d * 0.01745329252f, c = std::cos(phi), s = std::sin(phi), inv = 1.0f / (float)b.s;
         for (int y = 0; y < b.h; ++y)
@@ -192,18 +196,24 @@ inline GlobalRigid global_prealign(const PrePyramid &B, const PrePyramid &A, con
                 best.g.ty = (s * (float)qx + c * (float)qy) * (float)b.s;
             }
         }
-        if (best.cost < 1e30f) cand.push_back(best);
+        per[(size_t)di] = best;
     }
+    });
+    for (const Cand &x : per)
+        if (x.cost < 1e30f) cand.push_back(x);
     if (cand.empty()) return id;
     std::sort(cand.begin(), cand.end(), [](const Cand &p, const Cand &q) { return p.cost < q.cost; });
     if (cand.size() > (size_t)NC) cand.resize((size_t)NC);
     cand.push_back({0.0f, id});                                 // "no motion" is always a start as well
     const size_t mid = top > 0 ? top - 1 : 0;
-    for (Cand &x : cand) {
+    par61::rows((int)cand.size(), 1, [&](int ca, int cb) {
+    for (int ci = ca; ci < cb; ++ci) {
+        Cand &x = cand[(size_t)ci];
         pre_refine(b, a, x.g, 10);
         if (mid != top) pre_refine(B[mid], A[mid], x.g, 10);
         x.cost = pre_cost(B[mid], A[mid], x.g, cap);
     }
+    });
     GlobalRigid g = std::min_element(cand.begin(), cand.end(), [](const Cand &p, const Cand &q) { return p.cost < q.cost; })->g;
     for (size_t l = mid; l-- > 0;) pre_refine(B[l], A[l], g, 6);
     if (!std::isfinite(g.phi) || !std::isfinite(g.tx) || !std::isfinite(g.ty) || std::fabs(g.phi) > 0.27f) return id;
@@ -219,7 +229,8 @@ inline ra63::Gray16 warp_global(const ra63::Gray16 &alt, const GlobalRigid &g) {
     o.px.resize(alt.px.size());
     const float c = std::cos(g.phi), s = std::sin(g.phi);
     const float mx = (float)(alt.w - 1), my = (float)(alt.h - 1);
-    for (int y = 0; y < alt.h; ++y) {
+    par61::rows(alt.h, 16, [&](int ya, int yb) {
+    for (int y = ya; y < yb; ++y) {
         float bx, by;
         g.map((float)alt.x0, (float)(alt.y0 + y), bx, by);
         bx -= (float)alt.x0; by -= (float)alt.y0;
@@ -233,6 +244,7 @@ inline ra63::Gray16 warp_global(const ra63::Gray16 &alt, const GlobalRigid &g) {
             d[x] = (uint16_t)(a + fy * (b - a) + 0.5f);
         }
     }
+    });
     return o;
 }
 

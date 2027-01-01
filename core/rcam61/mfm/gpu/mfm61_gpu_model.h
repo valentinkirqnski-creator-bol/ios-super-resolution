@@ -83,8 +83,14 @@ inline int sb61_dev(sb61_alu_t alu, sb61_u32 diff_off, sb61_u32 up_off, sb61_u32
 
 // ------------------------------------------------------------------ fp16 (gpu::h2f / gpu::f2h)
 inline float sb61_h2f(sb61_u32 h) {
-#if defined(SB61_FAST_TEX) && defined(__METAL_VERSION__)
+#if defined(__METAL_VERSION__)
+#if defined(SB61_FAST_TEX)
     return (float)as_type<half>((ushort)h);
+#else
+    // exact, without a branch; subnormals apart, in case the conversion flushes them
+    const float n = (float)as_type<half>((ushort)h), t = (float)(int)(h & 0x3ffu) * 5.9604644775390625e-8f;   // t: m * 2^-24
+    return (h & 0x7c00u) != 0u ? n : ((h & 0x8000u) != 0u ? -t : t);
+#endif
 #endif
     const sb61_u32 s = (h & 0x8000u) << 16;
     const sb61_u32 e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
@@ -167,38 +173,32 @@ inline float sb61_ldexp_rne(float v, int k) {
 }
 
 // ------------------------------------------------------------------ correctly rounded mantissa functions
+// Both start from the native estimate and settle the exact integer remainder, which fits in 32 bits (it is taken modulo
+// 2^32): the result does not depend on the estimate (any error below some 30 ulp), so not on the GPU's own rounding.
 // 1 / (1.m), m = 23-bit mantissa: bits of the float in (0.5, 1]
 inline sb61_u32 sb61_cr_rcp_mant(sb61_u32 m) {
     if (m == 0u) return 0x3f800000u;
-    const sb61_u64 M = (sb61_u64)(m | 0x800000u);
-    const sb61_u64 num = 1ull << 47;
-    sb61_u64 q = num / M;
-    const sb61_u64 rem = num - q * M;
-    if (2ull * rem > M) q++;
-    if (q >= (1ull << 24)) return 0x3f800000u;
-    return (126u << 23) | (sb61_u32)(q - (1ull << 23));
-}
-// floor(sqrt(N)) for N < 2^50, from a float estimate fixed up in integers (result independent of the estimate)
-inline sb61_u64 sb61_isqrt(sb61_u64 N) {
-    sb61_u64 s = (sb61_u64)sb61_sqrt_estimate((float)N);
-    while (s * s > N) s--;
-    while ((s + 1ull) * (s + 1ull) <= N) s++;
-    return s;
+    const sb61_u32 M = m | 0x800000u;
+    sb61_u32 q = (sb61_u32)(16777216.0f / sb61_bitsf(0x3f800000u | m));   // about 2^47 / M, in (2^23, 2^24)
+    sb61_i32 rem = (sb61_i32)(0u - q * M);                                // 2^47 - q M
+    while (rem < 0) { q--; rem += (sb61_i32)M; }
+    while (rem >= (sb61_i32)M) { q++; rem -= (sb61_i32)M; }
+    if (2 * rem > (sb61_i32)M) q++;
+    if (q >= (1u << 24)) return 0x3f800000u;
+    return (126u << 23) | (q - (1u << 23));
 }
 // sqrt of the table argument: idx < 2^23 -> x in [0.5, 1) = (2^23 + m) 2^-24; else x in [1, 2) = (2^23 + m) 2^-23
 inline sb61_u32 sb61_cr_sqrt_tab(sb61_u32 idx) {
-    const sb61_u64 M = (sb61_u64)((idx & 0x7fffffu) | 0x800000u);
-    if (idx >= (1u << 23)) {   // [1, 2): sqrt(M 2^23) 2^-23
-        const sb61_u64 N = M << 23;
-        sb61_u64 s = sb61_isqrt(N);
-        if (N - s * s > s) s++;
-        return (127u << 23) | (sb61_u32)(s - (1ull << 23));
-    }
-    const sb61_u64 N = M << 24;   // [0.5, 1): sqrt(M 2^24) 2^-24
-    sb61_u64 s = sb61_isqrt(N);
-    if (N - s * s > s) s++;
-    if (s >= (1ull << 24)) return 0x3f800000u;
-    return (126u << 23) | (sb61_u32)(s - (1ull << 23));
+    const bool hi = idx >= (1u << 23);
+    const sb61_u32 m = idx & 0x7fffffu, M = m | 0x800000u;
+    // s = floor(sqrt(N)), N = M 2^23 (result s 2^-23) or M 2^24 (result s 2^-24)
+    sb61_u32 s = (sb61_u32)(sb61_sqrt_estimate(sb61_bitsf((hi ? 0x3f800000u : 0x3f000000u) | m)) * (hi ? 8388608.0f : 16777216.0f));
+    sb61_i32 rem = (sb61_i32)((M << (hi ? 23 : 24)) - s * s);              // N - s^2
+    while (rem < 0) { s--; rem += (sb61_i32)(2u * s + 1u); }
+    while (rem > (sb61_i32)(2u * s)) { rem -= (sb61_i32)(2u * s + 1u); s++; }
+    if (rem > (sb61_i32)s) s++;
+    if (!hi && s >= (1u << 24)) return 0x3f800000u;
+    return ((hi ? 127u : 126u) << 23) | (s - (1u << 23));
 }
 // (q^2 * M) compared with 2^p, q < 2^25, M < 2^24: returns -1, 0, +1
 inline int sb61_cmp_q2m_pow2(sb61_u64 q2, sb61_u64 M, int p) {
@@ -285,11 +285,8 @@ inline float sb61_g_rsq(sb61_alu_t alu, float x) {
     const sb61_u32 t = sb61_cr_rsq_tab(idx) + (sb61_u32)sb61_dev(alu, SB61_V_RSQ_DIFF, SB61_V_RSQ_UP, idx);
     return sb61_ldexp_exact(sb61_bitsf(t), -sh);
 }
-inline float sb61_g_rcp(sb61_alu_t alu, float x) {
-#ifdef SB61_FAST_MATH
-    (void)alu;
-    return 1.0f / x;
-#endif
+// dev: the GPU's deviation (0, +1, -1 ulp) at x's mantissa
+inline float sb61_rcp_dev(float x, int dev) {
     const sb61_u32 u = sb61_fbits(x);
     const int e = (int)((u >> 23) & 255u);
     if (x == 0.0f) return (u >> 31) ? sb61_bitsf(0xff800000u) : sb61_bitsf(0x7f800000u);
@@ -304,10 +301,18 @@ inline float sb61_g_rcp(sb61_alu_t alu, float x) {
         return (u >> 31) ? -r : r;
     }
     const sb61_u32 m = u & 0x7fffffu;
-    const sb61_u32 t = sb61_cr_rcp_mant(m) + (sb61_u32)sb61_dev(alu, SB61_V_RCP_DIFF, SB61_V_RCP_UP, m);
+    const sb61_u32 t = sb61_cr_rcp_mant(m) + (sb61_u32)dev;
     // ldexp(t, 127 - e): exact for a normal result; e >= 253 gives subnormals (rounded to nearest even)
     const float r = sb61_ldexp_rne(sb61_bitsf(t), 127 - e);
     return (u >> 31) ? -r : r;
+}
+inline float sb61_g_rcp(sb61_alu_t alu, float x) {
+#ifdef SB61_FAST_MATH
+    (void)alu;
+    return 1.0f / x;
+#else
+    return sb61_rcp_dev(x, sb61_dev(alu, SB61_V_RCP_DIFF, SB61_V_RCP_UP, sb61_fbits(x) & 0x7fffffu));
+#endif
 }
 #ifdef SB61_FAST_MATH
 inline float sb61_g_div(sb61_alu_t alu, float a, float b) { (void)alu; return a / b; }
@@ -428,6 +433,69 @@ inline float sb61_g_exp2(sb61_alu_t alu, float x) {
     return sb61_bitsf(sb61_fbits(r) + (up ? 1u : 0xffffffffu));
 }
 
+// ------------------------------------------------------------------ mask tables (Resources/rcam61/mfm61_mask.bin)
+// What the four robustness mask passes need of the tables above, small: made from them by a PC program that also proves
+// every entry against the functions above on all inputs. The kernels read them when their parameter mt is 1 (their
+// buffer(1) then holds these tables, not the ALU blob); the results are the same bits.
+//   EXP     float[256]    [n] = the largest x <= 0 whose exp2 gives the mask value n or more (one clean turning point each)
+//   SQRT    float[1025]   [i] = the smallest y in [1, 4) with sqrt(y) >= 1 + i / 1024 (11 bits are all the guide keeps)
+//   TIE     uint8[256]    the blob's ACC_TIE
+//   UNORM8  float[65281]  the blob's UNORM8
+//   RCP     2 bits x 2^23 the reciprocal's deviation at each mantissa
+// and, behind SB61_MT_TOTAL, for the engine only: 2 bits x 2^24, the square root's deviations (sb61_mt_sqrt)
+#define SB61_MT_MAGIC 0x314b534du   // "MSK1"
+#define SB61_MT_EXP 16u
+#define SB61_MT_SQRT 1040u
+#define SB61_MT_TIE 5152u
+#define SB61_MT_UNORM8 5408u
+#define SB61_MT_RCP 266544u
+#define SB61_MT_TOTAL 2363696u
+#define SB61_MT_FILE 6558000u
+// a pass's parameter mt: known when the kernels are compiled
+#if defined(SB61_MASKS_ONLY)
+#define SB61_MT(p) true
+#elif defined(SB61_FAST)
+#define SB61_MT(p) false
+#else
+#define SB61_MT(p) ((p) != 0)
+#endif
+inline float sb61_mt_f32(sb61_alu_t mt, sb61_u32 off, sb61_u32 i) { return ((SB61_DEV const float *)(mt + off))[i]; }
+inline int sb61_mt_dev(sb61_alu_t mt, sb61_u32 off, sb61_u32 i) {
+    const int d = (int)((sb61_u32)mt[off + (i >> 2)] >> ((i & 3u) * 2u)) & 3;
+    return d == 3 ? -1 : d;
+}
+inline float sb61_mt_rcp(sb61_alu_t mt, float x) { return sb61_rcp_dev(x, sb61_mt_dev(mt, SB61_MT_RCP, sb61_fbits(x) & 0x7fffffu)); }
+// sb61_g_sqrt from the 2-bit table at `t` (x >= 0, normal or zero)
+inline float sb61_mt_sqrt(sb61_alu_t t, float x) {
+    const sb61_u32 u = sb61_fbits(x);
+    const int e = (int)((u >> 23) & 255u);
+    if (!(x > 0.0f) || e == 0 || e == 255) return x > 0.0f ? sb61_sqrt_estimate(x) : x;
+    const int ub = e - 127, odd = ub & 1;
+    const sb61_u32 idx = (odd ? 0u : (1u << 23)) | (u & 0x7fffffu);
+    const int sh = odd ? (ub + 1) / 2 : ub / 2;
+    return sb61_ldexp_exact(sb61_bitsf(sb61_cr_sqrt_tab(idx) + (sb61_u32)sb61_mt_dev(t, 0u, idx)), sh);
+}
+// sb61_g_sqrt(x) cut to 11 significant bits (toward zero), x >= 0: all that the fp16 export leaves of it
+inline float sb61_mt_sqrt11(sb61_alu_t mt, float x) {
+    const sb61_u32 u = sb61_fbits(x);
+    const int e = (int)((u >> 23) & 255u);
+    if (!(x > 0.0f) || e == 0 || e == 255) return x > 0.0f ? sb61_sqrt_estimate(x) : x;
+    const int ub = e - 127, odd = ub & 1;                                    // x = y 2^(ub - odd), y in [1, 4)
+    const float y = sb61_bitsf(((sb61_u32)(127 + odd) << 23) | (u & 0x7fffffu));
+    int i = (int)((sb61_sqrt_estimate(y) - 1.0f) * 1024.0f);
+    i = sb61_clampi(i, 0, 1023);
+    if (i < 1023 && y >= sb61_mt_f32(mt, SB61_MT_SQRT, (sb61_u32)i + 1u)) i++;
+    else if (y < sb61_mt_f32(mt, SB61_MT_SQRT, (sb61_u32)i)) i--;
+    return sb61_ldexp_exact(sb61_bitsf(0x3f800000u | ((sb61_u32)i << 13)), (ub - odd) / 2);
+}
+// the mask value (R8) of 1 - exp2(x), x <= 0
+inline int sb61_mt_expval(sb61_alu_t mt, float x) {
+    int n = sb61_clampi((int)((1.0f - sb61_native_exp2(x)) * 255.0f + 0.5f), 0, 255);
+    while (n < 255 && x <= sb61_mt_f32(mt, SB61_MT_EXP, (sb61_u32)n + 1u)) n++;
+    while (n > 0 && x > sb61_mt_f32(mt, SB61_MT_EXP, (sb61_u32)n)) n--;
+    return n;
+}
+
 // ------------------------------------------------------------------ texture addressing
 // gpu::fixcoord (sub_bits 8, round to nearest even, coord_dbl): q = RNE(((double)u * n - 0.5) * 256), evaluated
 // exactly: u = +-M 2^E, so q = RNE(+-M n 2^(E+8) - 128). i0 = q >> 8 (floor), k = q & 255 (fraction k / 256).
@@ -442,36 +510,16 @@ inline Sb61Fix sb61_fixcoord(float u, int n) {
         return r;
     }
 #endif
-    const sb61_u32 b = sb61_fbits(u);
-    const int ex = (int)((b >> 23) & 255u);
-    const sb61_u32 m = b & 0x7fffffu;
-    const bool neg = (b >> 31) != 0u;
-    sb61_i64 q;
-    if (ex == 0 && m == 0u) q = -128;
-    else {
-        const sb61_i64 M = ex == 0 ? (sb61_i64)m : (sb61_i64)(m | 0x800000u);
-        const int E = ex == 0 ? -149 : ex - 150;
-        const sb61_i64 P = M * (sb61_i64)n;   // < 2^39
-        const int s = E + 8;
-        if (s >= 0) {
-            const sb61_i64 v = P * ((sb61_i64)1 << (s > 22 ? 22 : s));
-            q = (neg ? -v : v) - 128;
-        } else {
-            const int d = -s;
-            if (d > 45) q = -128;
-            else {
-                const sb61_i64 num = (neg ? -P : P) - ((sb61_i64)128 << d);
-                sb61_i64 fl = num >> d;                                   // floor
-                const sb61_i64 rem = num - fl * ((sb61_i64)1 << d);       // [0, 2^d)
-                const sb61_i64 hf = (sb61_i64)1 << (d - 1);
-                if (rem > hf || (rem == hf && (fl & 1))) fl++;
-                q = fl;
-            }
-        }
-    }
+    // t = u n 256 as an exact pair: p 256 and the product's rounding error e 256. Its fraction is a multiple of p's last
+    // place, which is more than e: e decides only a fraction of exactly one half
+    const float p = u * (float)n, e = sb61_fma(u, (float)n, -p);
+    const float t = p * 256.0f, fl = sb61_floor(t), d = (t - fl) - 0.5f;
+    int q = (int)fl;
+    if (d > 0.0f || (d == 0.0f && (e > 0.0f || (e == 0.0f && (q & 1) != 0)))) q++;
+    q -= 128;
     Sb61Fix r;
-    r.i0 = (int)(q >> 8);
-    r.k = (int)(q & 255);
+    r.i0 = q >> 8;
+    r.k = q & 255;
     return r;
 }
 // gpu::sample_nearest: floor(u * (float)w), clamped
@@ -499,9 +547,9 @@ inline float sb61_f16_bilerp(float t0, float t1, float t2, float t3, int W0, int
         // signed zeros / the same inf and NaN as the reference's double sum
         const float k = sb61_bitsf(0x37800000u);   // 2^-16
         float s = tv[0] * ((float)Wv[0] * k);
-        s = s + tv[1] * ((float)Wv[1] * k);
-        s = s + tv[2] * ((float)Wv[2] * k);
-        s = s + tv[3] * ((float)Wv[3] * k);
+        s = sb61_mad(tv[1], (float)Wv[1] * k, s);
+        s = sb61_mad(tv[2], (float)Wv[2] * k, s);
+        s = sb61_mad(tv[3], (float)Wv[3] * k, s);
         return s;
     }
     const int E = (int)((sb61_fbits(mx) >> 23) & 255u) - 126;   // frexp exponent of mx (mx normal)
@@ -525,6 +573,53 @@ inline float sb61_f16_bilerp(float t0, float t1, float t2, float t3, int W0, int
     if (L > 17) R = -(((-T) >> (L - 17)) * ((sb61_i64)1 << (L - 17)));   // ceil to 2^(L-17)
     // value = R 2^(E - 39); R has <= 18 significant bits
     return sb61_ldexp_exact((float)R, E - 39);
+}
+
+// number of significant bits of a positive 32-bit integer (0 for 0)
+inline int sb61_bitlen32(sb61_u32 v) {
+#if defined(__METAL_VERSION__)
+    return 32 - (int)metal::clz(v);
+#else
+    return v ? 32 - __builtin_clz(v) : 0;
+#endif
+}
+// sb61_f16_bilerp in 32-bit integers, for finite texels: a texel of weight 0 must repeat one of weight > 0 (then the largest
+// of the four is the largest weighted one). The texels in 2^-23 of the largest one's power of two, truncated toward zero
+// (23 bits); their sum with the 8-bit weights of x, then of y, in two parts, hi 2^12 + lo; that floored to 21 bits, then
+// raised to 17 = floor(sum / G + 15 / 16) G with G = 2^(bits of |sum| - 17). (At -2^n the bits count one too few: the
+// sum is then a multiple of G either way.) ex: the largest texel's exponent field, sum in units of 2^(ex - 149) / 65536
+inline float sb61_round17(int hi, int lo, int ex) {
+    const int L = sb61_bitlen32((sb61_u32)(hi ^ (hi >> 31)));
+    // fewer than 21 bits in hi (texels that nearly cancel): the sum's next bits are moved up from lo, zeros after them. The
+    // unit G stays 2^(L - 5) / 65536 of the sum, and hi then holds all 21 bits, so one formula serves every sum
+    const int z = L < 21 ? 21 - L : 0, zl = z < 12 ? z : 12, sh = L < 21 ? 0 : L - 21;
+    const int h = (int)((((sb61_u32)hi << zl) | ((sb61_u32)lo >> (12 - zl))) << (z - zl));
+    const int R = (h + (15 << sh)) >> (sh + 4);
+    const float v = sb61_bitsf((sb61_u32)((int)sb61_fbits((float)R) + (L + ex - 170) * 8388608));   // R 2^k
+    return R != 0 ? v : 0.0f;
+}
+// kx, ky of 256: the weights of the right and of the lower texels
+inline float sb61_bilerp17(float t0, float t1, float t2, float t3, int kx, int ky) {
+    const float mx = sb61_max(sb61_max(sb61_fabs(t0), sb61_fabs(t1)), sb61_max(sb61_fabs(t2), sb61_fabs(t3)));
+    if (!(mx > 0.0f)) return 0.0f;
+    const int ex = (int)(sb61_fbits(mx) >> 23);                          // mx in [1, 2) 2^(ex - 127)
+    const float up = sb61_bitsf((sb61_u32)(276 - ex) << 23);             // 2^(149 - ex): the largest in [2^22, 2^23)
+    // p (256 - k) + q k = 256 p + (q - p) k: half the products
+    const int i0 = (int)(t0 * up), i1 = (int)(t1 * up), i2 = (int)(t2 * up), i3 = (int)(t3 * up);
+    const int a = (int)((sb61_u32)i0 * 256u + (sb61_u32)((i1 - i0) * kx));   // |a|, |b| < 2^31
+    const int b = (int)((sb61_u32)i2 * 256u + (sb61_u32)((i3 - i2) * kx));
+    const int al = a & 4095, ah = a >> 12;
+    const int lo = al * 256 + ((b & 4095) - al) * ky;
+    return sb61_round17(ah * 256 + ((b >> 12) - ah) * ky + (lo >> 12), lo & 4095, ex);
+}
+// two texels
+inline float sb61_lerp17(float t0, float t1, int k) {
+    const float mx = sb61_max(sb61_fabs(t0), sb61_fabs(t1));
+    if (!(mx > 0.0f)) return 0.0f;
+    const int ex = (int)(sb61_fbits(mx) >> 23);
+    const float up = sb61_bitsf((sb61_u32)(276 - ex) << 23);
+    const int a = (int)(t0 * up) * (256 - k) + (int)(t1 * up) * k;       // times 256 = the sum
+    return sb61_round17(a >> 4, (a & 15) << 8, ex);
 }
 
 // ------------------------------------------------------------------ fp32 bilinear (gpu::sample_linear lerp_mode 5)
@@ -557,9 +652,9 @@ inline float sb61_f32_bilerp(float t0, float t1, float t2, float t3, int W0, int
     if (!fin || !any || emax - emin > 21) {
         if (fin && any) overflow = true;      // not exact in 64 bits: approximate (flagged)
         float s = tv[0] * ((float)Wv[0] * k);
-        s = s + tv[1] * ((float)Wv[1] * k);
-        s = s + tv[2] * ((float)Wv[2] * k);
-        s = s + tv[3] * ((float)Wv[3] * k);
+        s = sb61_mad(tv[1], (float)Wv[1] * k, s);
+        s = sb61_mad(tv[2], (float)Wv[2] * k, s);
+        s = sb61_mad(tv[3], (float)Wv[3] * k, s);
         return s;
     }
     sb61_i64 S = 0;
@@ -603,9 +698,10 @@ inline float sb61_f32_bilerp(float t0, float t1, float t2, float t3, int W0, int
 // exact integer sum with 8-bit weights, round to nearest even to 8 (unorm8) / 7 (unorm10) fractional code bits, then
 // the GPU's fixed -> float table
 inline sb61_u32 sb61_unorm_q(int na, int nb, int nc, int nd, int kx, int ky, int fb_shift) {
-    const sb61_i64 Sx = ((sb61_i64)na * (256 - kx) + (sb61_i64)nb * kx) * (256 - ky) + ((sb61_i64)nc * (256 - kx) + (sb61_i64)nd * kx) * ky;
-    sb61_i64 q = Sx >> fb_shift;
-    const sb61_i64 rem = Sx - (q << fb_shift), hf = (sb61_i64)1 << (fb_shift - 1);
+    // (codes <= 1023: the sum stays below 2^26, 32 bits are enough)
+    const int Sx = (na * (256 - kx) + nb * kx) * (256 - ky) + (nc * (256 - kx) + nd * kx) * ky;
+    int q = Sx >> fb_shift;
+    const int rem = Sx - (q << fb_shift), hf = 1 << (fb_shift - 1);
     if (rem > hf || (rem == hf && (q & 1))) q++;
     return (sb61_u32)q;
 }
@@ -616,11 +712,12 @@ inline sb61_u32 sb61_unorm_q(int na, int nb, int nc, int nd, int kx, int ky, int
 // exact tie, which needs 2 h odd: only h = 0.5 stays below the clamp (a < 128); those 256 results are the blob's
 // ACC_TIE table (computed by the ALU blob builder with the reference expression; every (a, h) pair is checked there).
 // Negative h (impossible: weight_scale > 0) clamps to 0.
-inline sb61_u32 sb61_accum_rule(sb61_alu_t alu, sb61_u32 a, sb61_u32 h) {
+inline sb61_u32 sb61_accum_rule(sb61_alu_t alu, bool mt, sb61_u32 a, sb61_u32 h) {
 #ifndef SB61_FAST   // (the fast variant binds no tables; h = 0.5 needs an accumulation scale below 2 = a 1-frame burst)
-    if (h == 0x3800u) return (sb61_u32)alu[(sb61_u32)sb61_alu_i32(alu, SB61_H_ACCTIE) + a];
+    if (h == 0x3800u) return (sb61_u32)alu[(mt ? SB61_MT_TIE : (sb61_u32)sb61_alu_i32(alu, SB61_H_ACCTIE)) + a];
 #else
     (void)alu;
+    (void)mt;
 #endif
     const sb61_u32 he = (h >> 10) & 0x1fu, hm = h & 0x3ffu;
     if (he == 31u) return (hm == 0u && (h & 0x8000u)) ? 0u : 255u;   // +inf / NaN: 255 (std::min(255, NaN) = 255)
